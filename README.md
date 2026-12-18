@@ -48,8 +48,8 @@ The CLI auto-detects provider-specific configurations based on the API domain:
 Clone and build all binaries:
 
 ```bash
-git clone https://github.com/ElusAegis/ai-passport.git
-cd ai-passport
+git clone https://github.com/ElusAegis/vet-your-agent.git
+cd vet-your-agent
 cargo build --release
 ```
 

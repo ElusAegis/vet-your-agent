@@ -2,231 +2,133 @@ name: Rust CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
-    branches:
-      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
 jobs:
-  build:
+  check:
+    name: fmt / clippy / test
     runs-on: ubuntu-latest
-
+    timeout-minutes: 45
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-    - name: Install Rust
-      uses: dtolnay/rust-toolchain@nightly
-      with:
-        components: clippy, rustfmt
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
-    - name: System deps (OpenSSL, pkg-config)
-      run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-    - name: Cache cargo registry
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
-    - name: Check formatting
-      run: cargo fmt -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-    - name: Clippy
-      run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
 
-    - name: Run tests
-      run: cargo test --all
+      - name: Build binaries
+        run: cargo build --workspace --bins --locked
 
-    - name: Build debug (all bins)
-      run: cargo build
+      - name: Stage binaries
+        run: |
+          mkdir -p artefacts
+          for b in ai-passport automated-benchmarks notary model-server agent proxy-server; do
+            if [ -f "target/debug/$b" ]; then cp "target/debug/$b" "artefacts/$b"; fi
+          done
+          ls -l artefacts
 
-    # Stage only the binaries you care about, if they exist.
-    - name: Stage artefacts
-      run: |
-        mkdir -p artefacts
-        # Note: Binary names match [[bin]] entries in Cargo.toml
-        for b in ai-passport notary model-server agent proxy-server; do
-           if [ -f "target/debug/$b" ]; then
-             cp "target/debug/$b" "artefacts/$b"
-           fi
-        done
-        ls -l artefacts || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bins-${{ runner.os }}-${{ runner.arch }}
+          path: artefacts/*
+          retention-days: 7
 
-    - name: Upload artefacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: bins-${{ runner.os }}-${{ runner.arch }}
-        path: artefacts/*
-
-  test-local-cli:
-    needs: build
+  # End-to-end prove + verify against the local mock model server.
+  # Needs a TLS certificate for MODEL_API_DOMAIN that is trusted by the
+  # webpki root store, supplied via repository secrets. Skipped (not failed)
+  # on forks and when the secrets are absent.
+  e2e:
+    name: e2e prove/verify (mock model server)
+    needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 20
-
     env:
-      # NOTARY env
-      NOTARY_DOMAIN: "localhost"
-      NOTARY_PORT: "7047"
-      NOTARY_VERSION: ""
-      NOTARY_TYPE: "remote_non_tls"
-      # Model API env (override key via secret if set)
-      MODEL_API_DOMAIN: "api.proof-of-autonomy.elusaegis.xyz"
+      HAS_CERTS: ${{ secrets.MODEL_FULLCHAIN_PEM_B64 != '' && secrets.MODEL_PRIVKEY_PEM_B64 != '' }}
+      NOTARY_TYPE: ephemeral
+      MODEL_API_DOMAIN: api.proof-of-autonomy.elusaegis.xyz
       MODEL_API_PORT: "3000"
-      MODEL_API_KEY: "secret123"
-      # TLS materialisation paths
-      SERVER_TLS_CERT: model-server/cert/api.proof-of-autonomy.elusaegis.xyz/fullchain.pem
-      SERVER_TLS_KEY:  model-server/cert/api.proof-of-autonomy.elusaegis.xyz/privkey.pem
-
+      MODEL_API_KEY: secret123
+      MODEL_SERVER_TLS_CERT: certs/fullchain.pem
+      MODEL_SERVER_TLS_KEY: certs/privkey.pem
     steps:
-      - name: Checkout (for scripts/paths, if needed)
-        uses: actions/checkout@v4
+      - name: Skip notice
+        if: env.HAS_CERTS != 'true'
+        run: echo "::notice::MODEL_*_PEM_B64 secrets not available; skipping e2e."
 
-      - name: Download artefacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+        if: env.HAS_CERTS == 'true'
+
+      - uses: actions/download-artifact@v5
+        if: env.HAS_CERTS == 'true'
         with:
           name: bins-${{ runner.os }}-${{ runner.arch }}
           path: bin
 
-      - name: Make executables
-        run: chmod +x bin/*
-
-      - name: Show binaries
-        run: ls -l bin
-
-      - name: Materialise TLS certs from secrets
-        shell: bash
+      - name: Prepare binaries, certs and hosts entry
+        if: env.HAS_CERTS == 'true'
+        env:
+          FULLCHAIN_B64: ${{ secrets.MODEL_FULLCHAIN_PEM_B64 }}
+          PRIVKEY_B64: ${{ secrets.MODEL_PRIVKEY_PEM_B64 }}
         run: |
-          mkdir -p "$(dirname "$SERVER_TLS_CERT")"
-          mkdir -p "$(dirname "$SERVER_TLS_KEY")"
-          if [ -z "${{ secrets.MODEL_FULLCHAIN_PEM_B64 }}" ] || [ -z "${{ secrets.MODEL_PRIVKEY_PEM_B64 }}" ]; then
-            echo "ERROR: Missing MODEL_FULLCHAIN_PEM_B64 or MODEL_PRIVKEY_PEM_B64." >&2
-            exit 1
-          fi
-          echo "${{ secrets.MODEL_FULLCHAIN_PEM_B64 }}" | base64 -d > "$SERVER_TLS_CERT"
-          echo "${{ secrets.MODEL_PRIVKEY_PEM_B64 }}"  | base64 -d > "$SERVER_TLS_KEY"
-          # Restrict permissions
-          chmod 600 "$SERVER_TLS_KEY"
-          chmod 644 "$SERVER_TLS_CERT"
+          chmod +x bin/*
+          mkdir -p certs
+          echo "$FULLCHAIN_B64" | base64 -d > "$MODEL_SERVER_TLS_CERT"
+          echo "$PRIVKEY_B64"   | base64 -d > "$MODEL_SERVER_TLS_KEY"
+          chmod 600 "$MODEL_SERVER_TLS_KEY"
+          echo "127.0.0.1 $MODEL_API_DOMAIN" | sudo tee -a /etc/hosts
 
-      - name: Route API domain to localhost
+      - name: Start model-server
+        if: env.HAS_CERTS == 'true'
         run: |
-          echo "127.0.0.1 api.proof-of-autonomy.elusaegis.xyz" | sudo tee -a /etc/hosts
-          echo "Updated /etc/hosts:"
-          tail -n 5 /etc/hosts
+          nohup ./bin/model-server > model-server.log 2>&1 &
+          for i in $(seq 1 30); do
+            if (exec 3<>/dev/tcp/127.0.0.1/$MODEL_API_PORT) 2>/dev/null; then exit 0; fi
+            sleep 1
+          done
+          echo "model-server did not start"; cat model-server.log; exit 1
 
-      - name: Start model-server (background)
-        shell: bash
+      - name: Prove (tls-single, ephemeral notary)
+        if: env.HAS_CERTS == 'true'
         run: |
-          set -euo pipefail
-          if [ ! -x bin/model-server ]; then
-            echo "model-server binary is missing"; exit 1
-          fi
-          # Start; add flags if your server requires them.
-          SERVER_TLS_CERT="$SERVER_TLS_CERT" SERVER_TLS_KEY="$SERVER_TLS_KEY" \
-            nohup ./bin/model-server > model-server.log 2>&1 & echo $! > model-server.pid
+          printf "Test message\nexit\n" | ./bin/ai-passport prove --prover tls-single --model-id demo-gpt-4o-mini
+          PROOF=$(find proofs -type f -name '*.json' | head -n 1)
+          test -n "$PROOF" || { echo "no proof produced"; ls -R; exit 1; }
+          echo "PROOF=$PROOF" >> "$GITHUB_ENV"
 
+      - name: Verify
+        if: env.HAS_CERTS == 'true'
+        run: ./bin/ai-passport verify "$PROOF" --accept-key
 
-      - name: Start notary (background)
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ ! -x bin/notary ]; then
-            echo "notary binary is missing"; exit 1
-          fi
-          # If your notary needs explicit port/type flags, add them here.
-            nohup ./bin/notary > notary.log 2>&1 & echo $! > notary.pid
-
-      - name: Wait for services to be ready
-        shell: bash
-        run: |
-          sleep 10
-
-      - name: Run CLI prove
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ ! -x bin/ai-passport ]; then
-            echo "ai-passport binary is missing"; exit 1
-          fi
-          # Feed "Test message" then "exit"
-          printf "Test message\nexit\n" | \
-            NOTARY_DOMAIN="$NOTARY_DOMAIN" \
-            NOTARY_PORT="$NOTARY_PORT" \
-            NOTARY_VERSION="$NOTARY_VERSION" \
-            NOTARY_TYPE="$NOTARY_TYPE" \
-            MODEL_API_DOMAIN="$MODEL_API_DOMAIN" \
-            MODEL_API_PORT="$MODEL_API_PORT" \
-            MODEL_API_KEY="$MODEL_API_KEY" \
-            ./bin/ai-passport prove --model-id demo-gpt-4o-mini
-
-      - name: Find generated proof file (and save artifact)
-        id: find_proof
-        shell: bash
-        run: |
-          set -e
-          PROOF_FILE=$(find proofs -type f -name '*.json' | head -n 1)
-          if [ -z "$PROOF_FILE" ]; then
-            echo "No proof found under ./proofs"; ls -R; exit 1
-          fi
-          mkdir -p artefacts
-          cp "$PROOF_FILE" artefacts/interaction_proof.json
-          echo "proof_file=$PROOF_FILE" >> "$GITHUB_OUTPUT"
-          echo "Saved: artefacts/interaction_proof.json"
-
-      - name: Upload proof artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
+        if: env.HAS_CERTS == 'true'
         with:
           name: interaction-proof
-          path: artefacts/interaction_proof.json
-          if-no-files-found: error
+          path: proofs/
+          if-no-files-found: warn
 
-      - name: Show logs on failure
+      - name: Logs on failure
         if: failure()
-        run: |
-          echo "---- notary.log ----" && (sed -n '1,200p' notary.log || true)
-          echo "---- model-server.log ----" && (sed -n '1,200p' model-server.log || true)
-
-      - name: Cleanup background processes
-        if: always()
-        run: |
-          kill $(cat notary.pid 2>/dev/null) 2>/dev/null || true
-          kill $(cat model-server.pid 2>/dev/null) 2>/dev/null || true
-
-
-  verify-proof:
-    needs: test-local-cli
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download CLI binary
-        uses: actions/download-artifact@v4
-        with:
-          name: bins-${{ runner.os }}-${{ runner.arch }}
-          path: bin
-
-      - name: Download proof artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: interaction-proof
-          path: proof
-
-      - name: Make CLI executable
-        run: chmod +x bin/ai-passport
-
-      - name: Verify proof with CLI
-        shell: bash
-        run: |
-          set -euo pipefail
-          PROOF=$(find proof -type f -name '*.json' | head -n 1)
-          if [ -z "$PROOF" ]; then
-            echo "Downloaded proof artifact is missing"; ls -R proof; exit 1
-          fi
-          ./bin/ai-passport verify "$PROOF" --accept-key
+        run: sed -n '1,200p' model-server.log || true
