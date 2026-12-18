@@ -7,7 +7,7 @@ use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::message::ChatMessage;
 use crate::providers::Provider;
-use crate::ui::io_input::get_new_user_message;
+use crate::ui::io_input::{get_new_user_message, notify_response};
 use crate::ui::spinner::with_spinner_future;
 use crate::utils::with_optional_timeout;
 use crate::BYTES_PER_TOKEN;
@@ -75,6 +75,7 @@ pub async fn single_interaction_round(
     budget.record_recv(response_total_len, assistant_message_len);
 
     // 10) Add assistant message to history
+    notify_response(&received_assistant_message);
     messages.push(received_assistant_message);
 
     Ok(false)

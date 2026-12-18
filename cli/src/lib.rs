@@ -11,12 +11,13 @@ mod verify;
 pub use app::run;
 pub use config::notary::{NotaryConfig, NotaryMode};
 pub use config::ProveConfig;
+
 pub use prover::{
     AgentProver, AttestedResponse, DirectProver, Prover, ProverKind, ProxyConfig, ProxyProver,
     TlsPerMessageProver, TlsSingleShotProver,
 };
 pub use providers::{
-    budget::ChannelBudget, budget::BYTES_PER_TOKEN, message::ChatMessage, ApiProvider,
+    budget::ChannelBudget, budget::BYTES_PER_TOKEN, message::ChatMessage, ApiProvider, Provider,
 };
 pub use tlsn::{notarise, save_proof, setup};
 /// Verifier-as-notary implementation shared by the ephemeral notary and the

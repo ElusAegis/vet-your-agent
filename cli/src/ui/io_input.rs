@@ -16,6 +16,11 @@ pub trait InputSource: Send + 'static {
         config: &ProveConfig,
         past_messages: &[ChatMessage],
     ) -> anyhow::Result<Option<ChatMessage>>;
+
+    /// Called with each model reply as soon as it is received, before the
+    /// prover decides whether to continue. The last reply of a session is
+    /// only seen here (no further `next_message` call follows it).
+    fn on_response(&mut self, _reply: &ChatMessage) {}
 }
 
 tokio::task_local! {
@@ -44,6 +49,11 @@ pub(crate) fn get_new_user_message(
             guard.next_message(budget, config, messages)
         })
         .map_err(|_| anyhow::anyhow!("No input source in context"))?
+}
+
+/// Pass a model reply to the input source in context (no-op if none).
+pub(crate) fn notify_response(reply: &ChatMessage) {
+    let _ = INPUT_CTX.try_with(|arc| arc.lock().unwrap().on_response(reply));
 }
 
 /// Format a byte count for human-readable display.
