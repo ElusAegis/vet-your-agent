@@ -2,7 +2,7 @@
 name = "ai-passport"
 version = "0.2.0"
 edition.workspace = true
-default-run = "cli"
+default-run = "ai-passport"
 
 [lib]
 name = "ai_passport"
@@ -68,7 +68,7 @@ rand = { workspace = true }
 ephemeral-notary = []
 
 [[bin]]
-name = "cli"
+name = "ai-passport"
 path = "src/bin/cli.rs"
 
 [[bin]]
