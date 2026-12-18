@@ -90,16 +90,16 @@ impl Prover for TlsPerMessageProver {
         let needs_more = |count: u32| {
             config
                 .expected_exchanges
-                .map_or(true, |expected| count < expected)
+                .is_none_or(|expected| count < expected)
         };
 
         // Set up the current instance of the prover
-        let mut current_handle: JoinHandle<SetupResult> =
-            spawn_setup(&all_messages, &budget, 1)?;
+        let mut current_handle: JoinHandle<SetupResult> = spawn_setup(&all_messages, &budget, 1)?;
 
         // Pre-warm the next instance (skip if only 1 exchange expected)
-        let mut next_handle: Option<JoinHandle<SetupResult>> =
-            needs_more(1).then(|| spawn_setup(&all_messages, &budget, 2)).transpose()?;
+        let mut next_handle: Option<JoinHandle<SetupResult>> = needs_more(1)
+            .then(|| spawn_setup(&all_messages, &budget, 2))
+            .transpose()?;
 
         loop {
             exchange_count += 1;
@@ -145,7 +145,9 @@ impl Prover for TlsPerMessageProver {
             }
 
             // Use pre-warmed instance for next iteration
-            current_handle = next_handle.take().expect("pre-warmed instance should exist");
+            current_handle = next_handle
+                .take()
+                .expect("pre-warmed instance should exist");
 
             // Pre-warm next instance only if we'll need it
             next_handle = needs_more(exchange_count + 1)

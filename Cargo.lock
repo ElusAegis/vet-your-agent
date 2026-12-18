@@ -2749,7 +2749,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "derive_builder 0.20.2",
  "dotenvy",
 ]
 

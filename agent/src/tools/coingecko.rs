@@ -136,7 +136,9 @@ impl CoinGeckoTool {
     }
 
     /// Map symbols to CoinGecko IDs.
-    fn symbols_to_ids(symbols: &[String]) -> (Vec<&'static str>, HashMap<&'static str, Vec<String>>) {
+    fn symbols_to_ids(
+        symbols: &[String],
+    ) -> (Vec<&'static str>, HashMap<&'static str, Vec<String>>) {
         let mut ids: Vec<&'static str> = Vec::new();
         let mut id_to_symbols: HashMap<&'static str, Vec<String>> = HashMap::new();
 
@@ -145,10 +147,7 @@ impl CoinGeckoTool {
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
-                id_to_symbols
-                    .entry(id)
-                    .or_default()
-                    .push(sym.clone());
+                id_to_symbols.entry(id).or_default().push(sym.clone());
             }
         }
 

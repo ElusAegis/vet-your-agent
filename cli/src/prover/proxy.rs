@@ -173,8 +173,7 @@ impl ProxyProver {
             .context("Failed to read response body")?
             .to_bytes();
 
-        let body =
-            String::from_utf8(body_bytes.to_vec()).context("Invalid UTF-8 in response")?;
+        let body = String::from_utf8(body_bytes.to_vec()).context("Invalid UTF-8 in response")?;
 
         // Optionally request attestation
         let attestation_path = if save_attestation {

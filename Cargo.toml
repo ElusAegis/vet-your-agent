@@ -72,7 +72,6 @@ tokio-rustls = "0.26"
 webpki-roots = "0.26"
 
 # --- Dev ---
-criterion = "0.7.0"
 rand = "0.9.1"
 uuid = { version = "1", features = ["v4"] }
 subtle = "2.6.1"
