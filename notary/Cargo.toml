@@ -1,9 +1,18 @@
 [package]
 name = "notary"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 
 [dependencies]
+ai-passport = { path = "../cli" }
 anyhow = { workspace = true }
 clap = { workspace = true }
 dotenvy = { workspace = true }
+k256 = { workspace = true, features = ["pem"] }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true, features = ["compat"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

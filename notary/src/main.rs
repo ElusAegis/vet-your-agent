@@ -1,113 +1,151 @@
-use anyhow::{bail, Context, Result};
-use clap::Parser;
-use std::{
-    env,
-    path::{Path, PathBuf},
-    process::Command,
-};
+//! Standalone TLSNotary notary for the `ai-passport` CLI.
+//!
+//! tlsn >= v0.1.0-alpha.13 no longer ships `notary-server`; this binary runs the
+//! verifier-as-notary from `ai_passport::notary` behind a TCP (optionally TLS)
+//! listener. Use it with `ai-passport prove --notary-type remote_non_tls`
+//! (or `remote` when `--tls-cert/--tls-key` are given).
 
-/// Compute default host notary dir (current working directory).
-fn default_host_notary_dir() -> String {
-    env!("CARGO_MANIFEST_DIR").to_string()
+use ai_passport::notary::{notarize, root_store, NotaryPolicy, NotarySignature};
+use anyhow::{Context, Result};
+use clap::{Parser, ValueEnum};
+use k256::{pkcs8::DecodePrivateKey, SecretKey};
+use std::{path::PathBuf, sync::Arc};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tokio_util::compat::TokioAsyncReadCompatExt;
+use tracing::{error, info};
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SigAlg {
+    /// ECDSA secp256k1 over SHA-256 (tlsn default)
+    Secp256k1,
+    /// ECDSA secp256k1 over Keccak-256, r||s||v; verifiable with Solidity ecrecover
+    Secp256k1eth,
 }
 
-/// CLI surface (env-aware). Long flags + .env supported.
 #[derive(Parser, Debug)]
 #[command(
-    name = "notary-runner",
-    about = "Run TLSNotary notary-server via Docker"
+    name = "notary",
+    about = "TLSNotary notary (verifier + attestation signer)"
 )]
 struct Args {
-    /// Host TCP port for the notary (binds 127.0.0.1:<port> -> 7047)
-    #[arg(long = "port", env = "NOTARY_PORT", default_value = "7047")]
-    host_port: u16,
+    /// Address to listen on
+    #[arg(long, env = "NOTARY_LISTEN", default_value = "0.0.0.0")]
+    listen: String,
 
-    /// TLSN version tag (e.g., "v0.8.1"); empty -> "latest"
-    #[arg(long = "version", env = "NOTARY_VERSION", default_value = "")]
-    version: String,
+    /// TCP port to listen on
+    #[arg(long, env = "NOTARY_PORT", default_value_t = 7047)]
+    port: u16,
 
-    /// Host directory to mount as /root/.notary (must contain config.yaml)
-    /// Defaults to current directory.
-    #[arg(long = "host-notary-dir", env = "NOTARY_HOST_DIR", default_value_t = default_host_notary_dir())]
-    host_notary_dir: String,
+    /// PKCS#8 PEM secp256k1 signing key.
+    /// The default is TLSNotary's PUBLIC test fixture key: never use it outside testing.
+    #[arg(long, env = "NOTARY_SIGNING_KEY", default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/notary/notary.key"))]
+    signing_key: PathBuf,
 
-    /// Print the docker command and exit
-    #[arg(long = "dry-run", hide = true)]
-    dry_run: bool,
+    /// Attestation signature algorithms to accept (the prover chooses one)
+    #[arg(long, env = "NOTARY_SIG_ALGS", value_enum, value_delimiter = ',', default_values_t = [SigAlg::Secp256k1, SigAlg::Secp256k1eth])]
+    sig_alg: Vec<SigAlg>,
 
-    /// Make the mount read-only
-    #[arg(long = "readonly", default_value_t = true)]
-    readonly: bool,
+    /// Maximum bytes the prover may send per session
+    #[arg(long, env = "NOTARY_MAX_SENT", default_value_t = 64 * 1024)]
+    max_sent: usize,
+
+    /// Maximum bytes the prover may receive per session
+    #[arg(long, env = "NOTARY_MAX_RECV", default_value_t = 64 * 1024)]
+    max_recv: usize,
+
+    /// TLS certificate chain (PEM). Enables TLS together with --tls-key.
+    #[arg(long, env = "NOTARY_TLS_CERT", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+
+    /// TLS private key (PEM)
+    #[arg(long, env = "NOTARY_TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
 }
 
-fn main() -> Result<()> {
-    // Load .env first so clap's env defaults see it.
+#[tokio::main]
+async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
-
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
     let args = Args::parse();
 
-    let version = if args.version.trim().is_empty() {
-        "latest".to_string()
-    } else {
-        args.version.trim().to_string()
+    let pem = std::fs::read_to_string(&args.signing_key)
+        .with_context(|| format!("reading {}", args.signing_key.display()))?;
+    let key = SecretKey::from_pkcs8_pem(&pem).context("parsing signing key")?;
+    let pubkey = key.public_key().to_sec1_bytes();
+
+    let policy = Arc::new(NotaryPolicy {
+        max_sent_data: args.max_sent,
+        max_recv_data: args.max_recv,
+        signing_key: key.to_bytes().into(),
+        signatures: args
+            .sig_alg
+            .iter()
+            .map(|a| match a {
+                SigAlg::Secp256k1 => NotarySignature::Secp256k1,
+                SigAlg::Secp256k1eth => NotarySignature::Secp256k1Eth,
+            })
+            .collect(),
+        root_store: root_store()?,
+    });
+
+    let acceptor = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => Some(tls_acceptor(cert, key)?),
+        _ => None,
     };
 
-    // Validate config.yaml presence to avoid "Is a directory" or missing-file errors.
-    let cfg_file = PathBuf::from(args.host_notary_dir);
-    validate_config_file(&cfg_file.join("config.yaml"))?;
+    let listener = TcpListener::bind((args.listen.as_str(), args.port)).await?;
+    info!(
+        "notary listening on {}:{} (tls: {}, sig: {:?}, pubkey: 0x{})",
+        args.listen,
+        args.port,
+        acceptor.is_some(),
+        args.sig_alg,
+        to_hex(&pubkey)
+    );
 
-    // Compose image from version
-    let image = format!("ghcr.io/tlsnotary/tlsn/notary-server:{version}");
-
-    // Build docker command
-    let mut cmd = Command::new("docker");
-    cmd.arg("run")
-        .arg("--init")
-        .arg("--rm")
-        .args(["-p", &format!("{}:7047", args.host_port)]);
-
-    let mut vol = format!("{}:/root/.notary", display_path(&cfg_file));
-    if args.readonly {
-        vol.push_str(":ro");
+    loop {
+        let (tcp, peer) = listener.accept().await?;
+        tcp.set_nodelay(true)?;
+        let policy = policy.clone();
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            info!("notarization started for {peer}");
+            let res = match acceptor {
+                Some(acceptor) => match acceptor.accept(tcp).await {
+                    Ok(tls) => notarize(tls.compat(), &policy).await,
+                    Err(e) => Err(e.into()),
+                },
+                None => notarize(tcp.compat(), &policy).await,
+            };
+            match res {
+                Ok(()) => info!("notarization finished for {peer}"),
+                Err(e) => error!("notarization failed for {peer}: {e:#}"),
+            }
+        });
     }
-    cmd.args(["-v", &vol]);
-
-    cmd.arg(&image)
-        .args(["--config", "/root/.notary/config.yaml"]);
-
-    if args.dry_run {
-        println!("(dry-run) would exec: {:?}", cmd);
-        return Ok(());
-    }
-
-    let status = cmd
-        .status()
-        .with_context(|| "failed to execute docker; is Docker installed and running?")?;
-
-    if !status.success() {
-        bail!("docker exited with non-zero status {}", status);
-    }
-
-    Ok(())
 }
 
-fn validate_config_file(path: &Path) -> Result<()> {
-    if !path.exists() {
-        bail!(
-            "Missing config file: {}\nExpected at: {}",
-            "config.yaml",
-            display_path(path)
-        );
-    }
-    if !path.is_file() {
-        bail!(
-            "Expected a file at {}, but found a directory or special node",
-            display_path(path)
-        );
-    }
-    Ok(())
+fn tls_acceptor(cert: &PathBuf, key: &PathBuf) -> Result<TlsAcceptor> {
+    let certs = rustls_pemfile::certs(&mut std::fs::read(cert)?.as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .context("parsing TLS certificate")?;
+    let key = rustls_pemfile::private_key(&mut std::fs::read(key)?.as_slice())?
+        .context("no private key in TLS key file")?;
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("aws-lc-rs supports the default TLS versions")
+    .with_no_client_auth()
+    .with_single_cert(certs, key)?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-fn display_path<P: AsRef<Path>>(p: P) -> String {
-    p.as_ref().to_string_lossy().into_owned()
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
