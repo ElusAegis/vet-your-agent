@@ -328,12 +328,7 @@ impl Run<'_> {
             s.portfolio.save(&after)?;
         }
 
-        let rel = |p: &Path| {
-            p.strip_prefix(&self.out_dir)
-                .unwrap_or(p)
-                .display()
-                .to_string()
-        };
+        let rel = |p: &Path| p.strip_prefix(&slot_dir).unwrap_or(p).display().to_string();
         let manifest = json!({
             "version": MANIFEST_VERSION,
             "slot": slot,
