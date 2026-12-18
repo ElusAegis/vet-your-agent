@@ -255,7 +255,6 @@ mod tests {
         NotaryConfig::builder()
             .domain("localhost".to_string())
             .port(7047u16)
-            .path_prefix("".to_string())
             .mode(NotaryMode::RemoteNonTLS)
             .max_total_sent(16384)
             .max_total_recv(16384)

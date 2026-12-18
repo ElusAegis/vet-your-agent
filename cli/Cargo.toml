@@ -39,13 +39,10 @@ tokio-rustls = { workspace = true }
 webpki-roots = { workspace = true }
 
 # --- TLSNotary stack ---
-tlsn-core = { workspace = true }
-tlsn-prover = { workspace = true }
-tlsn-verifier = { workspace = true }
+tlsn = { workspace = true }
 tlsn-formats = { workspace = true }
-tlsn-common = { workspace = true }
-notary-client = { workspace = true }
-spansy = { workspace = true }
+bincode = { workspace = true }
+rustls-pemfile = { workspace = true }
 
 # --- Logging ---
 tracing = { workspace = true }

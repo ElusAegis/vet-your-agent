@@ -1,6 +1,7 @@
+use crate::tlsn::notary::NotarySignature;
 use derive_builder::Builder;
 use serde::{Deserialize, Serialize};
-use tlsn_common::config::NetworkSetting;
+use tlsn::config::tls_commit::mpc::NetworkSetting;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum NotaryMode {
@@ -17,9 +18,6 @@ pub struct NotaryConfig {
     /// The port of the notary server
     #[builder(setter(into))]
     pub port: u16,
-    /// The route for notary requests
-    #[builder(setter(into))]
-    pub path_prefix: String,
     /// Notary type
     #[builder(default = "NotaryMode::Ephemeral")]
     pub mode: NotaryMode,
@@ -36,6 +34,9 @@ pub struct NotaryConfig {
     /// Network optimization strategy
     #[builder(default)]
     pub network_optimization: NetworkSetting,
+    /// Signature algorithm to request for the attestation
+    #[builder(default)]
+    pub signature: NotarySignature,
 }
 
 impl NotaryConfig {

@@ -45,7 +45,7 @@ impl Prover for TlsSingleShotProver {
             .context("Error estimating single-shot capacity")?;
 
         // 2) Setup TLS connection and prover with sized capacity
-        let (prover_task, mut request_sender) = with_spinner_future(
+        let (prover_session, mut request_sender) = with_spinner_future(
             "Please wait while the system is setup...",
             setup(
                 &optimal_notary,
@@ -90,7 +90,7 @@ impl Prover for TlsSingleShotProver {
         debug!("Notarizing the session...");
         let (attestation, secrets) = with_spinner_future(
             "Generating a cryptographic proof of the conversation...",
-            notarise_session(prover_task.await??),
+            notarise_session(prover_session),
         )
         .await
         .context("Error notarizing the session")?;

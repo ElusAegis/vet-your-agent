@@ -16,6 +16,7 @@ use crate::providers::interaction::single_interaction_round;
 use crate::tlsn::notarise::notarise_session;
 use crate::tlsn::save_proof::save_to_file;
 use crate::tlsn::setup::setup;
+use crate::tlsn::setup::ProverSession;
 use crate::ui::user_messages::display_proofs;
 use crate::utils::with_optional_timeout;
 use crate::ChatMessage;
@@ -24,14 +25,10 @@ use async_trait::async_trait;
 use hyper::client::conn::http1::SendRequest;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tlsn_prover::{state, Prover as TlsnProver, ProverError};
 use tokio::task::JoinHandle;
 use tracing::debug;
 
-type ProverWithRequestSender = (
-    JoinHandle<Result<TlsnProver<state::Committed>, ProverError>>,
-    SendRequest<String>,
-);
+type ProverWithRequestSender = (ProverSession, SendRequest<String>);
 
 // Type alias: the async block returns (Result<ProverWithRequestSender>, NotaryConfig)
 type SetupResult = (Result<ProverWithRequestSender>, NotaryConfig);
@@ -120,11 +117,21 @@ impl Prover for TlsPerMessageProver {
             )
             .await?;
 
-            let should_continue = !was_stopped && needs_more(exchange_count);
+            if was_stopped {
+                // The user ended the conversation before sending anything on
+                // this connection: there is nothing to notarize. Dropping the
+                // instance closes its TLS connection and MPC session.
+                // (Previously this awaited a prover whose connection was never
+                // closed, which hung forever.)
+                drop(current_instance);
+                break;
+            }
+
+            let should_continue = needs_more(exchange_count);
 
             // Notarize the session
             debug!("Notarizing the session...");
-            let (attestation, secrets) = notarise_session(current_instance.0.await??)
+            let (attestation, secrets) = notarise_session(current_instance.0)
                 .await
                 .context("Error notarizing the session")?;
 
@@ -153,6 +160,11 @@ impl Prover for TlsPerMessageProver {
             next_handle = needs_more(exchange_count + 1)
                 .then(|| spawn_setup(&all_messages, &budget, 2))
                 .transpose()?;
+        }
+
+        // Do not leave a pre-warmed notary session running in the background.
+        if let Some(handle) = next_handle {
+            handle.abort();
         }
 
         display_proofs(&stored_proofs);

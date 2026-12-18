@@ -1,10 +1,11 @@
 use crate::config::notary::NotaryMode;
 use crate::prover::{ProverKind, ProxyConfig};
+use crate::tlsn::notary::NotarySignature;
 use crate::NotaryConfig;
+use ::tlsn::config::tls_commit::mpc::NetworkSetting;
 use clap::ValueHint;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
-use tlsn_common::config::NetworkSetting;
 
 pub const DEFAULT_PROVER: &str = "tls-single";
 
@@ -13,10 +14,12 @@ pub const DEFAULT_MAX_SENT_BYTES: usize = 4 * 1024; // 4 KiB total budget
 pub const DEFAULT_MAX_RECV_BYTES: usize = 16 * 1024; // 16 KiB total budget
 
 // Notary defaults
-pub const DEFAULT_NOTARY_TYPE: &str = "remote";
-pub const DEFAULT_NOTARY_DOMAIN: &str = "notary.pse.dev";
-pub const DEFAULT_NOTARY_VERSION: &str = "v0.1.0-alpha.12";
-pub const DEFAULT_NOTARY_PORT: u16 = 443;
+// There is no public notary for tlsn >= alpha.13 that speaks this CLI's
+// protocol, so default to the in-process (test-only) notary. Run the `notary`
+// binary and use `--notary-type remote_non_tls|remote` for a real deployment.
+pub const DEFAULT_NOTARY_TYPE: &str = "ephemeral";
+pub const DEFAULT_NOTARY_DOMAIN: &str = "localhost";
+pub const DEFAULT_NOTARY_PORT: u16 = 7047;
 pub const DEFAULT_NETWORK_OPTIMIZATION: &str = "latency";
 
 // Proxy defaults
@@ -42,10 +45,10 @@ pub(crate) enum Command {
 /// Notary server configuration (only used with tls-single and tls-per-message provers)
 #[derive(Args, Clone, Debug)]
 pub struct NotaryArgs {
-    /// Notary type (remote | ephemeral)
-    /// remote (remote_tls): use a remote notary server with TLS.
-    /// remote_non_tls: use a remote notary server without TLS.
-    /// ephemeral: use an ephemeral notary server that spins up locally.
+    /// Notary type (ephemeral | remote_non_tls | remote)
+    /// ephemeral: in-process notary with a fixed test key (testing only).
+    /// remote_non_tls: the `notary` binary of this repo over plain TCP.
+    /// remote (remote_tls): the same, behind TLS.
     #[arg(
         long = "notary-type",
         env = "NOTARY_TYPE",
@@ -63,15 +66,6 @@ pub struct NotaryArgs {
         default_value = DEFAULT_NOTARY_DOMAIN,
     )]
     pub domain: String,
-
-    /// Notary API version prefix
-    #[arg(
-        long = "notary-version",
-        env = "NOTARY_VERSION",
-        value_hint = ValueHint::Other,
-        default_value = DEFAULT_NOTARY_VERSION
-    )]
-    pub version: String,
 
     /// Notary server port
     #[arg(
@@ -91,6 +85,16 @@ pub struct NotaryArgs {
         default_value = DEFAULT_NETWORK_OPTIMIZATION
     )]
     pub network_optimization: NetworkSetting,
+
+    /// Attestation signature algorithm to request (secp256k1 | secp256k1eth).
+    /// secp256k1eth is keccak256 + r||s||v, verifiable with Solidity ecrecover.
+    #[arg(
+        long = "notary-sig-alg",
+        env = "NOTARY_SIG_ALG",
+        value_parser = parse_sig_alg,
+        default_value = "secp256k1"
+    )]
+    pub signature: NotarySignature,
 
     /// Maximum bytes to send over the TLS session
     #[arg(
@@ -116,9 +120,9 @@ impl TryFrom<NotaryArgs> for NotaryConfig {
         NotaryConfig::builder()
             .domain(args.domain)
             .mode(args.mode)
-            .path_prefix(args.version)
             .port(args.port)
             .network_optimization(args.network_optimization)
+            .signature(args.signature)
             .defer_decryption(false)
             .max_decrypted_online(args.max_recv_bytes)
             .max_total_recv(args.max_recv_bytes)
@@ -236,6 +240,16 @@ fn parse_prover_kind(s: &str) -> Result<ProverKind, String> {
         other => Err(format!(
             "invalid PROVER '{}'; expected one of: direct, proxy, tls-single, tls-per-message (aliases: single, multi)",
             other
+        )),
+    }
+}
+
+fn parse_sig_alg(s: &str) -> Result<NotarySignature, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "secp256k1" | "k256" => Ok(NotarySignature::Secp256k1),
+        "secp256k1eth" | "eth" => Ok(NotarySignature::Secp256k1Eth),
+        other => Err(format!(
+            "invalid NOTARY_SIG_ALG '{other}'; expected secp256k1 or secp256k1eth"
         )),
     }
 }

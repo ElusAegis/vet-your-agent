@@ -3,10 +3,9 @@ use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tlsn_core::attestation::Attestation;
-use tlsn_core::presentation::Presentation;
-use tlsn_core::transcript::TranscriptProof;
-use tlsn_core::{CryptoProvider, Secrets};
+use tlsn::attestation::presentation::Presentation;
+use tlsn::attestation::{Attestation, CryptoProvider, Secrets};
+use tlsn::transcript::TranscriptProof;
 use tlsn_formats::http::HttpTranscript;
 
 const PROOFS_DIR: &str = "proofs";
@@ -59,14 +58,14 @@ fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Resul
 
     // Requests
     for req in &transcript.requests {
-        b.reveal_sent(&req.without_data())?;
+        b.reveal_sent(req.without_data())?;
         b.reveal_sent(&req.request.target)?;
         if let Some(body) = &req.body {
-            b.reveal_sent(&body.content).context("reveal sent body")?;
+            b.reveal_sent(body).context("reveal sent body")?;
         }
         for h in &req.headers {
             if req_censor.contains(&h.name.as_str().to_lowercase()) {
-                b.reveal_sent(&h.without_value())?;
+                b.reveal_sent(h.without_value())?;
             } else {
                 b.reveal_sent(h)?;
             }
@@ -75,13 +74,13 @@ fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Resul
 
     // Responses
     for resp in &transcript.responses {
-        b.reveal_recv(&resp.without_data())?;
+        b.reveal_recv(resp.without_data())?;
         if let Some(body) = &resp.body {
-            b.reveal_recv(&body.content).context("reveal recv body")?;
+            b.reveal_recv(body).context("reveal recv body")?;
         }
         for h in &resp.headers {
             if resp_censor.contains(&h.name.as_str().to_lowercase()) {
-                b.reveal_recv(&h.without_value())?;
+                b.reveal_recv(h.without_value())?;
             } else {
                 b.reveal_recv(h)?;
             }
