@@ -181,6 +181,11 @@ pub(crate) struct ProveArgs {
     )]
     pub(crate) env_file: PathBuf,
 
+    /// Model API flavour: auto (detect from the domain), anthropic, openai,
+    /// custom, fireworks, mistral, redpill
+    #[arg(long, env = "MODEL_API_PROVIDER", default_value = "auto")]
+    pub(crate) model_provider: String,
+
     /// Model API route to get a model list (optional - defaults to provider-specific endpoint)
     #[arg(long, env = "MODEL_LIST_ROUTE")]
     pub(crate) model_list_route: Option<String>,

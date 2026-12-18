@@ -155,9 +155,12 @@ fn generate_request_with_limit(
 
     debug!("budget: max_tokens for response = {:?}", max_tokens);
 
-    let json_body = config
+    let mut json_body = config
         .provider
         .build_chat_body(&config.model_id, messages, max_tokens);
+    if let Some(system) = &config.system_prompt {
+        config.provider.apply_system_prompt(&mut json_body, system);
+    }
 
     let chat_endpoint = config.provider.chat_endpoint();
 

@@ -19,6 +19,7 @@ use crate::config::ProveConfig;
 use anyhow::Context;
 use anyhow::Result;
 use async_trait::async_trait;
+use std::path::PathBuf;
 use strum::IntoStaticStr;
 
 /// Trait for all prover implementations.
@@ -31,7 +32,9 @@ pub trait Prover: Send + Sync {
     ///
     /// The prover uses its internal configuration (notary settings, size limits, etc.)
     /// combined with the provided model configuration (API endpoint, credentials, model ID).
-    async fn run(&self, config: &ProveConfig) -> Result<()>;
+    ///
+    /// Returns the paths of the proofs/attestations written (empty for `direct`).
+    async fn run(&self, config: &ProveConfig) -> Result<Vec<PathBuf>>;
 }
 
 /// Prover kind - used for CLI selection and configuration loading
@@ -62,7 +65,7 @@ pub enum AgentProver {
 
 #[async_trait]
 impl Prover for AgentProver {
-    async fn run(&self, config: &ProveConfig) -> Result<()> {
+    async fn run(&self, config: &ProveConfig) -> Result<Vec<PathBuf>> {
         match self {
             Self::Direct(p) => p.run(config).await,
             Self::Proxy(p) => p.run(config).await,

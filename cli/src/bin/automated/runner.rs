@@ -41,7 +41,8 @@ pub async fn run_benchmark(
         InputSourceWrapper(input_source_clone),
         prover.run(prove_config),
     )
-    .await;
+    .await
+    .map(|_| ());
 
     // Extract stats
     let stats = {

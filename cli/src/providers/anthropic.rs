@@ -45,6 +45,12 @@ impl Provider for Anthropic {
         })
     }
 
+    fn apply_system_prompt(&self, body: &mut Value, system: &str) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("system".to_string(), json!(system));
+        }
+    }
+
     fn parse_chat_reply_message(&self, response: &Value) -> Result<ChatMessage> {
         let message = response["content"][0].as_object().ok_or_else(|| {
             anyhow::anyhow!("Failed to parse assistant message from Anthropic response")

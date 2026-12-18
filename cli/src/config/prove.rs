@@ -8,6 +8,7 @@ use crate::ApiProvider;
 use anyhow::Context;
 use derive_builder::Builder;
 use dialoguer::console::style;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::info;
 
@@ -30,11 +31,28 @@ pub struct ProveConfig {
     /// Timeout for each API request. None means no timeout.
     #[builder(setter(into), default)]
     pub request_timeout: Option<Duration>,
+    /// System prompt sent with every request (Anthropic: top-level `system`
+    /// field; OpenAI-style: a leading `system` message). None sends none.
+    #[builder(setter(into, strip_option), default)]
+    pub system_prompt: Option<String>,
+    /// Directory where proofs/attestations are written (default: `proofs`).
+    #[builder(setter(into, strip_option), default)]
+    pub proofs_dir: Option<PathBuf>,
 }
 
 impl ProveConfigBuilder {}
 
+/// Default directory for proofs and attestations.
+pub const DEFAULT_PROOFS_DIR: &str = "proofs";
+
 impl ProveConfig {
+    /// Directory where proofs are written.
+    pub fn proofs_dir(&self) -> &Path {
+        self.proofs_dir
+            .as_deref()
+            .unwrap_or(Path::new(DEFAULT_PROOFS_DIR))
+    }
+
     pub fn builder() -> ProveConfigBuilder {
         ProveConfigBuilder::default()
     }
@@ -48,6 +66,7 @@ impl ProveConfig {
         let api_port = load_api_port().context("Failed to load API port")?;
 
         let api_provider = ApiProvider::builder()
+            .kind(&args.model_provider)?
             .domain(api_domain.clone())
             .port(api_port)
             .api_key(api_key.clone())

@@ -230,13 +230,13 @@ impl ProxyProver {
 
         let json = String::from_utf8(body.to_vec()).context("Invalid UTF-8 in attestation")?;
 
-        save_attestation(&json, target_domain, "tool")
+        save_attestation(Path::new(PROOFS_DIR), &json, target_domain, "tool")
     }
 }
 
 #[async_trait]
 impl Prover for ProxyProver {
-    async fn run(&self, config: &ProveConfig) -> Result<()> {
+    async fn run(&self, config: &ProveConfig) -> Result<Vec<PathBuf>> {
         info!(target: "plain", "ProxyProver: Connecting to proxy at {}:{}", self.proxy.host, self.proxy.port);
         info!(target: "plain", "Target API: {}:{}", config.provider.domain, config.provider.port);
 
@@ -256,7 +256,7 @@ impl Prover for ProxyProver {
         let path = fetch_attestation_with_censoring(&mut sender, config).await?;
         info!(target: "plain", "Attestation saved to: {}", path.display());
 
-        Ok(())
+        Ok(vec![path])
     }
 }
 
@@ -306,12 +306,12 @@ async fn fetch_attestation_with_censoring(
 
     let json = String::from_utf8(body.to_vec()).context("Invalid UTF-8 in attestation")?;
 
-    save_attestation(&json, &config.provider.domain, "proxy")
+    save_attestation(config.proofs_dir(), &json, &config.provider.domain, "proxy")
 }
 
-fn save_attestation(json: &str, domain: &str, prefix: &str) -> Result<PathBuf> {
-    fs::create_dir_all(PROOFS_DIR)
-        .with_context(|| format!("Failed to create {} directory", PROOFS_DIR))?;
+fn save_attestation(dir: &Path, json: &str, domain: &str, prefix: &str) -> Result<PathBuf> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("Failed to create {} directory", dir.display()))?;
 
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -319,7 +319,7 @@ fn save_attestation(json: &str, domain: &str, prefix: &str) -> Result<PathBuf> {
         .as_secs();
 
     let sanitized_domain = domain.replace([' ', '/', '.'], "_");
-    let path = Path::new(PROOFS_DIR).join(format!("{prefix}_{sanitized_domain}_{ts}.json"));
+    let path = dir.join(format!("{prefix}_{sanitized_domain}_{ts}.json"));
 
     fs::write(&path, json).context("Failed to write attestation file")?;
 

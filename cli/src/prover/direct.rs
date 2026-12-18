@@ -86,7 +86,7 @@ impl DirectProver {
 
 #[async_trait]
 impl Prover for DirectProver {
-    async fn run(&self, config: &ProveConfig) -> Result<()> {
+    async fn run(&self, config: &ProveConfig) -> Result<Vec<std::path::PathBuf>> {
         info!(target: "plain", "DirectProver: Running in passthrough mode (no proofs will be generated)");
         info!(target: "plain", "Model: {}:{}", config.provider.domain, config.provider.port);
 
@@ -117,6 +117,6 @@ impl Prover for DirectProver {
 
         info!(target: "plain", "DirectProver: Session complete (no proofs generated)");
 
-        Ok(())
+        Ok(Vec::new())
     }
 }

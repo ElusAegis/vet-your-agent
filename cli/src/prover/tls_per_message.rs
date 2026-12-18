@@ -49,7 +49,7 @@ impl TlsPerMessageProver {
 
 #[async_trait]
 impl Prover for TlsPerMessageProver {
-    async fn run(&self, config: &ProveConfig) -> Result<()> {
+    async fn run(&self, config: &ProveConfig) -> Result<Vec<PathBuf>> {
         let domain = &config.provider.domain;
         let port = config.provider.port;
 
@@ -138,6 +138,7 @@ impl Prover for TlsPerMessageProver {
             // Save the proof to a file
             let current_exchanges = (all_messages.len() / 2) as u32;
             stored_proofs.push(save_to_file(
+                config.proofs_dir(),
                 &format!(
                     "tls_{}_part_{current_exchanges}_per_message",
                     config.model_id
@@ -169,6 +170,6 @@ impl Prover for TlsPerMessageProver {
 
         display_proofs(&stored_proofs);
 
-        Ok(())
+        Ok(stored_proofs)
     }
 }
