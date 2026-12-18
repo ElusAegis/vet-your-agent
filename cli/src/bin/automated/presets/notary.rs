@@ -10,8 +10,10 @@ const KIB: usize = 1024;
 pub struct NotaryPreset {
     /// Human-readable name for the preset.
     pub name: &'static str,
-    /// Notary server domain.
+    /// Default notary server domain.
     pub domain: &'static str,
+    /// Environment variable overriding `domain` (deployment-specific hosts).
+    pub domain_env: Option<&'static str>,
     /// Notary server port.
     pub port: u16,
     /// Connection mode.
@@ -25,10 +27,18 @@ pub struct NotaryPreset {
 }
 
 impl NotaryPreset {
+    /// The notary domain: `domain_env` if set, else the default.
+    pub fn resolved_domain(&self) -> String {
+        self.domain_env
+            .and_then(|e| var(e).ok())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| self.domain.to_string())
+    }
+
     /// Build a NotaryConfig from this preset.
     pub fn to_notary_config(&self) -> NotaryConfig {
         NotaryConfig::builder()
-            .domain(self.domain.to_string())
+            .domain(self.resolved_domain())
             .port(self.port)
             .mode(self.mode)
             .max_total_sent(self.max_sent_bytes)
@@ -54,6 +64,7 @@ pub fn parse_network_setting(s: &str) -> Option<NetworkSetting> {
 pub const NOTARY_LOCAL: NotaryPreset = NotaryPreset {
     name: "notary-local",
     domain: "localhost",
+    domain_env: None,
     port: 7047,
     mode: NotaryMode::RemoteNonTLS,
     max_sent_bytes: 64 * KIB,
@@ -61,10 +72,11 @@ pub const NOTARY_LOCAL: NotaryPreset = NotaryPreset {
     network_optimization: NetworkSetting::Latency,
 };
 
-/// Remote notary preset (notary.proof-of-autonomy.elusaegis.xyz:7047, TLS).
+/// Remote notary preset (TLS on :7047; host from `BENCH_NOTARY_REMOTE_DOMAIN`).
 pub const NOTARY_REMOTE: NotaryPreset = NotaryPreset {
     name: "notary-remote",
-    domain: "notary.proof-of-autonomy.elusaegis.xyz",
+    domain: "localhost",
+    domain_env: Some("BENCH_NOTARY_REMOTE_DOMAIN"),
     port: 7047,
     mode: NotaryMode::RemoteTLS,
     max_sent_bytes: 64 * KIB,
@@ -72,10 +84,11 @@ pub const NOTARY_REMOTE: NotaryPreset = NotaryPreset {
     network_optimization: NetworkSetting::Bandwidth,
 };
 
-/// Remote notary preset (notary.proof-of-autonomy.elusaegis.xyz:7047, TLS).
+/// Remote notary in a TEE (TLS on :7047; host from `BENCH_NOTARY_TEE_DOMAIN`).
 pub const NOTARY_REMOTE_TEE: NotaryPreset = NotaryPreset {
     name: "notary-remote-tee",
-    domain: "notary-tee.proof-of-autonomy.elusaegis.xyz",
+    domain: "localhost",
+    domain_env: Some("BENCH_NOTARY_TEE_DOMAIN"),
     port: 7047,
     mode: NotaryMode::RemoteTLS,
     max_sent_bytes: 64 * KIB,
