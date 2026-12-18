@@ -1,0 +1,280 @@
+//! Resolved runtime settings: CLI/env over `agent.toml` over defaults.
+
+use crate::cli::{parse_prover_kind, parse_tool_attestation_kind, AgentArgs, ToolAttestationKind};
+use crate::config::{
+    resolve, AgentConfig, AssetConfig, GuardSection, DEFAULT_MODEL_DOMAIN, DEFAULT_PROXY_HOST,
+    DEFAULT_PROXY_PORT,
+};
+use crate::guard::eth::Address;
+use crate::portfolio::source::PortfolioSource;
+use crate::tools::ToolAttestationMode;
+use ai_passport::notary::NotarySignature;
+use ai_passport::{NetworkSetting, NotaryConfig, NotaryMode, ProverKind, ProxyConfig};
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const KIB: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Trade,
+    Guard,
+}
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub mode: Mode,
+    pub model_provider: String,
+    pub api_domain: String,
+    pub api_port: u16,
+    pub model_id: Option<String>,
+    pub max_request_bytes: u32,
+    pub max_response_bytes: u32,
+    pub prover: ProverKind,
+    pub proofs_dir: Option<PathBuf>,
+    pub notary: NotaryConfig,
+    pub proxy: ProxyConfig,
+    pub tool_mode: ToolAttestationMode,
+    pub tools: Vec<String>,
+    pub polymarket_limit: usize,
+    pub polymarket_random_page: bool,
+    pub portfolio: PortfolioSource,
+    pub assets: Vec<AssetConfig>,
+    pub rounds: usize,
+    pub round_delay: Option<Duration>,
+    /// GUARD section with CLI overrides applied and paths resolved
+    pub guard: GuardSection,
+    pub force: bool,
+}
+
+pub const ALL_TOOLS: &[&str] = &["portfolio", "coingecko", "polymarket"];
+
+fn parse_mode(s: &str) -> Result<Mode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "trade" => Ok(Mode::Trade),
+        "guard" => Ok(Mode::Guard),
+        o => bail!("invalid mode '{o}'; expected trade or guard"),
+    }
+}
+
+fn parse_notary_mode(s: &str) -> Result<NotaryMode> {
+    Ok(match s.trim().to_ascii_lowercase().as_str() {
+        "" | "ephemeral" => NotaryMode::Ephemeral,
+        "remote_non_tls" | "remote-non-tls" => NotaryMode::RemoteNonTLS,
+        "remote" | "remote_tls" | "remote-tls" => NotaryMode::RemoteTLS,
+        o => bail!("invalid notary mode '{o}'; expected ephemeral, remote_non_tls or remote"),
+    })
+}
+
+fn parse_sig(s: &str) -> Result<NotarySignature> {
+    Ok(match s.trim().to_ascii_lowercase().as_str() {
+        "" | "secp256k1" => NotarySignature::Secp256k1,
+        "secp256k1eth" | "secp256k1-eth" => NotarySignature::Secp256k1Eth,
+        o => bail!("invalid notary signature '{o}'; expected secp256k1 or secp256k1eth"),
+    })
+}
+
+impl Settings {
+    pub fn resolve(args: &AgentArgs, file: &AgentConfig, file_path: Option<&Path>) -> Result<Self> {
+        let rel = |p: &Path| resolve(file_path, p);
+
+        let mode = parse_mode(args.mode.as_deref().or(file.mode.as_deref()).unwrap_or(""))?;
+
+        let prover = match &args.prover {
+            Some(p) => p.clone(),
+            None => parse_prover_kind(file.prover.kind.as_deref().unwrap_or("direct"))
+                .map_err(anyhow::Error::msg)?,
+        };
+
+        let n = &file.notary;
+        let notary = NotaryConfig::builder()
+            .mode(parse_notary_mode(
+                args.notary_type
+                    .as_deref()
+                    .or(n.mode.as_deref())
+                    .unwrap_or(""),
+            )?)
+            .domain(
+                args.notary_domain
+                    .clone()
+                    .or(n.domain.clone())
+                    .unwrap_or_else(|| "localhost".into()),
+            )
+            .port(args.notary_port.or(n.port).unwrap_or(7047))
+            .signature(parse_sig(
+                args.notary_sig_alg
+                    .as_deref()
+                    .or(n.signature.as_deref())
+                    .unwrap_or(""),
+            )?)
+            .max_total_sent(n.max_sent_kib.unwrap_or(64) * KIB)
+            .max_total_recv(n.max_recv_kib.unwrap_or(64) * KIB)
+            .max_decrypted_online(n.max_recv_kib.unwrap_or(64) * KIB)
+            .defer_decryption(true)
+            .network_optimization(NetworkSetting::Bandwidth)
+            .build()?;
+
+        let proxy = ProxyConfig {
+            host: args
+                .proxy_host
+                .clone()
+                .or(file.proxy.host.clone())
+                .unwrap_or_else(|| DEFAULT_PROXY_HOST.into()),
+            port: args
+                .proxy_port
+                .or(file.proxy.port)
+                .unwrap_or(DEFAULT_PROXY_PORT),
+        };
+
+        let t = &file.tools;
+        let tool_kind = match args.tool_attestation {
+            Some(k) => k,
+            None => parse_tool_attestation_kind(t.attestation.as_deref().unwrap_or("direct"))
+                .map_err(anyhow::Error::msg)?,
+        };
+        let tool_mode = match tool_kind {
+            ToolAttestationKind::Direct => ToolAttestationMode::Direct,
+            ToolAttestationKind::Proxy => ToolAttestationMode::Proxy {
+                host: proxy.host.clone(),
+                port: proxy.port,
+            },
+        };
+        let tools: Vec<String> = args
+            .tools
+            .clone()
+            .or(t.enabled.clone())
+            .unwrap_or_else(|| ALL_TOOLS.iter().map(|s| s.to_string()).collect())
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(bad) = tools.iter().find(|t| !ALL_TOOLS.contains(&t.as_str())) {
+            bail!("unknown tool '{bad}'; available: {}", ALL_TOOLS.join(", "));
+        }
+
+        let mut guard = file.guard.clone();
+        guard.aid = args.aid.clone().or(guard.aid.map(|p| rel(&p)));
+        guard.system_prompt = args
+            .system_prompt
+            .clone()
+            .or(guard.system_prompt.map(|p| rel(&p)));
+        guard.out_dir = args.out_dir.clone().or(guard.out_dir.map(|p| rel(&p)));
+        guard.slot = args.slot.or(guard.slot);
+        guard.rpc_url = args.rpc_url.clone().or(guard.rpc_url);
+        if args.block_number.is_some() {
+            guard.block_number = args.block_number;
+            guard.block_hash = args.block_hash.clone();
+            guard.block_timestamp = args.block_timestamp;
+        }
+
+        let p = &file.portfolio;
+        let portfolio = match p.source.as_deref().unwrap_or("simulated") {
+            "simulated" | "sim" => PortfolioSource::Simulated {
+                state_file: p.state_file.as_ref().map(|f| rel(f)),
+            },
+            "rpc" => PortfolioSource::Rpc {
+                url: p.rpc_url.clone().or(guard.rpc_url.clone()).context(
+                    "portfolio.source = \"rpc\" needs portfolio.rpc_url or guard.rpc_url",
+                )?,
+                account: Address::parse(
+                    guard
+                        .account
+                        .as_deref()
+                        .context("portfolio.source = \"rpc\" needs guard.account")?,
+                )?,
+            },
+            o => bail!("invalid portfolio.source '{o}'; expected simulated or rpc"),
+        };
+
+        let round_delay = args.round_delay.or(file.round_delay_secs).unwrap_or(0);
+
+        Ok(Self {
+            mode,
+            model_provider: args
+                .model_provider
+                .clone()
+                .or(file.model.provider.clone())
+                .unwrap_or_else(|| "auto".into()),
+            api_domain: args
+                .api_domain
+                .clone()
+                .or(file.model.domain.clone())
+                .unwrap_or_else(|| DEFAULT_MODEL_DOMAIN.into()),
+            api_port: args.api_port.or(file.model.port).unwrap_or(443),
+            model_id: args.model_id.clone().or(file.model.model.clone()),
+            max_request_bytes: file.model.max_request_kib.unwrap_or(24) * KIB as u32,
+            max_response_bytes: file.model.max_response_kib.unwrap_or(4) * KIB as u32,
+            prover,
+            proofs_dir: file.prover.proofs_dir.as_ref().map(|d| rel(d)),
+            notary,
+            proxy,
+            tool_mode,
+            tools,
+            polymarket_limit: args.polymarket_limit.or(t.polymarket_limit).unwrap_or(5),
+            polymarket_random_page: args.polymarket_random_page
+                || t.polymarket_random_page.unwrap_or(false),
+            portfolio,
+            assets: p.assets.clone(),
+            rounds: args.rounds.or(file.rounds).unwrap_or(1),
+            round_delay: (round_delay > 0).then(|| Duration::from_secs(round_delay)),
+            guard,
+            force: args.force,
+        })
+    }
+
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools.iter().any(|t| t == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_without_file() {
+        let s = Settings::resolve(&AgentArgs::default(), &AgentConfig::default(), None).unwrap();
+        assert_eq!(s.mode, Mode::Trade);
+        assert_eq!(s.api_domain, DEFAULT_MODEL_DOMAIN);
+        assert_eq!(s.proxy.host, "localhost");
+        assert!(matches!(s.prover, ProverKind::Direct));
+        assert!(matches!(s.notary.mode, NotaryMode::Ephemeral));
+        assert_eq!(s.tools.len(), 3);
+    }
+
+    #[test]
+    fn flags_override_file_and_paths_are_relative_to_file() {
+        let file = AgentConfig::parse(
+            "mode = \"guard\"\n[model]\ndomain = \"a.example\"\nport = 1\n[proxy]\nhost = \"proxy.example\"\n[tools]\nattestation = \"proxy\"\n[guard]\naid = \"aid.json\"\n",
+        )
+        .unwrap();
+        let args = AgentArgs {
+            api_domain: Some("b.example".into()),
+            notary_sig_alg: Some("secp256k1eth".into()),
+            ..Default::default()
+        };
+        let s = Settings::resolve(&args, &file, Some(Path::new("/cfg/agent.toml"))).unwrap();
+        assert_eq!(s.mode, Mode::Guard);
+        assert_eq!(s.api_domain, "b.example");
+        assert_eq!(s.api_port, 1);
+        assert_eq!(s.guard.aid.as_deref(), Some(Path::new("/cfg/aid.json")));
+        assert!(matches!(s.notary.signature, NotarySignature::Secp256k1Eth));
+        match &s.tool_mode {
+            ToolAttestationMode::Proxy { host, port } => {
+                assert_eq!(host, "proxy.example");
+                assert_eq!(*port, DEFAULT_PROXY_PORT);
+            }
+            _ => panic!("expected proxy tool mode"),
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_tool() {
+        let args = AgentArgs {
+            tools: Some(vec!["nope".into()]),
+            ..Default::default()
+        };
+        assert!(Settings::resolve(&args, &AgentConfig::default(), None).is_err());
+    }
+}

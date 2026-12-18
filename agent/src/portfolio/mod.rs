@@ -1,5 +1,7 @@
 //! Mutable portfolio state management.
 
+pub mod source;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -45,6 +47,25 @@ impl PortfolioState {
             existing.price_usd = position.price_usd; // Update price
         } else {
             self.positions.push(position);
+        }
+    }
+
+    /// Make sure `symbol` has a position (zero if new) and set its price.
+    pub fn ensure_asset(&mut self, symbol: &str, price_usd: f64) {
+        match self.get_mut(symbol) {
+            Some(p) => p.price_usd = price_usd,
+            None => self.positions.push(Position {
+                symbol: symbol.to_string(),
+                amount: 0.0,
+                price_usd,
+            }),
+        }
+    }
+
+    /// Update the price of `symbol` if held.
+    pub fn set_price(&mut self, symbol: &str, price_usd: f64) {
+        if let Some(p) = self.get_mut(symbol) {
+            p.price_usd = price_usd;
         }
     }
 

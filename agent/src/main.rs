@@ -17,86 +17,77 @@
 //! cargo run -p agent -- --prover tls-single
 //! ```
 //!
-//! # Environment Variables
+//! # Configuration
 //!
-//! - `MODEL_API_DOMAIN`: API domain for the LLM provider (or use --api-domain)
-//! - `MODEL_API_KEY`: API key for authentication
-//! - `MODEL_API_PORT`: API port (default: 443)
-//! - `MODEL_ID`: Model to use
-//! - `AGENT_ROUNDS`: Number of trading rounds (default: 1)
-//! - `AGENT_ROUND_DELAY`: Delay between rounds in seconds (default: 0)
-//! - `POLYMARKET_LIMIT`: Number of markets to fetch (default: 5)
-//! - `PROVER`: Prover type (direct, proxy, tls-single, tls-per-message)
+//! `agent.toml` (or `--config`), overridden by environment variables and
+//! flags (`agent --help`); see `agent/agent.example.toml`. The API key is read
+//! only from `MODEL_API_KEY`.
+//!
+//! # GUARD mode
+//!
+//! `agent --mode guard` produces one GUARD action envelope per slot plus a
+//! TLSNotary presentation and a manifest; see `docs/guard-trading.md`.
 
 mod cli;
+mod config;
 mod core;
+mod guard;
 mod portfolio;
+mod settings;
 mod tools;
 mod utils;
 
-use crate::cli::{AgentArgs, ToolAttestationKind};
+use crate::cli::AgentArgs;
+use crate::config::AgentConfig;
 use crate::core::input_source::AgentInputSource;
-use crate::portfolio::PortfolioState;
+use crate::settings::{Mode, Settings};
 use crate::tools::coingecko::CoinGeckoTool;
 use crate::tools::polymarket::PolymarketTool;
 use crate::tools::portfolio::PortfolioTool;
-use crate::tools::{Tool, ToolAttestationMode};
+use crate::tools::Tool;
 use crate::utils::logging::init_logging;
 use ai_passport::{
-    with_input_source, ApiProvider, DirectProver, NetworkSetting, NotaryConfig, NotaryMode,
-    ProveConfig, Prover, ProverKind, ProxyConfig, ProxyProver, TlsPerMessageProver,
-    TlsSingleShotProver,
+    with_input_source, AgentProver, ApiProvider, DirectProver, ProveConfig, Prover, ProverKind,
+    ProxyProver, TlsPerMessageProver, TlsSingleShotProver,
 };
 use anyhow::Context;
 use clap::Parser;
 use std::env;
 use std::sync::Arc;
-use std::time::Duration;
 use tracing::info;
 
 const KIB: usize = 1024;
 
-/// Hardcoded proxy config: proxy-tee.proof-of-autonomy.elusaegis.xyz:8443
-fn proxy_tee_config() -> ProxyConfig {
-    ProxyConfig {
-        host: "proxy-tee.proof-of-autonomy.elusaegis.xyz".to_string(),
-        port: 8443,
-    }
+/// The prover for the model call, from the resolved settings.
+pub(crate) fn build_prover(s: &Settings) -> anyhow::Result<AgentProver> {
+    Ok(match s.prover {
+        ProverKind::Direct => AgentProver::Direct(DirectProver::new()),
+        ProverKind::Proxy => AgentProver::Proxy(ProxyProver::new(s.proxy.clone())),
+        ProverKind::TlsSingleShot => {
+            AgentProver::TlsSingleShot(TlsSingleShotProver::new(s.notary.clone()))
+        }
+        ProverKind::TlsPerMessage => {
+            AgentProver::TlsPerMessage(TlsPerMessageProver::new(s.notary.clone()))
+        }
+    })
 }
 
-/// Notary config for the TLS provers, from `NOTARY_TYPE` (ephemeral |
-/// remote_non_tls | remote), `NOTARY_DOMAIN` and `NOTARY_PORT`.
-///
-/// Defaults to the in-process ephemeral notary: the previous hard-coded
-/// notary.proof-of-autonomy.elusaegis.xyz ran tlsn alpha.12 `notary-server`,
-/// which is not protocol-compatible with tlsn beta.
-fn notary_config() -> anyhow::Result<NotaryConfig> {
-    let mode = match std::env::var("NOTARY_TYPE")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "" | "ephemeral" => NotaryMode::Ephemeral,
-        "remote_non_tls" => NotaryMode::RemoteNonTLS,
-        "remote" | "remote_tls" => NotaryMode::RemoteTLS,
-        other => anyhow::bail!("invalid NOTARY_TYPE '{other}'"),
-    };
-    let domain = std::env::var("NOTARY_DOMAIN").unwrap_or_else(|_| "localhost".into());
-    let port = std::env::var("NOTARY_PORT")
-        .ok()
-        .map(|p| p.parse::<u16>())
-        .transpose()?
-        .unwrap_or(7047);
-    Ok(NotaryConfig::builder()
-        .domain(domain)
-        .port(port)
-        .mode(mode)
-        .max_total_sent(64 * KIB)
-        .max_total_recv(64 * KIB)
-        .max_decrypted_online(64 * KIB)
-        .defer_decryption(true)
-        .network_optimization(NetworkSetting::Bandwidth)
-        .build()?)
+/// The enabled data tools, in a fixed order.
+fn build_tools(s: &Settings) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+    if s.has_tool("portfolio") {
+        tools.push(Arc::new(PortfolioTool::new()));
+    }
+    if s.has_tool("coingecko") {
+        tools.push(Arc::new(CoinGeckoTool::new()));
+    }
+    if s.has_tool("polymarket") {
+        tools.push(Arc::new(PolymarketTool::new(
+            s.polymarket_limit,
+            s.polymarket_random_page,
+        )));
+    }
+    tools
 }
 
 #[tokio::main]
@@ -109,144 +100,104 @@ async fn main() -> anyhow::Result<()> {
 
     init_logging();
 
-    info!("═══════════════════════════════════════════════════════════════");
-    info!("  VeriTrade - Autonomous AI Trading Agent");
-    info!("═══════════════════════════════════════════════════════════════");
+    let (file, file_path) = AgentConfig::load(args.config.as_deref())?;
+    let s = Settings::resolve(&args, &file, file_path.as_deref())?;
 
-    // Load API configuration - domain/port from CLI args, key from environment
-    let api_domain = args.api_domain.clone();
-    let api_port = args.api_port;
+    info!("═══════════════════════════════════════════════════════════════");
+    info!(
+        "  VeriTrade - Autonomous AI Trading Agent ({:?} mode)",
+        s.mode
+    );
+    info!("═══════════════════════════════════════════════════════════════");
+    if let Some(p) = &file_path {
+        info!("Config: {}", p.display());
+    }
+    info!(
+        "  API: {}:{} ({})",
+        s.api_domain, s.api_port, s.model_provider
+    );
+    info!("  Prover: {:?}", s.prover);
+    if matches!(
+        s.prover,
+        ProverKind::TlsSingleShot | ProverKind::TlsPerMessage
+    ) {
+        info!(
+            "  Notary: {:?} {}:{} ({:?})",
+            s.notary.mode, s.notary.domain, s.notary.port, s.notary.signature
+        );
+    }
+    info!("  Rounds: {}", s.rounds);
+    info!("  Tools: {:?} (attestation: {:?})", s.tools, s.tool_mode);
+
+    let tools = build_tools(&s);
+
+    match s.mode {
+        Mode::Guard => {
+            let manifests = guard::run(&s, &tools).await?;
+            for m in manifests {
+                println!("{}", m.display());
+            }
+        }
+        Mode::Trade => run_trade(&s, tools).await?,
+    }
+
+    info!("Agent completed successfully.");
+    Ok(())
+}
+
+/// The original free-form trading loop (JSON trade decisions, simulated execution).
+async fn run_trade(s: &Settings, tools: Vec<Arc<dyn Tool>>) -> anyhow::Result<()> {
     let api_key = env::var("MODEL_API_KEY")
         .context("MODEL_API_KEY not set. Please set it to your LLM provider API key.")?;
 
-    // Build API provider (auto-detects provider type from domain)
+    // Build API provider (auto-detects provider type from domain unless set)
     let api_provider = ApiProvider::builder()
-        .domain(api_domain.clone())
-        .port(api_port)
+        .kind(&s.model_provider)?
+        .domain(s.api_domain.clone())
+        .port(s.api_port)
         .api_key(api_key)
         .build()
         .context("Failed to build ApiProvider")?;
 
-    // Get model ID from args or environment
-    let model_id = args
-        .model_id
-        .or_else(|| env::var("MODEL_ID").ok())
-        .unwrap_or_else(|| {
-            // Default model based on provider
-            if api_domain.contains("anthropic") {
-                "claude-sonnet-4-20250514".to_string()
-            } else {
-                "gpt-4o".to_string()
-            }
-        });
-
-    // Build ProveConfig for the prover
-    let prove_config = ProveConfig::builder()
-        .provider(api_provider)
-        .model_id(model_id.clone())
-        .expected_exchanges(args.rounds as u32)
-        .max_request_bytes(5 * KIB as u32)
-        .max_response_bytes(3 * KIB as u32)
-        .build()
-        .context("Failed to build ProveConfig")?;
-
-    // Parse round delay
-    let round_delay = if args.round_delay > 0 {
-        Some(Duration::from_secs(args.round_delay))
-    } else {
-        None
-    };
-
-    info!("Configuration:");
-    info!("  API Domain: {}:{}", api_domain, api_port);
-    info!("  Model: {}", model_id);
-    info!("  Prover: {:?}", args.prover);
-    info!("  Rounds: {}", args.rounds);
-    if let Some(delay) = round_delay {
-        info!("  Round delay: {:?}", delay);
-    }
-    info!("  Polymarket markets: {}", args.polymarket_limit);
-    if args.polymarket_random_page {
-        info!("  Polymarket random pagination: enabled (pages 0-4)");
-    }
-    info!("  Tool attestation: {:?}", args.tool_attestation);
-
-    // Convert tool attestation kind to mode (with proxy config if needed)
-    let tool_attestation = match args.tool_attestation {
-        ToolAttestationKind::Direct => ToolAttestationMode::Direct,
-        ToolAttestationKind::Proxy => {
-            let proxy = proxy_tee_config();
-            ToolAttestationMode::Proxy {
-                host: proxy.host,
-                port: proxy.port,
-            }
+    let model_id = s.model_id.clone().unwrap_or_else(|| {
+        if s.api_domain.contains("anthropic") {
+            "claude-sonnet-4-20250514".to_string()
+        } else {
+            "gpt-4o".to_string()
         }
-    };
+    });
+    info!("  Model: {}", model_id);
 
-    // Initialize portfolio with sample positions
-    let portfolio = PortfolioState::sample();
+    let mut builder = ProveConfig::builder();
+    builder
+        .provider(api_provider)
+        .model_id(model_id)
+        .expected_exchanges(s.rounds as u32)
+        .max_request_bytes(5 * KIB as u32)
+        .max_response_bytes(3 * KIB as u32);
+    if let Some(dir) = &s.proofs_dir {
+        builder.proofs_dir(dir.clone());
+    }
+    let prove_config = builder.build().context("Failed to build ProveConfig")?;
+
+    let portfolio = s.portfolio.load(&s.assets).await?;
     info!(
         "Initial portfolio value: ${:.2}",
         portfolio.total_value_usd()
     );
 
-    // Create tools
-    let tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(PortfolioTool::new()),
-        Arc::new(CoinGeckoTool::new()),
-        Arc::new(PolymarketTool::new(
-            args.polymarket_limit,
-            args.polymarket_random_page,
-        )),
-    ];
-
-    info!(
-        "Tools: {:?}",
-        tools.iter().map(|t| t.name()).collect::<Vec<_>>()
+    let input_source = AgentInputSource::new(
+        portfolio,
+        tools,
+        s.rounds,
+        s.tool_mode.clone(),
+        s.round_delay,
     );
 
-    // Create the agent input source
-    let input_source =
-        AgentInputSource::new(portfolio, tools, args.rounds, tool_attestation, round_delay);
-
-    // Create and run the appropriate prover
-    info!("Starting agent with {:?} prover...", args.prover);
-
-    match args.prover {
-        ProverKind::Direct => {
-            let prover = DirectProver::new();
-            with_input_source(input_source, prover.run(&prove_config)).await?;
-        }
-        ProverKind::Proxy => {
-            let proxy_config = proxy_tee_config();
-            info!(
-                "Using proxy-TEE: {}:{}",
-                proxy_config.host, proxy_config.port
-            );
-            let prover = ProxyProver::new(proxy_config);
-            with_input_source(input_source, prover.run(&prove_config)).await?;
-        }
-        ProverKind::TlsSingleShot => {
-            let notary_config = notary_config()?;
-            info!(
-                "Using TLS single-shot with notary: {}:{}",
-                notary_config.domain, notary_config.port
-            );
-            let prover = TlsSingleShotProver::new(notary_config);
-            with_input_source(input_source, prover.run(&prove_config)).await?;
-        }
-        ProverKind::TlsPerMessage => {
-            let notary_config = notary_config()?;
-            info!(
-                "Using TLS per-message with notary: {}:{}",
-                notary_config.domain, notary_config.port
-            );
-            let prover = TlsPerMessageProver::new(notary_config);
-            with_input_source(input_source, prover.run(&prove_config)).await?;
-        }
+    let prover = build_prover(s)?;
+    let proofs = with_input_source(input_source, prover.run(&prove_config)).await?;
+    for p in proofs {
+        info!("Proof: {}", p.display());
     }
-
-    info!("Agent completed successfully.");
-
     Ok(())
 }
