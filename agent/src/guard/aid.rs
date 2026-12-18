@@ -1,12 +1,14 @@
-//! Agent Identity Document (`guard-aid/1`) and its hash.
+//! Agent Identity Document (`guard-aid/1.1`) and its hash.
 //!
 //! `aidHash = keccak256(JCS(aid))` with JCS = RFC 8785 canonical JSON.
 //! The canonicaliser here covers the JSON an AID contains: objects, arrays,
-//! strings, booleans, null and integers up to 2^53. Floats are rejected (their
-//! RFC 8785 form needs the ECMAScript number printer), as are object keys
-//! outside the Basic Multilingual Plane (UTF-16 vs UTF-8 ordering).
+//! strings, booleans, null, integers up to 2^53 and plain decimals such as a
+//! `temperature` of `0.7` (non-integers whose shortest round-trip form needs
+//! an exponent are rejected, since their RFC 8785 form needs the full
+//! ECMAScript number printer), as are object keys outside the Basic
+//! Multilingual Plane (UTF-16 vs UTF-8 ordering).
 
-use super::eth::{hex0x, keccak256, Address};
+use super::eth::{from_hex0x, hex0x, keccak256, Address};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
@@ -30,14 +32,29 @@ pub struct AidDoc {
     #[serde(default)]
     pub tools: Vec<AidTool>,
     pub notary_keys: Vec<String>,
+    pub freshness: AidFreshness,
     pub actions: AidActions,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AidModel {
     pub server: String,
     pub path: String,
     pub model: String,
+    /// Sent as `temperature`, as written (the demo uses 0).
+    pub temperature: serde_json::Number,
+    /// Sent as `max_tokens`.
+    pub max_tokens: u32,
+}
+
+/// Freshness bounds (spec v1.1 rule 5), relative to the committed block's
+/// timestamp `ts` and the notarised session time `t`.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AidFreshness {
+    pub max_staleness_secs: u64,
+    pub max_decision_age_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -48,10 +65,22 @@ pub struct AidTool {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AidActions {
+    /// Kept for compatibility; `calls` wins when present.
+    #[serde(default)]
     pub targets: Vec<String>,
+    /// Permitted `(target, selector)` pairs.
+    #[serde(default)]
+    pub calls: Option<Vec<AidCall>>,
 }
 
-pub const AID_VERSION: &str = "guard-aid/1";
+#[derive(Debug, Clone, Deserialize)]
+pub struct AidCall {
+    pub target: String,
+    /// `0x` + 8 hex digits
+    pub selector: String,
+}
+
+pub const AID_VERSION: &str = "guard-aid/1.1";
 
 impl Aid {
     pub fn load(path: &Path) -> Result<Self> {
@@ -72,6 +101,23 @@ impl Aid {
         for t in &doc.actions.targets {
             Address::parse(t).with_context(|| format!("aid.actions.targets entry '{t}'"))?;
         }
+        for c in doc.actions.calls.iter().flatten() {
+            Address::parse(&c.target)
+                .with_context(|| format!("aid.actions.calls target '{}'", c.target))?;
+            parse_selector(&c.selector)
+                .with_context(|| format!("aid.actions.calls selector '{}'", c.selector))?;
+        }
+        let m = &doc.model;
+        if !m.temperature.as_f64().is_some_and(|t| t >= 0.0) {
+            bail!("aid.model.temperature must be a number >= 0");
+        }
+        if m.max_tokens == 0 {
+            bail!("aid.model.maxTokens must be positive");
+        }
+        let f = &doc.freshness;
+        if f.max_staleness_secs == 0 || f.max_decision_age_secs == 0 {
+            bail!("aid.freshness bounds must be positive");
+        }
         let hash = keccak256(jcs(&raw)?.as_bytes());
         Ok(Self { doc, hash })
     }
@@ -90,6 +136,30 @@ impl Aid {
             .any(|t| &t == target)
     }
 
+    /// May the agent call `selector` on `target`? With `actions.calls` the
+    /// pair must be listed; without it (compatibility) any call to a target
+    /// in `actions.targets` is allowed.
+    pub fn allows_call(&self, target: &Address, selector: [u8; 4]) -> bool {
+        match &self.doc.actions.calls {
+            Some(calls) => calls.iter().any(|c| {
+                Address::parse(&c.target).is_ok_and(|t| &t == target)
+                    && parse_selector(&c.selector).is_ok_and(|s| s == selector)
+            }),
+            None => self.allows_target(target),
+        }
+    }
+
+    /// [`Aid::allows_call`] for an intent's `target` and hex `data`.
+    pub fn allows_intent(&self, target: &str, data: &str) -> bool {
+        let (Ok(target), Ok(data)) = (Address::parse(target), from_hex0x(data)) else {
+            return false;
+        };
+        match data.get(..4) {
+            Some(sel) => self.allows_call(&target, sel.try_into().expect("4 bytes")),
+            None => false,
+        }
+    }
+
     /// Check the exact system prompt bytes against `systemPromptSha256`.
     pub fn check_system_prompt(&self, prompt: &str) -> Result<()> {
         let got = sha256_hex(prompt.as_bytes());
@@ -101,6 +171,14 @@ impl Aid {
         }
         Ok(())
     }
+}
+
+/// Parse a `0x` + 8 hex digit function selector.
+pub fn parse_selector(s: &str) -> Result<[u8; 4]> {
+    let b = from_hex0x(s)?;
+    b.as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("selector must be 4 bytes, got {}", b.len()))
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -117,17 +195,7 @@ pub fn jcs(v: &Value) -> Result<String> {
 fn write_jcs(v: &Value, out: &mut String) -> Result<()> {
     match v {
         Value::Null | Value::Bool(_) | Value::String(_) => out.push_str(&serde_json::to_string(v)?),
-        Value::Number(n) => {
-            let ok = n
-                .as_i64()
-                .map(|i| i.unsigned_abs() <= 1 << 53)
-                .or_else(|| n.as_u64().map(|u| u <= 1 << 53))
-                .unwrap_or(false);
-            if !ok {
-                bail!("JCS: only integers with |n| <= 2^53 are supported, got {n}");
-            }
-            out.push_str(&n.to_string());
-        }
+        Value::Number(n) => out.push_str(&jcs_number(n)?),
         Value::Array(a) => {
             out.push('[');
             for (i, x) in a.iter().enumerate() {
@@ -159,10 +227,47 @@ fn write_jcs(v: &Value, out: &mut String) -> Result<()> {
     Ok(())
 }
 
+/// RFC 8785 number form for integers up to 2^53 and plain decimals.
+fn jcs_number(n: &serde_json::Number) -> Result<String> {
+    const MAX: u64 = 1 << 53;
+    if let Some(i) = n.as_i64() {
+        if i.unsigned_abs() <= MAX {
+            return Ok(i.to_string());
+        }
+    } else if let Some(u) = n.as_u64() {
+        if u <= MAX {
+            return Ok(u.to_string());
+        }
+    } else if let Some(f) = n.as_f64() {
+        if f.fract() == 0.0 && f.abs() <= MAX as f64 {
+            // ECMAScript prints integral doubles without a fraction (and -0 as 0).
+            return Ok(format!("{}", f as i64));
+        }
+        // serde_json prints the shortest round-trip digits; without an
+        // exponent that is also the ECMAScript form.
+        let s = serde_json::to_string(n)?;
+        if !s.contains(['e', 'E']) {
+            return Ok(s);
+        }
+    }
+    bail!("JCS: unsupported number {n} (integers with |n| <= 2^53 or plain decimals only)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A minimal v1.1 AID with `system_prompt_sha256` and `actions` spliced in.
+    fn aid_text(sp: &str, actions: &str) -> String {
+        format!(
+            r#"{{"version":"guard-aid/1.1","name":"n",
+            "model":{{"server":"s","path":"/v1/messages","model":"m","temperature":0,"maxTokens":1024}},
+            "systemPromptSha256":"{sp}","tools":[],"notaryKeys":["0x02"],
+            "freshness":{{"maxStalenessSecs":120,"maxDecisionAgeSecs":600}},
+            "actions":{actions}}}"#
+        )
+    }
 
     #[test]
     fn jcs_sorts_and_compacts() {
@@ -174,34 +279,89 @@ mod tests {
     }
 
     #[test]
-    fn jcs_rejects_floats() {
-        assert!(jcs(&json!({"a": 1.5})).is_err());
+    fn jcs_numbers() {
+        let parse = |t: &str| jcs(&serde_json::from_str::<Value>(t).unwrap());
+        assert_eq!(
+            parse(r#"{"a":1.5,"b":0.0,"c":2.0,"d":0.7}"#).unwrap(),
+            r#"{"a":1.5,"b":0,"c":2,"d":0.7}"#
+        );
+        assert_eq!(parse("-0.0").unwrap(), "0");
+        assert!(parse("1e-7").is_err());
+        assert!(parse("9007199254740993").is_err());
     }
 
     #[test]
     fn aid_hash_is_order_independent() {
-        let a = r#"{"version":"guard-aid/1","name":"n","model":{"server":"s","path":"/v1/messages","model":"m"},
-            "systemPromptSha256":"0x00","tools":[],"notaryKeys":["0x02"],"actions":{"targets":["0x0000000000000000000000000000000000000001"]}}"#;
-        let b = r#"{"actions":{"targets":["0x0000000000000000000000000000000000000001"]},"notaryKeys":["0x02"],"tools":[],
-            "systemPromptSha256":"0x00","model":{"path":"/v1/messages","model":"m","server":"s"},"name":"n","version":"guard-aid/1"}"#;
-        let (a, b) = (Aid::parse(a).unwrap(), Aid::parse(b).unwrap());
-        assert_eq!(a.hash, b.hash);
-        assert!(
-            a.allows_target(&Address::parse("0x0000000000000000000000000000000000000001").unwrap())
+        let a = aid_text(
+            "0x00",
+            r#"{"targets":["0x0000000000000000000000000000000000000001"]}"#,
         );
+        let b = r#"{"actions":{"targets":["0x0000000000000000000000000000000000000001"]},"notaryKeys":["0x02"],"tools":[],
+            "freshness":{"maxDecisionAgeSecs":600,"maxStalenessSecs":120},
+            "systemPromptSha256":"0x00","model":{"maxTokens":1024,"path":"/v1/messages","temperature":0,"model":"m","server":"s"},"name":"n","version":"guard-aid/1.1"}"#;
+        let (a, b) = (Aid::parse(&a).unwrap(), Aid::parse(b).unwrap());
+        assert_eq!(a.hash, b.hash);
+        assert_eq!(a.doc.model.max_tokens, 1024);
+        assert_eq!(a.doc.freshness.max_staleness_secs, 120);
+        let one = Address::parse("0x0000000000000000000000000000000000000001").unwrap();
+        assert!(a.allows_target(&one));
+        assert!(a.allows_call(&one, [1, 2, 3, 4]));
         assert!(!a
             .allows_target(&Address::parse("0x0000000000000000000000000000000000000002").unwrap()));
     }
 
     #[test]
+    fn calls_win_over_targets() {
+        let a = Aid::parse(&aid_text(
+            "0x00",
+            r#"{"targets":["0x0000000000000000000000000000000000000001"],
+               "calls":[{"target":"0x0000000000000000000000000000000000000002","selector":"0xaabbccdd"}]}"#,
+        ))
+        .unwrap();
+        let (one, two) = (
+            Address::parse("0x0000000000000000000000000000000000000001").unwrap(),
+            Address::parse("0x0000000000000000000000000000000000000002").unwrap(),
+        );
+        assert!(!a.allows_call(&one, [0xaa, 0xbb, 0xcc, 0xdd]));
+        assert!(a.allows_call(&two, [0xaa, 0xbb, 0xcc, 0xdd]));
+        assert!(!a.allows_call(&two, [0, 0, 0, 0]));
+        assert!(a.allows_intent("0x0000000000000000000000000000000000000002", "0xaabbccdd00"));
+        assert!(!a.allows_intent("0x0000000000000000000000000000000000000002", "0xaabbcc"));
+        assert!(Aid::parse(&aid_text(
+            "0x00",
+            r#"{"calls":[{"target":"0x0000000000000000000000000000000000000002","selector":"0xaabb"}]}"#
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_v1_and_missing_fields() {
+        let v1 = aid_text("0x00", r#"{"targets":[]}"#).replace("guard-aid/1.1", "guard-aid/1");
+        assert!(Aid::parse(&v1).is_err());
+        let no_fresh = r#"{"version":"guard-aid/1.1","name":"n","model":{"server":"s","path":"/p","model":"m","temperature":0,"maxTokens":1},
+            "systemPromptSha256":"0x00","notaryKeys":[],"actions":{"targets":[]}}"#;
+        assert!(Aid::parse(no_fresh).is_err());
+        let no_temp = aid_text("0x00", r#"{"targets":[]}"#).replace(r#""temperature":0,"#, "");
+        assert!(Aid::parse(&no_temp).is_err());
+    }
+
+    #[test]
     fn system_prompt_check() {
         let h = sha256_hex(b"hello");
-        let text = format!(
-            r#"{{"version":"guard-aid/1","name":"n","model":{{"server":"s","path":"/p","model":"m"}},
-            "systemPromptSha256":"{h}","notaryKeys":[],"actions":{{"targets":[]}}}}"#
-        );
-        let aid = Aid::parse(&text).unwrap();
+        let aid = Aid::parse(&aid_text(&h, r#"{"targets":[]}"#)).unwrap();
         aid.check_system_prompt("hello").unwrap();
         assert!(aid.check_system_prompt("hello ").is_err());
+    }
+
+    #[test]
+    fn example_aid_permits_the_swap() {
+        let aid = Aid::parse(include_str!("../../guard/aid.example.json")).unwrap();
+        let dex = Address::parse("0x00000000000000000000000000000000000000d1").unwrap();
+        let swap = crate::guard::eth::selector(crate::guard::actions::SWAP_SIGNATURE);
+        assert_eq!(hex0x(&swap), "0xfe029156");
+        assert!(aid.allows_call(&dex, swap));
+        assert!(!aid.allows_call(&dex, [0xa9, 0x05, 0x9c, 0xbb])); // transfer
+        assert_eq!(aid.doc.model.max_tokens, 1024);
+        assert_eq!(aid.doc.model.temperature.as_u64(), Some(0));
     }
 }
