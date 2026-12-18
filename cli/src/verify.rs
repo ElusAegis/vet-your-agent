@@ -24,8 +24,23 @@ pub(crate) fn run_verify(app_conf: &VerifyConfig) -> Result<()> {
 
     let VerifyingKey { data: key_data, .. } = presentation.verifying_key();
 
-    if app_conf.accept_key.not() {
+    let key_hex = hex::encode(key_data);
+    if !app_conf.expect_keys.is_empty() {
+        let trusted = app_conf.expect_keys.iter().any(|k| {
+            k.trim()
+                .trim_start_matches("0x")
+                .eq_ignore_ascii_case(&key_hex)
+        });
+        if !trusted {
+            anyhow::bail!(
+                "presentation is signed by 0x{key_hex}, which is not an expected notary key"
+            );
+        }
+        info!(target: "plain", "Notary key 0x{key_hex} is trusted (--expect-key)");
+    } else if app_conf.accept_key.not() {
         confirm_key(key_data)?;
+    } else {
+        info!(target: "plain", "Notary key 0x{key_hex} accepted without confirmation (--accept-key)");
     }
 
     // The server certificate chain is checked against Mozilla's roots plus

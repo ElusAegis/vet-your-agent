@@ -9,6 +9,8 @@ use tracing::info;
 pub struct VerifyConfig {
     pub(crate) proof_path: PathBuf,
     pub(crate) accept_key: bool,
+    #[builder(default)]
+    pub(crate) expect_keys: Vec<String>,
 }
 
 impl VerifyConfig {
@@ -37,6 +39,7 @@ impl VerifyConfig {
         Self::builder()
             .proof_path(path)
             .accept_key(args.accept_key)
+            .expect_keys(args.expect_keys)
             .build()
             .map_err(Into::into)
     }

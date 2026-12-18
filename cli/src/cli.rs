@@ -287,4 +287,8 @@ pub(crate) struct VerifyArgs {
         hide = true // Hide this option from the help output
     )]
     pub(crate) accept_key: bool,
+    /// Trusted notary key(s), compressed secp256k1 hex (repeatable). The proof
+    /// must be signed by one of them; no interactive confirmation is asked.
+    #[arg(long = "expect-key", env = "EXPECT_NOTARY_KEYS", value_delimiter = ',')]
+    pub(crate) expect_keys: Vec<String>,
 }
