@@ -19,7 +19,9 @@ echo "Starting AI Passport infrastructure..."
 
 # Start notary in its own tmux session
 tmux kill-session -t notary 2>/dev/null || true
-tmux new-session -d -s notary "cargo run -p notary --release"
+# NOTARY_SIGNING_KEY (in .env) selects the key; without it, fall back to the
+# public test key, which is fine for local testing only.
+tmux new-session -d -s notary "source .env 2>/dev/null; if [ -n \"\$NOTARY_SIGNING_KEY\" ]; then cargo run -p notary --release -- --signing-key \"\$NOTARY_SIGNING_KEY\"; else cargo run -p notary --release -- --insecure-test-key; fi"
 echo -e "${GREEN}✓${NC} Started notary server"
 
 # Start model-server in its own tmux session
