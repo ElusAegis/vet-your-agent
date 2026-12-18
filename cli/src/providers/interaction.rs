@@ -147,12 +147,14 @@ fn generate_request_with_limit(
     budget: &ChannelBudget,
 ) -> Result<(Request<String>, usize)> {
     // Calculate max_tokens from remaining receive budget
-    let max_tokens = if let Some(config_max) = config.max_response_bytes {
-        Some(config_max)
-    } else {
-        budget.max_bytes_left_for_response()
-    }
-    .map(|bytes| bytes / BYTES_PER_TOKEN);
+    let max_tokens = config.max_tokens.or_else(|| {
+        if let Some(config_max) = config.max_response_bytes {
+            Some(config_max)
+        } else {
+            budget.max_bytes_left_for_response()
+        }
+        .map(|bytes| bytes / BYTES_PER_TOKEN)
+    });
 
     debug!("budget: max_tokens for response = {:?}", max_tokens);
 
@@ -161,6 +163,9 @@ fn generate_request_with_limit(
         .build_chat_body(&config.model_id, messages, max_tokens);
     if let Some(system) = &config.system_prompt {
         config.provider.apply_system_prompt(&mut json_body, system);
+    }
+    if let (Some(t), Some(obj)) = (&config.temperature, json_body.as_object_mut()) {
+        obj.insert("temperature".to_string(), Value::Number(t.clone()));
     }
 
     let chat_endpoint = config.provider.chat_endpoint();

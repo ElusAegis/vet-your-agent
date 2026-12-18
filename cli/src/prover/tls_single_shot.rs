@@ -13,6 +13,7 @@ use crate::config::notary::NotaryConfig;
 use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::interaction::single_interaction_round;
+use crate::providers::Provider;
 use crate::tlsn::notarise::notarise_session;
 use crate::tlsn::save_proof::save_to_file;
 use crate::tlsn::setup::setup;
@@ -91,7 +92,11 @@ impl Prover for TlsSingleShotProver {
         debug!("Notarizing the session...");
         let (attestation, secrets) = with_spinner_future(
             "Generating a cryptographic proof of the conversation...",
-            notarise_session(prover_session),
+            notarise_session(
+                prover_session,
+                config.disclosure,
+                config.provider.request_censor_headers(),
+            ),
         )
         .await
         .context("Error notarizing the session")?;
@@ -103,6 +108,7 @@ impl Prover for TlsSingleShotProver {
             &attestation,
             &config.provider,
             &secrets,
+            config.disclosure,
         )?;
 
         let file_paths = vec![file_path];

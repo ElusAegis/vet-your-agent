@@ -13,6 +13,7 @@ use crate::config::ProveConfig;
 use crate::prover::capacity::estimate_per_message_capacity;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::interaction::single_interaction_round;
+use crate::providers::Provider;
 use crate::tlsn::notarise::notarise_session;
 use crate::tlsn::save_proof::save_to_file;
 use crate::tlsn::setup::setup;
@@ -131,9 +132,13 @@ impl Prover for TlsPerMessageProver {
 
             // Notarize the session
             debug!("Notarizing the session...");
-            let (attestation, secrets) = notarise_session(current_instance.0)
-                .await
-                .context("Error notarizing the session")?;
+            let (attestation, secrets) = notarise_session(
+                current_instance.0,
+                config.disclosure,
+                config.provider.request_censor_headers(),
+            )
+            .await
+            .context("Error notarizing the session")?;
 
             // Save the proof to a file
             let current_exchanges = (all_messages.len() / 2) as u32;
@@ -146,6 +151,7 @@ impl Prover for TlsPerMessageProver {
                 &attestation,
                 &config.provider,
                 &secrets,
+                config.disclosure,
             )?);
 
             if !should_continue {

@@ -1,3 +1,4 @@
+use super::disclosure::{full_disclosure_ranges, Disclosure};
 use crate::providers::Provider;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -14,10 +15,14 @@ pub fn save_to_file<P: Provider>(
     attestation: &Attestation,
     provider: &P,
     secrets: &Secrets,
+    disclosure: Disclosure,
 ) -> Result<PathBuf> {
-    // 1) Build transcript proof with selective disclosure
-    let transcript_proof =
-        build_transcript_proof(secrets, provider).context("building transcript proof")?;
+    // 1) Build transcript proof (what is revealed)
+    let transcript_proof = match disclosure {
+        Disclosure::Selective => build_transcript_proof(secrets, provider),
+        Disclosure::AllButAuthHeader => build_full_transcript_proof(secrets, provider),
+    }
+    .context("building transcript proof")?;
 
     // 2) Build the final presentation (identity + transcript proofs)
     let presentation = build_presentation(attestation, secrets, transcript_proof)
@@ -88,6 +93,22 @@ fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Resul
 
     let proof = b.build().context("finalizing transcript proof")?;
     Ok(proof)
+}
+
+/// Reveal everything except the auth header value (see [`Disclosure::AllButAuthHeader`]).
+fn build_full_transcript_proof<P: Provider>(
+    secrets: &Secrets,
+    provider: &P,
+) -> Result<TranscriptProof> {
+    let d = full_disclosure_ranges(secrets.transcript(), provider.request_censor_headers())?;
+    let mut b = secrets.transcript_proof_builder();
+    for r in d.sent {
+        b.reveal_sent(&r)?;
+    }
+    for r in d.recv {
+        b.reveal_recv(&r)?;
+    }
+    Ok(b.build()?)
 }
 
 fn build_presentation(

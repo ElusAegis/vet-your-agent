@@ -4,6 +4,7 @@ use crate::config::load::api_key::load_api_key;
 use crate::config::load::api_port::load_api_port;
 use crate::config::load::model_id::load_model_id;
 use crate::providers::Provider;
+use crate::tlsn::disclosure::Disclosure;
 use crate::ApiProvider;
 use anyhow::Context;
 use derive_builder::Builder;
@@ -38,6 +39,17 @@ pub struct ProveConfig {
     /// Directory where proofs/attestations are written (default: `proofs`).
     #[builder(setter(into, strip_option), default)]
     pub proofs_dir: Option<PathBuf>,
+    /// Fixed `max_tokens` for every request. None derives it from the
+    /// response byte budget.
+    #[builder(setter(into, strip_option), default)]
+    pub max_tokens: Option<u32>,
+    /// `temperature` sent with every request (the JSON number as given).
+    /// None sends none.
+    #[builder(setter(into, strip_option), default)]
+    pub temperature: Option<serde_json::Number>,
+    /// What the TLSNotary presentation discloses.
+    #[builder(default)]
+    pub disclosure: Disclosure,
 }
 
 impl ProveConfigBuilder {}
