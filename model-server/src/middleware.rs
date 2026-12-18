@@ -19,14 +19,13 @@ pub async fn require_api_key(
     next: Next,
 ) -> Result<Response, (StatusCode, &'static str)> {
     if let Some(expected) = &cfg.api_key {
-        let auth = req
-            .headers()
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("");
+        let header = |name| req.headers().get(name).and_then(|h| h.to_str().ok());
 
-        // Must be "Bearer <token>"
-        let Some(provided) = auth.strip_prefix("Bearer ") else {
+        // "Authorization: Bearer <token>" (OpenAI style) or "x-api-key: <token>" (Anthropic)
+        let provided = header(axum::http::header::AUTHORIZATION.as_str())
+            .and_then(|auth| auth.strip_prefix("Bearer "))
+            .or_else(|| header("x-api-key"));
+        let Some(provided) = provided else {
             return Err((StatusCode::UNAUTHORIZED, "missing or invalid API key"));
         };
 

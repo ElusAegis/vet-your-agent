@@ -1,10 +1,12 @@
 //! HTTP request handlers.
 
+use crate::guard::{guard_reply, has_guard_context, GuardPolicy};
 use crate::response::{extract_word_count, fixed_reply, generate_response};
 use crate::types::{ChatChoice, ChatMessage, ChatRequest, ChatResponse, Model, ModelList, Usage};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tracing::debug;
@@ -14,6 +16,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct AppState {
     pub models: Arc<Vec<Model>>,
+    pub guard_policy: GuardPolicy,
 }
 
 /// GET /v1/models - List available models.
@@ -48,15 +51,10 @@ pub async fn chat_completions(
     );
 
     // Simulate processing time based on model
-    let sleep_duration_ms = match req.model.as_str() {
-        "demo-gpt-4.5" => 2000,
-        "demo-gpt-4o-mini" => 1000,
-        "demo-gpt-3.5-turbo" => 700,
-        _ => 10,
-    };
-
-    let sleep_duration = sleep_duration_ms + (rand::random::<u64>() % (sleep_duration_ms / 2));
-    tokio::time::sleep(std::time::Duration::from_millis(sleep_duration)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(
+        &req.model,
+    )))
+    .await;
 
     // Generate response based on word count request or use fixed reply
     let content = if let Some(word_count) = extract_word_count(last_user_msg) {
@@ -105,5 +103,85 @@ pub async fn chat_completions(
     let mut headers = HeaderMap::new();
     headers.insert("Content-Type", "application/json".parse().unwrap());
     headers.insert("OpenAI-Model", req.model.parse().unwrap());
+    (StatusCode::OK, headers, Json(resp))
+}
+
+/// Simulated latency for a model id (`demo-*` models are slow on purpose).
+fn simulated_delay_ms(model: &str) -> u64 {
+    let base = match model {
+        "demo-gpt-4.5" => 2000,
+        "demo-gpt-4o-mini" => 1000,
+        "demo-gpt-3.5-turbo" => 700,
+        _ => 10,
+    };
+    base + (rand::random::<u64>() % (base / 2))
+}
+
+/// Text of an Anthropic message `content`: a string or an array of
+/// `{"type": "text", "text": ...}` blocks.
+fn anthropic_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// POST /v1/messages - Anthropic Messages API shaped completion.
+///
+/// If the first user message carries a `GUARD-CONTEXT` line the reply is a
+/// deterministic ```` ```guard ```` block (see [`crate::guard`]); otherwise
+/// the same word-count / fixed replies as `/v1/chat/completions`.
+pub async fn messages(
+    State(state): State<AppState>,
+    Json(req): Json<Value>,
+) -> (StatusCode, HeaderMap, Json<Value>) {
+    let model = req["model"].as_str().unwrap_or("unknown").to_string();
+    let max_tokens = req["max_tokens"].as_u64().map(|t| t as u32);
+    let msgs = req["messages"].as_array().cloned().unwrap_or_default();
+    let user_texts: Vec<String> = msgs
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .map(|m| anthropic_text(&m["content"]))
+        .collect();
+    let first_user = user_texts.first().cloned().unwrap_or_default();
+    let last_user = user_texts.last().cloned().unwrap_or_default();
+
+    debug!(
+        model = %model,
+        history_len = msgs.len(),
+        system = req.get("system").is_some(),
+        "anthropic request: {}",
+        last_user.chars().take(70).collect::<String>()
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(&model))).await;
+
+    let text = if has_guard_context(&first_user) {
+        guard_reply(&last_user, &state.guard_policy)
+    } else if let Some(word_count) = extract_word_count(&last_user) {
+        generate_response(word_count, max_tokens)
+    } else {
+        fixed_reply(&model, &last_user)
+    };
+
+    let input_tokens: usize = user_texts.iter().map(|t| t.len() / 4).sum();
+    let resp = json!({
+        "id": format!("msg_{}", Uuid::new_v4().simple()),
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": {"input_tokens": input_tokens, "output_tokens": text.len() / 4},
+    });
+
+    let mut headers = HeaderMap::new();
+    headers.insert("Content-Type", "application/json".parse().unwrap());
     (StatusCode::OK, headers, Json(resp))
 }

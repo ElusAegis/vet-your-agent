@@ -2135,6 +2135,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile 2.2.0",
  "serde",
+ "serde_json",
  "subtle",
  "time",
  "tokio",
