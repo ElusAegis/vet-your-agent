@@ -157,16 +157,20 @@ impl PortfolioState {
 
     /// Format portfolio state as a detailed string for logging.
     pub fn format_detailed(&self) -> String {
-        let mut lines = Vec::new();
-        lines.push("┌─────────────────────────────────────────────────────┐".to_string());
-        lines.push("│                  PORTFOLIO STATE                    │".to_string());
-        lines.push("├──────────┬───────────────┬──────────────┬───────────┤".to_string());
-        lines.push("│  Symbol  │     Amount    │    Price     │   Value   │".to_string());
-        lines.push("├──────────┼───────────────┼──────────────┼───────────┤".to_string());
+        let mut lines: Vec<String> = [
+            "┌─────────────────────────────────────────────────────┐",
+            "│                  PORTFOLIO STATE                    │",
+            "├──────────┬───────────────┬──────────────┬───────────┤",
+            "│  Symbol  │     Amount    │    Price     │   Value   │",
+            "├──────────┼───────────────┼──────────────┼───────────┤",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
 
         // Sort positions by value (descending)
         let mut sorted_positions: Vec<_> = self.positions.iter().collect();
-        sorted_positions.sort_by(|a, b| b.value_usd().partial_cmp(&a.value_usd()).unwrap());
+        sorted_positions.sort_by(|a, b| b.value_usd().total_cmp(&a.value_usd()));
 
         for pos in sorted_positions {
             let value = pos.value_usd();

@@ -39,9 +39,13 @@ impl BackendClient {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default TLS versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
 
         Self {
             tls_connector: TlsConnector::from(Arc::new(tls_config)),
@@ -126,10 +130,14 @@ pub async fn run_server(config: ProxyConfig) -> Result<()> {
     let signing_key = load_signing_key(&config.signing_key_path)?;
     let signing_key = Arc::new(signing_key);
 
-    let tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("Failed to build server TLS config")?;
+    let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("aws-lc-rs supports the default TLS versions")
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .context("Failed to build server TLS config")?;
 
     let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
     let backend = Arc::new(BackendClient::new());

@@ -241,18 +241,17 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "requires network access to gamma-api.polymarket.com"]
     async fn test_polymarket_fetch_direct() {
         let tool = PolymarketTool::new(3, false);
         let portfolio = PortfolioState::default();
 
         let result = tool.fetch(&ToolAttestationMode::Direct, &portfolio).await;
 
-        // This test requires network access
-        if let Ok(output) = result {
-            assert_eq!(output.name, "Polymarket");
-            assert!(!output.data.is_empty());
-            println!("Fetch time: {}ms", output.fetch_time_ms);
-            println!("Data: {}", output.data);
-        }
+        let output = result.expect("Polymarket fetch failed");
+        assert_eq!(output.name, "Polymarket");
+        assert!(!output.data.is_empty());
+        println!("Fetch time: {}ms", output.fetch_time_ms);
+        println!("Data: {}", output.data);
     }
 }

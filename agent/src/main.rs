@@ -1,4 +1,3 @@
-#![feature(assert_matches)]
 //! VeriTrade - Autonomous AI Trading Agent
 //!
 //! An AI-powered portfolio manager that analyzes market data and makes
@@ -65,20 +64,39 @@ fn proxy_tee_config() -> ProxyConfig {
     }
 }
 
-/// Hardcoded notary config: notary.proof-of-autonomy.elusaegis.xyz:7047
-fn notary_remote_config() -> NotaryConfig {
-    NotaryConfig::builder()
-        .domain("notary.proof-of-autonomy.elusaegis.xyz".to_string())
-        .port(7047u16)
-        .path_prefix("".to_string())
-        .mode(NotaryMode::RemoteTLS)
+/// Notary config for the TLS provers, from `NOTARY_TYPE` (ephemeral |
+/// remote_non_tls | remote), `NOTARY_DOMAIN` and `NOTARY_PORT`.
+///
+/// Defaults to the in-process ephemeral notary: the previous hard-coded
+/// notary.proof-of-autonomy.elusaegis.xyz ran tlsn alpha.12 `notary-server`,
+/// which is not protocol-compatible with tlsn beta.
+fn notary_config() -> anyhow::Result<NotaryConfig> {
+    let mode = match std::env::var("NOTARY_TYPE")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "ephemeral" => NotaryMode::Ephemeral,
+        "remote_non_tls" => NotaryMode::RemoteNonTLS,
+        "remote" | "remote_tls" => NotaryMode::RemoteTLS,
+        other => anyhow::bail!("invalid NOTARY_TYPE '{other}'"),
+    };
+    let domain = std::env::var("NOTARY_DOMAIN").unwrap_or_else(|_| "localhost".into());
+    let port = std::env::var("NOTARY_PORT")
+        .ok()
+        .map(|p| p.parse::<u16>())
+        .transpose()?
+        .unwrap_or(7047);
+    Ok(NotaryConfig::builder()
+        .domain(domain)
+        .port(port)
+        .mode(mode)
         .max_total_sent(64 * KIB)
         .max_total_recv(64 * KIB)
         .max_decrypted_online(64 * KIB)
         .defer_decryption(true)
         .network_optimization(NetworkSetting::Bandwidth)
-        .build()
-        .expect("Failed to build NotaryConfig")
+        .build()?)
 }
 
 #[tokio::main]
@@ -188,13 +206,8 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Create the agent input source
-    let input_source = AgentInputSource::new(
-        portfolio,
-        tools,
-        args.rounds,
-        tool_attestation,
-        round_delay,
-    );
+    let input_source =
+        AgentInputSource::new(portfolio, tools, args.rounds, tool_attestation, round_delay);
 
     // Create and run the appropriate prover
     info!("Starting agent with {:?} prover...", args.prover);
@@ -214,7 +227,7 @@ async fn main() -> anyhow::Result<()> {
             with_input_source(input_source, prover.run(&prove_config)).await?;
         }
         ProverKind::TlsSingleShot => {
-            let notary_config = notary_remote_config();
+            let notary_config = notary_config()?;
             info!(
                 "Using TLS single-shot with notary: {}:{}",
                 notary_config.domain, notary_config.port
@@ -223,7 +236,7 @@ async fn main() -> anyhow::Result<()> {
             with_input_source(input_source, prover.run(&prove_config)).await?;
         }
         ProverKind::TlsPerMessage => {
-            let notary_config = notary_remote_config();
+            let notary_config = notary_config()?;
             info!(
                 "Using TLS per-message with notary: {}:{}",
                 notary_config.domain, notary_config.port

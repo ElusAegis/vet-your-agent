@@ -19,5 +19,11 @@ pub use providers::{
     budget::ChannelBudget, budget::BYTES_PER_TOKEN, message::ChatMessage, ApiProvider,
 };
 pub use tlsn::{notarise, save_proof, setup};
-pub use tlsn_common::config::NetworkSetting;
+/// Verifier-as-notary implementation shared by the ephemeral notary and the
+/// standalone `notary` binary.
+pub mod notary {
+    pub use crate::tlsn::notary::{notarize, NotaryPolicy, NotarySignature};
+    pub use crate::tlsn::roots::{root_store, EXTRA_ROOT_CA_ENV};
+}
+pub use ::tlsn::config::tls_commit::mpc::NetworkSetting;
 pub use ui::io_input::{with_input_source, InputSource, StdinInputSource, VecInputSource};

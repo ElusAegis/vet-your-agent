@@ -14,8 +14,6 @@ pub struct NotaryPreset {
     pub domain: &'static str,
     /// Notary server port.
     pub port: u16,
-    /// Path prefix (version path), empty if none.
-    pub path_prefix: &'static str,
     /// Connection mode.
     pub mode: NotaryMode,
     /// Maximum bytes that can be sent.
@@ -32,7 +30,6 @@ impl NotaryPreset {
         NotaryConfig::builder()
             .domain(self.domain.to_string())
             .port(self.port)
-            .path_prefix(self.path_prefix.to_string())
             .mode(self.mode)
             .max_total_sent(self.max_sent_bytes)
             .max_total_recv(self.max_recv_bytes)
@@ -58,7 +55,6 @@ pub const NOTARY_LOCAL: NotaryPreset = NotaryPreset {
     name: "notary-local",
     domain: "localhost",
     port: 7047,
-    path_prefix: "",
     mode: NotaryMode::RemoteNonTLS,
     max_sent_bytes: 64 * KIB,
     max_recv_bytes: 64 * KIB,
@@ -70,7 +66,6 @@ pub const NOTARY_REMOTE: NotaryPreset = NotaryPreset {
     name: "notary-remote",
     domain: "notary.proof-of-autonomy.elusaegis.xyz",
     port: 7047,
-    path_prefix: "",
     mode: NotaryMode::RemoteTLS,
     max_sent_bytes: 64 * KIB,
     max_recv_bytes: 64 * KIB,
@@ -82,32 +77,15 @@ pub const NOTARY_REMOTE_TEE: NotaryPreset = NotaryPreset {
     name: "notary-remote-tee",
     domain: "notary-tee.proof-of-autonomy.elusaegis.xyz",
     port: 7047,
-    path_prefix: "",
     mode: NotaryMode::RemoteTLS,
     max_sent_bytes: 64 * KIB,
     max_recv_bytes: 64 * KIB,
     network_optimization: NetworkSetting::Bandwidth,
 };
 
-/// PSE notary preset (notary.pse.dev:443, TLS).
-pub const NOTARY_PSE: NotaryPreset = NotaryPreset {
-    name: "notary-pse",
-    domain: "notary.pse.dev",
-    port: 443,
-    path_prefix: "v0.1.0-alpha.12",
-    mode: NotaryMode::RemoteTLS,
-    max_sent_bytes: 4 * KIB,
-    max_recv_bytes: 16 * KIB,
-    network_optimization: NetworkSetting::Bandwidth,
-};
-
 /// All static notary presets.
-const STATIC_NOTARY_PRESETS: &[&NotaryPreset] = &[
-    &NOTARY_LOCAL,
-    &NOTARY_PSE,
-    &NOTARY_REMOTE,
-    &NOTARY_REMOTE_TEE,
-];
+const STATIC_NOTARY_PRESETS: &[&NotaryPreset] =
+    &[&NOTARY_LOCAL, &NOTARY_REMOTE, &NOTARY_REMOTE_TEE];
 
 /// Get all available notary presets.
 pub fn all_notary_presets() -> Vec<&'static NotaryPreset> {

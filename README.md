@@ -48,8 +48,8 @@ The CLI auto-detects provider-specific configurations based on the API domain:
 Clone and build all binaries:
 
 ```bash
-git clone https://github.com/ElusAegis/ai-passport.git
-cd ai-passport
+git clone https://github.com/ElusAegis/vet-your-agent.git
+cd vet-your-agent
 cargo build --release
 ```
 
@@ -70,9 +70,10 @@ MODEL_API_PORT=443
 MODEL_API_KEY=your-api-key-here
 
 # Optional: Notary configuration (for TLS provers)
-NOTARY_DOMAIN=notary.pse.dev
-NOTARY_PORT=443
-NOTARY_TYPE=remote
+NOTARY_TYPE=ephemeral        # or remote_non_tls / remote with the `notary` binary
+NOTARY_DOMAIN=localhost
+NOTARY_PORT=7047
+# TLSN_EXTRA_ROOT_CA=certs/ca.pem   # trust a self-signed model API CA
 
 # Optional: Proxy configuration (for proxy prover)
 PROXY_HOST=localhost
@@ -196,9 +197,10 @@ ai-passport prove [OPTIONS]
 
 | Option | Env Variable | Default | Description |
 |--------|--------------|---------|-------------|
-| `--notary-type` | `NOTARY_TYPE` | `remote` | Notary mode: `remote`, `remote_non_tls`, `ephemeral` |
-| `--notary-domain` | `NOTARY_DOMAIN` | `notary.pse.dev` | Notary server domain |
-| `--notary-port` | `NOTARY_PORT` | `443` | Notary server port |
+| `--notary-type` | `NOTARY_TYPE` | `ephemeral` | Notary mode: `ephemeral` (in-process, public test key — testing only), `remote_non_tls`, `remote` (TLS) |
+| `--notary-domain` | `NOTARY_DOMAIN` | `localhost` | Notary server domain |
+| `--notary-port` | `NOTARY_PORT` | `7047` | Notary server port |
+| - | `TLSN_EXTRA_ROOT_CA` | - | PEM file with extra root CAs for the model API (prove, verify and notary) |
 | `--notary-max-sent-bytes` | `NOTARY_MAX_SENT_BYTES` | `4096` | Max bytes to send |
 | `--notary-max-recv-bytes` | `NOTARY_MAX_RECV_BYTES` | `16384` | Max bytes to receive |
 | `--notary-network-optimization` | `NOTARY_NETWORK_OPTIMIZATION` | `latency` | Optimization: `latency` or `bandwidth` |
@@ -224,13 +226,22 @@ proxy-server --cert cert.pem --key key.pem --signing-key signing.pem --listen 0.
 
 To get an attestation, clients send a request to `/__attest` after their conversation.
 
-### Local Notary Server
+### Notary Server
 
-For development or self-hosted deployments, run a local TLSNotary server:
+Built on TLSNotary `v0.1.0-beta.1`. Since `v0.1.0-alpha.13` TLSNotary no longer
+ships a `notary-server` (and the public `notary.pse.dev` endpoints do not speak
+this protocol), so this repository runs its own verifier-as-notary:
 
 ```bash
-cargo run --release --bin notary
+# plain TCP on :7047, signs attestations with secp256k1 (SHA-256)
+cargo run --release --bin notary -- --signing-key my-notary.key
+# Ethereum-friendly signatures (keccak256, r||s||v, ecrecover-compatible) and TLS
+cargo run --release --bin notary -- --sig-alg secp256k1eth --tls-cert cert.pem --tls-key key.pem
 ```
+
+Then `ai-passport prove --notary-type remote_non_tls` (or `remote` for TLS).
+The default key `notary/notary/notary.key` is TLSNotary's **public test fixture
+key**; anyone can forge attestations with it.
 
 ### Mock Model Server
 
@@ -265,7 +276,7 @@ cargo run --release --bin agent
 cargo run --release --bin proxy-server -- --cert cert.pem --key key.pem --signing-key signing.pem
 
 # Then run the agent with attestation:
-cargo run --release --bin agent -- --attested
+cargo run --release --bin agent -- --tool-attestation proxy
 ```
 
 In attested mode, the agent routes all external API calls (e.g., Polymarket data fetching) through the proxy server. This generates a cryptographic attestation proving the data was fetched from the actual API endpoint, ensuring the agent's decisions are based on authentic data.

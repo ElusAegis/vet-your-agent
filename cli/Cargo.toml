@@ -2,7 +2,7 @@
 name = "ai-passport"
 version = "0.2.0"
 edition.workspace = true
-default-run = "cli"
+default-run = "ai-passport"
 
 [lib]
 name = "ai_passport"
@@ -39,13 +39,10 @@ tokio-rustls = { workspace = true }
 webpki-roots = { workspace = true }
 
 # --- TLSNotary stack ---
-tlsn-core = { workspace = true }
-tlsn-prover = { workspace = true }
-tlsn-verifier = { workspace = true }
+tlsn = { workspace = true }
 tlsn-formats = { workspace = true }
-tlsn-common = { workspace = true }
-notary-client = { workspace = true }
-spansy = { workspace = true }
+bincode = { workspace = true }
+rustls-pemfile = { workspace = true }
 
 # --- Logging ---
 tracing = { workspace = true }
@@ -68,7 +65,7 @@ rand = { workspace = true }
 ephemeral-notary = []
 
 [[bin]]
-name = "cli"
+name = "ai-passport"
 path = "src/bin/cli.rs"
 
 [[bin]]

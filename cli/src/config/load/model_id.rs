@@ -124,7 +124,7 @@ async fn fetch_model_list(provider: &ApiProvider) -> Result<Vec<String>> {
         .context("Failed to build request")?;
 
     let https = HttpsConnectorBuilder::new()
-        .with_native_roots()? // use OS trust store
+        .with_provider_and_native_roots(rustls::crypto::aws_lc_rs::default_provider())? // OS trust store
         .https_only() // HTTPS only
         .enable_http1() // we only enabled http1 in Cargo features
         .build();

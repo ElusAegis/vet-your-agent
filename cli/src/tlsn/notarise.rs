@@ -1,47 +1,106 @@
-use anyhow::{anyhow, Result};
-use spansy::Spanned;
-use tlsn_core::attestation::Attestation;
-use tlsn_core::request::RequestConfig;
-use tlsn_core::transcript::TranscriptCommitConfig;
-use tlsn_core::Secrets;
+use super::setup::ProverSession;
+use anyhow::{anyhow, Context, Result};
+use futures::{AsyncReadExt, AsyncWriteExt};
+use tlsn::attestation::request::{Request as AttestationRequest, RequestConfig};
+use tlsn::attestation::{Attestation, CryptoProvider, Secrets};
+use tlsn::config::prove::ProveConfig;
+use tlsn::connection::{HandshakeData, ServerName};
+use tlsn::prover::ProverOutput;
+use tlsn::transcript::TranscriptCommitConfig;
 use tlsn_formats::http::{DefaultHttpCommitter, HttpCommit, HttpTranscript};
-use tlsn_prover::{state, Prover};
 use tracing::{debug, trace};
 
-pub async fn notarise_session(
-    mut prover: Prover<state::Committed>,
-) -> Result<(Attestation, Secrets)> {
-    // Parse the HTTP transcript.
-    let transcript = HttpTranscript::parse(prover.transcript())?;
+/// Commit to the transcript, close the MPC session and obtain a signed
+/// attestation from the notary.
+pub async fn notarise_session(session: ProverSession) -> Result<(Attestation, Secrets)> {
+    let ProverSession {
+        prover_task,
+        handle,
+        driver_task,
+        server_name,
+        signature,
+    } = session;
+    let mut prover = prover_task.await.context("prover task panicked")??;
 
-    let body_content = &transcript.responses[0].body.as_ref().unwrap().content;
-    let body = String::from_utf8_lossy(body_content.span().as_bytes());
-    trace!("Response body: {}", body);
+    // HttpTranscript is !Send, so keep it out of scope across awaits.
+    let transcript_commit = {
+        let transcript = HttpTranscript::parse(prover.transcript())?;
+        if let Some(body) = transcript.responses.first().and_then(|r| r.body.as_ref()) {
+            trace!(
+                "Response body: {}",
+                String::from_utf8_lossy(&body.content_data())
+            );
+        }
 
-    // Commit to the transcript.
-    let mut builder = TranscriptCommitConfig::builder(prover.transcript());
+        // Commit to request/response parts separately (headers, bodies, ...).
+        // See https://docs.tlsnotary.org/protocol/commit_strategy.html
+        let mut builder = TranscriptCommitConfig::builder(prover.transcript());
+        DefaultHttpCommitter::default().commit_transcript(&mut builder, &transcript)?;
+        builder
+            .build()
+            .map_err(|e| anyhow!("Error building transcript commit: {e:?}"))?
+    };
 
-    // This commits to various parts of the transcript separately (e.g. request
-    // headers, response headers, response body and more). See https://docs.tlsnotary.org//protocol/commit_strategy.html
-    // for other strategies that can be used to generate commitments.
-    DefaultHttpCommitter::default().commit_transcript(&mut builder, &transcript)?;
-
-    // Finalize, returning the notarized session
-    let transcript_commit = builder
-        .build()
-        .map_err(|e| anyhow!("Error building transcript commit: {:?}", e))?;
-
-    // Build an attestation request.
     let mut builder = RequestConfig::builder();
-
-    builder.transcript_commit(transcript_commit);
-
+    builder
+        .signature_alg(signature.alg_id())
+        .transcript_commit(transcript_commit);
     let request_config = builder.build()?;
 
-    #[allow(deprecated)]
-    let (attestation, secrets) = prover.notarize(&request_config).await?;
+    let mut builder = ProveConfig::builder(prover.transcript());
+    if let Some(config) = request_config.transcript_commit() {
+        builder.transcript_commit(config.clone());
+    }
+    let prove_config = builder.build()?;
+
+    let ProverOutput {
+        transcript_commitments,
+        transcript_secrets,
+        ..
+    } = prover.prove(&prove_config).await?;
+
+    let prover_transcript = prover.transcript().clone();
+    let tls_transcript = prover.tls_transcript().clone();
+    prover.close().await?;
+
+    let mut builder = AttestationRequest::builder(&request_config);
+    builder
+        .server_name(ServerName::Dns(server_name.as_str().try_into()?))
+        .handshake_data(HandshakeData {
+            certs: tls_transcript
+                .server_cert_chain()
+                .context("server cert chain missing")?
+                .to_vec(),
+            sig: tls_transcript
+                .server_signature()
+                .context("server signature missing")?
+                .clone(),
+            binding: tls_transcript.certificate_binding().clone(),
+        })
+        .transcript(prover_transcript)
+        .transcript_commitments(transcript_secrets, transcript_commitments);
+    let (request, secrets) = builder.build(&CryptoProvider::default())?;
+
+    // Close the MPC session and reclaim the raw notary connection.
+    handle.close();
+    let mut socket = driver_task.await.context("session driver panicked")??;
+
+    socket.write_all(&bincode::serialize(&request)?).await?;
+    socket.close().await?;
+
+    let mut attestation_bytes = Vec::new();
+    socket.read_to_end(&mut attestation_bytes).await?;
+    anyhow::ensure!(
+        !attestation_bytes.is_empty(),
+        "notary closed the connection without an attestation"
+    );
+    let attestation: Attestation =
+        bincode::deserialize(&attestation_bytes).context("decoding attestation")?;
+
+    request
+        .validate(&attestation, &CryptoProvider::default())
+        .context("attestation does not match the request")?;
 
     debug!("Notarization complete!");
-
     Ok((attestation, secrets))
 }

@@ -1,0 +1,168 @@
+//! Notary ("verifier-as-notary") side of the protocol.
+//!
+//! Since tlsn v0.1.0-alpha.13 there is no stock `notary-server`: an application
+//! runs a `tlsn` verifier and issues attestations itself. This module is that
+//! notary and is shared by the in-process ephemeral notary and the standalone
+//! `notary` binary.
+//!
+//! Wire protocol on one stream (TCP, TLS or in-memory pipe):
+//! 1. a `tlsn::Session` (MPC-TLS) until both sides close it;
+//! 2. prover -> notary: bincode `attestation::request::Request`, then EOF;
+//! 3. notary -> prover: bincode `attestation::Attestation`, then EOF.
+
+use super::NotaryIo;
+use anyhow::{anyhow, bail, Context, Result};
+use futures::{AsyncReadExt, AsyncWriteExt};
+use serde::{Deserialize, Serialize};
+use tlsn::attestation::request::Request as AttestationRequest;
+use tlsn::attestation::signing::SignatureAlgId;
+use tlsn::attestation::{Attestation, AttestationConfig, CryptoProvider};
+use tlsn::config::verifier::VerifierConfig;
+use tlsn::connection::{CertBinding, ConnectionInfo, TranscriptLength};
+use tlsn::transcript::ContentType;
+use tlsn::verifier::{VerifierCommitStart, VerifierOutput};
+use tlsn::webpki::RootCertStore;
+use tlsn::Session;
+use tracing::debug;
+
+/// Signature scheme used for attestations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotarySignature {
+    /// secp256k1 ECDSA over SHA-256.
+    #[default]
+    Secp256k1,
+    /// secp256k1 ECDSA over Keccak-256, `r || s || v` (Solidity `ecrecover`).
+    Secp256k1Eth,
+}
+
+impl NotarySignature {
+    pub fn alg_id(self) -> SignatureAlgId {
+        match self {
+            NotarySignature::Secp256k1 => SignatureAlgId::SECP256K1,
+            NotarySignature::Secp256k1Eth => SignatureAlgId::SECP256K1ETH,
+        }
+    }
+}
+
+/// What the notary is willing to notarize and how it signs.
+#[derive(Clone)]
+pub struct NotaryPolicy {
+    pub max_sent_data: usize,
+    pub max_recv_data: usize,
+    /// Raw 32-byte secp256k1 secret key.
+    pub signing_key: [u8; 32],
+    /// Signature algorithms the notary accepts; the prover picks one in its
+    /// attestation request. The same key is used for all of them.
+    pub signatures: Vec<NotarySignature>,
+    pub root_store: RootCertStore,
+}
+
+/// Serve one notarization over `socket`.
+pub async fn notarize<S: NotaryIo>(socket: S, policy: &NotaryPolicy) -> Result<()> {
+    let session = Session::new(socket);
+    let (driver, mut handle) = session.split();
+    let driver_task = tokio::spawn(driver);
+
+    let verifier_config = VerifierConfig::builder()
+        .root_store(policy.root_store.clone())
+        .build()?;
+
+    let verifier = match handle.new_verifier(verifier_config)?.commit().await? {
+        VerifierCommitStart::Mpc(verifier) => {
+            let cfg = verifier.config();
+            if cfg.max_sent_data() > policy.max_sent_data
+                || cfg.max_recv_data() > policy.max_recv_data
+            {
+                let msg = format!(
+                    "requested limits sent={} recv={} exceed notary policy sent={} recv={}",
+                    cfg.max_sent_data(),
+                    cfg.max_recv_data(),
+                    policy.max_sent_data,
+                    policy.max_recv_data
+                );
+                verifier.reject(Some(&msg)).await?;
+                bail!(msg);
+            }
+            verifier.accept().await?.run().await?
+        }
+        VerifierCommitStart::Proxy(verifier) => {
+            verifier
+                .reject(Some("this notary only supports MPC-TLS"))
+                .await?;
+            bail!("prover requested proxy-TLS; rejected");
+        }
+    };
+
+    let (
+        VerifierOutput {
+            transcript_commitments,
+            ..
+        },
+        verifier,
+    ) = verifier.verify().await?.accept().await?;
+
+    let tls_transcript = verifier.tls_transcript().clone();
+    verifier.close().await?;
+
+    let app_data_len = |records: &[tlsn::transcript::Record]| -> u32 {
+        records
+            .iter()
+            .filter(|r| matches!(r.typ, ContentType::ApplicationData))
+            .map(|r| r.ciphertext.len())
+            .sum::<usize>() as u32
+    };
+    let sent_len = app_data_len(tls_transcript.sent());
+    let recv_len = app_data_len(tls_transcript.recv());
+
+    handle.close();
+    let mut socket = driver_task
+        .await
+        .context("notary session driver panicked")??;
+
+    let mut request_bytes = Vec::new();
+    socket.read_to_end(&mut request_bytes).await?;
+    let request: AttestationRequest =
+        bincode::deserialize(&request_bytes).context("decoding attestation request")?;
+
+    let mut provider = CryptoProvider::default();
+    for sig in &policy.signatures {
+        match sig {
+            NotarySignature::Secp256k1 => provider.signer.set_secp256k1(&policy.signing_key)?,
+            NotarySignature::Secp256k1Eth => {
+                provider.signer.set_secp256k1eth(&policy.signing_key)?
+            }
+        };
+    }
+    let att_config = AttestationConfig::builder()
+        .supported_signature_algs(
+            policy
+                .signatures
+                .iter()
+                .map(|s| s.alg_id())
+                .collect::<Vec<_>>(),
+        )
+        .build()?;
+
+    let CertBinding::V1_2(binding) = tls_transcript.certificate_binding() else {
+        return Err(anyhow!("unsupported TLS certificate binding version"));
+    };
+
+    let mut builder = Attestation::builder(&att_config).accept_request(request)?;
+    builder
+        .connection_info(ConnectionInfo {
+            time: tls_transcript.time(),
+            version: tls_transcript.version(),
+            transcript_length: TranscriptLength {
+                sent: sent_len,
+                received: recv_len,
+            },
+        })
+        .server_ephemeral_key(binding.server_ephemeral_key.clone())
+        .transcript_commitments(transcript_commitments);
+    let attestation = builder.build(&provider)?;
+
+    socket.write_all(&bincode::serialize(&attestation)?).await?;
+    socket.close().await?;
+    debug!("attestation issued");
+    Ok(())
+}
