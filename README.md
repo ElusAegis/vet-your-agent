@@ -264,10 +264,12 @@ For testing without real API credentials. It serves `GET /v1/models`,
 MODEL_SERVER_TLS_CERT=cert.pem MODEL_SERVER_TLS_KEY=key.pem cargo run --release --bin model-server
 ```
 
-A `/v1/messages` request whose first user message carries a `GUARD-CONTEXT`
-line gets a deterministic ```` ```guard ```` block
+A request (on `/v1/messages` or `/v1/chat/completions`) whose user message
+carries a `GUARD-CONTEXT` line gets a deterministic ```` ```guard ```` block
 (`MODEL_SERVER_GUARD_POLICY`: `first-candidate`, `no-action`,
-`candidate:<id>`), so the agent's GUARD mode runs offline.
+`candidate:<id>`), so the agent's GUARD mode runs offline. Such a request must
+have the GUARD v1.1 shape (only `model`, `system`, `messages`, `max_tokens`,
+`temperature`, `stream: false`; one user message), or the mock answers 400.
 
 ---
 
@@ -291,13 +293,16 @@ Two modes:
   CoinGecko prices and Polymarket markets, asks the model for JSON trades and
   applies them to a simulated portfolio.
 - **`guard`**: one decision per slot, emitted as a **GUARD action envelope**
-  for the [GUARD](https://github.com/ElusAegis/guard) attester: the
-  `GUARD-CONTEXT` line (chain, account, slot, window, `inputCommitment` of a
-  recent block), the AID's exact system prompt and model, a menu of permitted
-  swaps on a mock DEX encoded as complete intents, and exactly one
-  ```` ```guard ```` block in the reply. Output per slot:
-  `<out_dir>/slot-<n>/manifest.json` plus the TLSNotary presentation.
-  See [docs/guard-trading.md](docs/guard-trading.md).
+  (spec v1.1) for the [GUARD](https://github.com/ElusAegis/guard) attester:
+  the `GUARD-CONTEXT` line (chain, account, slot from the account's
+  `nextSlot()`, window within the AID's freshness bounds, `blockNumber` and
+  `inputCommitment` of a recent block), the AID's exact system prompt, model,
+  temperature and max_tokens, a menu of permitted swaps on a mock DEX encoded
+  as complete intents, and exactly one ```` ```guard ```` block in the reply.
+  One request per `tls-single` session; the presentation discloses everything
+  except the API key. Output per slot: `<out_dir>/slot-<n>/manifest.json` plus
+  the presentation. The ephemeral notary (public test key) is refused unless
+  `--insecure-test-notary`. See [docs/guard-trading.md](docs/guard-trading.md).
 
 The portfolio is simulated (state file, decisions applied) or read from chain
 (`portfolio.source = "rpc"`: ERC-20 `balanceOf` via `eth_call`).
@@ -308,9 +313,9 @@ MODEL_API_KEY=... cargo run --release --bin agent -- --api-domain api.anthropic.
 # tools through the attestation proxy
 cargo run --release --bin proxy-server -- --cert cert.pem --key key.pem --signing-key signing.pem &
 cargo run --release --bin agent -- --tool-attestation proxy --proxy-host localhost
-# GUARD mode from a config file, three hourly slots, freshness block from RPC
+# GUARD mode from a config file: slot from nextSlot(), freshness block from RPC
 cargo run --release --bin agent -- --config agent.toml --mode guard \
-  --rpc-url http://127.0.0.1:8545 --rounds 3 --round-delay 3600
+  --rpc-url http://127.0.0.1:8545
 ```
 
 In attested mode the tool fetches produce attestations (under `proofs/` and `attestations/`),

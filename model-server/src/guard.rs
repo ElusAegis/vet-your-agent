@@ -1,6 +1,6 @@
 //! Deterministic "model" for the GUARD action-envelope flow.
 //!
-//! When the first user message of a request carries a `GUARD-CONTEXT` line
+//! When the user message of a request carries a `GUARD-CONTEXT` line
 //! (see the VET agent's GUARD mode and `docs/guard-trading.md`), the mock
 //! answers with exactly one fenced ```` ```guard ```` block instead of filler
 //! text, so the whole prove -> attest flow runs offline.
