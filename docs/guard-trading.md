@@ -40,6 +40,9 @@ room.
    candidates whose `(target, selector)` is in `aid.actions.calls` (or, for an
    AID without `calls`, whose target is in `aid.actions.targets`) are offered;
    the agent refuses to start if `swap` on `guard.target` is not permitted.
+   With `aid.actions.swapPolicy` (below) the menu is further limited to the
+   policy's tokens, sizes and slippage, and a `[guard]` menu that asks for
+   more is refused at startup. No candidate ever has `minOut = 0`.
 6. **Request** (rule 2). One request in one TLS session (`prover = tls-single`
    is required): `model = aid.model.model`, `temperature =
    aid.model.temperature`, `max_tokens = aid.model.maxTokens`, the exact bytes
@@ -99,7 +102,14 @@ flag explicitly.
   "freshness": {"maxStalenessSecs": 120, "maxDecisionAgeSecs": 600},
   "actions": {
     "targets": ["0x00000000000000000000000000000000000000d1"],
-    "calls": [{"target": "0x00000000000000000000000000000000000000d1", "selector": "0xfe029156"}]
+    "calls": [{"target": "0x00000000000000000000000000000000000000d1", "selector": "0xfe029156"}],
+    "swapPolicy": {
+      "tokens": ["0x00000000000000000000000000000000000000c1", "0x00000000000000000000000000000000000000e1"],
+      "maxAmountIn": {"0x00000000000000000000000000000000000000c1": "5000000000",
+                      "0x00000000000000000000000000000000000000e1": "2000000000000000000"},
+      "maxSlippageBps": 100,
+      "maxFractionBps": 5000
+    }
   }
 }
 ```
@@ -110,6 +120,39 @@ integers up to 2^53 and plain decimals (a `temperature` of `0.7` is written
 are rejected. `actions.targets` stays for compatibility; `actions.calls` wins
 when present (`0xfe029156` is `swap(address,address,uint256,uint256)`).
 `agent/guard/aid.example.json` is a template.
+
+### `actions.swapPolicy` (optional, v1.1)
+
+Bounds on the swaps the agent may offer, mirroring the on-chain `SwapPolicy`
+the guard contracts enforce. Like every AID field it is covered by `aidHash`,
+so loosening it changes the agent's identity.
+
+| field | meaning |
+|---|---|
+| `tokens` | addresses that may be `tokenIn` or `tokenOut`; non-empty, no duplicates |
+| `maxAmountIn` | `{token: "decimal raw units"}`: cap on `amountIn` per input token (up to 2^128-1). Keys must be in `tokens`. A token without an entry may be bought but never sold |
+| `maxSlippageBps` | `minOut >= quote * (10000 - maxSlippageBps) / 10000`; must be below 10000 |
+| `maxFractionBps` | largest trade as a share of the input balance, 1..=10000 |
+
+When it is present, the agent's menu only contains swaps between `tokens`,
+with `fraction <= maxFractionBps`, `amountIn <= maxAmountIn[tokenIn]` (larger
+candidates are dropped, not resized), and `minOut` computed with the
+configured `slippage_bps <= maxSlippageBps`. The configured menu is checked
+at startup and **refused, not clamped**, if it asks for more: a
+`fractions_bps` entry above `maxFractionBps`, `slippage_bps` above
+`maxSlippageBps`, or a `[[portfolio.assets]]` address outside `tokens`.
+
+Independently of the policy, GUARD mode never builds an intent with
+`minOut = 0`: `slippage_bps >= 10000` is refused at startup, dust swaps whose
+`minOut` rounds to 0 are left out of the menu, and an envelope with
+`minOut = 0` would be recorded as a problem. A host config such as
+`fractions_bps = [10000]`, `slippage_bps = 10000` (which would offer
+`swap(USDC, WETH, <whole balance>, 0)` for honest attesters to sign) stops
+the agent before any request is made.
+
+The policy keeps honest runs from producing intents the chain will reject.
+It is not the security boundary: a dishonest host can run a patched agent,
+so the on-chain `SwapPolicy` is what actually stops a draining swap.
 
 ## Calldata mapping: a menu of pre-encoded intents
 
@@ -198,6 +241,14 @@ Not fixed here, and worth stating plainly:
   chose from them, not that they are true or complete; a host can offer a
   biased menu or skewed prices. Only a tool proof (TEE proxy or TLSNotary for
   the data source) that the attester checks would bind them.
+- **The price source.** `minOut` is computed from prices the host supplies
+  (configured fallbacks or a price tool), unless a tool proof that the
+  attester checks binds them. With `actions.swapPolicy` the token set, the
+  size and the slippage are bounded, but a host who skews the price can still
+  push `minOut` below a fair quote. The on-chain bound `minOut >=
+  oracleQuote * (1 - maxSlippageBps)` limits that loss to the slippage
+  allowance against the oracle, so the remaining trust gap is the oracle's,
+  not the host's.
 - **Temperature 0 is not determinism.** It lowers the variance between reruns,
   but API providers do not guarantee identical outputs for identical requests
   at temperature 0 (batching, hardware and model updates), so the residual

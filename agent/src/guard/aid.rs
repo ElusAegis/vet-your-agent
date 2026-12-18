@@ -380,6 +380,8 @@ mod tests {
         assert!(!aid.allows_call(&dex, [0xa9, 0x05, 0x9c, 0xbb])); // transfer
         assert_eq!(aid.doc.model.max_tokens, 1024);
         assert_eq!(aid.doc.model.temperature.as_u64(), Some(0));
+        let p = aid.swap_policy.as_ref().expect("example has a swapPolicy");
+        assert_eq!((p.max_fraction_bps, p.max_slippage_bps), (5000, 100));
     }
 
     #[test]
