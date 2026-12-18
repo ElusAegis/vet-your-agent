@@ -1,4 +1,3 @@
-#![feature(assert_matches)]
 //! VeriTrade - Autonomous AI Trading Agent
 //!
 //! An AI-powered portfolio manager that analyzes market data and makes
@@ -188,13 +187,8 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Create the agent input source
-    let input_source = AgentInputSource::new(
-        portfolio,
-        tools,
-        args.rounds,
-        tool_attestation,
-        round_delay,
-    );
+    let input_source =
+        AgentInputSource::new(portfolio, tools, args.rounds, tool_attestation, round_delay);
 
     // Create and run the appropriate prover
     info!("Starting agent with {:?} prover...", args.prover);
