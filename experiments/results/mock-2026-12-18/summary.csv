@@ -1,0 +1,36 @@
+prover_type,metric,n,mean,std,ci_lower,ci_upper,min,max,cv,adequate
+Direct,total_duration_ms,6,66.00,17.72,47.40,84.60,52.00,96.00,26.85,False
+Direct,setup_time_ms,6,11.33,16.99,-6.50,29.16,1.00,41.00,149.91,False
+Direct,avg_round_duration_ms,24,13.29,1.46,12.68,13.91,11.00,16.00,10.98,True
+Direct,round_1_duration_ms,6,13.17,0.41,12.74,13.60,13.00,14.00,3.10,True
+Direct,round_2_duration_ms,6,12.50,1.76,10.65,14.35,11.00,16.00,14.09,True
+Direct,round_3_duration_ms,6,13.50,1.52,11.91,15.09,12.00,16.00,11.23,True
+Direct,round_4_duration_ms,6,14.00,1.67,12.24,15.76,12.00,16.00,11.95,True
+TlsPerMessage (localhost) [Bandwidth],total_duration_ms,9,677.22,201.49,522.34,832.10,362.00,910.00,29.75,False
+TlsPerMessage (localhost) [Bandwidth],setup_time_ms,9,409.22,85.46,343.53,474.91,259.00,541.00,20.88,True
+TlsPerMessage (localhost) [Bandwidth],avg_round_duration_ms,21,114.38,55.04,89.33,139.44,49.00,209.00,48.12,False
+TlsPerMessage (localhost) [Bandwidth],round_1_duration_ms,9,159.33,39.42,129.03,189.63,103.00,209.00,24.74,True
+TlsPerMessage (localhost) [Bandwidth],round_2_duration_ms,6,51.67,4.72,46.71,56.62,49.00,61.00,9.13,True
+TlsPerMessage (localhost) [Bandwidth],round_3_duration_ms,3,130.67,41.55,27.45,233.88,88.00,171.00,31.80,False
+TlsPerMessage (localhost) [Bandwidth],round_4_duration_ms,3,88.67,4.16,78.32,99.01,84.00,92.00,4.70,False
+TlsPerMessage (localhost) [Latency],total_duration_ms,9,521.11,199.64,367.65,674.57,263.00,777.00,38.31,False
+TlsPerMessage (localhost) [Latency],setup_time_ms,9,320.56,92.12,249.74,391.37,192.00,422.00,28.74,False
+TlsPerMessage (localhost) [Latency],avg_round_duration_ms,21,85.24,30.22,71.48,98.99,43.00,140.00,35.45,False
+TlsPerMessage (localhost) [Latency],round_1_duration_ms,9,106.44,25.40,86.92,125.97,70.00,140.00,23.86,True
+TlsPerMessage (localhost) [Latency],round_2_duration_ms,6,49.17,6.31,42.55,55.78,43.00,58.00,12.83,True
+TlsPerMessage (localhost) [Latency],round_3_duration_ms,3,89.67,21.55,36.14,143.20,73.00,114.00,24.03,False
+TlsPerMessage (localhost) [Latency],round_4_duration_ms,3,89.33,2.08,84.16,94.50,87.00,91.00,2.33,False
+TlsSingleShot (localhost) [Bandwidth],total_duration_ms,9,1352.78,925.83,641.13,2064.43,417.00,2753.00,68.44,False
+TlsSingleShot (localhost) [Bandwidth],setup_time_ms,9,1080.56,784.45,477.57,1683.54,301.00,2285.00,72.60,False
+TlsSingleShot (localhost) [Bandwidth],avg_round_duration_ms,21,116.24,31.48,101.91,130.57,65.00,170.00,27.09,True
+TlsSingleShot (localhost) [Bandwidth],round_1_duration_ms,9,145.67,19.21,130.90,160.43,115.00,170.00,13.19,True
+TlsSingleShot (localhost) [Bandwidth],round_2_duration_ms,6,82.67,9.58,72.61,92.73,65.00,93.00,11.59,True
+TlsSingleShot (localhost) [Bandwidth],round_3_duration_ms,3,95.00,9.85,70.53,119.47,84.00,103.00,10.37,False
+TlsSingleShot (localhost) [Bandwidth],round_4_duration_ms,3,116.33,12.42,85.47,147.19,102.00,124.00,10.68,False
+TlsSingleShot (localhost) [Latency],total_duration_ms,9,1137.67,973.13,389.65,1885.68,267.00,2566.00,85.54,False
+TlsSingleShot (localhost) [Latency],setup_time_ms,9,906.56,832.54,266.61,1546.50,189.00,2103.00,91.84,False
+TlsSingleShot (localhost) [Latency],avg_round_duration_ms,21,98.57,18.15,90.31,106.83,72.00,141.00,18.42,True
+TlsSingleShot (localhost) [Latency],round_1_duration_ms,9,105.33,19.01,90.72,119.94,78.00,141.00,18.04,True
+TlsSingleShot (localhost) [Latency],round_2_duration_ms,6,81.33,7.17,73.80,88.86,72.00,89.00,8.82,True
+TlsSingleShot (localhost) [Latency],round_3_duration_ms,3,96.33,11.02,68.97,123.70,85.00,107.00,11.43,False
+TlsSingleShot (localhost) [Latency],round_4_duration_ms,3,115.00,9.54,91.30,138.70,109.00,126.00,8.30,False

@@ -19,7 +19,9 @@ pub async fn run() -> anyhow::Result<()> {
             let config = ProveConfig::from_args(&prove_args).await?;
             let prover = AgentProver::try_from(prove_args)?;
 
-            with_input_source(StdinInputSource {}, prover.run(&config)).await
+            with_input_source(StdinInputSource {}, prover.run(&config))
+                .await
+                .map(|_| ())
         }
         Command::Verify(verify_args) => {
             let config = VerifyConfig::setup(verify_args)?;

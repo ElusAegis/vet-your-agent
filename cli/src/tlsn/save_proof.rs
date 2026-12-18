@@ -1,3 +1,4 @@
+use super::disclosure::{full_disclosure_ranges, Disclosure};
 use crate::providers::Provider;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -8,25 +9,28 @@ use tlsn::attestation::{Attestation, CryptoProvider, Secrets};
 use tlsn::transcript::TranscriptProof;
 use tlsn_formats::http::HttpTranscript;
 
-const PROOFS_DIR: &str = "proofs";
-
 pub fn save_to_file<P: Provider>(
+    dir: &Path,
     name: &str,
     attestation: &Attestation,
     provider: &P,
     secrets: &Secrets,
+    disclosure: Disclosure,
 ) -> Result<PathBuf> {
-    // 1) Build transcript proof with selective disclosure
-    let transcript_proof =
-        build_transcript_proof(secrets, provider).context("building transcript proof")?;
+    // 1) Build transcript proof (what is revealed)
+    let transcript_proof = match disclosure {
+        Disclosure::Selective => build_transcript_proof(secrets, provider),
+        Disclosure::AllButAuthHeader => build_full_transcript_proof(secrets, provider),
+    }
+    .context("building transcript proof")?;
 
     // 2) Build the final presentation (identity + transcript proofs)
     let presentation = build_presentation(attestation, secrets, transcript_proof)
         .context("building presentation")?;
 
     // 3) Ensure proofs/ exists and construct the output file path
-    ensure_dir(PROOFS_DIR).context("creating proofs/ directory")?;
-    let file_path = proof_path(PROOFS_DIR, name);
+    ensure_dir(dir).with_context(|| format!("creating {} directory", dir.display()))?;
+    let file_path = proof_path(dir, name);
 
     // 4) Serialize and write JSON
     let json =
@@ -91,6 +95,22 @@ fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Resul
     Ok(proof)
 }
 
+/// Reveal everything except the auth header value (see [`Disclosure::AllButAuthHeader`]).
+fn build_full_transcript_proof<P: Provider>(
+    secrets: &Secrets,
+    provider: &P,
+) -> Result<TranscriptProof> {
+    let d = full_disclosure_ranges(secrets.transcript(), provider.request_censor_headers())?;
+    let mut b = secrets.transcript_proof_builder();
+    for r in d.sent {
+        b.reveal_sent(&r)?;
+    }
+    for r in d.recv {
+        b.reveal_recv(&r)?;
+    }
+    Ok(b.build()?)
+}
+
 fn build_presentation(
     attestation: &Attestation,
     secrets: &Secrets,
@@ -107,11 +127,11 @@ fn ensure_dir<P: AsRef<Path>>(dir: P) -> Result<()> {
     fs::create_dir_all(&dir).with_context(|| format!("mkdir -p {}", dir.as_ref().display()))
 }
 
-fn proof_path(dir: &str, name: &str) -> PathBuf {
+fn proof_path(dir: &Path, name: &str) -> PathBuf {
     let ts = unix_ts();
     let prefix = sanitize_prefix(name);
     let filename = format!("{prefix}_{ts}.json");
-    Path::new(dir).join(filename)
+    dir.join(filename)
 }
 
 fn unix_ts() -> u64 {

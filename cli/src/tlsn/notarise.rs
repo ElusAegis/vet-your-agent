@@ -1,3 +1,4 @@
+use super::disclosure::{full_disclosure_ranges, Disclosure};
 use super::setup::ProverSession;
 use anyhow::{anyhow, Context, Result};
 use futures::{AsyncReadExt, AsyncWriteExt};
@@ -12,7 +13,15 @@ use tracing::{debug, trace};
 
 /// Commit to the transcript, close the MPC session and obtain a signed
 /// attestation from the notary.
-pub async fn notarise_session(session: ProverSession) -> Result<(Attestation, Secrets)> {
+///
+/// `disclosure` decides what is committed (and so what can later be
+/// revealed); `auth_headers` names the provider's auth headers for
+/// [`Disclosure::AllButAuthHeader`].
+pub async fn notarise_session(
+    session: ProverSession,
+    disclosure: Disclosure,
+    auth_headers: &[&str],
+) -> Result<(Attestation, Secrets)> {
     let ProverSession {
         prover_task,
         handle,
@@ -32,10 +41,28 @@ pub async fn notarise_session(session: ProverSession) -> Result<(Attestation, Se
             );
         }
 
-        // Commit to request/response parts separately (headers, bodies, ...).
-        // See https://docs.tlsnotary.org/protocol/commit_strategy.html
         let mut builder = TranscriptCommitConfig::builder(prover.transcript());
-        DefaultHttpCommitter::default().commit_transcript(&mut builder, &transcript)?;
+        match disclosure {
+            // Commit to request/response parts separately (headers, bodies, ...).
+            // See https://docs.tlsnotary.org/protocol/commit_strategy.html
+            Disclosure::Selective => {
+                DefaultHttpCommitter::default().commit_transcript(&mut builder, &transcript)?;
+            }
+            // Commit to exactly the ranges that will be revealed.
+            Disclosure::AllButAuthHeader => {
+                let d = full_disclosure_ranges(prover.transcript(), auth_headers)?;
+                for r in d.sent {
+                    builder
+                        .commit_sent(r)
+                        .map_err(|e| anyhow!("commit sent: {e:?}"))?;
+                }
+                for r in d.recv {
+                    builder
+                        .commit_recv(r)
+                        .map_err(|e| anyhow!("commit recv: {e:?}"))?;
+                }
+            }
+        }
         builder
             .build()
             .map_err(|e| anyhow!("Error building transcript commit: {e:?}"))?

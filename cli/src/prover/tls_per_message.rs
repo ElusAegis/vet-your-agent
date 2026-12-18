@@ -13,6 +13,7 @@ use crate::config::ProveConfig;
 use crate::prover::capacity::estimate_per_message_capacity;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::interaction::single_interaction_round;
+use crate::providers::Provider;
 use crate::tlsn::notarise::notarise_session;
 use crate::tlsn::save_proof::save_to_file;
 use crate::tlsn::setup::setup;
@@ -49,7 +50,7 @@ impl TlsPerMessageProver {
 
 #[async_trait]
 impl Prover for TlsPerMessageProver {
-    async fn run(&self, config: &ProveConfig) -> Result<()> {
+    async fn run(&self, config: &ProveConfig) -> Result<Vec<PathBuf>> {
         let domain = &config.provider.domain;
         let port = config.provider.port;
 
@@ -131,13 +132,18 @@ impl Prover for TlsPerMessageProver {
 
             // Notarize the session
             debug!("Notarizing the session...");
-            let (attestation, secrets) = notarise_session(current_instance.0)
-                .await
-                .context("Error notarizing the session")?;
+            let (attestation, secrets) = notarise_session(
+                current_instance.0,
+                config.disclosure,
+                config.provider.request_censor_headers(),
+            )
+            .await
+            .context("Error notarizing the session")?;
 
             // Save the proof to a file
             let current_exchanges = (all_messages.len() / 2) as u32;
             stored_proofs.push(save_to_file(
+                config.proofs_dir(),
                 &format!(
                     "tls_{}_part_{current_exchanges}_per_message",
                     config.model_id
@@ -145,6 +151,7 @@ impl Prover for TlsPerMessageProver {
                 &attestation,
                 &config.provider,
                 &secrets,
+                config.disclosure,
             )?);
 
             if !should_continue {
@@ -169,6 +176,6 @@ impl Prover for TlsPerMessageProver {
 
         display_proofs(&stored_proofs);
 
-        Ok(())
+        Ok(stored_proofs)
     }
 }

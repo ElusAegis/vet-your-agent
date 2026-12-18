@@ -24,8 +24,23 @@ pub(crate) fn run_verify(app_conf: &VerifyConfig) -> Result<()> {
 
     let VerifyingKey { data: key_data, .. } = presentation.verifying_key();
 
-    if app_conf.accept_key.not() {
+    let key_hex = hex::encode(key_data);
+    if !app_conf.expect_keys.is_empty() {
+        let trusted = app_conf.expect_keys.iter().any(|k| {
+            k.trim()
+                .trim_start_matches("0x")
+                .eq_ignore_ascii_case(&key_hex)
+        });
+        if !trusted {
+            anyhow::bail!(
+                "presentation is signed by 0x{key_hex}, which is not an expected notary key"
+            );
+        }
+        info!(target: "plain", "Notary key 0x{key_hex} is trusted (--expect-key)");
+    } else if app_conf.accept_key.not() {
         confirm_key(key_data)?;
+    } else {
+        info!(target: "plain", "Notary key 0x{key_hex} accepted without confirmation (--accept-key)");
     }
 
     // The server certificate chain is checked against Mozilla's roots plus
@@ -97,6 +112,63 @@ pub(crate) fn run_verify(app_conf: &VerifyConfig) -> Result<()> {
     info!(target: "plain", "{}", format!("{}", style("-".repeat(70)).dim()));
 
     Ok(())
+}
+
+/// What a verified presentation shows (see [`inspect_presentation`]).
+#[derive(Debug, Clone)]
+pub struct PresentationSummary {
+    /// The notary's public key (compressed SEC1 for secp256k1).
+    pub notary_key: Vec<u8>,
+    /// Attestation signature algorithm, e.g. `secp256k1eth`.
+    pub signature_alg: String,
+    pub server_name: String,
+    /// Notarised session (connection) time, unix seconds.
+    pub time: u64,
+    /// Sent bytes; undisclosed bytes are zero.
+    pub sent: Vec<u8>,
+    /// Received bytes; undisclosed bytes are zero.
+    pub recv: Vec<u8>,
+    /// Disclosed ranges of `sent` and `recv`.
+    pub sent_disclosed: Vec<std::ops::Range<usize>>,
+    pub recv_disclosed: Vec<std::ops::Range<usize>>,
+}
+
+/// Verify the presentation at `path` (server certificate against Mozilla's
+/// roots plus `TLSN_EXTRA_ROOT_CA`) and return what it shows. The notary
+/// key is reported, not checked: compare it yourself.
+pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummary> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading presentation {}", path.display()))?;
+    let presentation: Presentation =
+        serde_json::from_str(&text).context("decoding presentation")?;
+    let notary_key = presentation.verifying_key().data.clone();
+    let provider = CryptoProvider {
+        cert: ServerCertVerifier::new(&crate::tlsn::roots::root_store()?)
+            .context("building server certificate verifier")?,
+        ..Default::default()
+    };
+    let PresentationOutput {
+        attestation,
+        server_name,
+        connection_info,
+        transcript,
+        ..
+    } = presentation
+        .verify(&provider)
+        .context("presentation does not verify")?;
+    let t = transcript.context("presentation contains no transcript proof")?;
+    Ok(PresentationSummary {
+        notary_key,
+        signature_alg: attestation.signature.alg.to_string(),
+        server_name: server_name
+            .context("presentation does not disclose the server name")?
+            .to_string(),
+        time: connection_info.time,
+        sent: t.sent_unsafe(t.len_sent())?,
+        recv: t.received_unsafe(t.len_received())?,
+        sent_disclosed: t.sent_authed().clone().into_inner(),
+        recv_disclosed: t.received_authed().clone().into_inner(),
+    })
 }
 
 fn confirm_key(key_data: &Vec<u8>) -> Result<()> {

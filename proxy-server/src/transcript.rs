@@ -1,6 +1,9 @@
 //! Transcript types for recording HTTP request/response pairs.
 
-use k256::ecdsa::{signature::Signer, Signature, SigningKey};
+use k256::ecdsa::{
+    signature::{Signer, Verifier},
+    Signature, SigningKey, VerifyingKey,
+};
 use serde::{Deserialize, Serialize};
 
 /// A single entry in the transcript (request or response).
@@ -120,6 +123,21 @@ impl Attestation {
             signature: signature_hex,
         }
     }
+
+    /// Check the signature against `key` (ECDSA secp256k1 over SHA-256 of the
+    /// JSON of `{target_host, timestamp, transcript}`).
+    pub fn verify(&self, key: &VerifyingKey) -> Result<(), String> {
+        let unsigned = UnsignedAttestation {
+            target_host: self.target_host.clone(),
+            timestamp: self.timestamp.clone(),
+            transcript: self.transcript.clone(),
+        };
+        let message = serde_json::to_string(&unsigned).map_err(|e| e.to_string())?;
+        let bytes = hex::decode(&self.signature).map_err(|e| e.to_string())?;
+        let sig = Signature::from_slice(&bytes).map_err(|e| e.to_string())?;
+        key.verify(message.as_bytes(), &sig)
+            .map_err(|_| "attestation signature does not verify".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -148,5 +166,61 @@ mod tests {
         } else {
             panic!("Expected Request variant");
         }
+    }
+
+    fn key() -> SigningKey {
+        SigningKey::from_bytes(&[7u8; 32].into()).unwrap()
+    }
+
+    fn transcript() -> Vec<TranscriptEntry> {
+        vec![
+            TranscriptEntry::request(
+                "GET".into(),
+                "/api/v3/simple/price?ids=bitcoin".into(),
+                vec![("x-api-key".into(), "secret".into())],
+                String::new(),
+            ),
+            TranscriptEntry::response(
+                200,
+                vec![("content-type".into(), "application/json".into())],
+                r#"{"bitcoin":{"usd":1}}"#.into(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn attestation_signs_censored_transcript() {
+        let sk = key();
+        let att = Attestation::build_and_sign(
+            transcript(),
+            "api.coingecko.com".into(),
+            &["x-api-key".into()],
+            &sk,
+        );
+        att.verify(sk.verifying_key()).unwrap();
+        let TranscriptEntry::Request { headers, .. } = &att.transcript[0] else {
+            panic!("expected request");
+        };
+        assert_eq!(headers[0].1, "XXXXXX");
+        // Round-trips through JSON (what clients store) and still verifies.
+        let json = serde_json::to_string(&att).unwrap();
+        let back: Attestation = serde_json::from_str(&json).unwrap();
+        back.verify(sk.verifying_key()).unwrap();
+    }
+
+    #[test]
+    fn attestation_detects_tampering_and_wrong_key() {
+        let sk = key();
+        let att = Attestation::build_and_sign(transcript(), "h".into(), &[], &sk);
+        let mut forged = att.clone();
+        if let TranscriptEntry::Response { body, .. } = &mut forged.transcript[1] {
+            *body = r#"{"bitcoin":{"usd":2}}"#.into();
+        }
+        assert!(forged.verify(sk.verifying_key()).is_err());
+        let mut moved = att.clone();
+        moved.target_host = "evil".into();
+        assert!(moved.verify(sk.verifying_key()).is_err());
+        let other = SigningKey::from_bytes(&[9u8; 32].into()).unwrap();
+        assert!(att.verify(other.verifying_key()).is_err());
     }
 }

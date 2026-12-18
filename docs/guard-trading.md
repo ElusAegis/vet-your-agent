@@ -1,0 +1,293 @@
+# VeriTrade in GUARD mode
+
+The sample agent (`agent/`) can run as the trading agent of the VET paper's
+VeriTrade case study: once per *slot* it makes one authenticated portfolio
+decision, proven with a TLSNotary Web Proof of the model call, and emits it as
+a **GUARD action envelope** that the GUARD attester
+([ElusAegis/guard](https://github.com/ElusAegis/guard)) turns into an on-chain
+`Intent` (or `NoAction`) for `GuardAccount`.
+
+The shared contract is the *GUARD action envelope v1.1* spec (AID JSON,
+`GUARD-CONTEXT` line, a single ```` ```guard ```` block). This page describes
+what the agent does to meet it and the choices it makes where the spec leaves
+room.
+
+## Flow per slot
+
+1. **Slot.** `nextSlot()` of the `GuardAccount` at `guard.account`
+   (`eth_call`, selector `0x448bdfd7`) on `guard.rpc_url`; offline, `--slot`
+   (or `guard.slot`) gives it explicitly (consecutive slots for `--rounds`).
+   With both, a mismatch is warned about: the attester checks `nextSlot()`
+   online. A slot with a local manifest is never decided again (see below),
+   so with RPC the next round needs the previous outcome submitted first.
+2. **Freshness block.** `eth_getBlockByNumber("latest")` (the agent also
+   checks `eth_chainId`), or an offline block (`block_number`, `block_hash`,
+   `block_timestamp`). `inputCommitment = keccak256(abi.encode(uint256 number,
+   bytes32 hash))`, and the line carries `blockNumber=<number>` right before it
+   so the attester fetches that one block.
+3. **Window** (spec v1.1 rule 5, `ts` = block timestamp, `t` = notarised
+   session time). `notBefore = ts`; `deadline = now + min(validity_secs,
+   aid.freshness.maxDecisionAgeSecs)`. Before proving, the agent refuses a
+   block with `now - ts > maxStalenessSecs` or `ts > now + 30`; after proving
+   it re-checks `ts <= t + 30`, `t - ts <= maxStalenessSecs`, `t <= deadline`
+   and `deadline - t <= maxDecisionAgeSecs` against the presentation's time.
+4. **Inputs.** Portfolio (simulated state file, or ERC-20 `balanceOf(account)`
+   via RPC) and the enabled tools: `coingecko` prices (direct, or through the
+   attestation/TEE proxy with `tools.attestation = "proxy"`), `polymarket`
+   markets. Prices from the price tool override the configured fallbacks.
+5. **Menu.** Every ordered pair of configured assets x `fractions_bps` of the
+   input balance becomes one complete intent on the mock DEX (below). Only
+   candidates whose `(target, selector)` is in `aid.actions.calls` (or, for an
+   AID without `calls`, whose target is in `aid.actions.targets`) are offered;
+   the agent refuses to start if `swap` on `guard.target` is not permitted.
+   With `aid.actions.swapPolicy` (below) the menu is further limited to the
+   policy's tokens, sizes and slippage, and a `[guard]` menu that asks for
+   more is refused at startup. No candidate ever has `minOut = 0`.
+6. **Request** (rule 2). One request in one TLS session (`prover = tls-single`
+   is required): `model = aid.model.model`, `temperature =
+   aid.model.temperature`, `max_tokens = aid.model.maxTokens`, the exact bytes
+   of `guard.system_prompt` (checked against `aid.systemPromptSha256`) as
+   `system` (Anthropic) or one leading `system` message (OpenAI shape), and
+   exactly one `user` message with string content: the `GUARD-CONTEXT` line,
+   the data, the menu and the answer instructions. No other top-level keys
+   (Anthropic adds `"stream": false`). The agent refuses to start if the API
+   domain is not `aid.model.server` or the provider's path is not
+   `aid.model.path`.
+7. **Proof** (rule 3). The notary must sign `secp256k1eth` with a key listed
+   in `aid.notaryKeys`. The presentation commits to and discloses every byte
+   of the request and the response except one contiguous range: the value of
+   the auth header (`x-api-key`, or `authorization` for OpenAI-style
+   providers). The agent then verifies its own presentation and checks it as
+   the attester will: key, server name, exactly one request (its
+   `content-length` is the rest of the sent bytes), body shape and values,
+   redaction, session time.
+8. **Envelope.** The reply must contain exactly one ```` ```guard ```` block
+   with `{"intent": {...}}` or `{"noAction": true, "reason": ...}`. An intent
+   must be byte-for-byte one of the offered candidates and permitted by
+   `aid.actions`.
+9. **Output.** `<out_dir>/slot-<slot>/` holds the presentation
+   (`tls_<model>_single_shot_<unix time>.json`) and `manifest.json`. If any
+   check in 3, 7 or 8 failed the manifest says `"accepted": false` with the
+   `problems`, the agent exits with an error and the simulated portfolio is
+   left alone; otherwise a simulated portfolio is updated with the chosen swap
+   and saved, so the next slot sees it.
+
+A slot that already has a manifest is never decided again (unless `--force`,
+for testing): the attester signs at most one outcome per `(chainId, account,
+agentId, aidHash, slot)`, and the agent does not offer a
+rerun-until-favourable path either (see the residual below).
+
+### The test notary
+
+The in-process `ephemeral` notary signs with TLSNotary's public test key
+(`0x037b48f1...071b06e7`, `cli/fixtures/ephemeral_notary.pub`): anyone can
+produce presentations under it. GUARD mode refuses the ephemeral notary, an
+AID that lists that key, and a presentation signed by it, unless
+`--insecure-test-notary` (env `GUARD_INSECURE_TEST_NOTARY`) is set. Use a
+standalone `notary --signing-key <your key>` instead; the e2e test generates a
+fresh key per run and uses the test notary only in one case that passes the
+flag explicitly.
+
+## AID (`guard-aid/1.1`)
+
+```json
+{
+  "version": "guard-aid/1.1",
+  "name": "veritrade-demo",
+  "model": {"server": "api.anthropic.com", "path": "/v1/messages", "model": "claude-sonnet-5-5",
+            "temperature": 0, "maxTokens": 1024},
+  "systemPromptSha256": "0x<sha256 of the exact system prompt bytes>",
+  "tools": [{"name": "coingecko_price", "proof": "tee-proxy"}],
+  "notaryKeys": ["0x<compressed secp256k1 key of your notary>"],
+  "freshness": {"maxStalenessSecs": 120, "maxDecisionAgeSecs": 600},
+  "actions": {
+    "targets": ["0x00000000000000000000000000000000000000d1"],
+    "calls": [{"target": "0x00000000000000000000000000000000000000d1", "selector": "0xfe029156"}],
+    "swapPolicy": {
+      "tokens": ["0x00000000000000000000000000000000000000c1", "0x00000000000000000000000000000000000000e1"],
+      "maxAmountIn": {"0x00000000000000000000000000000000000000c1": "5000000000",
+                      "0x00000000000000000000000000000000000000e1": "2000000000000000000"},
+      "maxSlippageBps": 100,
+      "maxFractionBps": 5000
+    }
+  }
+}
+```
+
+`aidHash = keccak256(JCS(aid))` (RFC 8785). The agent's canonicaliser handles
+integers up to 2^53 and plain decimals (a `temperature` of `0.7` is written
+`0.7`, `0.0` as `0`); numbers that need an exponent are rejected. `v1` AIDs
+are rejected. `actions.targets` stays for compatibility; `actions.calls` wins
+when present (`0xfe029156` is `swap(address,address,uint256,uint256)`).
+`agent/guard/aid.example.json` is a template.
+
+### `actions.swapPolicy` (optional, v1.1)
+
+Bounds on the swaps the agent may offer, mirroring the on-chain `SwapPolicy`
+the guard contracts enforce. Like every AID field it is covered by `aidHash`,
+so loosening it changes the agent's identity.
+
+| field | meaning |
+|---|---|
+| `tokens` | addresses that may be `tokenIn` or `tokenOut`; non-empty, no duplicates |
+| `maxAmountIn` | `{token: "decimal raw units"}`: cap on `amountIn` per input token (up to 2^128-1). Keys must be in `tokens`. A token without an entry may be bought but never sold |
+| `maxSlippageBps` | `minOut >= quote * (10000 - maxSlippageBps) / 10000`; must be below 10000 |
+| `maxFractionBps` | largest trade as a share of the input balance, 1..=10000 |
+
+When it is present, the agent's menu only contains swaps between `tokens`,
+with `fraction <= maxFractionBps`, `amountIn <= maxAmountIn[tokenIn]` (larger
+candidates are dropped, not resized), and `minOut` computed with the
+configured `slippage_bps <= maxSlippageBps`. The configured menu is checked
+at startup and **refused, not clamped**, if it asks for more: a
+`fractions_bps` entry above `maxFractionBps`, `slippage_bps` above
+`maxSlippageBps`, or a `[[portfolio.assets]]` address outside `tokens`.
+
+Independently of the policy, GUARD mode never builds an intent with
+`minOut = 0`: `slippage_bps >= 10000` is refused at startup, dust swaps whose
+`minOut` rounds to 0 are left out of the menu, and an envelope with
+`minOut = 0` would be recorded as a problem. A host config such as
+`fractions_bps = [10000]`, `slippage_bps = 10000` (which would offer
+`swap(USDC, WETH, <whole balance>, 0)` for honest attesters to sign) stops
+the agent before any request is made.
+
+The policy keeps honest runs from producing intents the chain will reject.
+It is not the security boundary: a dishonest host can run a patched agent,
+so the on-chain `SwapPolicy` is what actually stops a draining swap.
+
+## Calldata mapping: a menu of pre-encoded intents
+
+The envelope must carry raw `target/value/data/gasLimit`, and it must be in
+the model's (notarised) reply, so the agent cannot encode calldata *after* the
+model answers. Two sound options:
+
+- let the model ABI-encode calldata itself under AID constraints, or
+- have the agent deterministically encode a small menu of permitted actions,
+  put them in the (notarised) prompt, and let the model choose by copying one.
+
+The agent uses the **menu**. LLMs are unreliable at hex ABI encoding, and an
+encoding mistake would silently trade the wrong amount; copying a string is
+reliable and checkable (an intent that is not byte-for-byte one of the
+candidates is an error). The attester needs no trading knowledge: it sees an
+ordinary intent whose target is in the AID, and the disclosed prompt shows the
+full menu the model chose from. Expressiveness is limited to the menu, which is
+the point of a guarded agent. `noAction` is always available.
+
+### Mock DEX interface
+
+```solidity
+// (target, selector 0xfe029156) in aid.actions.calls. value is always 0.
+function swap(address tokenIn, address tokenOut, uint256 amountIn, uint256 minOut)
+    external returns (uint256 amountOut);
+// selector: keccak256("swap(address,address,uint256,uint256)")[:4]
+```
+
+Encoding: standard ABI, `selector || tokenIn || tokenOut || amountIn || minOut`
+(4 + 4x32 bytes). A mock for tests only needs to pull `amountIn` of `tokenIn`
+from `msg.sender` (the `GuardAccount`, after an `approve`), send back
+`amountOut >= minOut` of `tokenOut` at a fixed rate, and revert otherwise.
+
+For each candidate: `amountIn = floor(balance_raw * bps / 10000)`;
+`minOut = floor(amountIn_tokens * priceIn / priceOut * (1 - slippage_bps/10000) * 10^decimalsOut)`.
+Candidates are numbered `a1, a2, ...` in a fixed order (assets in config order,
+then output asset, then fraction), so the same inputs give the same menu.
+
+### The prompt's candidate lines
+
+```text
+## Permitted actions
+- a1: swap 2500.000000 USDC (~$2500.00, 25% of balance) -> at least 1.237500 WETH
+...
+CANDIDATE a1 {"intent":{"data":"0x...","gasLimit":200000,"target":"0x...d1","value":"0"}}
+```
+
+The mock model server (`model-server`, `/v1/messages` and
+`/v1/chat/completions`) answers any request whose user message has a
+`GUARD-CONTEXT` line by copying the first `CANDIDATE` line into a
+```` ```guard ```` block (`MODEL_SERVER_GUARD_POLICY=first-candidate`, the
+default), or with `no-action`, or `candidate:<id>`. It answers 400 to such a
+request that breaks the v1.1 shape (extra top-level keys, `stream: true`,
+missing `temperature`/`max_tokens`, more than one user message, a
+`developer` message, ...), on both routes.
+
+## Manifest (`vet-guard-manifest/1.1`)
+
+| field | |
+|---|---|
+| `slot`, `accepted`, `problems` | whether every agent-side check passed, and the failures otherwise |
+| `guardContextLine`, `context` | the exact line sent, and its fields plus the block behind `inputCommitment` |
+| `aid` | path, `aidHash = keccak256(JCS(aid))`, name, notary keys, freshness bounds |
+| `model`, `systemPromptSha256`, `prover` | what was called (with temperature and maxTokens) and how it was proven |
+| `notary` | the presentation's notary key, signature algorithm, session time, and whether `--insecure-test-notary` was set |
+| `presentations` | the one presentation file, relative to the manifest's directory |
+| `guardBlock`, `envelope` | the block's text as the model wrote it, and its decoding |
+| `chosenCandidate`, `candidates` | menu bookkeeping (only permitted candidates are listed) |
+| `portfolioBefore`, `portfolioAfter`, `modelReply`, `createdAt` | inputs and effect |
+
+The attester should rely only on the presentation (and the AID); the manifest
+is a convenience index.
+
+## Known residual (spec item 10)
+
+Not fixed here, and worth stating plainly:
+
+- **The host can preview outcomes.** Nothing stops the operator from calling
+  the model API directly, without the notary, with the same prompt, seeing
+  what the model would decide, and then choosing whether to run the proven
+  slot at all (or to leave the slot empty). One-outcome-per-slot stops
+  rerunning a *proven* slot until it is favourable; it does not stop this.
+- **The menu, the prices and the portfolio are host-supplied text.** The
+  `CANDIDATE` lines, the price data and the balances in the prompt are
+  written by the agent host. The presentation proves the model saw them and
+  chose from them, not that they are true or complete; a host can offer a
+  biased menu or skewed prices. Only a tool proof (TEE proxy or TLSNotary for
+  the data source) that the attester checks would bind them.
+- **The price source.** `minOut` is computed from prices the host supplies
+  (configured fallbacks or a price tool), unless a tool proof that the
+  attester checks binds them. With `actions.swapPolicy` the token set, the
+  size and the slippage are bounded, but a host who skews the price can still
+  push `minOut` below a fair quote. The on-chain bound `minOut >=
+  oracleQuote * (1 - maxSlippageBps)` limits that loss to the slippage
+  allowance against the oracle, so the remaining trust gap is the oracle's,
+  not the host's.
+- **Temperature 0 is not determinism.** It lowers the variance between reruns,
+  but API providers do not guarantee identical outputs for identical requests
+  at temperature 0 (batching, hardware and model updates), so the residual
+  above stays a real choice for the host.
+
+Research direction: an AID-pinned prompt template, proven tool inputs from
+which the attester recomputes the menu itself, and an attester- or
+notary-issued per-slot ticket bound into the session so that only one model
+call per slot can be proven at all.
+
+## Running it
+
+Offline, as in `scripts/e2e-local.sh` (mock model server with a throw-away CA,
+standalone notary with a fresh key, fixed block with a current timestamp,
+explicit `--slot`):
+
+```bash
+cargo build --release --bins
+# terminal 1: mock model API on https://localhost:3443 (see e2e-local.sh for the CA)
+MODEL_SERVER_TLS_CERT=fullchain.pem MODEL_SERVER_TLS_KEY=server.key \
+  MODEL_API_PORT=3443 MODEL_API_KEY=dev target/release/model-server
+# terminal 2: notary with its own key (prints its compressed pubkey for aid.notaryKeys)
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp256k1 -out notary.key
+target/release/notary --signing-key notary.key --listen 127.0.0.1
+# terminal 3
+export TLSN_EXTRA_ROOT_CA=ca.pem MODEL_API_KEY=dev
+target/release/agent --config agent.toml --slot 100   # mode = "guard", notary mode remote_non_tls
+target/release/ai-passport verify guard-out/slot-100/tls_*.json --expect-key 0x<notary pubkey>
+```
+
+Against Anthropic and a local chain (anvil), with a standalone notary:
+
+```bash
+target/release/notary --signing-key notary.key --sig-alg secp256k1eth &
+export MODEL_API_KEY=sk-ant-...
+cp agent/agent.example.toml agent.toml   # edit addresses, aid, rpc_url
+target/release/agent --mode guard --rpc-url http://127.0.0.1:8545   # slot = account.nextSlot()
+```
+
+The AID must list the notary's compressed public key (printed at startup) in
+`notaryKeys`; `agent/guard/aid.example.json` is a template with the
+`systemPromptSha256` of `agent/guard/system-prompt.txt`.

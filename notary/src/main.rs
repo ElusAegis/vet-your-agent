@@ -13,7 +13,10 @@ use std::{path::PathBuf, sync::Arc};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::compat::TokioAsyncReadCompatExt;
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+/// TLSNotary's public test fixture key, only with `--insecure-test-key`.
+const TEST_KEY_PEM: &str = include_str!("../notary/notary.key");
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum SigAlg {
@@ -37,10 +40,18 @@ struct Args {
     #[arg(long, env = "NOTARY_PORT", default_value_t = 7047)]
     port: u16,
 
-    /// PKCS#8 PEM secp256k1 signing key.
-    /// The default is TLSNotary's PUBLIC test fixture key: never use it outside testing.
-    #[arg(long, env = "NOTARY_SIGNING_KEY", default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/notary/notary.key"))]
-    signing_key: PathBuf,
+    /// PKCS#8 PEM secp256k1 signing key (required unless --insecure-test-key)
+    #[arg(
+        long,
+        env = "NOTARY_SIGNING_KEY",
+        required_unless_present = "insecure_test_key"
+    )]
+    signing_key: Option<PathBuf>,
+
+    /// Sign with TLSNotary's PUBLIC test fixture key (notary/notary/notary.key).
+    /// Anyone can forge attestations under it: tests and local demos only.
+    #[arg(long, conflicts_with = "signing_key")]
+    insecure_test_key: bool,
 
     /// Attestation signature algorithms to accept (the prover chooses one)
     #[arg(long, env = "NOTARY_SIG_ALGS", value_enum, value_delimiter = ',', default_values_t = [SigAlg::Secp256k1, SigAlg::Secp256k1eth])]
@@ -73,8 +84,15 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
 
-    let pem = std::fs::read_to_string(&args.signing_key)
-        .with_context(|| format!("reading {}", args.signing_key.display()))?;
+    let pem = match &args.signing_key {
+        Some(path) => {
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+        }
+        None => {
+            warn!("using the PUBLIC TLSNotary test key (--insecure-test-key): attestations are forgeable");
+            TEST_KEY_PEM.to_string()
+        }
+    };
     let key = SecretKey::from_pkcs8_pem(&pem).context("parsing signing key")?;
     let pubkey = key.public_key().to_sec1_bytes();
 

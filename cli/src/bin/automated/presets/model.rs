@@ -15,6 +15,8 @@ pub struct ModelPreset {
     pub port: u16,
     /// Model ID to use.
     pub model_id: String,
+    /// API flavour passed to `ApiProviderBuilder::kind` (`auto` detects from the domain).
+    pub provider: String,
 }
 
 impl ModelPreset {
@@ -29,6 +31,8 @@ impl ModelPreset {
             .load_api_key()
             .expect("Failed to load API key from environment");
         ai_passport::ApiProvider::builder()
+            .kind(&self.provider)
+            .expect("invalid model provider kind")
             .domain(self.domain.clone())
             .port(self.port)
             .api_key(api_key)
@@ -64,12 +68,27 @@ impl StaticModelPreset {
     }
 
     fn to_owned(&self) -> ModelPreset {
+        // `custom-*` presets target a deployed `model-server`; its host is
+        // deployment-specific: CUSTOM_API_DOMAIN / CUSTOM_API_PORT.
+        let custom = self.domain == CUSTOM_DOMAIN;
         ModelPreset {
             name: self.name.to_string(),
             api_key_env: self.api_key_env.to_string(),
-            domain: self.domain.to_string(),
-            port: self.port,
+            domain: if custom {
+                var("CUSTOM_API_DOMAIN").unwrap_or_else(|_| "localhost".to_string())
+            } else {
+                self.domain.to_string()
+            },
+            port: if custom {
+                var("CUSTOM_API_PORT")
+                    .ok()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(self.port)
+            } else {
+                self.port
+            },
             model_id: self.model_id.to_string(),
+            provider: if custom { "custom" } else { "auto" }.to_string(),
         }
     }
 }
@@ -78,11 +97,14 @@ impl StaticModelPreset {
 // Static Preset Definitions
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Custom (proof-of-autonomy) presets
+/// Placeholder domain of the `custom-*` presets (resolved from CUSTOM_API_DOMAIN).
+const CUSTOM_DOMAIN: &str = "$CUSTOM_API_DOMAIN";
+
+// Custom (model-server) presets
 const MODEL_CUSTOM_INSTANT: StaticModelPreset = StaticModelPreset::new(
     "custom-instant",
     "CUSTOM_API_KEY",
-    "api.proof-of-autonomy.elusaegis.xyz",
+    CUSTOM_DOMAIN,
     3000,
     "instant",
 );
@@ -90,7 +112,7 @@ const MODEL_CUSTOM_INSTANT: StaticModelPreset = StaticModelPreset::new(
 const MODEL_CUSTOM_DEMO_GPT4O_MINI: StaticModelPreset = StaticModelPreset::new(
     "custom-demo-gpt-4o-mini",
     "CUSTOM_API_KEY",
-    "api.proof-of-autonomy.elusaegis.xyz",
+    CUSTOM_DOMAIN,
     3000,
     "demo-gpt-4o-mini",
 );
@@ -201,6 +223,7 @@ fn try_load_custom_preset_from_env() -> Option<ModelPreset> {
         domain,
         port,
         model_id,
+        provider: var("MODEL_API_PROVIDER").unwrap_or_else(|_| "auto".to_string()),
     })
 }
 

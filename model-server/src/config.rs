@@ -1,5 +1,6 @@
 //! Server configuration.
 
+use crate::guard::GuardPolicy;
 use anyhow::Context;
 use std::env;
 use std::net::SocketAddr;
@@ -12,6 +13,7 @@ pub struct Config {
     pub api_key: Option<String>,
     pub cert_path: String,
     pub key_path: String,
+    pub guard_policy: GuardPolicy,
 }
 
 impl Config {
@@ -41,7 +43,11 @@ impl Config {
         let key_path =
             env::var("MODEL_SERVER_TLS_KEY").context("MODEL_SERVER_TLS_KEY must be set")?;
 
+        let guard_policy =
+            GuardPolicy::parse(&env::var("MODEL_SERVER_GUARD_POLICY").unwrap_or_default())?;
+
         Ok(Self {
+            guard_policy,
             bind_addr,
             api_key,
             cert_path,

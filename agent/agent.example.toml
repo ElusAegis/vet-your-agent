@@ -1,0 +1,77 @@
+# VeriTrade agent configuration (copy to ./agent.toml or pass --config).
+# Precedence: flags > environment variables > this file > defaults.
+# The model API key is read only from MODEL_API_KEY.
+
+# trade: free-form trading loop; guard: one GUARD action envelope per slot
+mode = "guard"
+rounds = 1              # trade rounds, or consecutive slots in guard mode
+round_delay_secs = 0
+
+[model]
+provider = "anthropic"  # auto | anthropic | openai | custom | fireworks | mistral | redpill
+domain = "api.anthropic.com"
+port = 443
+# model = "claude-sonnet-5-5"   # guard mode defaults to (and requires) aid.model.model
+max_request_kib = 24
+max_response_kib = 4
+
+[prover]
+kind = "tls-single"     # direct | proxy | tls-single | tls-per-message
+# proofs_dir = "proofs" # trade mode; guard mode writes under guard.out_dir
+
+[notary]
+mode = "remote_non_tls" # ephemeral (in-process, public test key) | remote_non_tls | remote
+domain = "localhost"
+port = 7047
+signature = "secp256k1eth"  # secp256k1 | secp256k1eth (ecrecover-compatible; needed by GUARD)
+max_sent_kib = 64
+max_recv_kib = 64
+
+[proxy]                 # attestation (TEE) proxy: tools with attestation = "proxy", prover = "proxy"
+host = "localhost"
+port = 8443
+
+[tools]
+attestation = "direct"  # direct | proxy
+enabled = ["portfolio", "coingecko"]   # portfolio, coingecko, polymarket
+polymarket_limit = 5
+polymarket_random_page = false
+
+[portfolio]
+source = "simulated"    # simulated | rpc (ERC-20 balanceOf(guard.account))
+state_file = "agent-state/portfolio.json"
+# rpc_url = "http://127.0.0.1:8545"     # defaults to guard.rpc_url
+
+[[portfolio.assets]]
+symbol = "USDC"
+address = "0x00000000000000000000000000000000000000c1"
+decimals = 6
+amount = 10000.0
+price_usd = 1.0
+
+[[portfolio.assets]]
+symbol = "ETH"          # CoinGecko symbol; the token is the mock WETH
+address = "0x00000000000000000000000000000000000000e1"
+decimals = 18
+amount = 2.0
+price_usd = 3500.0
+
+[guard]
+aid = "guard/aid.example.json"
+system_prompt = "guard/system-prompt.txt"
+chain_id = 31337
+account = "0x00000000000000000000000000000000000000a1"
+identity_registry = "0x00000000000000000000000000000000000000b1"
+agent_id = "1"
+target = "0x00000000000000000000000000000000000000d1"   # MockDex
+# slot = 0                 # offline only; default: the account's nextSlot() via rpc_url
+validity_secs = 600        # capped at aid.freshness.maxDecisionAgeSecs
+gas_limit = 200000
+fractions_bps = [2500, 5000]
+slippage_bps = 100
+rpc_url = "http://127.0.0.1:8545"
+# Offline freshness block instead of RPC:
+# block_number = 1
+# block_hash = "0x..."
+# block_timestamp = 1700000000
+out_dir = "guard-out"

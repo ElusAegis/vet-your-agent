@@ -61,6 +61,16 @@ pub trait Provider {
         body
     }
 
+    /// Attach a system prompt to a request body built by [`Provider::build_chat_body`].
+    ///
+    /// Default (OpenAI-style): prepend a `{"role": "system"}` message.
+    /// Anthropic overrides this to set the top-level `system` field.
+    fn apply_system_prompt(&self, body: &mut Value, system: &str) {
+        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+            messages.insert(0, json!({"role": "system", "content": system}));
+        }
+    }
+
     /// Parse the assistant's content from the response (default: OpenAI-style)
     fn parse_chat_reply_message(&self, response: &Value) -> Result<ChatMessage> {
         let message = response["choices"][0]["message"]
@@ -143,12 +153,35 @@ impl ApiProvider {
 }
 
 impl ApiProviderBuilder {
+    /// Set the API domain. Unless [`ApiProviderBuilder::kind`] is also called
+    /// (before or after), the provider is auto-detected from the domain.
     pub fn domain(mut self, domain: impl Into<String>) -> Self {
         let domain_str = domain.into();
-        let provider = ApiProviderInner::from_domain(&domain_str);
+        if self.provider.is_none() {
+            self.provider = Some(ApiProviderInner::from_domain(&domain_str));
+        }
         self.domain = Some(domain_str);
-        self.provider = Some(provider);
         self
+    }
+
+    /// Force the provider API flavour instead of detecting it from the domain:
+    /// `anthropic`, `openai` (alias `unknown`), `custom`, `fireworks`, `mistral`,
+    /// `redpill`; `auto` or an empty string keeps domain detection.
+    pub fn kind(mut self, kind: &str) -> anyhow::Result<Self> {
+        let inner = match kind.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => return Ok(self),
+            "anthropic" => Anthropic.into(),
+            "openai" | "unknown" | "openai-compatible" => Unknown.into(),
+            "custom" | "model-server" => Custom.into(),
+            "fireworks" => Fireworks.into(),
+            "mistral" => Mistral.into(),
+            "redpill" | "red-pill" => Redpill.into(),
+            other => anyhow::bail!(
+                "unknown model provider '{other}'; expected one of: auto, anthropic, openai, custom, fireworks, mistral, redpill"
+            ),
+        };
+        self.provider = Some(inner);
+        Ok(self)
     }
 }
 
@@ -167,9 +200,7 @@ enum ApiProviderInner {
 impl ApiProviderInner {
     /// Detect the appropriate provider based on domain
     fn from_domain(domain: &str) -> Self {
-        if domain.contains("api.proof-of-autonomy.elusaegis.xyz") {
-            Custom.into()
-        } else if domain.contains("anthropic") {
+        if domain.contains("anthropic") {
             Anthropic.into()
         } else if domain.contains("fireworks") {
             Fireworks.into()

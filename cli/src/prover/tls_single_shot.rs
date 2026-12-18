@@ -13,6 +13,7 @@ use crate::config::notary::NotaryConfig;
 use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::interaction::single_interaction_round;
+use crate::providers::Provider;
 use crate::tlsn::notarise::notarise_session;
 use crate::tlsn::save_proof::save_to_file;
 use crate::tlsn::setup::setup;
@@ -21,6 +22,7 @@ use crate::ui::user_messages::display_proofs;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use tracing::debug;
 
 /// Configuration for TLS Single-Shot proving.
@@ -39,7 +41,7 @@ impl TlsSingleShotProver {
 
 #[async_trait]
 impl Prover for TlsSingleShotProver {
-    async fn run(&self, config: &ProveConfig) -> Result<()> {
+    async fn run(&self, config: &ProveConfig) -> Result<Vec<PathBuf>> {
         // 1) Estimate optimal capacity using provider's expected overhead
         let optimal_notary = estimate_single_shot_capacity(&self.notary, config)
             .context("Error estimating single-shot capacity")?;
@@ -90,17 +92,23 @@ impl Prover for TlsSingleShotProver {
         debug!("Notarizing the session...");
         let (attestation, secrets) = with_spinner_future(
             "Generating a cryptographic proof of the conversation...",
-            notarise_session(prover_session),
+            notarise_session(
+                prover_session,
+                config.disclosure,
+                config.provider.request_censor_headers(),
+            ),
         )
         .await
         .context("Error notarizing the session")?;
 
         // 6) Save the proof
         let file_path = save_to_file(
+            config.proofs_dir(),
             &format!("tls_{}_single_shot", config.model_id),
             &attestation,
             &config.provider,
             &secrets,
+            config.disclosure,
         )?;
 
         let file_paths = vec![file_path];
@@ -108,6 +116,6 @@ impl Prover for TlsSingleShotProver {
         // 7) Display success
         display_proofs(&file_paths);
 
-        Ok(())
+        Ok(file_paths)
     }
 }

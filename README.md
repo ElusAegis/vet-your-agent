@@ -7,7 +7,7 @@ It provides a way to authenticate that a given conversation or tool call was gen
 without having to trust the host running the agent.
 
 The framework builds on the academic foundations introduced
-in [VET: Verifiable Execution Traces](https://drive.google.com/file/d/1WxR3BzXjVkJdU46deZkrpNnmUapETQNm/view?usp=share_link)
+in [VET Your Agent: Towards Host-Independent Autonomy via Verifiable Execution Traces](https://arxiv.org/abs/2512.15892)
 and [Agent Proofs (ICML '25 workshop)](https://openreview.net/forum?id=3vC8POdixP).
 
 Key properties:
@@ -38,6 +38,10 @@ The CLI auto-detects provider-specific configurations based on the API domain:
 - **Mistral** (`api.mistral.ai`)
 - **Fireworks** (`api.fireworks.ai`)
 - **Custom/Unknown** (OpenAI-compatible defaults)
+
+Override detection with `--model-provider` / `MODEL_API_PROVIDER`
+(`anthropic`, `openai`, `custom`, `fireworks`, `mistral`, `redpill`), e.g. to
+talk Anthropic Messages to the mock server on `localhost`.
 
 ---
 
@@ -155,6 +159,8 @@ Check that a saved proof corresponds to an authentic TLS-notarized session:
 
 ```bash
 cargo run --release --bin ai-passport -- verify proofs/your_proof_file.json
+# non-interactive: only accept presentations signed by these notary keys
+cargo run --release --bin ai-passport -- verify proofs/your_proof_file.json --expect-key 0x02...
 ```
 
 Example output:
@@ -233,87 +239,107 @@ ships a `notary-server` (and the public `notary.pse.dev` endpoints do not speak
 this protocol), so this repository runs its own verifier-as-notary:
 
 ```bash
+# a signing key (PKCS#8 PEM, secp256k1); its compressed public key is printed at startup
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp256k1 -out my-notary.key
 # plain TCP on :7047, signs attestations with secp256k1 (SHA-256)
 cargo run --release --bin notary -- --signing-key my-notary.key
 # Ethereum-friendly signatures (keccak256, r||s||v, ecrecover-compatible) and TLS
-cargo run --release --bin notary -- --sig-alg secp256k1eth --tls-cert cert.pem --tls-key key.pem
+cargo run --release --bin notary -- --signing-key my-notary.key --sig-alg secp256k1eth \
+  --tls-cert cert.pem --tls-key key.pem
 ```
 
 Then `ai-passport prove --notary-type remote_non_tls` (or `remote` for TLS).
-The default key `notary/notary/notary.key` is TLSNotary's **public test fixture
-key**; anyone can forge attestations with it.
+A signing key is required. `--insecure-test-key` uses TLSNotary's **public
+test fixture key** (`notary/notary/notary.key`) instead; anyone can forge
+attestations with it, so use it only for local tests. The in-process
+`ephemeral` notary of `ai-passport prove` also uses a public test key.
 
 ### Mock Model Server
 
-For testing without real API credentials:
+For testing without real API credentials. It serves `GET /v1/models`,
+`POST /v1/chat/completions` (OpenAI shape) and `POST /v1/messages`
+(Anthropic shape) over TLS:
 
 ```bash
-cargo run --release --bin model-server
+MODEL_SERVER_TLS_CERT=cert.pem MODEL_SERVER_TLS_KEY=key.pem cargo run --release --bin model-server
 ```
+
+A request (on `/v1/messages` or `/v1/chat/completions`) whose user message
+carries a `GUARD-CONTEXT` line gets a deterministic ```` ```guard ```` block
+(`MODEL_SERVER_GUARD_POLICY`: `first-candidate`, `no-action`,
+`candidate:<id>`), so the agent's GUARD mode runs offline. Such a request must
+have the GUARD v1.1 shape (only `model`, `system`, `messages`, `max_tokens`,
+`temperature`, `stream: false`; one user message), or the mock answers 400.
 
 ---
 
-## Sample Agent
+## Sample Agent (VeriTrade)
 
-The repository includes a **sample agent** (`agent/`) demonstrating library integration into autonomous workflows.
+The repository includes a **trading agent** (`agent/`), the VeriTrade case
+study of the paper: periodic portfolio decisions with the model call proven by
+TLSNotary (Web Proof) and public price/market tools optionally fetched through
+the attestation (TEE) proxy.
 
-The agent:
-1. Fetches contextual data (Polymarket predictions + portfolio snapshot)
-2. Builds a decision request
-3. Sends it to a model API with proof generation
-4. Produces both the decision output and a cryptographic proof transcript
+Configuration lives in `agent.toml` (or `--config`; documented example:
+[`agent/agent.example.toml`](agent/agent.example.toml)) and can be overridden
+by environment variables and flags (`agent --help`). The API key is read only
+from `MODEL_API_KEY`. There are no built-in deployment hosts: the TEE proxy
+defaults to `localhost:8443` (`[proxy]`, `PROXY_HOST`/`PROXY_PORT`), the
+notary to the in-process ephemeral one (`[notary]`, `NOTARY_*`).
 
-### Run the sample agent
+Two modes:
 
-**Direct mode** (no attestation for data fetching):
+- **`trade`** (default): the original loop. Each round fetches the portfolio,
+  CoinGecko prices and Polymarket markets, asks the model for JSON trades and
+  applies them to a simulated portfolio.
+- **`guard`**: one decision per slot, emitted as a **GUARD action envelope**
+  (spec v1.1) for the [GUARD](https://github.com/ElusAegis/guard) attester:
+  the `GUARD-CONTEXT` line (chain, account, slot from the account's
+  `nextSlot()`, window within the AID's freshness bounds, `blockNumber` and
+  `inputCommitment` of a recent block), the AID's exact system prompt, model,
+  temperature and max_tokens, a menu of permitted swaps on a mock DEX encoded
+  as complete intents, and exactly one ```` ```guard ```` block in the reply.
+  One request per `tls-single` session; the presentation discloses everything
+  except the API key. Output per slot: `<out_dir>/slot-<n>/manifest.json` plus
+  the presentation. The ephemeral notary (public test key) is refused unless
+  `--insecure-test-notary`. See [docs/guard-trading.md](docs/guard-trading.md).
+
+The portfolio is simulated (state file, decisions applied) or read from chain
+(`portfolio.source = "rpc"`: ERC-20 `balanceOf` via `eth_call`).
+
 ```bash
-cargo run --release --bin agent
+# trade mode, direct prover, tools fetched directly
+MODEL_API_KEY=... cargo run --release --bin agent -- --api-domain api.anthropic.com
+# tools through the attestation proxy
+cargo run --release --bin proxy-server -- --cert cert.pem --key key.pem --signing-key signing.pem &
+cargo run --release --bin agent -- --tool-attestation proxy --proxy-host localhost
+# GUARD mode from a config file: slot from nextSlot(), freshness block from RPC
+cargo run --release --bin agent -- --config agent.toml --mode guard \
+  --rpc-url http://127.0.0.1:8545
 ```
 
-**Attested mode** (data fetching via proxy with attestation):
-```bash
-# First, start the proxy server:
-cargo run --release --bin proxy-server -- --cert cert.pem --key key.pem --signing-key signing.pem
+In attested mode the tool fetches produce attestations (under `proofs/` and `attestations/`),
+proving the data came from the actual API endpoint.
 
-# Then run the agent with attestation:
-cargo run --release --bin agent -- --tool-attestation proxy
-```
-
-In attested mode, the agent routes all external API calls (e.g., Polymarket data fetching) through the proxy server. This generates a cryptographic attestation proving the data was fetched from the actual API endpoint, ensuring the agent's decisions are based on authentic data.
-
-Example output (attested mode):
-
-```
-Running in ATTESTED mode - fetching data via proxy
-Connecting to proxy at localhost:8443
-Fetched 3 markets via proxy
-Data fetch attestation saved to: attestations/gamma-api_polymarket_com_1733612345.json
-Polymarket context size: 1150 bytes
-Portfolio context size: 1114 bytes
-Decision request size: 2922 bytes
-Success!
-```
-
-The attestation file can be verified to prove the agent received authentic data from the Polymarket API.
+Network tests (CoinGecko, Polymarket) are `#[ignore]`d; run them with
+`cargo test -p agent -- --ignored`.
 
 ---
 
-## Benchmarks
+## Benchmarks and experiments
 
-Performance benchmarks comparing different prover strategies are available in `benchmarks/`. Key findings:
-
-| Prover Type | Round 1 Overhead | Notes |
-|-------------|------------------|-------|
-| Direct | 0% | Baseline (no proving) |
-| Proxy | 2-19% | Minimal overhead |
-| TEE-Proxy | 0.4-18% | Similar to proxy |
-| TLS Notary | 16-77% | Scales with conversation length |
-
-Run the benchmark analysis:
+[`experiments/`](experiments/README.md) reproduces the prover-overhead
+measurements offline (mock model server, local notary, no API keys) and keeps
+the results in git:
 
 ```bash
-python3 cli/scripts/analyze_benchmarks.py --format report benchmarks/*.jsonl
+cargo build --release --bins
+experiments/run-mock.sh my-run     # -> experiments/results/my-run/
 ```
+
+The paper's runs against real providers use the same harness
+(`automated-benchmarks`, configured by environment variables; see
+`cli/src/bin/automated/main.rs`) and `cli/scripts/analyze_benchmarks.py`.
 
 ---
 
@@ -326,9 +352,9 @@ python3 cli/scripts/analyze_benchmarks.py --format report benchmarks/*.jsonl
    cargo run --bin model-server
    ```
 
-2. Start a local notary (optional, for TLS provers):
+2. Start a local notary (optional, for TLS provers; or use `--notary-type ephemeral`):
    ```bash
-   cargo run --bin notary
+   cargo run --bin notary -- --insecure-test-key   # local testing only
    ```
 
 3. Start the proxy server (optional, for proxy prover):
@@ -344,7 +370,11 @@ python3 cli/scripts/analyze_benchmarks.py --format report benchmarks/*.jsonl
 ### Running Tests
 
 ```bash
-cargo test
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+# offline end-to-end: every notary mode, secp256k1eth, and the agent in GUARD mode
+cargo build --release --bins && scripts/e2e-local.sh target/release
 ```
 
 ---
@@ -362,7 +392,7 @@ cargo test
 ## References
 
 - Grigor et al., *Agent Proofs: Scalable and Practical Verification of AI Autonomy*. ICML Workshop 2025.
-- Grigor et al., *VET Your Agent: Towards Host-Independent Autonomy via Verifiable Execution Traces*. In Review.
+- Grigor et al., *VET Your Agent: Towards Host-Independent Autonomy via Verifiable Execution Traces*. [arXiv:2512.15892](https://arxiv.org/abs/2512.15892).
 - [TLSNotary Documentation](https://tlsnotary.org/about)
 
 ---
