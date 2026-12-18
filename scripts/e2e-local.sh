@@ -83,23 +83,34 @@ run_case tls-single-remote-eth "one\nexit\n" --prover tls-single --notary-type r
 grep -q "algorithm: secp256k1eth" tls-single-remote-eth.verify.log \
   || { echo "expected a secp256k1eth attestation"; cat tls-single-remote-eth.verify.log; exit 1; }
 
-# GUARD mode: the agent proves one Anthropic-shaped request per slot against
-# the mock /v1/messages (which answers with a deterministic ```guard block),
-# with the ephemeral notary signing secp256k1eth attestations.
-guard_case() {
-  echo "=== guard-agent-ephemeral-eth"
-  local sp="$REPO/agent/guard/system-prompt.txt" sha
-  sha="0x$(sha256sum "$sp" | cut -d' ' -f1)"
-  # Public key of the ephemeral notary's fixture key (cli/fixtures).
-  local notary_pub="0x037b48f19c139b6888fb5e383a4d72c2335186fd5858e7ae743ab4bf8e071b06e7"
-  local dex="0x00000000000000000000000000000000000000d1"
-  cat > aid.json <<JSON
-{"version":"guard-aid/1","name":"veritrade-e2e",
- "model":{"server":"localhost","path":"/v1/messages","model":"demo-claude-guard"},
- "systemPromptSha256":"$sha","tools":[],"notaryKeys":["$notary_pub"],
- "actions":{"targets":["$dex"]}}
+# GUARD mode (action envelope v1.1): the agent proves one Anthropic-shaped
+# request per slot against the mock /v1/messages (which answers with a
+# deterministic ```guard block). The main case uses the standalone notary with
+# the fresh key generated above (secp256k1eth); the ephemeral notary signs with
+# TLSNotary's public test key, so GUARD mode refuses it unless
+# --insecure-test-notary, which the last case passes explicitly.
+SP="$REPO/agent/guard/system-prompt.txt"
+SP_SHA="0x$(sha256sum "$SP" | cut -d' ' -f1)"
+DEX="0x00000000000000000000000000000000000000d1"
+SWAP_SELECTOR="0xfe029156"   # swap(address,address,uint256,uint256)
+TEST_NOTARY_PUB="0x037b48f19c139b6888fb5e383a4d72c2335186fd5858e7ae743ab4bf8e071b06e7"
+NOTARY_PUB="$(grep -o 'pubkey: 0x[0-9a-f]*' notary.log | head -1 | cut -d' ' -f2)"
+[ -n "$NOTARY_PUB" ] || { echo "notary did not print its public key"; cat notary.log; exit 1; }
+
+# write_aid FILE NOTARY_KEY [SELECTOR]
+write_aid() {
+  cat > "$1" <<JSON
+{"version":"guard-aid/1.1","name":"veritrade-e2e",
+ "model":{"server":"localhost","path":"/v1/messages","model":"demo-claude-guard","temperature":0,"maxTokens":1024},
+ "systemPromptSha256":"$SP_SHA","tools":[],"notaryKeys":["$2"],
+ "freshness":{"maxStalenessSecs":300,"maxDecisionAgeSecs":600},
+ "actions":{"targets":["$DEX"],"calls":[{"target":"$DEX","selector":"${3:-$SWAP_SELECTOR}"}]}}
 JSON
-  cat > agent.toml <<TOML
+}
+
+# write_agent_toml FILE AID NOTARY_TOML BLOCK_TIMESTAMP OUT_DIR STATE_FILE
+write_agent_toml() {
+  cat > "$1" <<TOML
 mode = "guard"
 rounds = 2
 [model]
@@ -109,13 +120,13 @@ port = $MODEL_PORT
 [prover]
 kind = "tls-single"
 [notary]
-mode = "ephemeral"
+$3
 signature = "secp256k1eth"
 [tools]
 enabled = ["portfolio"]
 [portfolio]
 source = "simulated"
-state_file = "guard-state/portfolio.json"
+state_file = "$6"
 [[portfolio.assets]]
 symbol = "USDC"
 address = "0x00000000000000000000000000000000000000c1"
@@ -129,41 +140,59 @@ decimals = 18
 amount = 1.0
 price_usd = 2000.0
 [guard]
-aid = "aid.json"
-system_prompt = "$sp"
+aid = "$2"
+system_prompt = "$SP"
 chain_id = 31337
 account = "0x00000000000000000000000000000000000000a1"
 identity_registry = "0x00000000000000000000000000000000000000b1"
 agent_id = "1"
-target = "$dex"
+target = "$DEX"
 slot = 100
 block_number = 12
 block_hash = "0x$(printf '%064d' 12)"
-block_timestamp = 1700000000
-out_dir = "guard-out"
+block_timestamp = $4
+out_dir = "$5"
 TOML
+}
+
+# check_slot DIR SLOT EXPECTED_KEY: manifest accepted, presentation verifies
+# with the key, and discloses everything but the API key.
+check_slot() {
+  local m="$1/slot-$2/manifest.json" pres log="$1-$2.verify.log"
+  [ -f "$m" ] || { echo "missing $m"; exit 1; }
+  jq -e '.accepted and .envelope.intent.target == "'"$DEX"'" and .chosenCandidate == "a1" and (.problems | length) == 0' "$m" > /dev/null \
+    || { echo "unexpected manifest $m"; jq '{accepted, envelope, chosenCandidate, problems}' "$m"; exit 1; }
+  [ "$(jq '.presentations | length' "$m")" = 1 ] || { echo "expected one presentation"; exit 1; }
+  pres="$1/slot-$2/$(jq -r '.presentations[0]' "$m")"
+  "$BIN_DIR/ai-passport" verify "$pres" --expect-key "$3" > "$log" 2>&1 \
+    || { echo "verify failed for $pres"; cat "$log"; exit 1; }
+  grep -q "Successfully verified" "$log"
+  grep -q "algorithm: secp256k1eth" "$log"
+  # Disclosed request: GUARD-CONTEXT (with blockNumber), system prompt, AID
+  # temperature/max_tokens; only the x-api-key value is hidden.
+  grep -qF "$(jq -r '.guardContextLine' "$m")" "$log" || { echo "GUARD-CONTEXT not disclosed"; exit 1; }
+  grep -q ' blockNumber=12 inputCommitment=0x' "$log" || { echo "blockNumber missing"; exit 1; }
+  grep -q '"system":"You are VeriTrade' "$log" || { echo "system prompt not disclosed"; exit 1; }
+  grep -q '"temperature":0' "$log" && grep -q '"max_tokens":1024' "$log" \
+    || { echo "temperature/max_tokens from the AID not in the request"; exit 1; }
+  grep -q '^x-api-key: XXXXXXXXXX' "$log" || { echo "API key value not redacted"; exit 1; }
+  [ "$(grep -c 'XXX' "$log")" = 1 ] || { echo "more than the API key is undisclosed"; grep -n XXX "$log"; exit 1; }
+  # Disclosed response: headers and the ```guard block.
+  grep -qi '^content-length: ' "$log" && grep -qF '```guard' "$log" \
+    || { echo "response not fully disclosed"; exit 1; }
+}
+
+guard_case() {
+  echo "=== guard-agent-remote-eth (fresh notary key $NOTARY_PUB)"
+  write_aid aid.json "$NOTARY_PUB"
+  write_agent_toml agent.toml aid.json "mode = \"remote_non_tls\"
+domain = \"localhost\"
+port = $NOTARY_PORT_E2E" "$(date +%s)" guard-out guard-state/portfolio.json
   if ! timeout 600 "$BIN_DIR/agent" --config agent.toml > guard.log 2>&1; then
     echo "agent failed:"; tail -40 guard.log; exit 1
   fi
-  for slot in 100 101; do
-    local m="guard-out/slot-$slot/manifest.json" pres
-    [ -f "$m" ] || { echo "missing $m"; tail -20 guard.log; exit 1; }
-    jq -e '.envelope.intent.target == "'"$dex"'" and .chosenCandidate == "a1" and (.problems | length) == 0' "$m" > /dev/null \
-      || { echo "unexpected manifest $m"; jq '{envelope, chosenCandidate, problems}' "$m"; exit 1; }
-    pres="guard-out/slot-$slot/$(jq -r '.presentations[0]' "$m")"
-    # The presentation must be signed by a key from aid.notaryKeys.
-    "$BIN_DIR/ai-passport" verify "$pres" --expect-key "$(jq -r '.notaryKeys | join(",")' aid.json)" \
-      > "guard-$slot.verify.log" 2>&1 \
-      || { echo "verify failed for $pres"; cat "guard-$slot.verify.log"; exit 1; }
-    grep -q "Successfully verified" "guard-$slot.verify.log"
-    grep -q "algorithm: secp256k1eth" "guard-$slot.verify.log"
-    # Disclosed request: GUARD-CONTEXT line (as in the manifest) and the system prompt;
-    # disclosed response: the ```guard block.
-    grep -qF "$(jq -r '.guardContextLine' "$m")" "guard-$slot.verify.log" \
-      || { echo "GUARD-CONTEXT not disclosed"; exit 1; }
-    grep -q '"system":"You are VeriTrade' "guard-$slot.verify.log" || { echo "system prompt not disclosed"; exit 1; }
-    grep -qF '```guard' "guard-$slot.verify.log" || { echo "guard block not disclosed"; exit 1; }
-  done
+  check_slot guard-out 100 "$NOTARY_PUB"
+  check_slot guard-out 101 "$NOTARY_PUB"
   # The simulated portfolio carried slot 100's swap into slot 101.
   jq -e '.portfolioBefore.positions | map(select(.symbol == "USDC"))[0].amount < 10000' \
     guard-out/slot-101/manifest.json > /dev/null || { echo "portfolio state not carried over"; exit 1; }
@@ -172,13 +201,53 @@ TOML
     echo "re-deciding slot 100 unexpectedly succeeded"; exit 1
   fi
   grep -q "already decided" guard-rerun.log
-  # And a key outside the AID is rejected.
+  # A key outside the AID is rejected.
   if "$BIN_DIR/ai-passport" verify "guard-out/slot-100/$(jq -r '.presentations[0]' guard-out/slot-100/manifest.json)" \
       --expect-key 0x02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > guard-badkey.log 2>&1; then
     echo "verify accepted an unexpected notary key"; exit 1
   fi
   grep -q "not an expected notary key" guard-badkey.log
-  echo "    2 slot(s) decided, presentations verified, guard blocks disclosed"
+  echo "    2 slot(s) decided, presentations verified, everything but the API key disclosed"
+
+  echo "=== guard-agent refusals"
+  # A block older than aid.freshness.maxStalenessSecs is refused before proving.
+  write_agent_toml agent-stale.toml aid.json "mode = \"remote_non_tls\"
+domain = \"localhost\"
+port = $NOTARY_PORT_E2E" "$(( $(date +%s) - 1000 ))" guard-stale guard-state/stale.json
+  expect_agent_failure agent-stale.toml "maxStalenessSecs" --slot 300
+  # The ephemeral (public test key) notary is refused without --insecure-test-notary.
+  write_aid aid-test-key.json "$TEST_NOTARY_PUB"
+  write_agent_toml agent-eph.toml aid-test-key.json 'mode = "ephemeral"' "$(date +%s)" guard-eph guard-state/eph.json
+  expect_agent_failure agent-eph.toml "refuses the ephemeral notary" --rounds 1 --slot 200
+  # An AID whose actions.calls does not include swap on the DEX is refused.
+  write_aid aid-noswap.json "$NOTARY_PUB" 0xa9059cbb
+  write_agent_toml agent-noswap.toml aid-noswap.json 'mode = "remote_non_tls"' "$(date +%s)" guard-noswap guard-state/noswap.json
+  expect_agent_failure agent-noswap.toml "does not permit" --slot 400
+  # The mock rejects GUARD requests with extra keys or a second message.
+  local body
+  body='{"model":"m","system":"s","max_tokens":5,"temperature":0,"tools":[],"messages":[{"role":"user","content":"GUARD-CONTEXT x=1"}]}'
+  [ "$(curl -s -o /dev/null -w '%{http_code}' --cacert ca.pem -H "x-api-key: $MODEL_API_KEY" \
+      -H 'content-type: application/json' -d "$body" "https://localhost:$MODEL_PORT/v1/messages")" = 400 ] \
+    || { echo "model-server accepted a GUARD request with tools"; exit 1; }
+  echo "    stale block, test notary, disallowed call and malformed request refused"
+
+  echo "=== guard-agent-ephemeral-insecure (--insecure-test-notary: public test key, local only)"
+  if ! timeout 600 "$BIN_DIR/agent" --config agent-eph.toml --rounds 1 --slot 200 --insecure-test-notary \
+      > guard-eph.log 2>&1; then
+    echo "agent failed:"; tail -40 guard-eph.log; exit 1
+  fi
+  check_slot guard-eph 200 "$TEST_NOTARY_PUB"
+  jq -e '.notary.insecureTestNotary' guard-eph/slot-200/manifest.json > /dev/null
+  echo "    1 slot decided with the test notary (explicitly allowed)"
+}
+
+# expect_agent_failure TOML MESSAGE [ARGS...]
+expect_agent_failure() {
+  local toml="$1" msg="$2"; shift 2
+  if timeout 300 "$BIN_DIR/agent" --config "$toml" "$@" > "$toml.log" 2>&1; then
+    echo "agent with $toml unexpectedly succeeded"; exit 1
+  fi
+  grep -q "$msg" "$toml.log" || { echo "agent with $toml: expected '$msg'"; tail -20 "$toml.log"; exit 1; }
 }
 guard_case
 
