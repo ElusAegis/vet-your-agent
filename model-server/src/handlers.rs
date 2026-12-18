@@ -1,10 +1,11 @@
 //! HTTP request handlers.
 
-use crate::guard::{guard_reply, has_guard_context, GuardPolicy};
+use crate::guard::{check_request, guard_reply, is_guard_request, GuardPolicy, Shape};
 use crate::response::{extract_word_count, fixed_reply, generate_response};
 use crate::types::{ChatChoice, ChatMessage, ChatRequest, ChatResponse, Model, ModelList, Usage};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -27,11 +28,50 @@ pub async fn list_models(State(state): State<AppState>) -> Json<ModelList> {
     })
 }
 
+fn json_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("Content-Type", "application/json".parse().unwrap());
+    headers
+}
+
+/// 400 in the route's error shape.
+fn bad_request(shape: Shape, message: String) -> Response {
+    let body = match shape {
+        Shape::Anthropic => {
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}})
+        }
+        Shape::OpenAi => json!({"error": {"type": "invalid_request_error", "message": message}}),
+    };
+    (StatusCode::BAD_REQUEST, json_headers(), Json(body)).into_response()
+}
+
 /// POST /v1/chat/completions - Generate a chat completion.
-pub async fn chat_completions(
-    Json(req): Json<ChatRequest>,
-) -> (StatusCode, HeaderMap, Json<ChatResponse>) {
+///
+/// A GUARD request (see [`crate::guard`]) must have the v1.1 shape and is
+/// answered with a deterministic ```` ```guard ```` block.
+pub async fn chat_completions(State(state): State<AppState>, Json(raw): Json<Value>) -> Response {
     let created = OffsetDateTime::now_utc().unix_timestamp();
+    let guard_text = if is_guard_request(&raw) {
+        match check_request(&raw, Shape::OpenAi) {
+            Ok(user) => Some(guard_reply(&user, &state.guard_policy)),
+            Err(e) => return bad_request(Shape::OpenAi, e),
+        }
+    } else {
+        None
+    };
+    let req: ChatRequest = if guard_text.is_some() {
+        // Already checked; content may be a text block, which ChatRequest does not model.
+        ChatRequest {
+            model: raw["model"].as_str().unwrap_or("unknown").to_string(),
+            messages: Vec::new(),
+            max_tokens: raw["max_tokens"].as_u64().map(|t| t as u32),
+        }
+    } else {
+        match serde_json::from_value(raw) {
+            Ok(r) => r,
+            Err(e) => return bad_request(Shape::OpenAi, format!("invalid request: {e}")),
+        }
+    };
 
     // Get the last user message
     let last_user_msg = req
@@ -57,7 +97,9 @@ pub async fn chat_completions(
     .await;
 
     // Generate response based on word count request or use fixed reply
-    let content = if let Some(word_count) = extract_word_count(last_user_msg) {
+    let content = if let Some(text) = guard_text {
+        text
+    } else if let Some(word_count) = extract_word_count(last_user_msg) {
         debug!(
             "Generating response with {} words (max_tokens: {:?})",
             word_count, req.max_tokens
@@ -100,10 +142,11 @@ pub async fn chat_completions(
         },
     };
 
-    let mut headers = HeaderMap::new();
-    headers.insert("Content-Type", "application/json".parse().unwrap());
-    headers.insert("OpenAI-Model", req.model.parse().unwrap());
-    (StatusCode::OK, headers, Json(resp))
+    let mut headers = json_headers();
+    if let Ok(v) = req.model.parse() {
+        headers.insert("OpenAI-Model", v);
+    }
+    (StatusCode::OK, headers, Json(resp)).into_response()
 }
 
 /// Simulated latency for a model id (`demo-*` models are slow on purpose).
@@ -133,13 +176,19 @@ fn anthropic_text(content: &Value) -> String {
 
 /// POST /v1/messages - Anthropic Messages API shaped completion.
 ///
-/// If the first user message carries a `GUARD-CONTEXT` line the reply is a
-/// deterministic ```` ```guard ```` block (see [`crate::guard`]); otherwise
-/// the same word-count / fixed replies as `/v1/chat/completions`.
-pub async fn messages(
-    State(state): State<AppState>,
-    Json(req): Json<Value>,
-) -> (StatusCode, HeaderMap, Json<Value>) {
+/// A GUARD request (a message with a `GUARD-CONTEXT` line) must have the
+/// v1.1 shape (else 400) and is answered with a deterministic
+/// ```` ```guard ```` block (see [`crate::guard`]); otherwise the same
+/// word-count / fixed replies as `/v1/chat/completions`.
+pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> Response {
+    let guard_user = if is_guard_request(&req) {
+        match check_request(&req, Shape::Anthropic) {
+            Ok(user) => Some(user),
+            Err(e) => return bad_request(Shape::Anthropic, e),
+        }
+    } else {
+        None
+    };
     let model = req["model"].as_str().unwrap_or("unknown").to_string();
     let max_tokens = req["max_tokens"].as_u64().map(|t| t as u32);
     let msgs = req["messages"].as_array().cloned().unwrap_or_default();
@@ -148,7 +197,6 @@ pub async fn messages(
         .filter(|m| m["role"] == "user")
         .map(|m| anthropic_text(&m["content"]))
         .collect();
-    let first_user = user_texts.first().cloned().unwrap_or_default();
     let last_user = user_texts.last().cloned().unwrap_or_default();
 
     debug!(
@@ -161,8 +209,8 @@ pub async fn messages(
 
     tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(&model))).await;
 
-    let text = if has_guard_context(&first_user) {
-        guard_reply(&last_user, &state.guard_policy)
+    let text = if let Some(user) = &guard_user {
+        guard_reply(user, &state.guard_policy)
     } else if let Some(word_count) = extract_word_count(&last_user) {
         generate_response(word_count, max_tokens)
     } else {
@@ -181,7 +229,5 @@ pub async fn messages(
         "usage": {"input_tokens": input_tokens, "output_tokens": text.len() / 4},
     });
 
-    let mut headers = HeaderMap::new();
-    headers.insert("Content-Type", "application/json".parse().unwrap());
-    (StatusCode::OK, headers, Json(resp))
+    (StatusCode::OK, json_headers(), Json(resp)).into_response()
 }

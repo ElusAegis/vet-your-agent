@@ -16,8 +16,103 @@
 //! - `first-candidate` (default): the first `CANDIDATE` line, else no action
 //! - `no-action`: always `{"noAction": true, ...}`
 //! - `candidate:<id>`: the candidate with that id, else no action
+//!
+//! A GUARD request (any message carrying a `GUARD-CONTEXT` line) must have
+//! the v1.1 shape, on both `/v1/messages` and `/v1/chat/completions`, or the
+//! mock answers 400 (see [`check_request`]): top-level keys only `model`,
+//! `system`, `messages`, `max_tokens`, `temperature` (and `stream: false`);
+//! `temperature` and `max_tokens` present; the system prompt as `system`
+//! (Anthropic) or one leading system message (OpenAI); exactly one user
+//! message whose content is a string or a single text block.
 
 use serde_json::Value;
+
+/// Which route the request came in on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Anthropic,
+    OpenAi,
+}
+
+const ALLOWED_KEYS: &[&str] = &[
+    "model",
+    "system",
+    "messages",
+    "max_tokens",
+    "temperature",
+    "stream",
+];
+
+fn content_text(c: &Value) -> Option<&str> {
+    match c {
+        Value::String(s) => Some(s),
+        Value::Array(b) if b.len() == 1 && b[0]["type"] == "text" => b[0]["text"].as_str(),
+        _ => None,
+    }
+}
+
+/// True if any message of the request carries a `GUARD-CONTEXT` line.
+pub fn is_guard_request(req: &Value) -> bool {
+    req["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| content_text(&m["content"]))
+        .any(has_guard_context)
+}
+
+/// Check the GUARD v1.1 request shape; returns the user message text.
+pub fn check_request(req: &Value, shape: Shape) -> Result<String, String> {
+    let obj = req.as_object().ok_or("request body is not a JSON object")?;
+    if let Some(k) = obj.keys().find(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
+        return Err(format!("GUARD request: top-level key '{k}' is not allowed"));
+    }
+    if obj.get("stream").is_some_and(|s| s != &Value::Bool(false)) {
+        return Err("GUARD request: stream must be false or absent".into());
+    }
+    if !obj.get("temperature").is_some_and(Value::is_number) {
+        return Err("GUARD request: temperature (number) is required".into());
+    }
+    if !obj.get("max_tokens").is_some_and(Value::is_u64) {
+        return Err("GUARD request: max_tokens (integer) is required".into());
+    }
+    let msgs = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or("GUARD request: messages missing")?;
+    let user = match shape {
+        Shape::Anthropic => {
+            if !obj.get("system").is_some_and(Value::is_string) {
+                return Err("GUARD request: system (string) is required".into());
+            }
+            msgs.as_slice()
+        }
+        Shape::OpenAi => {
+            if obj.contains_key("system") {
+                return Err("GUARD request: use a leading system message, not `system`".into());
+            }
+            match msgs.split_first() {
+                Some((first, rest))
+                    if first["role"] == "system" && content_text(&first["content"]).is_some() =>
+                {
+                    rest
+                }
+                _ => {
+                    return Err("GUARD request: the first message must be the system prompt".into())
+                }
+            }
+        }
+    };
+    match user {
+        [m] if m["role"] == "user" => content_text(&m["content"])
+            .map(str::to_string)
+            .ok_or_else(|| "GUARD request: user content must be a string or one text block".into()),
+        _ => Err(format!(
+            "GUARD request: exactly one user message after the system prompt is allowed, got {}",
+            user.len()
+        )),
+    }
+}
 
 /// How the mock picks its GUARD decision.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -104,6 +199,51 @@ mod tests {
         let end = start + reply[start..].find("\n```").unwrap();
         assert_eq!(reply.matches("```guard").count(), 1);
         serde_json::from_str(&reply[start..end]).unwrap()
+    }
+
+    fn anthropic() -> Value {
+        serde_json::json!({"model": "m", "system": "S", "max_tokens": 10, "temperature": 0, "stream": false,
+            "messages": [{"role": "user", "content": MSG}]})
+    }
+
+    #[test]
+    fn request_shape() {
+        let a = anthropic();
+        assert!(is_guard_request(&a));
+        assert_eq!(check_request(&a, Shape::Anthropic).unwrap(), MSG);
+        let bad = |f: &dyn Fn(&mut Value), shape| {
+            let mut r = anthropic();
+            f(&mut r);
+            check_request(&r, shape).is_err()
+        };
+        assert!(bad(
+            &|r| r["tools"] = serde_json::json!([]),
+            Shape::Anthropic
+        ));
+        assert!(bad(&|r| r["stream"] = Value::Bool(true), Shape::Anthropic));
+        assert!(bad(
+            &|r| {
+                r.as_object_mut().unwrap().remove("temperature");
+            },
+            Shape::Anthropic
+        ));
+        assert!(bad(
+            &|r| r["messages"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"role": "assistant", "content": "x"})),
+            Shape::Anthropic
+        ));
+        assert!(bad(&|_| {}, Shape::OpenAi)); // top-level system on the OpenAI route
+        let o = serde_json::json!({"model": "m", "max_tokens": 10, "temperature": 0,
+            "messages": [{"role": "system", "content": "S"}, {"role": "user", "content": MSG}]});
+        assert_eq!(check_request(&o, Shape::OpenAi).unwrap(), MSG);
+        let mut dev = o.clone();
+        dev["messages"][0]["role"] = "developer".into();
+        assert!(check_request(&dev, Shape::OpenAi).is_err());
+        assert!(!is_guard_request(
+            &serde_json::json!({"messages": [{"role": "user", "content": "hi"}]})
+        ));
     }
 
     #[test]
