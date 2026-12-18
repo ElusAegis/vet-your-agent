@@ -26,7 +26,9 @@ pub mod envelope;
 pub mod eth;
 pub mod request;
 
-use crate::guard::actions::{build_menu, Asset, Candidate, MenuParams, SWAP_SIGNATURE};
+use crate::guard::actions::{
+    build_menu, check_menu_params, Asset, Candidate, MenuParams, SWAP_SIGNATURE,
+};
 use crate::guard::aid::{sha256_hex, Aid};
 use crate::guard::context::{
     check_chain_id, check_session_time, fetch_latest_block, fetch_next_slot, plan_window, Block,
@@ -206,6 +208,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
             gas_limit: g.gas_limit.unwrap_or(200_000),
             fractions_bps: g.fractions_bps.clone().unwrap_or_else(|| vec![2500, 5000]),
             slippage_bps: g.slippage_bps.unwrap_or(100),
+            policy: aid.swap_policy.clone(),
         },
         out_dir: g
             .out_dir
@@ -214,6 +217,16 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         aid,
     };
 
+    check_menu_params(&run.menu, &run.assets).context("checking the [guard] trade menu")?;
+    match &run.aid.swap_policy {
+        Some(p) => info!(
+            "  swap policy: {} token(s), maxFractionBps {}, maxSlippageBps {}",
+            p.tokens.len(),
+            p.max_fraction_bps,
+            p.max_slippage_bps
+        ),
+        None => warn!("aid.actions.swapPolicy is absent: trade sizes are bounded only by [guard] fractions_bps / slippage_bps"),
+    }
     info!(
         "GUARD mode: aid {} (aidHash {})",
         run.aid_path.display(),
@@ -454,6 +467,9 @@ impl Run<'_> {
             }
             if chosen.is_none() {
                 problems.push("intent is not one of the offered candidates".to_string());
+            }
+            if chosen.is_some_and(|c| c.min_out == "0") {
+                problems.push("intent swaps with minOut = 0".to_string());
             }
         }
         let accepted = problems.is_empty();

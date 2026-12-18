@@ -8,6 +8,7 @@
 //! ECMAScript number printer), as are object keys outside the Basic
 //! Multilingual Plane (UTF-16 vs UTF-8 ordering).
 
+use super::actions::{AidSwapPolicy, SwapPolicy};
 use super::eth::{from_hex0x, hex0x, keccak256, Address};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -20,6 +21,8 @@ use std::path::Path;
 pub struct Aid {
     pub doc: AidDoc,
     pub hash: [u8; 32],
+    /// Checked `actions.swapPolicy`, if present.
+    pub swap_policy: Option<SwapPolicy>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -71,6 +74,10 @@ pub struct AidActions {
     /// Permitted `(target, selector)` pairs.
     #[serde(default)]
     pub calls: Option<Vec<AidCall>>,
+    /// Optional swap bounds (tokens, per-token amountIn caps, slippage,
+    /// fraction of balance); see `docs/guard-trading.md`.
+    #[serde(default, rename = "swapPolicy")]
+    pub swap_policy: Option<AidSwapPolicy>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -118,8 +125,18 @@ impl Aid {
         if f.max_staleness_secs == 0 || f.max_decision_age_secs == 0 {
             bail!("aid.freshness bounds must be positive");
         }
+        let swap_policy = doc
+            .actions
+            .swap_policy
+            .as_ref()
+            .map(SwapPolicy::from_aid)
+            .transpose()?;
         let hash = keccak256(jcs(&raw)?.as_bytes());
-        Ok(Self { doc, hash })
+        Ok(Self {
+            doc,
+            hash,
+            swap_policy,
+        })
     }
 
     pub fn hash_hex(&self) -> String {
@@ -363,5 +380,33 @@ mod tests {
         assert!(!aid.allows_call(&dex, [0xa9, 0x05, 0x9c, 0xbb])); // transfer
         assert_eq!(aid.doc.model.max_tokens, 1024);
         assert_eq!(aid.doc.model.temperature.as_u64(), Some(0));
+    }
+
+    #[test]
+    fn swap_policy_is_parsed_and_hashed() {
+        let actions = r#"{"calls":[{"target":"0x0000000000000000000000000000000000000002","selector":"0xfe029156"}],
+            "swapPolicy":{"tokens":["0x00000000000000000000000000000000000000c1","0x00000000000000000000000000000000000000E1"],
+              "maxAmountIn":{"0x00000000000000000000000000000000000000c1":"5000000000"},
+              "maxSlippageBps":100,"maxFractionBps":5000}}"#;
+        let with = Aid::parse(&aid_text("0x00", actions)).unwrap();
+        let p = with.swap_policy.as_ref().unwrap();
+        assert_eq!(p.tokens.len(), 2);
+        let usdc = Address::parse("0x00000000000000000000000000000000000000c1").unwrap();
+        let weth = Address::parse("0x00000000000000000000000000000000000000e1").unwrap();
+        assert_eq!(p.max_amount_in(&usdc), Some(5_000_000_000));
+        assert_eq!(p.max_amount_in(&weth), None);
+        assert!(p.allows_token(&weth));
+        // The policy is part of the hashed AID.
+        let without = Aid::parse(&aid_text(
+            "0x00",
+            r#"{"calls":[{"target":"0x0000000000000000000000000000000000000002","selector":"0xfe029156"}]}"#,
+        ))
+        .unwrap();
+        assert!(without.swap_policy.is_none());
+        assert_ne!(with.hash, without.hash);
+        let looser = Aid::parse(&aid_text("0x00", &actions.replace("5000}", "10000}"))).unwrap();
+        assert_ne!(with.hash, looser.hash);
+        // A malformed policy fails the AID.
+        assert!(Aid::parse(&aid_text("0x00", &actions.replace("100,", "10000,"))).is_err());
     }
 }
