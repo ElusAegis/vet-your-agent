@@ -31,3 +31,8 @@ http-body-util = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 webpki-roots = { workspace = true }
+# --- Config & GUARD mode ---
+toml = "0.8"
+hex = { workspace = true }
+sha2 = "0.10"
+tiny-keccak = { version = "2", features = ["keccak"] }
