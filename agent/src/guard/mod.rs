@@ -1,33 +1,46 @@
 //! GUARD mode: one authenticated decision per slot, emitted as a GUARD action
-//! envelope (see `docs/guard-trading.md` and the shared `guard-action-spec`).
+//! envelope (see `docs/guard-trading.md` and the shared `guard-action-spec`,
+//! v1.1).
 //!
 //! Per slot the agent
-//! 1. takes a freshness block (RPC `latest`, or given offline) and builds the
-//!    `GUARD-CONTEXT` line (`inputCommitment = keccak256(abi.encode(number, hash))`);
+//! 1. takes the slot from the account's `nextSlot()` (or `--slot` offline) and
+//!    a freshness block (RPC `latest`, or given offline), picks `notBefore` /
+//!    `deadline` within the AID's freshness bounds and builds the
+//!    `GUARD-CONTEXT` line (`... blockNumber=<n> inputCommitment=<keccak256(abi.encode(n, hash))>`);
 //! 2. loads the portfolio and runs the enabled tools (prices, markets);
-//! 3. enumerates the permitted swaps on the mock DEX as complete intents;
-//! 4. sends one request: `system` = the AID's exact system prompt, `model` =
-//!    `aid.model.model`, first user message = context line + data + menu;
-//! 5. proves the exchange with the configured prover (TLSNotary presentation);
-//! 6. extracts the single ```` ```guard ```` block, checks it against the AID,
-//!    and writes `<out_dir>/slot-<slot>/manifest.json` next to the presentation(s).
+//! 3. enumerates the permitted swaps on the mock DEX as complete intents,
+//!    keeping only `(target, selector)` pairs in `aid.actions.calls`;
+//! 4. sends one request in one TLS session: `system` = the AID's exact system
+//!    prompt, `model`, `temperature`, `max_tokens` from the AID, and exactly
+//!    one user message = context line + data + menu;
+//! 5. proves it with `tls-single`, disclosing every byte except the auth
+//!    header value, and re-checks the presentation as the attester will;
+//! 6. extracts the single ```` ```guard ```` block, requires it to be one of
+//!    the offered candidates (or `noAction`), and writes
+//!    `<out_dir>/slot-<slot>/manifest.json` next to the presentation.
 
 pub mod actions;
 pub mod aid;
 pub mod context;
 pub mod envelope;
 pub mod eth;
+pub mod request;
 
-use crate::guard::actions::{build_menu, Asset, Candidate, MenuParams};
+use crate::guard::actions::{build_menu, Asset, Candidate, MenuParams, SWAP_SIGNATURE};
 use crate::guard::aid::{sha256_hex, Aid};
-use crate::guard::context::{check_chain_id, fetch_latest_block, Block, GuardContext};
+use crate::guard::context::{
+    check_chain_id, check_session_time, fetch_latest_block, fetch_next_slot, plan_window, Block,
+    GuardContext,
+};
 use crate::guard::envelope::Envelope;
-use crate::guard::eth::Address;
+use crate::guard::eth::{hex0x, selector, Address};
+use crate::guard::request::{presentation_problems, ApiShape};
 use crate::portfolio::PortfolioState;
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
 use ai_passport::{
-    with_input_source, ChannelBudget, ChatMessage, InputSource, ProveConfig, Prover, Provider,
+    inspect_presentation, with_input_source, ChannelBudget, ChatMessage, Disclosure, InputSource,
+    NotaryMode, ProveConfig, Prover, ProverKind, Provider, BYTES_PER_TOKEN,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -36,13 +49,26 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
-pub const MANIFEST_VERSION: &str = "vet-guard-manifest/1";
+pub const MANIFEST_VERSION: &str = "vet-guard-manifest/1.1";
+
+/// Compressed public key of TLSNotary's public test fixture key, which the
+/// in-process (ephemeral) notary signs with (`cli/fixtures/ephemeral_notary.pub`).
+/// Anyone can sign with it, so GUARD mode refuses it unless
+/// `--insecure-test-notary`.
+pub const TEST_NOTARY_PUBKEY: &str =
+    "0x037b48f19c139b6888fb5e383a4d72c2335186fd5858e7ae743ab4bf8e071b06e7";
 
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock after 1970")
         .as_secs()
+}
+
+fn same_key(a: &str, b: &str) -> bool {
+    a.trim()
+        .trim_start_matches("0x")
+        .eq_ignore_ascii_case(b.trim().trim_start_matches("0x"))
 }
 
 /// Sends one prepared message and captures the reply.
@@ -83,6 +109,30 @@ fn required<'a, T>(v: &'a Option<T>, name: &str) -> Result<&'a T> {
         .with_context(|| format!("GUARD mode needs `{name}` (agent.toml [guard] or flag)"))
 }
 
+/// Refuse the public test notary unless explicitly allowed (spec v1.1 rule 9).
+fn check_notary_policy(s: &Settings, aid: &Aid) -> Result<()> {
+    if s.insecure_test_notary {
+        warn!("--insecure-test-notary: accepting TLSNotary's public test key; anyone can forge such presentations");
+        return Ok(());
+    }
+    if matches!(s.notary.mode, NotaryMode::Ephemeral) {
+        bail!(
+            "GUARD mode refuses the ephemeral notary (it signs with TLSNotary's public test key {TEST_NOTARY_PUBKEY}); \
+             run a notary with your own key (`notary --signing-key ...`, notary mode remote/remote_non_tls) \
+             or pass --insecure-test-notary for local tests"
+        );
+    }
+    if aid
+        .doc
+        .notary_keys
+        .iter()
+        .any(|k| same_key(k, TEST_NOTARY_PUBKEY))
+    {
+        bail!("aid.notaryKeys lists TLSNotary's public test key; refusing without --insecure-test-notary");
+    }
+    Ok(())
+}
+
 /// Run GUARD mode for `settings.rounds` consecutive slots.
 pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> {
     let g = &s.guard;
@@ -92,6 +142,14 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
     let system_prompt = std::fs::read_to_string(sp_path)
         .with_context(|| format!("reading system prompt {}", sp_path.display()))?;
     aid.check_system_prompt(&system_prompt)?;
+
+    if !matches!(s.prover, ProverKind::TlsSingleShot) {
+        bail!(
+            "GUARD mode needs prover tls-single (one request per TLS session), got {:?}",
+            s.prover
+        );
+    }
+    check_notary_policy(s, &aid)?;
 
     let model_id = match &s.model_id {
         Some(m) if m != &aid.doc.model.model => {
@@ -111,8 +169,12 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
     }
 
     let target = Address::parse(required(&g.target, "target")?)?;
-    if !aid.allows_target(&target) {
-        bail!("target {} is not in aid.actions.targets", target.to_hex());
+    if !aid.allows_call(&target, selector(SWAP_SIGNATURE)) {
+        bail!(
+            "aid.actions does not permit {SWAP_SIGNATURE} (selector {}) on target {}",
+            hex0x(&selector(SWAP_SIGNATURE)),
+            target.to_hex()
+        );
     }
 
     let assets = s
@@ -171,12 +233,11 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
     if run.aid.doc.notary_keys.is_empty() {
         warn!("aid.notaryKeys is empty: no attester will accept these presentations");
     }
+    let account = Address::parse(required(&g.account, "account")?)?;
     if let Some(url) = &g.rpc_url {
         check_chain_id(url, *required(&g.chain_id, "chain_id")?).await?;
     }
 
-    let slot_seconds = g.slot_seconds.unwrap_or(3600).max(1);
-    let first = g.slot.unwrap_or_else(|| now() / slot_seconds);
     let mut manifests = Vec::new();
     for i in 0..s.rounds {
         if i > 0 {
@@ -185,7 +246,30 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
                 tokio::time::sleep(d).await;
             }
         }
-        manifests.push(run.slot(first + i as u64, tools).await?);
+        let slot = match (g.slot, &g.rpc_url) {
+            (Some(first), url) => {
+                let slot = first + i as u64;
+                if let Some(url) = url {
+                    match fetch_next_slot(url, &account).await {
+                        Ok(n) if n != slot => warn!(
+                            "--slot {slot} differs from the account's nextSlot() {n}; the attester will refuse it online"
+                        ),
+                        Ok(_) => {}
+                        Err(e) => warn!("could not read nextSlot(): {e:#}"),
+                    }
+                }
+                slot
+            }
+            (None, Some(url)) => {
+                let n = fetch_next_slot(url, &account).await?;
+                info!("account nextSlot() = {n}");
+                n
+            }
+            (None, None) => bail!(
+                "GUARD mode needs rpc_url (slot from the account's nextSlot()) or an explicit --slot"
+            ),
+        };
+        manifests.push(run.slot(slot, tools).await?);
     }
     Ok(manifests)
 }
@@ -203,12 +287,14 @@ impl Run<'_> {
     async fn slot(&self, slot: u64, tools: &[Arc<dyn Tool>]) -> Result<PathBuf> {
         let s = self.s;
         let g = &s.guard;
+        let aid_model = &self.aid.doc.model;
+        let freshness = &self.aid.doc.freshness;
         let slot_dir = self.out_dir.join(format!("slot-{slot}"));
         let manifest_path = slot_dir.join("manifest.json");
         if manifest_path.exists() {
             if !s.force {
                 bail!(
-                    "{} exists: slot {slot} was already decided (the attester accepts one outcome per slot; --force to overwrite)",
+                    "{} exists: slot {slot} was already decided (submit it so nextSlot() advances; the attester accepts one outcome per slot; --force to overwrite)",
                     manifest_path.display()
                 );
             }
@@ -217,8 +303,8 @@ impl Run<'_> {
 
         info!("═══ GUARD slot {slot} ═══");
         let block = self.block().await?;
-        let not_before = block.timestamp;
-        let deadline = now().max(not_before) + g.validity_secs.unwrap_or(600);
+        let (not_before, deadline) =
+            plan_window(block.timestamp, now(), freshness, g.validity_secs)?;
         let ctx = GuardContext::new(
             *required(&g.chain_id, "chain_id")?,
             required(&g.account, "account")?,
@@ -248,7 +334,10 @@ impl Run<'_> {
             portfolio.ensure_asset(&a.symbol, price);
         }
         let before = portfolio.clone();
-        let candidates = build_menu(&portfolio, &self.assets, &self.menu)?;
+        let candidates: Vec<Candidate> = build_menu(&portfolio, &self.assets, &self.menu)?
+            .into_iter()
+            .filter(|c| self.aid.allows_intent(&c.intent.target, &c.intent.data))
+            .collect();
         let user = build_user_message(&ctx, &outputs, &candidates);
         info!(
             "  {} candidate actions, request message {} bytes",
@@ -264,26 +353,41 @@ impl Run<'_> {
             .port(s.api_port)
             .api_key(api_key)
             .build()?;
-        if provider.chat_endpoint() != self.aid.doc.model.path {
+        if provider.chat_endpoint() != aid_model.path {
             bail!(
                 "provider '{}' posts to {} but aid.model.path is {} (set [model] provider)",
                 provider.provider_name(),
                 provider.chat_endpoint(),
-                self.aid.doc.model.path
+                aid_model.path
             );
         }
+        let shape = if provider.chat_endpoint() == "/v1/messages" {
+            ApiShape::Anthropic
+        } else {
+            ApiShape::OpenAi
+        };
+        let auth_headers = provider.request_censor_headers();
         let config = ProveConfig::builder()
             .provider(provider)
             .model_id(self.model_id.clone())
             .system_prompt(self.system_prompt.clone())
             .proofs_dir(slot_dir.clone())
             .expected_exchanges(1u32)
-            .max_request_bytes(s.max_request_bytes.max(user.len() as u32 + 4096))
-            .max_response_bytes(s.max_response_bytes)
+            .max_tokens(aid_model.max_tokens)
+            .temperature(aid_model.temperature.clone())
+            .disclosure(Disclosure::AllButAuthHeader)
+            .max_request_bytes(
+                s.max_request_bytes
+                    .max((user.len() + self.system_prompt.len()) as u32 + 4096),
+            )
+            .max_response_bytes(
+                s.max_response_bytes
+                    .max(aid_model.max_tokens.saturating_mul(BYTES_PER_TOKEN)),
+            )
             .build()?;
         let reply = Arc::new(Mutex::new(None));
         let source = OneShot {
-            message: Some(ChatMessage::user(user)),
+            message: Some(ChatMessage::user(&user)),
             reply: reply.clone(),
         };
         let prover = crate::build_prover(s)?;
@@ -293,6 +397,46 @@ impl Run<'_> {
             .unwrap()
             .take()
             .context("the model returned no reply")?;
+        let [presentation] = presentations.as_slice() else {
+            bail!(
+                "expected one presentation for slot {slot}, got {}",
+                presentations.len()
+            );
+        };
+
+        // Re-check the presentation the way the attester will (spec v1.1 rules 2, 3, 5, 7).
+        let mut problems = Vec::new();
+        let summary = inspect_presentation(presentation)
+            .with_context(|| format!("checking {}", presentation.display()))?;
+        let notary_key = hex0x(&summary.notary_key);
+        if !self
+            .aid
+            .doc
+            .notary_keys
+            .iter()
+            .any(|k| same_key(k, &notary_key))
+        {
+            problems.push(format!("notary key {notary_key} is not in aid.notaryKeys"));
+        }
+        if same_key(&notary_key, TEST_NOTARY_PUBKEY) && !s.insecure_test_notary {
+            problems.push("presentation is signed by TLSNotary's public test key".into());
+        }
+        if summary.server_name != aid_model.server {
+            problems.push(format!(
+                "presentation server {} is not aid.model.server {}",
+                summary.server_name, aid_model.server
+            ));
+        }
+        problems.extend(presentation_problems(
+            &summary,
+            auth_headers,
+            &aid_model.path,
+            shape,
+            aid_model,
+            &self.system_prompt,
+            &user,
+        ));
+        problems.extend(check_session_time(&ctx, summary.time, freshness));
 
         // Decode and check the envelope
         let (envelope, block_text) = Envelope::from_reply(&reply)
@@ -300,23 +444,23 @@ impl Run<'_> {
         let chosen: Option<&Candidate> = envelope
             .intent()
             .and_then(|i| candidates.iter().find(|c| &c.intent == i));
-        let mut problems = Vec::new();
         if let Some(intent) = envelope.intent() {
-            let t = Address::parse(&intent.target)?;
-            if !self.aid.allows_target(&t) {
-                problems.push(format!("target {} not in aid.actions.targets", t.to_hex()));
+            if !self.aid.allows_intent(&intent.target, &intent.data) {
+                problems.push(format!(
+                    "intent (target {}, data {}..) is not permitted by aid.actions",
+                    intent.target,
+                    &intent.data[..intent.data.len().min(10)]
+                ));
             }
             if chosen.is_none() {
-                problems.push("intent does not match any offered candidate".to_string());
+                problems.push("intent is not one of the offered candidates".to_string());
             }
         }
-        for p in &problems {
-            warn!("slot {slot}: {p}");
-        }
+        let accepted = problems.is_empty();
 
         // Apply to the simulated portfolio
         let mut after = before.clone();
-        if let (Some(c), true) = (chosen, s.portfolio.is_simulated()) {
+        if let (Some(c), true, true) = (chosen, accepted, s.portfolio.is_simulated()) {
             let price_in = before.get(&c.token_in).map_or(0.0, |p| p.price_usd);
             let decimals = self
                 .assets
@@ -332,6 +476,8 @@ impl Run<'_> {
         let manifest = json!({
             "version": MANIFEST_VERSION,
             "slot": slot,
+            "accepted": accepted,
+            "problems": problems,
             "guardContextLine": ctx.line(),
             "context": ctx,
             "aid": {
@@ -339,15 +485,27 @@ impl Run<'_> {
                 "aidHash": self.aid.hash_hex(),
                 "name": self.aid.doc.name,
                 "notaryKeys": self.aid.doc.notary_keys,
+                "freshness": {
+                    "maxStalenessSecs": freshness.max_staleness_secs,
+                    "maxDecisionAgeSecs": freshness.max_decision_age_secs,
+                },
             },
-            "model": {"server": self.s.api_domain, "port": self.s.api_port, "path": self.aid.doc.model.path, "model": self.model_id},
+            "model": {
+                "server": self.s.api_domain, "port": self.s.api_port, "path": aid_model.path,
+                "model": self.model_id, "temperature": aid_model.temperature, "maxTokens": aid_model.max_tokens,
+            },
             "systemPromptSha256": sha256_hex(self.system_prompt.as_bytes()),
             "prover": format!("{:?}", s.prover),
+            "notary": {
+                "key": notary_key,
+                "signatureAlg": summary.signature_alg,
+                "sessionTime": summary.time,
+                "insecureTestNotary": s.insecure_test_notary,
+            },
             "presentations": presentations.iter().map(|p| rel(p)).collect::<Vec<_>>(),
             "guardBlock": block_text,
             "envelope": envelope,
             "chosenCandidate": chosen.map(|c| c.id.clone()),
-            "problems": problems,
             "candidates": candidates,
             "portfolioBefore": before,
             "portfolioAfter": after,
@@ -356,6 +514,13 @@ impl Run<'_> {
         });
         std::fs::create_dir_all(&slot_dir)?;
         std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+        if !accepted {
+            bail!(
+                "slot {slot} rejected ({}): {}",
+                manifest_path.display(),
+                problems.join("; ")
+            );
+        }
         info!(
             "  slot {slot}: {} -> {}",
             chosen.map_or_else(
@@ -415,4 +580,57 @@ Write at most a few sentences of reasoning before the block and nothing after it
         m.push_str(&format!("CANDIDATE {} {}\n", c.id, c.envelope_json()));
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::AgentArgs;
+    use crate::config::AgentConfig;
+
+    fn settings(args: AgentArgs, toml: &str) -> Settings {
+        Settings::resolve(&args, &AgentConfig::parse(toml).unwrap(), None).unwrap()
+    }
+
+    #[test]
+    fn refuses_the_test_notary_unless_insecure() {
+        let aid = Aid::parse(include_str!("../../guard/aid.example.json")).unwrap();
+        let eph = "[notary]\nmode = \"ephemeral\"\n";
+        assert!(check_notary_policy(&settings(AgentArgs::default(), eph), &aid).is_err());
+        let insecure = AgentArgs {
+            insecure_test_notary: true,
+            ..Default::default()
+        };
+        assert!(check_notary_policy(&settings(insecure, eph), &aid).is_ok());
+        let remote = settings(AgentArgs::default(), "[notary]\nmode = \"remote\"\n");
+        assert!(check_notary_policy(&remote, &aid).is_ok());
+        let text = include_str!("../../guard/aid.example.json").replace(
+            "0x<secp256k1 compressed pubkey hex of your notary>",
+            TEST_NOTARY_PUBKEY,
+        );
+        assert!(check_notary_policy(&remote, &Aid::parse(&text).unwrap()).is_err());
+    }
+
+    #[test]
+    fn test_key_matches_the_fixture() {
+        let pem = include_str!("../../../cli/fixtures/ephemeral_notary.pub");
+        let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64_decode(&b64);
+        assert_eq!(hex0x(&der[der.len() - 33..]), TEST_NOTARY_PUBKEY);
+    }
+
+    fn base64_decode(s: &str) -> Vec<u8> {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = Vec::new();
+        let (mut buf, mut bits) = (0u32, 0);
+        for c in s.bytes().filter(|&c| c != b'=') {
+            buf = (buf << 6) | A.iter().position(|&a| a == c).unwrap() as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+            }
+        }
+        out
+    }
 }

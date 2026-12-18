@@ -1,6 +1,7 @@
 //! The `GUARD-CONTEXT` line and the freshness block behind `inputCommitment`.
 
-use super::eth::{hex0x, keccak256, parse_b32, parse_u256_dec, u128_word, Address};
+use super::aid::AidFreshness;
+use super::eth::{hex0x, keccak256, parse_b32, parse_u256_dec, selector, u128_word, Address};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -91,7 +92,7 @@ impl GuardContext {
     /// The exact line placed in the first user message.
     pub fn line(&self) -> String {
         format!(
-            "GUARD-CONTEXT chainId={} account={} identityRegistry={} agentId={} aidHash={} slot={} notBefore={} deadline={} inputCommitment={}",
+            "GUARD-CONTEXT chainId={} account={} identityRegistry={} agentId={} aidHash={} slot={} notBefore={} deadline={} blockNumber={} inputCommitment={}",
             self.chain_id,
             self.account,
             self.identity_registry,
@@ -100,9 +101,70 @@ impl GuardContext {
             self.slot,
             self.not_before,
             self.deadline,
+            self.block.number,
             self.input_commitment
         )
     }
+}
+
+/// Clock slack the attester allows between the block and the session time.
+pub const CLOCK_SLACK_SECS: u64 = 30;
+
+/// Pick `(notBefore, deadline)` for a block with timestamp `ts` at local
+/// time `now`, within the AID's freshness bounds (spec v1.1 rule 5):
+/// `notBefore = ts`, `deadline = now + min(validity, maxDecisionAgeSecs)`.
+/// Fails if the block is already too old (or too far in the future) for a
+/// session starting now.
+pub fn plan_window(
+    ts: u64,
+    now: u64,
+    f: &AidFreshness,
+    validity_secs: Option<u64>,
+) -> Result<(u64, u64)> {
+    if ts > now + CLOCK_SLACK_SECS {
+        bail!("freshness block timestamp {ts} is more than {CLOCK_SLACK_SECS}s ahead of the local clock {now}");
+    }
+    if now.saturating_sub(ts) > f.max_staleness_secs {
+        bail!(
+            "freshness block is {}s old, more than aid.freshness.maxStalenessSecs = {}; use a newer block",
+            now - ts,
+            f.max_staleness_secs
+        );
+    }
+    let age = validity_secs
+        .unwrap_or(f.max_decision_age_secs)
+        .clamp(1, f.max_decision_age_secs);
+    let deadline = now + age;
+    if deadline <= ts {
+        bail!("deadline {deadline} would not be after notBefore {ts}; raise maxDecisionAgeSecs");
+    }
+    Ok((ts, deadline))
+}
+
+/// Check the notarised session time `t` against the window (spec v1.1
+/// rule 5); returns the violated rules.
+pub fn check_session_time(ctx: &GuardContext, t: u64, f: &AidFreshness) -> Vec<String> {
+    let ts = ctx.block.timestamp;
+    let mut v = Vec::new();
+    if ts > ctx.not_before || ctx.not_before - ts > f.max_staleness_secs {
+        v.push(format!(
+            "notBefore {} outside [ts, ts + maxStalenessSecs] for ts {ts}",
+            ctx.not_before
+        ));
+    }
+    if ts > t + CLOCK_SLACK_SECS || t.saturating_sub(ts) > f.max_staleness_secs {
+        v.push(format!(
+            "session time {t} and block timestamp {ts} violate ts <= t + {CLOCK_SLACK_SECS} and t - ts <= {}",
+            f.max_staleness_secs
+        ));
+    }
+    if t > ctx.deadline || ctx.deadline - t > f.max_decision_age_secs {
+        v.push(format!(
+            "session time {t} and deadline {} violate t <= deadline and deadline - t <= {}",
+            ctx.deadline, f.max_decision_age_secs
+        ));
+    }
+    v
 }
 
 /// Minimal JSON-RPC call.
@@ -140,6 +202,30 @@ pub async fn fetch_latest_block(url: &str) -> Result<Block> {
         b["hash"].as_str().context("block.hash missing")?,
         hex_u64(&b, "timestamp")?,
     )
+}
+
+/// `GuardAccount.nextSlot()` of `account` (`function nextSlot() view returns (uint64)`).
+pub async fn fetch_next_slot(url: &str, account: &Address) -> Result<u64> {
+    let data = hex0x(&selector("nextSlot()"));
+    let out = rpc(
+        url,
+        "eth_call",
+        json!([{"to": account.to_hex(), "data": data}, "latest"]),
+    )
+    .await?;
+    decode_u64_word(out.as_str().context("eth_call: result is not a string")?)
+        .with_context(|| format!("nextSlot() of {} (is it a GuardAccount?)", account.to_hex()))
+}
+
+fn decode_u64_word(hex: &str) -> Result<u64> {
+    let b = super::eth::from_hex0x(hex)?;
+    if b.len() != 32 {
+        bail!("expected one ABI word, got {} bytes", b.len());
+    }
+    if b[..24].iter().any(|&x| x != 0) {
+        bail!("value does not fit uint64");
+    }
+    Ok(u64::from_be_bytes(b[24..].try_into().expect("8 bytes")))
 }
 
 /// Check that the RPC endpoint serves `chain_id`.
@@ -194,9 +280,9 @@ mod tests {
         .unwrap();
         let line = ctx.line();
         assert!(line.starts_with("GUARD-CONTEXT chainId=31337 account=0x00000000000000000000000000000000000000aa identityRegistry=0x00000000000000000000000000000000000000bb agentId=42 aidHash=0x2222"));
-        assert!(
-            line.contains(" slot=9 notBefore=1700000000 deadline=1700000600 inputCommitment=0x")
-        );
+        assert!(line.contains(
+            " slot=9 notBefore=1700000000 deadline=1700000600 blockNumber=7 inputCommitment=0x"
+        ));
         assert_eq!(line.lines().count(), 1);
     }
 
@@ -217,5 +303,60 @@ mod tests {
         };
         assert!(mk(1_699_999_999, 1_800_000_000).is_err());
         assert!(mk(1_700_000_000, 1_700_000_000).is_err());
+    }
+
+    fn fresh() -> AidFreshness {
+        AidFreshness {
+            max_staleness_secs: 120,
+            max_decision_age_secs: 600,
+        }
+    }
+
+    #[test]
+    fn window_within_freshness() {
+        let f = fresh();
+        assert_eq!(plan_window(1000, 1010, &f, None).unwrap(), (1000, 1610));
+        assert_eq!(plan_window(1000, 1010, &f, Some(60)).unwrap(), (1000, 1070));
+        assert_eq!(
+            plan_window(1000, 1010, &f, Some(9999)).unwrap(),
+            (1000, 1610)
+        );
+        assert!(plan_window(1000, 1121, &f, None).is_err()); // stale
+        assert!(plan_window(1100, 1000, &f, None).is_err()); // future block
+    }
+
+    #[test]
+    fn session_time_rules() {
+        let f = fresh();
+        let mk = |nb, dl| {
+            GuardContext::new(
+                1,
+                "0x00000000000000000000000000000000000000aa",
+                "0x00000000000000000000000000000000000000bb",
+                "1",
+                [0; 32],
+                1,
+                nb,
+                dl,
+                block(),
+            )
+            .unwrap()
+        };
+        let ts = 1_700_000_000;
+        let ctx = mk(ts, ts + 600);
+        assert!(check_session_time(&ctx, ts + 5, &f).is_empty());
+        assert!(!check_session_time(&ctx, ts + 121, &f).is_empty()); // stale at t
+        assert!(!check_session_time(&ctx, ts - 31, &f).is_empty()); // block from the future
+        assert!(!check_session_time(&mk(ts, ts + 700), ts + 50, &f).is_empty()); // deadline too far
+        assert!(!check_session_time(&mk(ts + 200, ts + 300), ts + 5, &f).is_empty());
+        // notBefore too late
+    }
+
+    #[test]
+    fn decodes_next_slot() {
+        let w = format!("0x{:064x}", 42u64);
+        assert_eq!(decode_u64_word(&w).unwrap(), 42);
+        assert!(decode_u64_word("0x").is_err());
+        assert!(decode_u64_word(&format!("0x1{:063x}", 0)).is_err());
     }
 }

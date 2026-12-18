@@ -46,6 +46,8 @@ pub struct Settings {
     /// GUARD section with CLI overrides applied and paths resolved
     pub guard: GuardSection,
     pub force: bool,
+    /// GUARD: accept the ephemeral notary / public test key
+    pub insecure_test_notary: bool,
 }
 
 pub const ALL_TOOLS: &[&str] = &["portfolio", "coingecko", "polymarket"];
@@ -222,6 +224,7 @@ impl Settings {
             round_delay: (round_delay > 0).then(|| Duration::from_secs(round_delay)),
             guard,
             force: args.force,
+            insecure_test_notary: args.insecure_test_notary,
         })
     }
 

@@ -116,7 +116,8 @@ pub struct AgentArgs {
     #[arg(long = "system-prompt", env = "GUARD_SYSTEM_PROMPT", value_hint = ValueHint::FilePath)]
     pub system_prompt: Option<PathBuf>,
 
-    /// GUARD: first slot (default: config, else now / slot_seconds)
+    /// GUARD: first slot, for offline runs (default: the account's
+    /// `nextSlot()` via --rpc-url)
     #[arg(long, env = "GUARD_SLOT")]
     pub slot: Option<u64>,
 
@@ -144,6 +145,11 @@ pub struct AgentArgs {
     /// exactly what the attester refuses; use only for testing)
     #[arg(long)]
     pub force: bool,
+
+    /// GUARD: accept the ephemeral notary / TLSNotary's public test key
+    /// (anyone can sign with it; local tests only)
+    #[arg(long = "insecure-test-notary", env = "GUARD_INSECURE_TEST_NOTARY")]
+    pub insecure_test_notary: bool,
 }
 
 /// Parse prover kind from string (mirrors CLI crate's parser).

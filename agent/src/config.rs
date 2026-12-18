@@ -127,7 +127,7 @@ fn default_decimals() -> u8 {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GuardSection {
-    /// AID JSON document (`guard-aid/1`)
+    /// AID JSON document (`guard-aid/1.1`)
     pub aid: Option<PathBuf>,
     /// File with the exact system prompt bytes (sha256 must match the AID)
     pub system_prompt: Option<PathBuf>,
@@ -136,12 +136,11 @@ pub struct GuardSection {
     pub identity_registry: Option<String>,
     /// uint256 as a decimal string
     pub agent_id: Option<String>,
-    /// Action target (the mock DEX); must be in `aid.actions.targets`
+    /// Action target (the mock DEX); `swap` on it must be in `aid.actions.calls`
     pub target: Option<String>,
-    /// First slot; default `now / slot_seconds`
+    /// First slot, for offline runs; default: the account's `nextSlot()` via `rpc_url`
     pub slot: Option<u64>,
-    pub slot_seconds: Option<u64>,
-    /// deadline = notBefore + validity_secs
+    /// deadline = now + min(validity_secs, aid.freshness.maxDecisionAgeSecs)
     pub validity_secs: Option<u64>,
     pub gas_limit: Option<u64>,
     /// Trade sizes offered to the model, in basis points of the input balance
