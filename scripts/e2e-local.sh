@@ -97,18 +97,26 @@ TEST_NOTARY_PUB="0x037b48f19c139b6888fb5e383a4d72c2335186fd5858e7ae743ab4bf8e071
 NOTARY_PUB="$(grep -o 'pubkey: 0x[0-9a-f]*' notary.log | head -1 | cut -d' ' -f2)"
 [ -n "$NOTARY_PUB" ] || { echo "notary did not print its public key"; cat notary.log; exit 1; }
 
-# write_aid FILE NOTARY_KEY [SELECTOR]
+# The swap policy of the main AID: USDC/WETH only, at most 5000 USDC or
+# 2 WETH per swap, half the balance, 1% slippage.
+SWAP_POLICY='{"tokens":["0x00000000000000000000000000000000000000c1","0x00000000000000000000000000000000000000e1"],
+ "maxAmountIn":{"0x00000000000000000000000000000000000000c1":"5000000000","0x00000000000000000000000000000000000000e1":"2000000000000000000"},
+ "maxSlippageBps":100,"maxFractionBps":5000}'
+
+# write_aid FILE NOTARY_KEY [SELECTOR] [SWAP_POLICY_JSON]
 write_aid() {
+  local policy=""
+  [ -z "${4:-}" ] || policy=",\"swapPolicy\":$4"
   cat > "$1" <<JSON
 {"version":"guard-aid/1.1","name":"veritrade-e2e",
  "model":{"server":"localhost","path":"/v1/messages","model":"demo-claude-guard","temperature":0,"maxTokens":1024},
  "systemPromptSha256":"$SP_SHA","tools":[],"notaryKeys":["$2"],
  "freshness":{"maxStalenessSecs":300,"maxDecisionAgeSecs":600},
- "actions":{"targets":["$DEX"],"calls":[{"target":"$DEX","selector":"${3:-$SWAP_SELECTOR}"}]}}
+ "actions":{"targets":["$DEX"],"calls":[{"target":"$DEX","selector":"${3:-$SWAP_SELECTOR}"}]$policy}}
 JSON
 }
 
-# write_agent_toml FILE AID NOTARY_TOML BLOCK_TIMESTAMP OUT_DIR STATE_FILE
+# write_agent_toml FILE AID NOTARY_TOML BLOCK_TIMESTAMP OUT_DIR STATE_FILE [EXTRA_GUARD_TOML]
 write_agent_toml() {
   cat > "$1" <<TOML
 mode = "guard"
@@ -152,6 +160,7 @@ block_number = 12
 block_hash = "0x$(printf '%064d' 12)"
 block_timestamp = $4
 out_dir = "$5"
+${7:-}
 TOML
 }
 
@@ -184,7 +193,7 @@ check_slot() {
 
 guard_case() {
   echo "=== guard-agent-remote-eth (fresh notary key $NOTARY_PUB)"
-  write_aid aid.json "$NOTARY_PUB"
+  write_aid aid.json "$NOTARY_PUB" "$SWAP_SELECTOR" "$SWAP_POLICY"
   write_agent_toml agent.toml aid.json "mode = \"remote_non_tls\"
 domain = \"localhost\"
 port = $NOTARY_PORT_E2E" "$(date +%s)" guard-out guard-state/portfolio.json
@@ -223,13 +232,31 @@ port = $NOTARY_PORT_E2E" "$(( $(date +%s) - 1000 ))" guard-stale guard-state/sta
   write_aid aid-noswap.json "$NOTARY_PUB" 0xa9059cbb
   write_agent_toml agent-noswap.toml aid-noswap.json 'mode = "remote_non_tls"' "$(date +%s)" guard-noswap guard-state/noswap.json
   expect_agent_failure agent-noswap.toml "does not permit" --slot 400
+  # The reviewer's menu (all of the balance, 100% slippage => swap(..., minOut=0))
+  # is refused at startup, with and without a swap policy in the AID.
+  local drain='fractions_bps = [10000]
+slippage_bps = 10000'
+  write_agent_toml agent-drain.toml aid.json 'mode = "remote_non_tls"' "$(date +%s)" guard-drain guard-state/drain.json "$drain"
+  expect_agent_failure agent-drain.toml "GUARD mode refuses minOut = 0" --slot 500
+  write_aid aid-nopolicy.json "$NOTARY_PUB"
+  write_agent_toml agent-drain2.toml aid-nopolicy.json 'mode = "remote_non_tls"' "$(date +%s)" guard-drain2 guard-state/drain2.json "$drain"
+  expect_agent_failure agent-drain2.toml "GUARD mode refuses minOut = 0" --slot 501
+  # Within 100% slippage but past the policy: refused, not clamped.
+  write_agent_toml agent-big.toml aid.json 'mode = "remote_non_tls"' "$(date +%s)" guard-big guard-state/big.json 'fractions_bps = [10000]
+slippage_bps = 100'
+  expect_agent_failure agent-big.toml "exceed aid.actions.swapPolicy.maxFractionBps 5000" --slot 502
+  write_agent_toml agent-slip.toml aid.json 'mode = "remote_non_tls"' "$(date +%s)" guard-slip guard-state/slip.json 'slippage_bps = 500'
+  expect_agent_failure agent-slip.toml "exceeds aid.actions.swapPolicy.maxSlippageBps 100" --slot 503
+  for d in guard-drain guard-drain2 guard-big guard-slip; do
+    [ ! -e "$d" ] || { echo "$d: a refused menu still produced output"; exit 1; }
+  done
   # The mock rejects GUARD requests with extra keys or a second message.
   local body
   body='{"model":"m","system":"s","max_tokens":5,"temperature":0,"tools":[],"messages":[{"role":"user","content":"GUARD-CONTEXT x=1"}]}'
   [ "$(curl -s -o /dev/null -w '%{http_code}' --cacert ca.pem -H "x-api-key: $MODEL_API_KEY" \
       -H 'content-type: application/json' -d "$body" "https://localhost:$MODEL_PORT/v1/messages")" = 400 ] \
     || { echo "model-server accepted a GUARD request with tools"; exit 1; }
-  echo "    stale block, test notary, disallowed call and malformed request refused"
+  echo "    stale block, test notary, disallowed call, draining/over-policy menus and malformed request refused"
 
   echo "=== guard-agent-ephemeral-insecure (--insecure-test-notary: public test key, local only)"
   if ! timeout 600 "$BIN_DIR/agent" --config agent-eph.toml --rounds 1 --slot 200 --insecure-test-notary \
