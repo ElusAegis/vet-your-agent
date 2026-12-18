@@ -13,21 +13,21 @@ use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, Env
 /// - Console: respects `RUST_LOG` env var, defaults to `info`
 /// - File: trace level for `ai_passport` and `automated_benchmarks`, info for others
 ///
-/// Log files are saved to `benchmarks/logs/benchmark_{timestamp}.log`.
+/// Log files are saved to `$BENCHMARK_OUT_DIR/logs/benchmark_{timestamp}.log`.
 ///
 /// Returns a guard that must be kept alive for the duration of the program
 /// to ensure all logs are flushed.
 pub fn setup_logging() -> Result<tracing_appender::non_blocking::WorkerGuard> {
     // Create logs directory
-    let log_dir = std::path::Path::new("benchmarks/logs");
-    fs::create_dir_all(log_dir)?;
+    let log_dir = crate::results::benchmarks_dir()?.join("logs");
+    fs::create_dir_all(&log_dir)?;
 
     // Generate timestamped log filename
     let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
     let log_filename = format!("benchmark_{}.log", timestamp);
 
     // Create file appender
-    let file_appender = tracing_appender::rolling::never(log_dir, log_filename.clone());
+    let file_appender = tracing_appender::rolling::never(&log_dir, log_filename.clone());
     let (non_blocking_file, guard) = tracing_appender::non_blocking(file_appender);
 
     // Console filter: respect RUST_LOG env var, default to info

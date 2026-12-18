@@ -88,4 +88,8 @@ impl InputSource for InputSourceWrapper {
             .unwrap()
             .next_message(budget, config, past_messages)
     }
+
+    fn on_response(&mut self, reply: &ChatMessage) {
+        self.0.lock().unwrap().on_response(reply)
+    }
 }

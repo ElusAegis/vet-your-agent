@@ -72,6 +72,18 @@ pub const NOTARY_LOCAL: NotaryPreset = NotaryPreset {
     network_optimization: NetworkSetting::Latency,
 };
 
+/// In-process notary (TLSNotary public test key): no notary server needed.
+pub const NOTARY_EPHEMERAL: NotaryPreset = NotaryPreset {
+    name: "notary-ephemeral",
+    domain: "localhost",
+    domain_env: None,
+    port: 0,
+    mode: NotaryMode::Ephemeral,
+    max_sent_bytes: 64 * KIB,
+    max_recv_bytes: 64 * KIB,
+    network_optimization: NetworkSetting::Latency,
+};
+
 /// Remote notary preset (TLS on :7047; host from `BENCH_NOTARY_REMOTE_DOMAIN`).
 pub const NOTARY_REMOTE: NotaryPreset = NotaryPreset {
     name: "notary-remote",
@@ -97,8 +109,12 @@ pub const NOTARY_REMOTE_TEE: NotaryPreset = NotaryPreset {
 };
 
 /// All static notary presets.
-const STATIC_NOTARY_PRESETS: &[&NotaryPreset] =
-    &[&NOTARY_LOCAL, &NOTARY_REMOTE, &NOTARY_REMOTE_TEE];
+const STATIC_NOTARY_PRESETS: &[&NotaryPreset] = &[
+    &NOTARY_LOCAL,
+    &NOTARY_EPHEMERAL,
+    &NOTARY_REMOTE,
+    &NOTARY_REMOTE_TEE,
+];
 
 /// Get all available notary presets.
 pub fn all_notary_presets() -> Vec<&'static NotaryPreset> {

@@ -60,7 +60,7 @@ impl BenchmarkInputSource {
 
         // Core instruction that the model should follow
         let instruction = format!(
-            "Task #{round}: Write a detailed response of at least {words}\
+            "Task #{round}: Write a detailed response of at least {words} \
             words about the future of computing.",
             round = self.round + 1,
             words = words_to_request,
@@ -179,21 +179,8 @@ impl InputSource for BenchmarkInputSource {
         _config: &ProveConfig,
         past_messages: &[ChatMessage],
     ) -> anyhow::Result<Option<ChatMessage>> {
-        // Complete the previous round if there was one
-        if let Some(last) = past_messages.last() {
-            let response_size = last.content().len();
-            self.stats.complete_round(response_size);
-
-            // Print timing for the completed round
-            let round_durations = self.stats.round_durations_ms();
-            if let Some(&duration_ms) = round_durations.last() {
-                info!(
-                    "Round {}: {}ms (response: {} bytes)",
-                    self.round, duration_ms, response_size
-                );
-            }
-        }
-
+        // Rounds are completed in `on_response`: the last reply of a TLS
+        // session never comes back through `next_message`.
         // Check if we should continue
         if let Some(max) = self.max_rounds {
             if self.round >= max {
@@ -223,5 +210,17 @@ impl InputSource for BenchmarkInputSource {
         self.round += 1;
 
         Ok(Some(ChatMessage::user(message)))
+    }
+
+    fn on_response(&mut self, reply: &ChatMessage) {
+        let response_size = reply.content().len();
+        self.stats.complete_round(response_size);
+
+        if let Some(&duration_ms) = self.stats.round_durations_ms().last() {
+            info!(
+                "Round {}: {}ms (response: {} bytes)",
+                self.round, duration_ms, response_size
+            );
+        }
     }
 }
