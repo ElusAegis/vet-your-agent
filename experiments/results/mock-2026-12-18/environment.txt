@@ -1,0 +1,9 @@
+name: mock-2026-12-18
+date_utc: 2026-12-18T15:42:39Z
+git: 35506d34ecfaaeac383fc8da0320dd125cb44fc6
+host: Linux 6.18.44-fc-v2836 x86_64, 4 cpus
+model: custom-instant (mock model-server on localhost:3443)
+provers: direct,tls_single_shot,tls_per_message
+notaries: notary-local (standalone notary on 127.0.0.1:7047)
+rounds: 1,2,4  repetitions: 3  request_bytes: 500  response_bytes: 1000
+network_optimisation: latency,bandwidth

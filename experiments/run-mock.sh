@@ -95,6 +95,8 @@ for opt in "${opt_list[@]}"; do
     "$BIN_DIR/automated-benchmarks"
 done
 
+python3 "$REPO/experiments/overhead.py" "$OUT" > "$OUT/summary.md"
+echo "overhead table: $OUT/summary.md"
 if python3 -c "import numpy, scipy" 2>/dev/null; then
   python3 "$REPO/cli/scripts/analyze_benchmarks.py" --format report "$OUT"/*/*.jsonl > "$OUT/summary.txt"
   python3 "$REPO/cli/scripts/analyze_benchmarks.py" --format csv "$OUT"/*/*.jsonl > "$OUT/summary.csv"

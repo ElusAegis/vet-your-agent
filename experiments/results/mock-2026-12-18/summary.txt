@@ -1,0 +1,235 @@
+================================================================================
+BENCHMARK ANALYSIS REPORT
+================================================================================
+
+
+────────────────────────────────────────────────────────────────────────────────
+PROVER: Direct
+────────────────────────────────────────────────────────────────────────────────
+
+Runs: 6 successful / 6 total (100.0% success)
+
+📊 TOTAL DURATION
+  Mean:     66ms ± 18ms (std)
+  95% CI:   0.07s [0.05, 0.08]
+  Range:    [52ms, 96ms]
+  CV:       26.8%
+
+⏱️  SETUP TIME
+  Mean:     11ms ± 17ms (std)
+  95% CI:   0.01s [-0.01, 0.03]
+  CV:       149.9%
+
+🔄 AVERAGE ROUND DURATION (across all rounds)
+  Mean:     13ms ± 1ms (std)
+  95% CI:   13ms [13, 14]
+  N:        24 round observations
+
+📈 PER-ROUND BREAKDOWN
+  Round 1: 13ms ± 0ms (n=6, CV=3.1%)
+  Round 2: 12ms ± 2ms (n=6, CV=14.1%)
+  Round 3: 14ms ± 2ms (n=6, CV=11.2%)
+  Round 4: 14ms ± 2ms (n=6, CV=12.0%)
+
+📏 SAMPLE ADEQUACY
+  ⚠️  Consider more runs for reliable statistics
+     Reasons: CI width=56.4% >= 40% of mean
+     Estimated n for 10% CI width: ~111
+
+────────────────────────────────────────────────────────────────────────────────
+PROVER: TlsPerMessage (localhost) [Bandwidth]
+────────────────────────────────────────────────────────────────────────────────
+
+Runs: 9 successful / 9 total (100.0% success)
+
+📊 TOTAL DURATION
+  Mean:     677ms ± 201ms (std)
+  95% CI:   0.68s [0.52, 0.83]
+  Range:    [362ms, 910ms]
+  CV:       29.8%
+
+⏱️  SETUP TIME
+  Mean:     409ms ± 85ms (std)
+  95% CI:   0.41s [0.34, 0.47]
+  CV:       20.9%
+
+🔄 AVERAGE ROUND DURATION (across all rounds)
+  Mean:     114ms ± 55ms (std)
+  95% CI:   114ms [89, 139]
+  N:        21 round observations
+
+📈 PER-ROUND BREAKDOWN
+  Round 1: 159ms ± 39ms (n=9, CV=24.7%)
+  Round 2: 52ms ± 5ms (n=6, CV=9.1%)
+  Round 3: 131ms ± 42ms (n=3, CV=31.8%)
+  Round 4: 89ms ± 4ms (n=3, CV=4.7%)
+
+📏 SAMPLE ADEQUACY
+  ⚠️  Consider more runs for reliable statistics
+     Reasons: CI width=45.7% >= 40% of mean
+     Estimated n for 10% CI width: ~137
+
+────────────────────────────────────────────────────────────────────────────────
+PROVER: TlsPerMessage (localhost) [Latency]
+────────────────────────────────────────────────────────────────────────────────
+
+Runs: 9 successful / 9 total (100.0% success)
+
+📊 TOTAL DURATION
+  Mean:     521ms ± 200ms (std)
+  95% CI:   0.52s [0.37, 0.67]
+  Range:    [263ms, 777ms]
+  CV:       38.3%
+
+⏱️  SETUP TIME
+  Mean:     321ms ± 92ms (std)
+  95% CI:   0.32s [0.25, 0.39]
+  CV:       28.7%
+
+🔄 AVERAGE ROUND DURATION (across all rounds)
+  Mean:     85ms ± 30ms (std)
+  95% CI:   85ms [71, 99]
+  N:        21 round observations
+
+📈 PER-ROUND BREAKDOWN
+  Round 1: 106ms ± 25ms (n=9, CV=23.9%)
+  Round 2: 49ms ± 6ms (n=6, CV=12.8%)
+  Round 3: 90ms ± 22ms (n=3, CV=24.0%)
+  Round 4: 89ms ± 2ms (n=3, CV=2.3%)
+
+📏 SAMPLE ADEQUACY
+  ⚠️  Consider more runs for reliable statistics
+     Reasons: CV=38.3% >= 30%, CI width=58.9% >= 40% of mean
+     Estimated n for 10% CI width: ~226
+
+────────────────────────────────────────────────────────────────────────────────
+PROVER: TlsSingleShot (localhost) [Bandwidth]
+────────────────────────────────────────────────────────────────────────────────
+
+Runs: 9 successful / 9 total (100.0% success)
+
+📊 TOTAL DURATION
+  Mean:     1.35s ± 926ms (std)
+  95% CI:   1.35s [0.64, 2.06]
+  Range:    [417ms, 2.75s]
+  CV:       68.4%
+
+⏱️  SETUP TIME
+  Mean:     1.08s ± 784ms (std)
+  95% CI:   1.08s [0.48, 1.68]
+  CV:       72.6%
+
+🔄 AVERAGE ROUND DURATION (across all rounds)
+  Mean:     116ms ± 31ms (std)
+  95% CI:   116ms [102, 131]
+  N:        21 round observations
+
+📈 PER-ROUND BREAKDOWN
+  Round 1: 146ms ± 19ms (n=9, CV=13.2%)
+  Round 2: 83ms ± 10ms (n=6, CV=11.6%)
+  Round 3: 95ms ± 10ms (n=3, CV=10.4%)
+  Round 4: 116ms ± 12ms (n=3, CV=10.7%)
+
+📏 SAMPLE ADEQUACY
+  ⚠️  Consider more runs for reliable statistics
+     Reasons: CV=68.4% >= 30%, CI width=105.2% >= 40% of mean
+     Estimated n for 10% CI width: ~720
+
+────────────────────────────────────────────────────────────────────────────────
+PROVER: TlsSingleShot (localhost) [Latency]
+────────────────────────────────────────────────────────────────────────────────
+
+Runs: 9 successful / 9 total (100.0% success)
+
+📊 TOTAL DURATION
+  Mean:     1.14s ± 973ms (std)
+  95% CI:   1.14s [0.39, 1.89]
+  Range:    [267ms, 2.57s]
+  CV:       85.5%
+
+⏱️  SETUP TIME
+  Mean:     907ms ± 833ms (std)
+  95% CI:   0.91s [0.27, 1.55]
+  CV:       91.8%
+
+🔄 AVERAGE ROUND DURATION (across all rounds)
+  Mean:     99ms ± 18ms (std)
+  95% CI:   99ms [90, 107]
+  N:        21 round observations
+
+📈 PER-ROUND BREAKDOWN
+  Round 1: 105ms ± 19ms (n=9, CV=18.0%)
+  Round 2: 81ms ± 7ms (n=6, CV=8.8%)
+  Round 3: 96ms ± 11ms (n=3, CV=11.4%)
+  Round 4: 115ms ± 10ms (n=3, CV=8.3%)
+
+📏 SAMPLE ADEQUACY
+  ⚠️  Consider more runs for reliable statistics
+     Reasons: CV=85.5% >= 30%, CI width=131.5% >= 40% of mean
+     Estimated n for 10% CI width: ~1125
+
+
+================================================================================
+STATISTICAL SIGNIFICANCE TESTS (Welch's t-test)
+================================================================================
+
+TlsSingleShot (localhost) [Bandwidth] vs TlsPerMessage (localhost) [Bandwidth]:
+  t-statistic: 2.139
+  p-value:     0.0620
+  Cohen's d:   1.008 (large)
+  → No statistically significant difference detected
+
+TlsSingleShot (localhost) [Bandwidth] vs Direct:
+  t-statistic: 4.168
+  p-value:     0.0031 ***
+  Cohen's d:   1.965 (large)
+  → Difference is statistically significant (p < 0.05)
+
+TlsSingleShot (localhost) [Bandwidth] vs TlsSingleShot (localhost) [Latency]:
+  t-statistic: 0.480
+  p-value:     0.6374
+  Cohen's d:   0.226 (small)
+  → No statistically significant difference detected
+
+TlsSingleShot (localhost) [Bandwidth] vs TlsPerMessage (localhost) [Latency]:
+  t-statistic: 2.634
+  p-value:     0.0278 **
+  Cohen's d:   1.242 (large)
+  → Difference is statistically significant (p < 0.05)
+
+TlsPerMessage (localhost) [Bandwidth] vs Direct:
+  t-statistic: 9.048
+  p-value:     0.0000 ***
+  Cohen's d:   4.274 (large)
+  → Difference is statistically significant (p < 0.05)
+
+TlsPerMessage (localhost) [Bandwidth] vs TlsSingleShot (localhost) [Latency]:
+  t-statistic: -1.390
+  p-value:     0.1991
+  Cohen's d:   -0.655 (medium)
+  → No statistically significant difference detected
+
+TlsPerMessage (localhost) [Bandwidth] vs TlsPerMessage (localhost) [Latency]:
+  t-statistic: 1.651
+  p-value:     0.1182
+  Cohen's d:   0.778 (medium)
+  → No statistically significant difference detected
+
+Direct vs TlsSingleShot (localhost) [Latency]:
+  t-statistic: -3.303
+  p-value:     0.0108 **
+  Cohen's d:   -1.557 (large)
+  → Difference is statistically significant (p < 0.05)
+
+Direct vs TlsPerMessage (localhost) [Latency]:
+  t-statistic: -6.799
+  p-value:     0.0001 ***
+  Cohen's d:   -3.211 (large)
+  → Difference is statistically significant (p < 0.05)
+
+TlsSingleShot (localhost) [Latency] vs TlsPerMessage (localhost) [Latency]:
+  t-statistic: 1.862
+  p-value:     0.0968
+  Cohen's d:   0.878 (large)
+  → No statistically significant difference detected
+
