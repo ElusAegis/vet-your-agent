@@ -111,7 +111,9 @@ impl Settings {
             .max_total_sent(n.max_sent_kib.unwrap_or(64) * KIB)
             .max_total_recv(n.max_recv_kib.unwrap_or(64) * KIB)
             .max_decrypted_online(n.max_recv_kib.unwrap_or(64) * KIB)
-            .defer_decryption(true)
+            // Multi-round sessions must decrypt replies online; the capacity
+            // estimator re-enables deferral for single-exchange sessions.
+            .defer_decryption(false)
             .network_optimization(NetworkSetting::Bandwidth)
             .build()?;
 

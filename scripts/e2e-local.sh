@@ -182,6 +182,19 @@ TOML
 }
 guard_case
 
+# Trade mode: two rounds in one TLS session (replies must decrypt online).
+echo "=== trade-agent-tls-single"
+mkdir -p trade && (
+  cd trade
+  timeout 300 "$BIN_DIR/agent" --api-domain localhost --api-port "$MODEL_PORT" --model-provider openai \
+    --model demo-gpt-3.5-turbo --tools portfolio --prover tls-single --rounds 2 > ../trade.log 2>&1 \
+    || { echo "agent (trade) failed:"; tail -30 ../trade.log; exit 1; }
+  "$BIN_DIR/ai-passport" verify proofs/*.json --accept-key > ../trade.verify.log 2>&1 \
+    || { echo "verify failed"; cat ../trade.verify.log; exit 1; }
+  grep -q "Successfully verified" ../trade.verify.log
+)
+echo "    1 proof(s) verified"
+
 # Negative check: without the test CA the server certificate must not verify.
 if TLSN_EXTRA_ROOT_CA= "$BIN_DIR/ai-passport" verify proofs/*.json --accept-key > neg.log 2>&1; then
   echo "verification unexpectedly succeeded without the test CA"; exit 1
