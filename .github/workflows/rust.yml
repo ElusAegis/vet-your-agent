@@ -56,79 +56,26 @@ jobs:
           path: artefacts/*
           retention-days: 7
 
-  # End-to-end prove + verify against the local mock model server.
-  # Needs a TLS certificate for MODEL_API_DOMAIN that is trusted by the
-  # webpki root store, supplied via repository secrets. Skipped (not failed)
-  # on forks and when the secrets are absent.
+  # Offline end-to-end prove + verify: mock model server with a throw-away CA,
+  # ephemeral and standalone notary, secp256k1 and secp256k1eth attestations.
+  # Needs no secrets or API keys.
   e2e:
-    name: e2e prove/verify (mock model server)
+    name: e2e prove/verify (offline)
     needs: check
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      HAS_CERTS: ${{ secrets.MODEL_FULLCHAIN_PEM_B64 != '' && secrets.MODEL_PRIVKEY_PEM_B64 != '' }}
-      NOTARY_TYPE: ephemeral
-      MODEL_API_DOMAIN: api.proof-of-autonomy.elusaegis.xyz
-      MODEL_API_PORT: "3000"
-      MODEL_API_KEY: secret123
-      MODEL_SERVER_TLS_CERT: certs/fullchain.pem
-      MODEL_SERVER_TLS_KEY: certs/privkey.pem
+    timeout-minutes: 30
     steps:
-      - name: Skip notice
-        if: env.HAS_CERTS != 'true'
-        run: echo "::notice::MODEL_*_PEM_B64 secrets not available; skipping e2e."
-
       - uses: actions/checkout@v5
-        if: env.HAS_CERTS == 'true'
 
-      - uses: actions/download-artifact@v5
-        if: env.HAS_CERTS == 'true'
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: bins-${{ runner.os }}-${{ runner.arch }}
-          path: bin
+          key: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Prepare binaries, certs and hosts entry
-        if: env.HAS_CERTS == 'true'
-        env:
-          FULLCHAIN_B64: ${{ secrets.MODEL_FULLCHAIN_PEM_B64 }}
-          PRIVKEY_B64: ${{ secrets.MODEL_PRIVKEY_PEM_B64 }}
-        run: |
-          chmod +x bin/*
-          mkdir -p certs
-          echo "$FULLCHAIN_B64" | base64 -d > "$MODEL_SERVER_TLS_CERT"
-          echo "$PRIVKEY_B64"   | base64 -d > "$MODEL_SERVER_TLS_KEY"
-          chmod 600 "$MODEL_SERVER_TLS_KEY"
-          echo "127.0.0.1 $MODEL_API_DOMAIN" | sudo tee -a /etc/hosts
+      - name: Build release binaries
+        run: cargo build --release --locked --bins -p ai-passport -p model-server -p notary
 
-      - name: Start model-server
-        if: env.HAS_CERTS == 'true'
-        run: |
-          nohup ./bin/model-server > model-server.log 2>&1 &
-          for i in $(seq 1 30); do
-            if (exec 3<>/dev/tcp/127.0.0.1/$MODEL_API_PORT) 2>/dev/null; then exit 0; fi
-            sleep 1
-          done
-          echo "model-server did not start"; cat model-server.log; exit 1
-
-      - name: Prove (tls-single, ephemeral notary)
-        if: env.HAS_CERTS == 'true'
-        run: |
-          printf "Test message\nexit\n" | ./bin/ai-passport prove --prover tls-single --model-id demo-gpt-4o-mini
-          PROOF=$(find proofs -type f -name '*.json' | head -n 1)
-          test -n "$PROOF" || { echo "no proof produced"; ls -R; exit 1; }
-          echo "PROOF=$PROOF" >> "$GITHUB_ENV"
-
-      - name: Verify
-        if: env.HAS_CERTS == 'true'
-        run: ./bin/ai-passport verify "$PROOF" --accept-key
-
-      - uses: actions/upload-artifact@v4
-        if: env.HAS_CERTS == 'true'
-        with:
-          name: interaction-proof
-          path: proofs/
-          if-no-files-found: warn
-
-      - name: Logs on failure
-        if: failure()
-        run: sed -n '1,200p' model-server.log || true
+      - name: Run e2e
+        run: KEEP_E2E=1 scripts/e2e-local.sh target/release
