@@ -412,12 +412,13 @@ impl Run<'_> {
         };
         // Session label v1: the notary admits only the first session started
         // for (chainId, account, slot), and signs that it started.
+        let own_label = SessionLabel {
+            chain_id: ctx.chain_id,
+            account: Address::parse(&ctx.account)?.0,
+            slot,
+        };
         let label = match s.notary_session_label {
-            true => Some(SessionLabel {
-                chain_id: ctx.chain_id,
-                account: Address::parse(&ctx.account)?.0,
-                slot,
-            }),
+            true => Some(label_override()?.unwrap_or(own_label)),
             false => None,
         };
         let prover = match label {
@@ -479,6 +480,11 @@ impl Run<'_> {
             Some(label) => {
                 let (start, p) = check_session_start(&slot_dir, &label, &summary)?;
                 problems.extend(p);
+                if label != own_label {
+                    problems.push(format!(
+                        "session label {label} is not this slot's ({own_label}): an attester refuses it"
+                    ));
+                }
                 Some(start)
             }
             None => None,
@@ -594,6 +600,25 @@ impl Run<'_> {
             manifest_path.display()
         );
         Ok(manifest_path)
+    }
+}
+
+/// Adversarial testing only: `GUARD_SESSION_LABEL_OVERRIDE=<chainId>:<account>:<slot>`
+/// makes the agent ask the notary for that label instead of its own, i.e. what
+/// a host with a patched binary could do to get a second session for a slot
+/// under a label nobody started yet. The agent still flags the mismatch, and an
+/// attester refuses the presentation (its label must equal the GUARD-CONTEXT's
+/// chainId, account and slot). Used by GUARD's local demo.
+fn label_override() -> Result<Option<SessionLabel>> {
+    match std::env::var("GUARD_SESSION_LABEL_OVERRIDE") {
+        Ok(v) if !v.is_empty() => {
+            let label: SessionLabel = v
+                .parse()
+                .with_context(|| format!("GUARD_SESSION_LABEL_OVERRIDE={v}"))?;
+            warn!("  GUARD_SESSION_LABEL_OVERRIDE: asking the notary for {label}");
+            Ok(Some(label))
+        }
+        _ => Ok(None),
     }
 }
 
