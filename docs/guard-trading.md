@@ -518,3 +518,17 @@ target/release/agent --mode guard --rpc-url http://127.0.0.1:8545   # slot = acc
 The AID must list the notary's compressed public key (printed at startup) in
 `notaryKeys`; `agent/guard/aid.example.json` is a template with the
 `systemPromptSha256` of `agent/guard/system-prompt.txt`.
+
+### Network latency between prover and notary
+
+Everything above runs the prover and the notary on one machine, which gives
+optimistic numbers: an MPC-TLS session is chatty and moves a few hundred MB
+from prover to notary. The guard repository's measurement harness
+(`scripts/bench-session.sh`, docs/DEMO.md "Measuring") puts a userspace network
+emulator (`scripts/netem-proxy.py`: one-way delay, shared bandwidth cap and
+jitter per direction; no root, macOS and Linux) between the agent and the
+notary's MPC-TLS port and feed, with profiles `lan` (0.5 ms one way, 1 Gbit/s),
+`region` (5 ms, 200 Mbit/s) and `continent` (60 ms, 50 Mbit/s). By hand: run
+`python3 -I scripts/netem-proxy.py --profile region --forward
+127.0.0.1:17047=127.0.0.1:7047 --forward 127.0.0.1:17050=127.0.0.1:7050` and
+point the agent's `[notary] port` and `session_feed` at 17047 / 17050.
