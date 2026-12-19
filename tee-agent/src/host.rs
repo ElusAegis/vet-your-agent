@@ -864,20 +864,12 @@ pub async fn report_abort(
     // Witnesses may hold different startedAt (split rounds, missed at different rounds, a fast clock). Each
     // re-signs at any later time it has reached, so take T = the k-th smallest start and ask every witness whose
     // start is at or before T to sign at T. A start in the future (a bad clock) is never needed.
-    // Starts name the sessionHost at admission; keep the host most witnesses name (normally all of them).
-    let mut by_host: BTreeMap<Address, usize> = BTreeMap::new();
-    for (_, s) in &starts {
-        *by_host.entry(s.host).or_default() += 1;
-    }
-    let main_host = by_host
-        .into_iter()
-        .max_by_key(|(_, n)| *n)
-        .map(|(h, _)| h)
-        .expect("starts");
+    // Starts name the sessionHost at admission; the contract checks the one it holds now, so keep only those.
+    let main_host = ITeeAccount::new(account, &rp).sessionPolicy().call().await?.sessionHost;
     starts.retain(|(_, s)| s.host == main_host);
     ensure!(
         starts.len() >= k,
-        "fewer than {k} starts name the same host"
+        "fewer than {k} starts name the account's sessionHost {main_host}"
     );
     let mut times: Vec<u64> = starts.iter().map(|(_, s)| s.started_at).collect();
     times.sort_unstable();
