@@ -8,13 +8,16 @@ The policy is a small MLP over the last 16 basis-point returns of an on-chain pr
 (SELL, HOLD, BUY). EZKL (Halo2 over KZG/BN254) proves the inference, and guard's `ZkmlVerifier` checks the proof
 with the Solidity verifier EZKL generates.
 
-Each slot has exactly one acceptable outcome, and the agent only computes it:
+At any moment the account has exactly one acceptable outcome, and the agent only computes it:
 
-1. `begin(account)` (anyone may call it) fixes a drand round `R` at least two rounds ahead.
+1. The root calls `activate()` once, which anchors the first decision two drand rounds ahead. Each later decision
+   is anchored a fixed number of rounds (the cadence) after the previous anchor, whenever the previous outcome
+   landed. `currentAnchor(account)` gives the live round `R`.
 2. At the round's time `T`, the agent fetches round `R` from drand. It submits the round to `DrandBeacon`, which
    checks the BLS signature on chain (EIP-2537).
 3. It reads the slot's inputs from `ZkmlVerifier.slotInputs`: the 17 feed rounds up to `T` and their integer
-   returns. It proves the circuit on them, and checks that its own features equal the chain's.
+   returns. It proves the circuit on them, and checks that its own features equal the chain's. A stale feed forces
+   HOLD and needs no proof.
 4. `expectedIntent` turns the logits and the beacon into the one swap or NoAction. The agent submits it with
    `abi.encode(proof, logits)` as evidence.
 

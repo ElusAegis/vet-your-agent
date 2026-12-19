@@ -5,7 +5,7 @@
     python -m zkml_agent.cli run --rpc .. --deployment .. --build OUT_DIR --drand URL [--slots N]
     python -m zkml_agent.cli bench OUT_DIR [--n 50]             proving-time benchmark (set ZKML_MACHINE)
 
-`run` needs no special key: begin, beacon submission and execution are permissionless, so the "host" here is any
+`run` needs no special key: beacon submission and execution are permissionless, so the "host" here is any
 party with the public circuit (SUBMITTER_PK pays gas). Per slot it prints one JSON line with its timings.
 """
 
@@ -40,15 +40,13 @@ def cmd_run(a) -> None:
     me = Account.from_key(os.environ["SUBMITTER_PK"])
     acct = dep["account"]
     machine = os.environ.get("ZKML_MACHINE", "unlabelled")
-    for _ in range(a.slots):
+    done = 0
+    while done < a.slots:
         rec: dict = {"machine": machine}
         t_start = time.time()
         slot = c["account"].functions.nextSlot().call()
-        rnd = c["zkml"].functions.anchor(acct, slot).call()
-        if rnd == 0:
-            r = chain.send(w3, me, c["zkml"].functions.begin(acct))
-            rec["begin_gas"] = r["gasUsed"]
-            rnd = c["zkml"].functions.anchor(acct, slot).call()
+        # The live anchor is fixed by the previous anchor (or activation), not by us.
+        rnd = c["zkml"].functions.currentAnchor(acct).call()
         T = c["beacon"].functions.roundTime(rnd).call()
         rec.update(slot=slot, round=rnd, anchor_time=T)
         # The decision is unknowable until T: wait for the round.
@@ -65,27 +63,53 @@ def cmd_run(a) -> None:
         if not c["beacon"].functions.hasRound(rnd).call():
             _wait_chain_after(w3, T - 1)  # gas estimation runs on the latest block: it must be at or after T
             t0 = time.time()
-            r = chain.send(w3, me, c["beacon"].functions.submit(rnd, g1_uncompressed(b["signature"])))
-            rec["beacon_submit_s"] = round(time.time() - t0, 3)
-            rec["beacon_submit_gas"] = r["gasUsed"]
+            try:
+                r = chain.send(w3, me, c["beacon"].functions.submit(rnd, g1_uncompressed(b["signature"])))
+                rec["beacon_submit_s"] = round(time.time() - t0, 3)
+                rec["beacon_submit_gas"] = r["gasUsed"]
+            except Exception:  # noqa: BLE001  someone else submitted it first: fine
+                if not c["beacon"].functions.hasRound(rnd).call():
+                    raise
         _wait_chain_after(w3, T)
-        _, _, rand, k, prices, bps = c["zkml"].functions.slotInputs(acct, slot).call()
-        p = prove(Path(a.build), list(prices))
-        if p.bps != list(bps):
-            sys.exit(f"slot {slot}: local features {p.bps} differ from the chain's {list(bps)}")
-        rec.update(feed_round=k, witness_s=round(p.witness_s, 3), prove_s=round(p.prove_s, 3),
-                   local_verify_s=round(p.verify_s, 3), logits=p.logits, proof_bytes=len(p.proof_hex) // 2 - 1)
-        action, intent = c["zkml"].functions.expectedIntent(acct, slot, p.logits).call()
-        ev = chain.evidence(p.proof_hex, p.logits)
-        t0 = time.time()
-        if action == 1:
-            r = chain.send(w3, me, c["account"].functions.recordNoAction(slot, intent[5], intent[6], intent[7], ev))
+        if c["zkml"].functions.currentAnchor(acct).call() != rnd:
+            print(json.dumps(dict(rec, skipped="anchor window closed before submission")), flush=True)
+            continue
+        _, _, rand, k, stale, prices, bps = c["zkml"].functions.slotInputs(acct).call()
+        if stale:
+            logits, proof_hex = [0, 0, 0], "0x"
+            rec.update(feed_round=k, stale=True)
         else:
-            r = chain.send(w3, me, c["account"].functions.executeAgent(tuple(intent), ev))
+            p = prove(Path(a.build), list(prices))
+            if p.bps != list(bps):
+                sys.exit(f"slot {slot}: local features {p.bps} differ from the chain's {list(bps)}")
+            logits, proof_hex = p.logits, p.proof_hex
+            rec.update(feed_round=k, witness_s=round(p.witness_s, 3), prove_s=round(p.prove_s, 3),
+                       local_verify_s=round(p.verify_s, 3), logits=p.logits, proof_bytes=len(p.proof_hex) // 2 - 1)
+        action, intent = c["zkml"].functions.expectedIntent(acct, slot, logits).call()
+        ev = chain.evidence(proof_hex, logits)
+        if time.time() > intent[6]:
+            print(json.dumps(dict(rec, skipped="deadline passed")), flush=True)
+            continue
+        t0 = time.time()
+        try:
+            if action == 1:
+                fn = c["account"].functions.recordNoAction(slot, intent[5], intent[6], intent[7], ev)
+            else:
+                fn = c["account"].functions.executeAgent(tuple(intent), ev)
+            r = chain.send(w3, me, fn)
+        except Exception as e:  # noqa: BLE001  another submitter landed it, or the swap reverted
+            if c["account"].functions.nextSlot().call() > slot:
+                print(json.dumps(dict(rec, action=ACTIONS[action], landed_by="someone else")), flush=True)
+                done += 1
+                continue
+            print(json.dumps(dict(rec, action=ACTIONS[action], error=str(e)[:200])), flush=True)
+            time.sleep(1)
+            continue
         rec.update(action=ACTIONS[action], submit_s=round(time.time() - t0, 3), outcome_gas=r["gasUsed"],
                    tx=r["transactionHash"].hex(), after_anchor_s=round(time.time() - T, 3),
                    slot_total_s=round(time.time() - t_start, 3), randomness=rand.hex())
         print(json.dumps(rec), flush=True)
+        done += 1
 
 
 def cmd_market(a) -> None:

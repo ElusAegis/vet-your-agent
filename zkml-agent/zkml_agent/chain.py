@@ -42,9 +42,8 @@ ACCOUNT_ABI = [
     _fn("recordNoAction", ["uint64", "uint64", "uint64", "bytes32", "bytes"], [], "nonpayable"),
 ]
 ZKML_ABI = [
-    _fn("begin", ["address"], ["uint64", "uint64"], "nonpayable"),
-    _fn("anchor", ["address", "uint64"], ["uint64"]),
-    _fn("slotInputs", ["address", "uint64"], ["uint64", "uint64", "bytes32", "uint256", "uint256[]", "int256[]"]),
+    _fn("currentAnchor", ["address"], ["uint64"]),
+    _fn("slotInputs", ["address"], ["uint64", "uint64", "bytes32", "uint256", "bool", "uint256[]", "int256[]"]),
     _fn("expectedIntent", ["address", "uint64", "int256[3]"], ["uint8", INTENT]),
     _fn("window", [], ["uint16"]),
 ]
