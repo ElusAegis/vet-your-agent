@@ -6,9 +6,10 @@
 
 use ai_passport::session_label::chain::{NEXT_SLOT_SIG, PAUSED_SIG, SESSION_POLICY_SIG};
 use ai_passport::session_label::{
-    chain::selector, eth_address, hex0x, request_session_start, AccountState, Admission, ChainView,
-    RpcChainView, SessionLabel, SessionLog, SessionPolicy, SessionRequest, SessionSigner,
-    SessionStart, SlotState, ALREADY_STARTED,
+    chain::selector, eth_address, hex0x, request_session_start, AccountState, Admission,
+    BeaconSource, ChainInfo, ChainView, DrandClient, LocalBeacon, RpcChainView, SessionLabel,
+    SessionLog, SessionPolicy, SessionRequest, SessionSigner, SessionStart, SlotState,
+    ALREADY_STARTED,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -154,6 +155,7 @@ struct Notary {
     child: Child,
     port: u16,
     feed: u16,
+    _drand: Drand,
 }
 
 impl Drop for Notary {
@@ -161,6 +163,49 @@ impl Drop for Notary {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// A `drand-local` child (quicknet scheme, test key).
+struct Drand {
+    child: Child,
+    url: String,
+    info: PathBuf,
+}
+
+impl Drop for Drand {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_drand(dir: &Path, period: u64) -> Drand {
+    let port = free_port();
+    let info = dir.join(format!("drand-info-{port}.json"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drand-local"))
+        .args(["--listen", &format!("127.0.0.1:{port}")])
+        .args(["--period", &period.to_string()])
+        .arg("--write-info")
+        .arg(&info)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(dir.join(format!("drand-{port}.log"))).unwrap(),
+        ))
+        .spawn()
+        .expect("spawning drand-local");
+    for _ in 0..400 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() && info.exists() {
+            return Drand {
+                child,
+                url: format!("http://127.0.0.1:{port}"),
+                info,
+            };
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("drand-local never listened on {port}");
 }
 
 fn free_port() -> u16 {
@@ -171,9 +216,14 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn spawn_notary(log: &Path, out: &Path, rpc: &str) -> (Child, u16, u16) {
+fn spawn_notary(log: &Path, out: &Path, rpc: &str, drand: &Drand) -> (Child, u16, u16) {
     let (port, feed) = (free_port(), free_port());
     let child = Command::new(env!("CARGO_BIN_EXE_notary"))
+        .args(["--drand-url", &drand.url])
+        .arg("--drand-chain")
+        .arg(&drand.info)
+        // Tests fire many admissions from 127.0.0.1 at once.
+        .args(["--session-peer-inflight", "1000"])
         .args(["--listen", "127.0.0.1", "--port", &port.to_string()])
         .arg("--insecure-test-key")
         .arg("--session-log")
@@ -197,8 +247,14 @@ fn spawn_notary(log: &Path, out: &Path, rpc: &str) -> (Child, u16, u16) {
 }
 
 async fn start_notary(log: &Path, out: &Path, rpc: &str) -> Notary {
-    let (child, port, feed) = spawn_notary(log, out, rpc);
-    let notary = Notary { child, port, feed };
+    let drand = spawn_drand(log.parent().unwrap(), 3);
+    let (child, port, feed) = spawn_notary(log, out, rpc, &drand);
+    let notary = Notary {
+        child,
+        port,
+        feed,
+        _drand: drand,
+    };
     for _ in 0..200 {
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
             return notary;
@@ -273,7 +329,8 @@ async fn admits_first_start_refuses_second_and_survives_restart() {
     );
 
     // A second notary on the same log fails fast (exclusive lock).
-    let (mut child, _, _) = spawn_notary(&log, &dir.join("notary-dup.log"), &rpc.url);
+    let drand = spawn_drand(&dir, 3);
+    let (mut child, _, _) = spawn_notary(&log, &dir.join("notary-dup.log"), &rpc.url, &drand);
     let status = tokio::task::spawn_blocking(move || child.wait())
         .await
         .unwrap()
@@ -361,6 +418,10 @@ async fn refusals_do_not_consume_the_slot_and_feed_serves_starts() {
 
     let list: Vec<SessionStart> = c.get(&list_url).send().await.unwrap().json().await.unwrap();
     assert_eq!(list, std::slice::from_ref(&start));
+    // v1.2: the published start carries the drand round, nonce and client
+    // random (before the handshake), and they re-derive.
+    let e = list[0].checked_entropy().unwrap();
+    assert!(e.drand_round > 0);
     let one = c
         .get(format!("{base}/sessions/31337/{ACCOUNT}/5"))
         .send()
@@ -489,7 +550,19 @@ async fn admission_latency() {
         ..good_state(0)
     })));
     let log = Arc::new(SessionLog::open(&dir.join("inproc.jsonl"), notary.address).unwrap());
-    let adm = Arc::new(Admission::new(log, notary, chain.clone(), 31337));
+    let drand = spawn_drand(&dir, 3);
+    let beacon = Arc::new(
+        DrandClient::connect(&drand.url, Some(ChainInfo::from_file(&drand.info).unwrap()))
+            .await
+            .unwrap(),
+    );
+    let adm = Arc::new(Admission::new(
+        log,
+        notary,
+        chain.clone(),
+        31337,
+        beacon.clone(),
+    ));
     let mut inproc = Vec::new();
     for slot in 0..runs {
         chain.0.lock().unwrap().next_slot = slot;
@@ -537,6 +610,40 @@ async fn admission_latency() {
     println!(
         "admission x{runs}, notary binary + localhost mock RPC (connect + rt):    {}",
         stats(&mut total)
+    );
+    // (c) the drand part alone: fetch /public/latest + BLS verify (what an
+    // admission pays once per period; cached otherwise), and verify alone.
+    let mut fetch = Vec::new();
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        beacon.fetch(None).await.unwrap();
+        fetch.push(t0.elapsed());
+    }
+    let b = beacon.fetch(None).await.unwrap();
+    let chain_v = beacon.info.verifier().unwrap();
+    let mut verify = Vec::new();
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        chain_v.verify(b.round, &b.signature).unwrap();
+        verify.push(t0.elapsed());
+    }
+    let mut nonce = Vec::new();
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        std::hint::black_box(rand::random::<[u8; 32]>());
+        nonce.push(t0.elapsed());
+    }
+    println!(
+        "drand x{runs}: GET /public/latest + BLS verify (drand-local, uncached):  {}",
+        stats(&mut fetch)
+    );
+    println!(
+        "drand x{runs}: BLS verify only (quicknet scheme):                       {}",
+        stats(&mut verify)
+    );
+    println!(
+        "nonce x{runs}: 32 bytes from the CSPRNG:                                 {}",
+        stats(&mut nonce)
     );
     drop(n);
     std::fs::remove_dir_all(&dir).ok();
@@ -634,4 +741,103 @@ impl WithGrace for AccountState {
         self.abort_grace = g;
         self
     }
+}
+
+/// drand-local serves drand's API; DrandClient verifies every round against
+/// the pinned chain, caches per period, and refuses another chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drand_local_round_trip() {
+    let dir = tmp("drand");
+    let d = spawn_drand(&dir, 1);
+    let pinned = ChainInfo::from_file(&d.info).unwrap();
+    let client = DrandClient::connect(&d.url, Some(pinned.clone()))
+        .await
+        .unwrap();
+    let a = client.latest().await.unwrap();
+    assert!(a.round > 0);
+    assert_eq!(a.round_time, pinned.round_time(a.round));
+    // The same test key recomputes the same round.
+    let local = LocalBeacon::new(
+        &ai_passport::session_label::drand::LOCAL_TEST_SECRET,
+        pinned.genesis_time,
+        1,
+    )
+    .unwrap();
+    assert_eq!(local.info, pinned);
+    assert_eq!(
+        hex::encode(a.signature),
+        local.beacon(a.round).signature,
+        "drand-local signs with the test key"
+    );
+    let one = client.fetch(Some(1)).await.unwrap();
+    assert_eq!(one.round, 1);
+    // A round in the future is not served.
+    assert!(client.fetch(Some(a.round + 100)).await.is_err());
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let b = client.latest().await.unwrap();
+    assert!(b.round > a.round, "{} then {}", a.round, b.round);
+    println!(
+        "drand-local chain {} round {} -> {} (randomness {})",
+        pinned.hash,
+        a.round,
+        b.round,
+        hex::encode(b.randomness())
+    );
+    // Pinned to another chain (another key): refused at connect.
+    let other = LocalBeacon::new(&[0x55; 32], pinned.genesis_time, 1).unwrap();
+    let err = DrandClient::connect(&d.url, Some(other.info))
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("not the pinned"), "{err:#}");
+    // The real quicknet chain is not what drand-local serves either.
+    assert!(DrandClient::connect(&d.url, Some(ChainInfo::quicknet()))
+        .await
+        .is_err());
+    drop(d);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// --session-log needs --drand-url; a --drand-chain the endpoint does not
+/// serve stops the notary at startup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notary_needs_a_verified_drand_chain() {
+    let dir = tmp("drand-flags");
+    let rpc = mock_rpc(good_state(1)).await;
+    let run = |extra: Vec<String>| {
+        let out = Command::new(env!("CARGO_BIN_EXE_notary"))
+            .args(["--listen", "127.0.0.1", "--port", &free_port().to_string()])
+            .arg("--insecure-test-key")
+            .arg("--session-log")
+            .arg(dir.join("s.jsonl"))
+            .arg("--allow-plaintext-sessions")
+            .args(["--session-rpc", &rpc.url])
+            .args(extra)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout)
+    };
+    // The mock RPC runs on another worker while this one blocks.
+    let e = tokio::task::block_in_place(|| run(vec![]));
+    assert!(e.contains("--session-log needs --drand-url"), "{e}");
+    let d = spawn_drand(&dir, 3);
+    let wrong = dir.join("quicknet.json");
+    std::fs::write(
+        &wrong,
+        serde_json::to_string(&ChainInfo::quicknet()).unwrap(),
+    )
+    .unwrap();
+    let e = tokio::task::block_in_place(|| {
+        run(vec![
+            "--drand-url".into(),
+            d.url.clone(),
+            "--drand-chain".into(),
+            wrong.display().to_string(),
+        ])
+    });
+    assert!(e.contains("not the pinned"), "{e}");
+    drop(d);
+    std::fs::remove_dir_all(&dir).ok();
 }
