@@ -1,4 +1,5 @@
-//! GUARD session label v1.1 ("first started session counts").
+//! GUARD session label v1.2 ("first started session counts", with drand and
+//! notary entropy in the TLS handshake).
 //!
 //! A notary run with `--session-log` admits at most one MPC-TLS session per
 //! `(chainId, account, slot)`, and only for the account's host. Before the
@@ -7,32 +8,45 @@
 //! ```text
 //! prover -> notary:  b"GRD1" || u32_be(len) ||
 //!                    {"chainId":..,"account":"0x..","slot":..,"host":"0x..","expiry":..,"signature":"0x<65>"}
-//! notary -> prover:  u32_be(len) || {"ok":true,"startedAt":..,"signature":"0x<r||s||v>"}
+//! notary -> prover:  u32_be(len) || {"ok":true,"startedAt":..,"signature":"0x<r||s||v>",
+//!                                     "drandRound":..,"drandSignature":"0x<48>","nonce":"0x<32>",
+//!                                     "clientRandom":"0x<32>"}
 //!                                 | {"ok":false,"error":"<text>"}   (then the notary closes)
 //! ```
+//!
+//! v1.2 (spec H, I, J): with the label inserted the notary takes the latest
+//! drand round R (verified, [`drand`]) and a fresh nonce N and derives
+//! `client_random = sha256("GUARD-TLS-CR-v1" || u64_be(R) || sig_R || N ||
+//! abi.encode(chainId, account, slot, host, startedAt))` ([`derive_client_random`]),
+//! logs and publishes it with the start, and replies with it. The prover uses
+//! it as its ClientHello random; the notary (MPC-TLS follower) refuses any
+//! other (vendored tlsn patch). The attestation carries a `guard.session.v2`
+//! extension ([`SessionExtension`]) with the drand round, nonce and the
+//! notary's `finishedAt`.
 //!
 //! The request is the host's EIP-712 `SessionRequest`. The notary checks it
 //! (signature, expiry, and over RPC the account's `sessionPolicy()`,
 //! `paused()` and `nextSlot()`, see [`admission`]), then check-and-inserts the
 //! label in its fsync'ed log ([`log`]) and replies with its EIP-712
-//! `SessionStart` signature. After the session it adds a `guard.session.v1`
-//! extension `abi.encode(uint256 chainId, address account, uint64 slot,
-//! address host, uint64 startedAt)` to the attestation. Starts are published
+//! `SessionStart` signature (unchanged from v1.1). Starts are published
 //! on the notary's HTTP feed (`--session-feed`) so that a withheld start is
 //! reportable by anyone.
 
 pub mod admission;
 pub mod chain;
+pub mod drand;
 pub mod log;
 
 pub use admission::{Admission, Refusal};
 pub use chain::{AccountState, ChainView, RpcChainView, SessionPolicy, SlotState};
-pub use log::{AdmitError, FileStore, LogStore, SessionLog, FEED_MAX_LIMIT};
+pub use drand::{BeaconSource, ChainInfo, DrandClient, LocalBeacon, VerifiedBeacon};
+pub use log::{AdmitError, AdmitInput, FileStore, LogStore, SessionLog, FEED_MAX_LIMIT};
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -44,8 +58,10 @@ use tlsn::attestation::Extension;
 pub const MAGIC: &[u8; 4] = b"GRD1";
 /// Maximum preamble / reply JSON length.
 pub const MAX_LEN: usize = 1024;
-/// Attestation extension id.
-pub const EXTENSION_ID: &[u8] = b"guard.session.v1";
+/// Attestation extension id (v1.2; v1.1's was `guard.session.v1`).
+pub const EXTENSION_ID: &[u8] = b"guard.session.v2";
+/// Domain tag of the client random derivation.
+pub const CLIENT_RANDOM_DOMAIN: &[u8] = b"GUARD-TLS-CR-v1";
 /// Refusal text for a second start of the same label.
 pub const ALREADY_STARTED: &str = "slot already started";
 /// A SessionRequest may expire at most this far in the future (spec v1.1 B).
@@ -53,8 +69,14 @@ pub const MAX_EXPIRY_AHEAD: u64 = 300;
 /// How long ahead the prover dates its SessionRequest's expiry.
 pub const REQUEST_VALIDITY: u64 = 120;
 /// How long the prover waits for the notary's GRD1 reply (the notary reads
-/// the chain before admitting).
+/// the chain and the beacon before admitting).
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The notary does not insert a label later than this after it has read the
+/// preamble (it refuses, "retry", without consuming the slot). The margin to
+/// [`REPLY_TIMEOUT`] covers the preamble's transit and the reply's: a prover
+/// that gave up waiting can trust that a start not on the feed
+/// [`REPLY_TIMEOUT`] after its request never happens.
+pub const ADMIT_DEADLINE: Duration = Duration::from_secs(20);
 
 pub const DOMAIN_NAME: &str = "GUARD SessionLog";
 pub const DOMAIN_VERSION: &str = "1";
@@ -246,22 +268,22 @@ impl StartedSession {
         self.label.words(&self.host, self.started_at)
     }
 
-    /// Decode a `guard.session.v1` extension value (5 ABI words).
+    /// Decode the 5 ABI words (v1.1's extension value, the head of v2's).
     pub fn abi_decode(v: &[u8]) -> Result<Self> {
         if v.len() != 160 {
-            bail!("guard.session.v1 value must be 160 bytes, got {}", v.len());
+            bail!("label value must be 160 bytes, got {}", v.len());
         }
         let word = |i: usize| -> Result<u64> {
             let w = &v[i * 32..(i + 1) * 32];
             if w[..24].iter().any(|&b| b != 0) {
-                bail!("guard.session.v1 word {i} exceeds 64 bits");
+                bail!("label word {i} exceeds 64 bits");
             }
             Ok(u64::from_be_bytes(w[24..].try_into().unwrap()))
         };
         let addr = |i: usize| -> Result<[u8; 20]> {
             let w = &v[i * 32..(i + 1) * 32];
             if w[..12].iter().any(|&b| b != 0) {
-                bail!("guard.session.v1 word {i} is not an address");
+                bail!("label word {i} is not an address");
             }
             Ok(w[12..].try_into().unwrap())
         };
@@ -274,14 +296,6 @@ impl StartedSession {
             host: addr(3)?,
             started_at: word(4)?,
         })
-    }
-
-    /// The attestation extension for this start.
-    pub fn extension(&self) -> Extension {
-        Extension {
-            id: EXTENSION_ID.to_vec(),
-            value: self.abi_encode(),
-        }
     }
 
     /// EIP-712 `SessionStart` digest.
@@ -298,6 +312,190 @@ impl std::fmt::Display for StartedSession {
             self.label,
             hex0x(&self.host),
             self.started_at
+        )
+    }
+}
+
+pub(crate) mod hex_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer, const N: usize>(b: &[u8; N], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&super::hex0x(b))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(
+        d: D,
+    ) -> Result<[u8; N], D::Error> {
+        let s = String::deserialize(d)?;
+        let v = hex::decode(s.trim_start_matches("0x")).map_err(serde::de::Error::custom)?;
+        v.try_into().map_err(|v: Vec<u8>| {
+            serde::de::Error::custom(format!("expected {N} bytes, got {}", v.len()))
+        })
+    }
+}
+
+/// `client_random = sha256("GUARD-TLS-CR-v1" || u64_be(drandRound) ||
+/// drandSignature (48 B) || nonce (32 B) || abi.encode(chainId, account, slot,
+/// host, startedAt))` (spec v1.2 I).
+pub fn derive_client_random(
+    drand_round: u64,
+    drand_signature: &[u8; 48],
+    nonce: &[u8; 32],
+    started: &StartedSession,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(CLIENT_RANDOM_DOMAIN);
+    h.update(drand_round.to_be_bytes());
+    h.update(drand_signature);
+    h.update(nonce);
+    h.update(started.abi_encode());
+    h.finalize().into()
+}
+
+/// The notary's entropy for one admitted session: the drand round it
+/// admitted on, its nonce, and the TLS client random derived from both and
+/// the start (log, feed, GRD1 reply, prover's SessionStart file).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEntropy {
+    pub drand_round: u64,
+    #[serde(with = "hex_bytes")]
+    pub drand_signature: [u8; 48],
+    #[serde(with = "hex_bytes")]
+    pub nonce: [u8; 32],
+    #[serde(with = "hex_bytes")]
+    pub client_random: [u8; 32],
+}
+
+impl SessionEntropy {
+    /// Derive the client random for `started` from `beacon` and `nonce`.
+    pub fn new(beacon: &VerifiedBeacon, nonce: [u8; 32], started: &StartedSession) -> Self {
+        Self {
+            drand_round: beacon.round,
+            drand_signature: beacon.signature,
+            nonce,
+            client_random: derive_client_random(beacon.round, &beacon.signature, &nonce, started),
+        }
+    }
+
+    /// Fails unless `client_random` is the derivation for `started`.
+    pub fn check(&self, started: &StartedSession) -> Result<()> {
+        let expected = derive_client_random(
+            self.drand_round,
+            &self.drand_signature,
+            &self.nonce,
+            started,
+        );
+        if expected != self.client_random {
+            bail!(
+                "clientRandom {} is not the derivation {} from drand round {}, nonce and {started}",
+                hex0x(&self.client_random),
+                hex0x(&expected),
+                self.drand_round
+            );
+        }
+        Ok(())
+    }
+
+    /// Check the drand signature under `chain`; returns the round's time.
+    pub fn verify_drand(&self, chain: &ChainInfo) -> Result<u64> {
+        let v = chain.verifier()?;
+        v.verify(self.drand_round, &self.drand_signature)?;
+        Ok(v.round_time(self.drand_round))
+    }
+}
+
+/// The `guard.session.v2` attestation extension (spec v1.2 J):
+/// `abi.encode(uint256 chainId, address account, uint64 slot, address host,
+/// uint64 startedAt, uint64 finishedAt, uint64 drandRound, bytes32 nonce,
+/// bytes drandSignature)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionExtension {
+    #[serde(flatten)]
+    pub started: StartedSession,
+    pub finished_at: u64,
+    pub drand_round: u64,
+    #[serde(with = "hex_bytes")]
+    pub nonce: [u8; 32],
+    #[serde(with = "hex_bytes")]
+    pub drand_signature: [u8; 48],
+}
+
+/// ABI size of a v2 extension value: 9 head words, length word, 48 bytes
+/// padded to 64.
+const EXT_V2_LEN: usize = 9 * 32 + 32 + 64;
+
+impl SessionExtension {
+    pub fn new(started: StartedSession, entropy: &SessionEntropy, finished_at: u64) -> Self {
+        Self {
+            started,
+            finished_at,
+            drand_round: entropy.drand_round,
+            nonce: entropy.nonce,
+            drand_signature: entropy.drand_signature,
+        }
+    }
+
+    pub fn abi_encode(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(EXT_V2_LEN);
+        v.extend_from_slice(&self.started.abi_encode());
+        v.extend_from_slice(&u64_word(self.finished_at));
+        v.extend_from_slice(&u64_word(self.drand_round));
+        v.extend_from_slice(&self.nonce);
+        v.extend_from_slice(&u64_word(9 * 32)); // offset of `bytes drandSignature`
+        v.extend_from_slice(&u64_word(48));
+        v.extend_from_slice(&self.drand_signature);
+        v.extend_from_slice(&[0u8; 16]);
+        v
+    }
+
+    /// Strict decoding: canonical offset, length 48, zero padding.
+    pub fn abi_decode(v: &[u8]) -> Result<Self> {
+        if v.len() != EXT_V2_LEN {
+            bail!(
+                "guard.session.v2 value must be {EXT_V2_LEN} bytes, got {}",
+                v.len()
+            );
+        }
+        let started = StartedSession::abi_decode(&v[..160])?;
+        let word = |i: usize| -> Result<u64> {
+            let w = &v[i * 32..(i + 1) * 32];
+            if w[..24].iter().any(|&b| b != 0) {
+                bail!("guard.session.v2 word {i} exceeds 64 bits");
+            }
+            Ok(u64::from_be_bytes(w[24..].try_into().unwrap()))
+        };
+        if word(8)? != 9 * 32 || word(9)? != 48 {
+            bail!("guard.session.v2: drandSignature must be 48 bytes at offset 288");
+        }
+        if v[368..].iter().any(|&b| b != 0) {
+            bail!("guard.session.v2: non-zero padding");
+        }
+        Ok(Self {
+            started,
+            finished_at: word(5)?,
+            drand_round: word(6)?,
+            nonce: v[224..256].try_into().unwrap(),
+            drand_signature: v[320..368].try_into().unwrap(),
+        })
+    }
+
+    /// The attestation extension.
+    pub fn extension(&self) -> Extension {
+        Extension {
+            id: EXTENSION_ID.to_vec(),
+            value: self.abi_encode(),
+        }
+    }
+
+    /// The TLS client random the session must have used.
+    pub fn client_random(&self) -> [u8; 32] {
+        derive_client_random(
+            self.drand_round,
+            &self.drand_signature,
+            &self.nonce,
+            &self.started,
         )
     }
 }
@@ -462,6 +660,11 @@ pub struct SessionStart {
     pub signature: String,
     /// The signer (the notary's Ethereum address).
     pub notary: String,
+    /// v1.2: drand round, nonce and client random (not covered by the
+    /// EIP-712 signature, which is v1.1's; bound by the derivation and the
+    /// attestation's v2 extension).
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub entropy: Option<SessionEntropy>,
 }
 
 impl SessionStart {
@@ -472,6 +675,27 @@ impl SessionStart {
     /// Address recovered from the signature.
     pub fn recover_signer(&self) -> Result<[u8; 20]> {
         recover(&self.started.digest(), &parse_signature(&self.signature)?)
+    }
+
+    /// The v1.2 entropy, checked against the start.
+    pub fn checked_entropy(&self) -> Result<&SessionEntropy> {
+        let e = self.entropy.as_ref().with_context(|| {
+            format!(
+                "the start of {} has no drand round / client random (a v1.1 notary?)",
+                self.label()
+            )
+        })?;
+        e.check(&self.started)?;
+        Ok(e)
+    }
+
+    /// The `guard.session.v2` extension for this start, finished at `finished_at`.
+    pub fn extension_at(&self, finished_at: u64) -> Result<SessionExtension> {
+        Ok(SessionExtension::new(
+            self.started,
+            self.checked_entropy()?,
+            finished_at,
+        ))
     }
 }
 
@@ -522,6 +746,8 @@ pub(crate) struct Reply {
     pub signature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub entropy: Option<SessionEntropy>,
 }
 
 pub(crate) async fn write_frame<S: AsyncWrite + Unpin>(io: &mut S, json: &[u8]) -> Result<()> {
@@ -590,6 +816,9 @@ async fn request_session_start_inner<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let started_at = reply.started_at.context("GRD1 reply without startedAt")?;
     let signature = reply.signature.context("GRD1 reply without signature")?;
+    let entropy = reply.entropy.context(
+        "GRD1 reply without drandRound/nonce/clientRandom: the notary speaks session label v1.1, not v1.2",
+    )?;
     let started = StartedSession {
         label,
         host: request.host,
@@ -597,11 +826,16 @@ async fn request_session_start_inner<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let notary = recover(&started.digest(), &parse_signature(&signature)?)
         .context("the notary's SessionStart signature")?;
-    Ok(SessionStart {
+    let start = SessionStart {
         started,
         signature,
         notary: hex0x(&notary),
-    })
+        entropy: Some(entropy),
+    };
+    start
+        .checked_entropy()
+        .context("the notary's clientRandom")?;
+    Ok(start)
 }
 
 #[cfg(test)]
@@ -701,6 +935,96 @@ pub(crate) mod tests {
     const PINNED_START_SIG: &str = "0xed2a90541c480633a393867297bd11d70488ef9f8ee020c403a40bb27e657c9c\
                                     1c54577fdad2d3d19c64e3abfb6dd3112afa71b10dd95b640e827f7cd6171c121b";
 
+    /// Spec v1.2 I/J vectors: client random derivation and the v2 extension,
+    /// over the v1.1 vector start (host key 0x48.., startedAt 1766000000) and
+    /// (a) the REAL drand quicknet round 123, (b) round 101 of the local test
+    /// beacon (secret 0x44.., genesis 1765999700, period 3).
+    #[test]
+    fn v1_2_test_vectors() {
+        let host = SessionSigner::new(&HOST_KEY).unwrap();
+        let started = StartedSession {
+            label: vector_label(),
+            host: host.address,
+            started_at: 1_766_000_000,
+        };
+        let nonce = [0x6e; 32];
+        let sig123: [u8; 48] = hex::decode(QUICKNET_ROUND_123_SIG)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let quicknet = drand::ChainInfo::quicknet().verifier().unwrap();
+        quicknet.verify(123, &sig123).unwrap();
+        let cr = derive_client_random(123, &sig123, &nonce, &started);
+        let mut preimage = CLIENT_RANDOM_DOMAIN.to_vec();
+        preimage.extend_from_slice(&123u64.to_be_bytes());
+        preimage.extend_from_slice(&sig123);
+        preimage.extend_from_slice(&nonce);
+        preimage.extend_from_slice(&started.abi_encode());
+        assert_eq!(cr, <[u8; 32]>::from(Sha256::digest(&preimage)));
+        println!(
+            "label value (5 words)     = {}",
+            hex0x(&started.abi_encode())
+        );
+        println!("quicknet: preimage        = {}", hex0x(&preimage));
+        println!("quicknet: clientRandom    = {}", hex0x(&cr));
+        assert_eq!(hex0x(&cr), PINNED_CR_QUICKNET);
+
+        let ext = SessionExtension {
+            started,
+            finished_at: 1_766_000_042,
+            drand_round: 123,
+            nonce,
+            drand_signature: sig123,
+        };
+        let enc = ext.abi_encode();
+        println!("quicknet: extension v2    = {}", hex0x(&enc));
+        assert_eq!(enc.len(), 384);
+        assert_eq!(hex0x(&keccak256(&enc)), PINNED_EXT_V2_KECCAK);
+        assert_eq!(SessionExtension::abi_decode(&enc).unwrap(), ext);
+        assert_eq!(ext.client_random(), cr);
+        // Strict decoding: wrong offset, length, padding, size.
+        for (i, b) in [(8 * 32 + 31, 0x40u8), (9 * 32 + 31, 47), (383, 1)] {
+            let mut bad = enc.clone();
+            bad[i] = b;
+            assert!(SessionExtension::abi_decode(&bad).is_err(), "byte {i}");
+        }
+        assert!(SessionExtension::abi_decode(&enc[..352]).is_err());
+
+        let local = LocalBeacon::new(&drand::LOCAL_TEST_SECRET, 1_765_999_700, 3).unwrap();
+        let b = local.latest_at(1_766_000_000).unwrap();
+        assert_eq!(b.round, 101);
+        let v = b.verify(&local.info.verifier().unwrap()).unwrap();
+        let e = SessionEntropy::new(&v, nonce, &started);
+        e.check(&started).unwrap();
+        println!(
+            "local: chain info         = {}",
+            serde_json::to_string(&local.info).unwrap()
+        );
+        println!(
+            "local: round 101          = {}",
+            serde_json::to_string(&b).unwrap()
+        );
+        println!("local: clientRandom       = {}", hex0x(&e.client_random));
+        println!(
+            "local: extension v2       = {}",
+            hex0x(&SessionExtension::new(started, &e, 1_766_000_042).abi_encode())
+        );
+        assert_eq!(hex0x(&e.client_random), PINNED_CR_LOCAL);
+        // Any other start (startedAt, host) gives another client random.
+        let mut other = started;
+        other.started_at += 1;
+        assert!(e.check(&other).is_err());
+    }
+
+    pub(crate) const QUICKNET_ROUND_123_SIG: &str = "b75c69d0b72a5d906e854e808ba7e2accb1542ac355ae486d591aa9d43765482e26cd02df835d3546d23c4b13e0dfc92";
+    const PINNED_CR_QUICKNET: &str =
+        "0xa0b7cce34facda05f5ff4c679597a170a2a2ab0fb38f512f5ccc5933eafb75d0";
+    // keccak256 of the encoding; equals `cast keccak $(cast abi-encode ...)`.
+    const PINNED_EXT_V2_KECCAK: &str =
+        "0x8a9b2deaf7a7baced5bd1b379546212f04f3646b70c28fc1567c4e4d448301c7";
+    const PINNED_CR_LOCAL: &str =
+        "0x1716f71ffec7fed7f2d05de8e838951527b752ae66fbdb6e82bd4e2699a2be1d";
+
     #[test]
     fn label_and_request_parsing() {
         let l = vector_label();
@@ -755,6 +1079,7 @@ pub(crate) mod tests {
                 started,
                 signature: hex0x(&notary.sign_start(&started).unwrap()),
                 notary: hex0x(&notary.address),
+                entropy: None,
             }
         };
         let p1 = save_session_start(&dir, &mk(1)).unwrap();

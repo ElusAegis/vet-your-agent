@@ -1,7 +1,7 @@
 use super::notary::{notarize, NotaryPolicy, NotarySignature};
 use super::roots::{extra_root_certs, root_store};
 use super::session_label::{
-    request_session_start, save_session_start, unix_now, SessionStart, REQUEST_VALIDITY,
+    hex0x, request_session_start, save_session_start, unix_now, SessionStart, REQUEST_VALIDITY,
 };
 use super::BoxedNotaryIo;
 use crate::config::notary::{NotaryConfig, NotaryMode};
@@ -53,11 +53,18 @@ pub async fn setup(
     let (driver, mut handle) = session.split();
     let driver_task = tokio::spawn(driver);
 
-    let prover = handle
-        .new_prover(ProverConfig::builder().build()?)?
-        .commit(mpc_config)
-        .await
-        .map_err(|e| notary_setup_error(nc, e.into()))?;
+    let new_prover = handle.new_prover(ProverConfig::builder().build()?)?;
+    let prover = match &session_start {
+        // v1.2: the ClientHello random is the notary's (vendored tlsn patch);
+        // the notary refuses any other.
+        Some(start) => {
+            new_prover
+                .commit_with_client_random(mpc_config, start.checked_entropy()?.client_random)
+                .await
+        }
+        None => new_prover.commit(mpc_config).await,
+    }
+    .map_err(|e| notary_setup_error(nc, e.into()))?;
     debug!("Prover setup complete!");
 
     // Open a socket to the application server.
@@ -131,9 +138,14 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
         .host_key
         .sign_request(&g.label, unix_now() + REQUEST_VALIDITY)?;
     let start = request_session_start(&mut io, &request).await?;
+    let entropy = start.checked_entropy()?;
     info!(
-        "GUARD session {} admitted by notary {} (startedAt {})",
-        g.label, start.notary, start.started.started_at
+        "GUARD session {} admitted by notary {} (startedAt {}, drand round {}, clientRandom {})",
+        g.label,
+        start.notary,
+        start.started.started_at,
+        entropy.drand_round,
+        hex0x(&entropy.client_random)
     );
     if let Some(dir) = &g.start_dir {
         // The slot is burnt either way: failing here would throw the admitted
@@ -148,8 +160,24 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
             ),
         }
     }
+    if let Some(chain) = &g.drand_chain {
+        // Not saved-then-checked: a bad round is still a burnt slot, so the
+        // start was saved above; the attester would refuse the outcome.
+        let round_time = entropy
+            .verify_drand(chain)
+            .context("the notary's drand round")?;
+        let started_at = start.started.started_at;
+        anyhow::ensure!(
+            round_time <= started_at + 1 && started_at - round_time.min(started_at) <= MAX_ROUND_LAG,
+            "the notary admitted on drand round {} (round time {round_time}), not fresh for startedAt {started_at}",
+            entropy.drand_round
+        );
+    }
     Ok((io, Some(start)))
 }
+
+/// How far behind startedAt the notary's drand round may be (prover check).
+const MAX_ROUND_LAG: u64 = 30;
 
 async fn connect_notary_io(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
     match nc.mode {

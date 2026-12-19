@@ -129,6 +129,12 @@ pub struct NotaryArgs {
     /// signs the GUARD SessionRequest (the account's sessionHost)
     #[arg(long = "guard-host-key-env", default_value = "GUARD_HOST_KEY")]
     pub guard_host_key_env: String,
+
+    /// drand chain info JSON (as served at <drand>/info) the notary admits
+    /// on: with --guard-session the notary's drand round is verified against
+    /// it and must be fresh (session label v1.2)
+    #[arg(long = "guard-drand-chain", requires = "guard_session")]
+    pub guard_drand_chain: Option<std::path::PathBuf>,
 }
 
 impl TryFrom<NotaryArgs> for NotaryConfig {
@@ -157,6 +163,11 @@ impl TryFrom<NotaryArgs> for NotaryConfig {
                     host_key: std::sync::Arc::new(host_key),
                     start_dir: None,
                     allow_plaintext: args.insecure_test_notary,
+                    drand_chain: args
+                        .guard_drand_chain
+                        .as_deref()
+                        .map(crate::tlsn::session_label::ChainInfo::from_file)
+                        .transpose()?,
                 })
             }
         };

@@ -76,6 +76,8 @@ pub struct NotarySection {
     /// GUARD: base URL of the notary's public session feed (see
     /// `--notary-session-feed`)
     pub session_feed: Option<String>,
+    /// GUARD: drand chain info JSON (see `--drand-chain`)
+    pub drand_chain: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

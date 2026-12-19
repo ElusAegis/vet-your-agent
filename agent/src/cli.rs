@@ -163,6 +163,21 @@ pub struct AgentArgs {
     /// saves the SessionStart (also when the prover could not save it)
     #[arg(long = "notary-session-feed", env = "GUARD_NOTARY_SESSION_FEED")]
     pub notary_session_feed: Option<String>,
+
+    /// GUARD: the drand chain the notary admits on (its /info JSON, e.g.
+    /// written by `drand-local --write-info`): the agent verifies the drand
+    /// round of each admitted session and records its round time in the
+    /// manifest (session label v1.2)
+    #[arg(long = "drand-chain", env = "GUARD_DRAND_CHAIN", value_hint = ValueHint::FilePath)]
+    pub drand_chain: Option<PathBuf>,
+
+    /// GUARD, LOCAL TESTS ONLY: send the session label over a PLAINTEXT
+    /// notary connection ([notary] mode = "remote_non_tls"). On-path, anyone
+    /// can replay the host-signed SessionRequest first, burn the slot and get
+    /// the host slashed. Deliberately no environment variable and no config
+    /// key; independent of --insecure-test-notary.
+    #[arg(long = "allow-plaintext-notary")]
+    pub allow_plaintext_notary: bool,
 }
 
 /// Parse prover kind from string (mirrors CLI crate's parser).

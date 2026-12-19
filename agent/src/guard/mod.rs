@@ -40,7 +40,9 @@ use crate::guard::request::{presentation_problems, ApiShape};
 use crate::portfolio::PortfolioState;
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
-use ai_passport::session_label::{self, SessionLabel, SessionSigner, SessionStart};
+use ai_passport::session_label::{
+    self, ChainInfo, SessionExtension, SessionLabel, SessionSigner, SessionStart, REPLY_TIMEOUT,
+};
 use ai_passport::{
     inspect_presentation, with_input_source, AgentProver, ChannelBudget, ChatMessage, Disclosure,
     GuardSession, InputSource, NotaryMode, PresentationSummary, ProveConfig, Prover, ProverKind,
@@ -108,6 +110,9 @@ struct Run<'a> {
     assets: Vec<Asset>,
     menu: MenuParams,
     out_dir: PathBuf,
+    /// After a failed run, how long to wait before re-polling the feed
+    /// ([`REPLY_TIMEOUT`]; shorter in tests).
+    repoll_after: std::time::Duration,
 }
 
 fn required<'a, T>(v: &'a Option<T>, name: &str) -> Result<&'a T> {
@@ -144,15 +149,15 @@ fn check_notary_policy(s: &Settings, aid: &Aid) -> Result<()> {
 /// session under the host's label and burn the slot (the host gets slashed).
 fn check_session_transport(s: &Settings) -> Result<()> {
     if s.notary_session_label && matches!(s.notary.mode, NotaryMode::RemoteNonTLS) {
-        if !s.insecure_test_notary {
+        if !s.allow_plaintext_notary {
             bail!(
                 "the session label needs TLS to the notary ([notary] mode = \"remote\"): over plaintext \
                  an on-path attacker can replay the host's signed SessionRequest first, run its own session \
                  under the host's label and burn the slot (the host gets slashed); \
-                 --insecure-test-notary allows it for local tests"
+                 --allow-plaintext-notary allows it for local tests"
             );
         }
-        warn!("--insecure-test-notary: session label over a PLAINTEXT notary connection (local tests only)");
+        warn!("--allow-plaintext-notary: session label over a PLAINTEXT notary connection (local tests only)");
     }
     Ok(())
 }
@@ -240,6 +245,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
     let run = Run {
         s,
         host_key,
+        repoll_after: REPLY_TIMEOUT,
         aid_path,
         system_prompt,
         model_id,
@@ -482,7 +488,8 @@ impl Run<'_> {
                     label,
                     host_key: host_key.clone(),
                     start_dir: Some(slot_dir.clone()),
-                    allow_plaintext: s.insecure_test_notary,
+                    allow_plaintext: s.allow_plaintext_notary,
+                    drand_chain: s.drand_chain.clone(),
                 });
                 AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
             }
@@ -553,14 +560,20 @@ impl Run<'_> {
                         .await?
                         .with_context(|| format!("the notary's feed has no start for {label}"))?;
                 }
-                let (start, p) = check_session_start(&slot_dir, &label, &host, &summary)?;
-                problems.extend(p);
+                let checked = check_session_start(
+                    &slot_dir,
+                    &label,
+                    &host,
+                    &summary,
+                    s.drand_chain.as_ref(),
+                )?;
+                problems.extend(checked.problems.iter().cloned());
                 if label != own_label {
                     problems.push(format!(
                         "session label {label} is not this slot's ({own_label}): an attester refuses it"
                     ));
                 }
-                Some(start)
+                Some(checked)
             }
             None => None,
         };
@@ -635,16 +648,30 @@ impl Run<'_> {
             // Notary-signed EIP-712 SessionStart (session label v1): what a
             // watcher passes to reportAbort(slot, startedAt, signature) if
             // this outcome never lands on-chain.
-            "sessionStart": session_start.as_ref().map(|st| json!({
-                "chainId": st.started.label.chain_id,
-                "account": hex0x(&st.started.label.account),
-                "slot": st.started.label.slot,
-                "host": hex0x(&st.started.host),
-                "startedAt": st.started.started_at,
-                "signature": st.signature,
-                "notary": st.notary,
-                "file": st.label().session_start_file(),
-            })),
+            // v1.2: the notary's drand round and nonce, the TLS client random
+            // derived from them (it is in the presentation's server identity
+            // proof), and the notary's finishedAt (guard.session.v2).
+            "sessionStart": session_start.as_ref().map(|c| {
+                let st = &c.start;
+                let e = st.entropy.as_ref();
+                json!({
+                    "chainId": st.started.label.chain_id,
+                    "account": hex0x(&st.started.label.account),
+                    "slot": st.started.label.slot,
+                    "host": hex0x(&st.started.host),
+                    "startedAt": st.started.started_at,
+                    "signature": st.signature,
+                    "notary": st.notary,
+                    "file": st.label().session_start_file(),
+                    "drandRound": e.map(|e| e.drand_round),
+                    "drandSignature": e.map(|e| hex0x(&e.drand_signature)),
+                    "nonce": e.map(|e| hex0x(&e.nonce)),
+                    "clientRandom": e.map(|e| hex0x(&e.client_random)),
+                    "finishedAt": c.ext.map(|x| x.finished_at),
+                    "roundTime": c.round_time,
+                    "drandChain": s.drand_chain.as_ref().map(|i| i.hash.clone()),
+                })
+            }),
             "presentations": presentations.iter().map(|p| rel(p)).collect::<Vec<_>>(),
             "guardBlock": block_text,
             "envelope": envelope,
@@ -681,13 +708,21 @@ impl Run<'_> {
 
 impl Run<'_> {
     /// After a failed run with a session label: say whether the slot was
-    /// started (and so is burnt), and keep its SessionStart. A refusal by the
-    /// notary is definite (nothing started). Anything else (a dropped
-    /// connection or a timeout around the GRD1 reply, a failure after
-    /// admission) may have started the session: the agent asks the notary's
-    /// feed, if configured. An admitted session that fails cannot be retried
-    /// and becomes reportable after abortGrace (the host bond is slashed)
-    /// unless the account's root calls skipSlots.
+    /// started (and so is burnt), and keep its SessionStart.
+    /// - A refusal other than "slot already started" is definite: nothing
+    ///   was started by this run.
+    /// - "slot already started": the start may be OURS (an earlier run whose
+    ///   reply was lost, or whose process died): fetch it from the feed.
+    /// - Anything else (a dropped connection or a timeout around the GRD1
+    ///   reply, a failure after admission) may have started the session: ask
+    ///   the feed. "Not on the feed" is TENTATIVE: the notary may still be
+    ///   inserting it. The notary never inserts later than ADMIT_DEADLINE
+    ///   (20 s) after reading the preamble, so the agent re-polls once
+    ///   REPLY_TIMEOUT (30 s) later, and only then says "not started".
+    ///
+    /// An admitted session that fails cannot be retried and becomes
+    /// reportable after abortGrace (the host bond is slashed) unless the
+    /// account's root calls skipSlots.
     async fn after_failed_session(
         &self,
         slot_dir: &Path,
@@ -695,37 +730,62 @@ impl Run<'_> {
         host: &[u8; 20],
         err: &anyhow::Error,
     ) {
-        if format!("{err:#}").contains(&format!("notary refused GUARD session {label}")) {
+        let text = format!("{err:#}");
+        let refused = text.contains(&format!("notary refused GUARD session {label}"));
+        if refused && !text.contains(session_label::ALREADY_STARTED) {
             return; // definite: not started by this run
         }
         let path = slot_dir.join(label.session_start_file());
         let found = if path.exists() {
             Some(path)
         } else {
-            match self.fetch_start(slot_dir, label, host).await {
-                Ok(Some(p)) => Some(p),
-                Ok(None) => {
-                    if self.s.notary_session_feed.is_some() {
-                        info!("  the notary's feed has no start for {label}: the slot was not started");
-                    }
-                    None
-                }
-                Err(e) => {
-                    warn!(
-                        "  could not tell whether {label} was started ({e:#}); check the notary's \
-                         session feed before retrying"
-                    );
-                    None
-                }
-            }
+            self.poll_feed(slot_dir, label, host, !refused).await
         };
-        if let Some(p) = found {
-            warn!(
+        match found {
+            Some(p) => warn!(
                 "  session {label} was ADMITTED and then failed: the slot is burnt and cannot be retried. \
                  Keep {} (the notary-signed SessionStart). Once abortGrace has passed anyone can \
                  reportAbort it and the host bond is slashed, unless the account's root calls skipSlots.",
                 p.display()
-            );
+            ),
+            None if refused => warn!(
+                "  {label} was started, but its start is not on the feed (or the feed is not \
+                 configured / not ours): check the notary's session feed"
+            ),
+            None => {}
+        }
+    }
+
+    /// Look for `label`'s start on the feed (see [`poll_start`]).
+    async fn poll_feed(
+        &self,
+        slot_dir: &Path,
+        label: &SessionLabel,
+        host: &[u8; 20],
+        tentative: bool,
+    ) -> Option<PathBuf> {
+        self.s.notary_session_feed.as_ref()?;
+        match poll_start(
+            || self.fetch_start(slot_dir, label, host),
+            tentative,
+            self.repoll_after,
+        )
+        .await
+        {
+            Ok(Some(p)) => Some(p),
+            Ok(None) => {
+                if tentative {
+                    info!("  the notary's feed has no start for {label}: the slot was not started");
+                }
+                None
+            }
+            Err(e) => {
+                warn!(
+                    "  could not tell whether {label} was started ({e:#}); check the notary's \
+                     session feed before retrying"
+                );
+                None
+            }
         }
     }
 
@@ -771,6 +831,11 @@ impl Run<'_> {
                 hex0x(host)
             );
         }
+        if start.entropy.is_some() {
+            start
+                .checked_entropy()
+                .context("the feed's start (clientRandom)")?;
+        }
         let signer = start.recover_signer()?;
         let ours = self.aid.doc.notary_keys.iter().any(|k| {
             hex::decode(k.trim_start_matches("0x"))
@@ -791,6 +856,33 @@ impl Run<'_> {
         );
         Ok(Some(path))
     }
+}
+
+/// Poll for a start with `fetch`. With `tentative` (the run may have been
+/// admitted without hearing so), a miss is re-polled once after `wait`: the
+/// notary inserts no later than ADMIT_DEADLINE after reading the preamble,
+/// so after REPLY_TIMEOUT a miss is definite.
+async fn poll_start<F, Fut>(
+    mut fetch: F,
+    tentative: bool,
+    wait: std::time::Duration,
+) -> Result<Option<PathBuf>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<PathBuf>>>,
+{
+    if let Some(p) = fetch().await? {
+        return Ok(Some(p));
+    }
+    if !tentative {
+        return Ok(None);
+    }
+    info!(
+        "  not on the notary's feed (yet): tentatively not started; re-polling in {} s",
+        wait.as_secs()
+    );
+    tokio::time::sleep(wait).await;
+    fetch().await
 }
 
 /// Adversarial testing only: `GUARD_SESSION_LABEL_OVERRIDE=<chainId>:<account>:<slot>`
@@ -822,15 +914,36 @@ const LABEL_OVERRIDE_ENV: &str = "GUARD_SESSION_LABEL_OVERRIDE";
 /// Default environment variable holding the sessionHost key (`[guard] host_key_env`).
 pub const DEFAULT_HOST_KEY_ENV: &str = "GUARD_HOST_KEY";
 
+/// What [`check_session_start`] found.
+struct SessionCheck {
+    start: SessionStart,
+    /// The presentation's `guard.session.v2` (when exactly one).
+    ext: Option<SessionExtension>,
+    /// Time of the drand round (with a drand chain configured).
+    round_time: Option<u64>,
+    problems: Vec<String>,
+}
+
+/// The longest an admitted session may run, from its drand round's time to
+/// the notary's finishedAt (spec v1.2 K: the attester's `--max-session-age`
+/// default).
+pub const MAX_SESSION_AGE_SECS: u64 = 60;
+
 /// Read the SessionStart the prover saved and check it against the
-/// presentation: one `guard.session.v1` start equal to ours (label, host,
-/// startedAt), signed by the attestation's notary key.
+/// presentation (spec v1.2 K, as an attester would): exactly one
+/// `guard.session.v2` equal to ours (label, host, startedAt, drand round,
+/// nonce), the TLS client random in the presentation's server identity proof
+/// equal to the derivation, startedAt <= connection time <= finishedAt,
+/// signed by the attestation's notary key; with `drand` also the drand
+/// signature, roundTime(R) <= connection time and finishedAt - roundTime(R)
+/// <= [`MAX_SESSION_AGE_SECS`].
 fn check_session_start(
     slot_dir: &Path,
     label: &SessionLabel,
     host: &[u8; 20],
     summary: &PresentationSummary,
-) -> Result<(SessionStart, Vec<String>)> {
+    drand: Option<&ChainInfo>,
+) -> Result<SessionCheck> {
     let path = slot_dir.join(label.session_start_file());
     let start: SessionStart = serde_json::from_str(
         &std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?,
@@ -850,11 +963,74 @@ fn check_session_start(
             hex0x(host)
         ));
     }
-    if summary.guard_sessions != [start.started] {
-        problems.push(format!(
-            "presentation labels {:?} are not exactly [{}]",
-            summary.guard_sessions, start.started
-        ));
+    let entropy = match start.checked_entropy() {
+        Ok(e) => Some(*e),
+        Err(e) => {
+            problems.push(format!("{e:#}"));
+            None
+        }
+    };
+    let ext = match summary.guard_sessions.as_slice() {
+        [x] => Some(*x),
+        v => {
+            problems.push(format!(
+                "presentation carries {} guard.session.v2 extensions, expected exactly one",
+                v.len()
+            ));
+            None
+        }
+    };
+    let mut round_time = None;
+    if let (Some(x), Some(e)) = (&ext, &entropy) {
+        if x.started != start.started
+            || x.drand_round != e.drand_round
+            || x.nonce != e.nonce
+            || x.drand_signature != e.drand_signature
+        {
+            problems.push(format!(
+                "presentation label {} (drand round {}) is not the SessionStart {} (drand round {})",
+                x.started, x.drand_round, start.started, e.drand_round
+            ));
+        }
+        match summary.client_random {
+            Some(cr) if cr == x.client_random() => {}
+            Some(cr) => problems.push(format!(
+                "the TLS handshake's client random {} is not the session's {}",
+                hex0x(&cr),
+                hex0x(&x.client_random())
+            )),
+            None => {
+                problems.push("presentation has no server identity proof (client random)".into())
+            }
+        }
+        let t = summary.time;
+        if !(x.started.started_at <= t && t <= x.finished_at) {
+            problems.push(format!(
+                "connection time {t} is not within startedAt {} .. finishedAt {}",
+                x.started.started_at, x.finished_at
+            ));
+        }
+        if let Some(chain) = drand {
+            match e.verify_drand(chain) {
+                Ok(rt) => {
+                    round_time = Some(rt);
+                    if rt > t {
+                        problems.push(format!(
+                            "drand round {} (time {rt}) is after the connection time {t}",
+                            e.drand_round
+                        ));
+                    }
+                    if x.finished_at.saturating_sub(rt) > MAX_SESSION_AGE_SECS {
+                        problems.push(format!(
+                            "session took {} s from drand round {} to finishedAt (max {MAX_SESSION_AGE_SECS})",
+                            x.finished_at.saturating_sub(rt),
+                            e.drand_round
+                        ));
+                    }
+                }
+                Err(err) => problems.push(format!("drand round {}: {err:#}", e.drand_round)),
+            }
+        }
     }
     let signer = start.recover_signer()?;
     let notary = session_label::eth_address(&summary.notary_key)?;
@@ -865,7 +1041,12 @@ fn check_session_start(
             hex0x(&notary)
         ));
     }
-    Ok((start, problems))
+    Ok(SessionCheck {
+        start,
+        ext,
+        round_time,
+        problems,
+    })
 }
 
 /// Take prices from a price-feed tool output (`{"prices": [{"symbol", "price_usd"}]}`).
@@ -945,7 +1126,10 @@ mod tests {
 
     #[test]
     fn session_start_is_checked_against_the_presentation() {
-        use ai_passport::session_label::{save_session_start, StartedSession};
+        use ai_passport::session_label::drand::LOCAL_TEST_SECRET;
+        use ai_passport::session_label::{
+            save_session_start, LocalBeacon, SessionEntropy, StartedSession,
+        };
         let dir = std::env::temp_dir().join(format!("guard-ss-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let label: SessionLabel = "31337:0x00000000000000000000000000000000000000a1:100"
@@ -953,56 +1137,103 @@ mod tests {
             .unwrap();
         let host = SessionSigner::new(&[0x48; 32]).unwrap().address;
         let signer = SessionSigner::new(&[0x4e; 32]).unwrap();
+        let t0 = 1_766_000_000;
         let started = StartedSession {
             label,
             host,
-            started_at: 1_766_000_000,
+            started_at: t0,
         };
-        save_session_start(
-            &dir,
-            &SessionStart {
-                started,
-                signature: hex0x(&signer.sign_start(&started).unwrap()),
-                notary: hex0x(&signer.address),
-            },
-        )
-        .unwrap();
+        let local = LocalBeacon::new(&LOCAL_TEST_SECRET, t0 - 30, 3).unwrap();
+        let beacon = local
+            .latest_at(t0)
+            .unwrap()
+            .verify(&local.info.verifier().unwrap())
+            .unwrap();
+        let entropy = SessionEntropy::new(&beacon, [7; 32], &started);
+        let start = SessionStart {
+            started,
+            signature: hex0x(&signer.sign_start(&started).unwrap()),
+            notary: hex0x(&signer.address),
+            entropy: Some(entropy),
+        };
+        save_session_start(&dir, &start).unwrap();
+        let ext = start.extension_at(t0 + 20).unwrap();
         let mut summary = crate::guard::request::tests::summary("", 0..0);
         summary.notary_key = signer.public_key_sec1();
-        summary.guard_sessions = vec![started];
-        let (start, problems) = check_session_start(&dir, &label, &host, &summary).unwrap();
-        assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(start.started.started_at, 1_766_000_000);
+        summary.guard_sessions = vec![ext];
+        summary.client_random = Some(entropy.client_random);
+        summary.time = t0 + 2;
+        let chain = Some(&local.info);
+        let n = |s: &PresentationSummary, h: &[u8; 20], c: Option<&ChainInfo>| {
+            check_session_start(&dir, &label, h, s, c).unwrap().problems
+        };
+        let ok = check_session_start(&dir, &label, &host, &summary, chain).unwrap();
+        assert!(ok.problems.is_empty(), "{:?}", ok.problems);
+        assert_eq!(ok.start.started.started_at, t0);
+        assert_eq!(
+            ok.round_time,
+            Some(local.info.round_time(entropy.drand_round))
+        );
         // Another host than ours.
-        assert_eq!(
-            check_session_start(&dir, &label, &[1; 20], &summary)
-                .unwrap()
-                .1
-                .len(),
-            1
-        );
-        // Wrong startedAt in the attestation, another notary key, a missing label.
-        summary.guard_sessions = vec![StartedSession {
-            started_at: 1_766_000_001,
-            ..started
-        }];
-        assert_eq!(
-            check_session_start(&dir, &label, &host, &summary)
-                .unwrap()
-                .1
-                .len(),
-            1
-        );
-        summary.guard_sessions = vec![];
-        summary.notary_key = SessionSigner::new(&[0x11; 32]).unwrap().public_key_sec1();
-        assert_eq!(
-            check_session_start(&dir, &label, &host, &summary)
-                .unwrap()
-                .1
-                .len(),
-            2
-        );
+        assert_eq!(n(&summary, &[1; 20], chain).len(), 1);
+        // The handshake used another client random.
+        let mut s2 = summary.clone();
+        s2.client_random = Some([9; 32]);
+        let p = n(&s2, &host, chain);
+        assert!(p.len() == 1 && p[0].contains("client random"), "{p:?}");
+        // Connection outside startedAt..finishedAt.
+        let mut s2 = summary.clone();
+        s2.time = t0 + 21;
+        assert_eq!(n(&s2, &host, chain).len(), 1);
+        // A session that ran too long after its drand round.
+        let mut s2 = summary.clone();
+        s2.guard_sessions = vec![start.extension_at(t0 + MAX_SESSION_AGE_SECS + 1).unwrap()];
+        let p = n(&s2, &host, chain);
+        assert!(p.len() == 1 && p[0].contains("took"), "{p:?}");
+        // Without a drand chain, that is not checked.
+        assert!(n(&s2, &host, None).is_empty());
+        // A drand chain of another key: the round does not verify.
+        let other = LocalBeacon::new(&[0x55; 32], t0 - 30, 3).unwrap();
+        let p = n(&summary, &host, Some(&other.info));
+        assert!(p.len() == 1 && p[0].contains("drand"), "{p:?}");
+        // Wrong startedAt in the attestation; another notary key and no label.
+        let mut s2 = summary.clone();
+        let mut x = ext;
+        x.started.started_at += 1;
+        s2.guard_sessions = vec![x];
+        assert!(!n(&s2, &host, chain).is_empty());
+        s2.guard_sessions = vec![];
+        s2.notary_key = SessionSigner::new(&[0x11; 32]).unwrap().public_key_sec1();
+        assert_eq!(n(&s2, &host, chain).len(), 2);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Round-3 M-1: "not on the feed" right after a failure is tentative;
+    /// the agent re-polls once after the reply timeout.
+    #[tokio::test(start_paused = true)]
+    async fn feed_miss_is_tentative_until_the_reply_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let late = || async {
+            // Not there on the first poll, there on the second.
+            Ok(match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => None,
+                _ => Some(PathBuf::from("start.json")),
+            })
+        };
+        let t = tokio::time::Instant::now();
+        let r = poll_start(late, true, REPLY_TIMEOUT).await.unwrap();
+        assert_eq!(r, Some(PathBuf::from("start.json")));
+        assert_eq!(t.elapsed(), REPLY_TIMEOUT);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // A definite refusal ("slot already started"): one look, no wait.
+        calls.store(0, Ordering::SeqCst);
+        let t = tokio::time::Instant::now();
+        assert_eq!(poll_start(late, false, REPLY_TIMEOUT).await.unwrap(), None);
+        assert_eq!(t.elapsed(), std::time::Duration::ZERO);
+        // Never there: None after the second poll.
+        let never = || async { Ok(None) };
+        assert_eq!(poll_start(never, true, REPLY_TIMEOUT).await.unwrap(), None);
     }
 
     #[test]
@@ -1016,7 +1247,7 @@ mod tests {
     }
 
     #[test]
-    fn session_label_over_plaintext_needs_the_insecure_flag() {
+    fn session_label_over_plaintext_needs_its_own_flag() {
         let toml = "mode = \"guard\"\n[notary]\nmode = \"remote_non_tls\"\nsession_label = true\n\
                     [prover]\nkind = \"tls-single\"\n";
         let err = check_session_transport(&settings(AgentArgs::default(), toml)).unwrap_err();
@@ -1024,11 +1255,17 @@ mod tests {
             format!("{err:#}").contains("needs TLS to the notary"),
             "{err:#}"
         );
+        // --insecure-test-notary (test key) no longer implies plaintext.
         let insecure = AgentArgs {
             insecure_test_notary: true,
             ..Default::default()
         };
-        assert!(check_session_transport(&settings(insecure, toml)).is_ok());
+        assert!(check_session_transport(&settings(insecure, toml)).is_err());
+        let plaintext = AgentArgs {
+            allow_plaintext_notary: true,
+            ..Default::default()
+        };
+        assert!(check_session_transport(&settings(plaintext, toml)).is_ok());
         let tls = toml.replace("remote_non_tls", "remote");
         assert!(check_session_transport(&settings(AgentArgs::default(), &tls)).is_ok());
     }

@@ -10,13 +10,14 @@
 //! 2. prover -> notary: bincode `attestation::request::Request`, then EOF;
 //! 3. notary -> prover: bincode `attestation::Attestation`, then EOF.
 
+use super::session_label::{unix_now, SessionStart};
 use super::NotaryIo;
 use anyhow::{anyhow, bail, Context, Result};
 use futures::{AsyncReadExt, AsyncWriteExt};
 use serde::{Deserialize, Serialize};
 use tlsn::attestation::request::Request as AttestationRequest;
 use tlsn::attestation::signing::SignatureAlgId;
-use tlsn::attestation::{Attestation, AttestationConfig, CryptoProvider, Extension};
+use tlsn::attestation::{Attestation, AttestationConfig, CryptoProvider};
 use tlsn::config::verifier::VerifierConfig;
 use tlsn::connection::{CertBinding, ConnectionInfo, TranscriptLength};
 use tlsn::transcript::ContentType;
@@ -59,7 +60,7 @@ pub struct NotaryPolicy {
 
 /// The notary's attestation config. It keeps tlsn's default extension
 /// validator, which rejects every extension the prover requests: only the
-/// notary adds extensions (the GUARD `guard.session.v1` label), so a prover
+/// notary adds extensions (the GUARD `guard.session.v2` label), so a prover
 /// cannot smuggle in a label of its choosing.
 pub fn attestation_config(policy: &NotaryPolicy) -> Result<AttestationConfig> {
     Ok(AttestationConfig::builder()
@@ -75,14 +76,19 @@ pub fn attestation_config(policy: &NotaryPolicy) -> Result<AttestationConfig> {
 
 /// Serve one notarization over `socket`.
 ///
-/// `extension` is added to the attestation by the notary itself (e.g. the
-/// GUARD `guard.session.v1` label); extensions requested by the prover are
-/// still rejected by tlsn's default validator.
+/// With `guard` (an admitted GUARD session, v1.2) the MPC-TLS follower
+/// refuses any TLS client random but the session's, and the notary adds the
+/// `guard.session.v2` extension (with `finishedAt` = its clock after the
+/// session closed) to the attestation itself; extensions requested by the
+/// prover are still rejected by tlsn's default validator.
 pub async fn notarize<S: NotaryIo>(
     socket: S,
     policy: &NotaryPolicy,
-    extension: Option<Extension>,
+    guard: Option<&SessionStart>,
 ) -> Result<()> {
+    let client_random = guard
+        .map(|s| s.checked_entropy().map(|e| e.client_random))
+        .transpose()?;
     let session = Session::new(socket);
     let (driver, mut handle) = session.split();
     let driver_task = tokio::spawn(driver);
@@ -107,7 +113,12 @@ pub async fn notarize<S: NotaryIo>(
                 verifier.reject(Some(&msg)).await?;
                 bail!(msg);
             }
-            verifier.accept().await?.run().await?
+            match client_random {
+                // Vendored tlsn patch: the follower fails the handshake with
+                // "client random mismatch" on any other client random.
+                Some(cr) => verifier.accept_with_client_random(cr).await?.run().await?,
+                None => verifier.accept().await?.run().await?,
+            }
         }
         VerifierCommitStart::Proxy(verifier) => {
             verifier
@@ -127,6 +138,7 @@ pub async fn notarize<S: NotaryIo>(
 
     let tls_transcript = verifier.tls_transcript().clone();
     verifier.close().await?;
+    let finished_at = unix_now();
 
     let app_data_len = |records: &[tlsn::transcript::Record]| -> u32 {
         records
@@ -162,6 +174,13 @@ pub async fn notarize<S: NotaryIo>(
     let CertBinding::V1_2(binding) = tls_transcript.certificate_binding() else {
         return Err(anyhow!("unsupported TLS certificate binding version"));
     };
+    if let Some(cr) = client_random {
+        // Belt and braces: the follower already enforced it.
+        anyhow::ensure!(
+            binding.client_random == cr,
+            "session used another TLS client random than the admitted one"
+        );
+    }
 
     let mut builder = Attestation::builder(&att_config).accept_request(request)?;
     builder
@@ -175,8 +194,8 @@ pub async fn notarize<S: NotaryIo>(
         })
         .server_ephemeral_key(binding.server_ephemeral_key.clone())
         .transcript_commitments(transcript_commitments);
-    if let Some(ext) = extension {
-        builder.extension(ext);
+    if let Some(start) = guard {
+        builder.extension(start.extension_at(finished_at)?.extension());
     }
     let attestation = builder.build(&provider)?;
 
@@ -190,7 +209,7 @@ pub async fn notarize<S: NotaryIo>(
 mod tests {
     use super::*;
 
-    /// A prover-requested `guard.session.v1` extension (any extension) in the
+    /// A prover-requested `guard.session.v2` extension (any extension) in the
     /// attestation request is rejected by the notary's config.
     #[test]
     fn prover_requested_extensions_are_rejected() {
@@ -214,19 +233,25 @@ mod tests {
         assert!(Attestation::builder(&config)
             .accept_request(request(serde_json::json!([])))
             .is_ok());
-        let ext = crate::tlsn::session_label::StartedSession {
-            label: "31337:0x00000000000000000000000000000000000a11ce:7"
-                .parse()
-                .unwrap(),
-            host: [0x11; 20],
-            started_at: 1,
+        let ext = crate::tlsn::session_label::SessionExtension {
+            started: crate::tlsn::session_label::StartedSession {
+                label: "31337:0x00000000000000000000000000000000000a11ce:7"
+                    .parse()
+                    .unwrap(),
+                host: [0x11; 20],
+                started_at: 1,
+            },
+            finished_at: 2,
+            drand_round: 3,
+            nonce: [4; 32],
+            drand_signature: [5; 48],
         }
         .extension();
         let err = Attestation::builder(&config)
             .accept_request(request(
                 serde_json::json!([{"id": ext.id, "value": ext.value}]),
             ))
-            .expect_err("a prover-requested guard.session.v1 extension must be rejected");
+            .expect_err("a prover-requested guard.session.v2 extension must be rejected");
         println!("rejected: {err}");
         assert!(err.to_string().contains("extension"), "{err}");
     }

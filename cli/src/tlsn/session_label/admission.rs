@@ -1,13 +1,15 @@
-//! Notary-side admission of a GRD1 preamble (spec v1.1 B).
+//! Notary-side admission of a GRD1 preamble (spec v1.1 B, v1.2 I).
 //!
 //! Order: read the preamble (the only step under [`PREAMBLE_TIMEOUT`]);
 //! check the chainId, expiry window and the host's signature; refuse a label
 //! that is already started; read the account's `sessionPolicy()` and refuse
 //! unless sessionNotary == this notary and sessionHost == host; only then
-//! read `paused()` == false and `nextSlot()` == slot; then check-and-insert in
-//! the log (startedAt taken under the log's lock), sign and reply. Every
-//! refusal leaves the log untouched (no I/O) and the slot unconsumed; it only
-//! bumps an in-memory counter.
+//! read `paused()` == false and `nextSlot()` == slot; then take the latest
+//! drand round (verified, cached per period) and a fresh nonce; then
+//! check-and-insert in the log (startedAt taken and the client random derived
+//! under the log's lock, refused if [`ADMIT_DEADLINE`] has passed since the
+//! preamble was read), sign and reply. Every refusal leaves the log untouched
+//! (no I/O) and the slot unconsumed; it only bumps an in-memory counter.
 //!
 //! RPC cost of unauthenticated input. Anyone can sign a SessionRequest with
 //! a key of their own, so the signature check alone does not stop strangers
@@ -15,17 +17,32 @@
 //! first and a wrong host is refused before `paused()` / `nextSlot()`; the
 //! policy is cached per account for [`POLICY_TTL`] (also "not a
 //! GuardAccount"), so repeated requests for one account cost no RPC; and all
-//! admission RPC goes through one semaphore ([`RPC_CONCURRENCY`] in flight;
-//! a request that waits longer than [`RPC_QUEUE_TIMEOUT`] is refused as
-//! "notary busy", without consuming anything). One admission reads
-//! `eth_blockNumber` once and makes every `eth_call` at that block.
-//! A cached policy may be up to [`POLICY_TTL`] old: a root that replaces its
-//! sessionHost has the old host still admitted for that long.
+//! admission RPC is bounded, in two separate pools ([`RPC_CONCURRENCY`] in
+//! flight each; a request that waits longer than [`RPC_QUEUE_TIMEOUT`] is
+//! refused as "notary busy", without consuming anything): policy reads,
+//! which anyone can cause, and slot-state reads, which only a request signed
+//! by the account's sessionHost reaches. Strangers flooding policy reads
+//! cannot starve a host whose policy is cached. On top, each peer IP may have
+//! at most [`PEER_MAX_INFLIGHT`] admissions past the in-memory checks ("too many
+//! admissions from your address"). One admission reads `eth_blockNumber` once
+//! and makes every `eth_call` at that block.
+//!
+//! Stale-cache stranding (by design, bounded by [`POLICY_TTL`], the notary's
+//! `--session-policy-ttl-ms`): a cached policy may be up to that old. A root
+//! that replaces its sessionHost has the OLD host still admitted, and the NEW
+//! host refused ("is not the account's sessionHost"), for up to that long; a
+//! root that points sessionNotary at this notary (or deploys the account) is
+//! refused ("not this notary" / "not a GuardAccount") for up to that long.
+//! Such refusals consume nothing: retry after the TTL. A root rotating a
+//! compromised host key should pause the account (the pause is read live, not
+//! cached) until the TTL has passed.
 
 use super::chain::{SessionPolicy, SlotState};
+use super::drand::BeaconSource;
 use super::{
-    hex0x, read_frame, unix_now, write_frame, AdmitError, ChainView, Reply, SessionLog,
-    SessionRequest, SessionSigner, SessionStart, ALREADY_STARTED, MAGIC, MAX_EXPIRY_AHEAD,
+    hex0x, read_frame, unix_now, write_frame, AdmitError, AdmitInput, ChainView, Reply, SessionLog,
+    SessionRequest, SessionSigner, SessionStart, ADMIT_DEADLINE, ALREADY_STARTED, MAGIC,
+    MAX_EXPIRY_AHEAD,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -45,6 +62,10 @@ pub const RPC_CONCURRENCY: usize = 16;
 pub const RPC_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Policy cache entries kept at most (expired entries are dropped first).
 const POLICY_CACHE_MAX: usize = 10_000;
+/// Admissions in progress per peer IP.
+pub const PEER_MAX_INFLIGHT: usize = 4;
+/// Refusal text when the admission passed [`ADMIT_DEADLINE`].
+pub const TOO_LATE: &str = "notary admission too slow, retry";
 
 type PolicyEntry = (Instant, Option<SessionPolicy>);
 
@@ -59,6 +80,12 @@ pub enum Refusal {
     Chain(anyhow::Error),
     /// Too many admissions are reading the chain.
     Busy,
+    /// Too many admissions from this peer at once.
+    PeerBusy,
+    /// The drand beacon could not be read or verified.
+    Beacon(anyhow::Error),
+    /// Past [`ADMIT_DEADLINE`] before the insert.
+    TooLate,
     /// The log could not be written (nothing admitted).
     Internal(anyhow::Error),
 }
@@ -71,6 +98,9 @@ impl Refusal {
             Refusal::AlreadyStarted(_) => ALREADY_STARTED.into(),
             Refusal::Chain(_) => "notary cannot read the account on-chain".into(),
             Refusal::Busy => "notary busy, retry".into(),
+            Refusal::PeerBusy => "too many admissions from your address, retry".into(),
+            Refusal::Beacon(_) => "notary cannot read the drand beacon, retry".into(),
+            Refusal::TooLate => TOO_LATE.into(),
             Refusal::Internal(_) => "notary session log unavailable".into(),
         }
     }
@@ -83,6 +113,13 @@ impl std::fmt::Display for Refusal {
             Refusal::AlreadyStarted(t) => write!(f, "{ALREADY_STARTED} (at {t})"),
             Refusal::Chain(e) => write!(f, "chain view: {e:#}"),
             Refusal::Busy => write!(f, "admission RPC queue full"),
+            Refusal::PeerBusy => write!(f, "peer has {PEER_MAX_INFLIGHT} admissions in progress"),
+            Refusal::Beacon(e) => write!(f, "drand: {e:#}"),
+            Refusal::TooLate => write!(
+                f,
+                "past the {} s admission deadline",
+                ADMIT_DEADLINE.as_secs()
+            ),
             Refusal::Internal(e) => write!(f, "session log: {e:#}"),
         }
     }
@@ -95,8 +132,17 @@ pub struct Admission {
     pub chain: Arc<dyn ChainView>,
     /// The chain behind `chain` (labels for other chains are refused).
     pub chain_id: u64,
+    /// The drand beacon every admission takes its round from.
+    pub beacon: Arc<dyn BeaconSource>,
     refused: AtomicU64,
-    rpc_slots: Semaphore,
+    /// Policy reads (anyone can cause them).
+    policy_slots: Semaphore,
+    /// Slot-state reads (only for requests signed by the account's host).
+    slot_slots: Semaphore,
+    /// Admissions in progress per peer IP.
+    peers: Mutex<HashMap<String, usize>>,
+    peer_inflight: usize,
+    admit_deadline: Duration,
     policy_ttl: Duration,
     policies: Mutex<HashMap<[u8; 20], PolicyEntry>>,
     /// Source of `startedAt` (read under the log's lock).
@@ -109,14 +155,20 @@ impl Admission {
         signer: Arc<SessionSigner>,
         chain: Arc<dyn ChainView>,
         chain_id: u64,
+        beacon: Arc<dyn BeaconSource>,
     ) -> Self {
         Self {
             log,
             signer,
             chain,
             chain_id,
+            beacon,
             refused: AtomicU64::new(0),
-            rpc_slots: Semaphore::new(RPC_CONCURRENCY),
+            policy_slots: Semaphore::new(RPC_CONCURRENCY),
+            slot_slots: Semaphore::new(RPC_CONCURRENCY),
+            peers: Mutex::new(HashMap::new()),
+            peer_inflight: PEER_MAX_INFLIGHT,
+            admit_deadline: ADMIT_DEADLINE,
             policy_ttl: POLICY_TTL,
             policies: Mutex::new(HashMap::new()),
             clock: unix_now,
@@ -129,9 +181,23 @@ impl Admission {
         self
     }
 
-    /// Allow `n` admissions to read the chain at once.
+    /// Allow `n` admissions to read the chain at once (per pool).
     pub fn with_rpc_concurrency(mut self, n: usize) -> Self {
-        self.rpc_slots = Semaphore::new(n.max(1));
+        self.policy_slots = Semaphore::new(n.max(1));
+        self.slot_slots = Semaphore::new(n.max(1));
+        self
+    }
+
+    /// Allow `n` admissions in progress per peer IP (past the in-memory
+    /// checks).
+    pub fn with_peer_inflight(mut self, n: usize) -> Self {
+        self.peer_inflight = n.max(1);
+        self
+    }
+
+    /// Refuse inserts later than `d` after the preamble was read (tests).
+    pub fn with_admit_deadline(mut self, d: Duration) -> Self {
+        self.admit_deadline = d;
         self
     }
 
@@ -157,16 +223,32 @@ impl Admission {
         req: &SessionRequest,
         peer: &str,
     ) -> std::result::Result<SessionStart, Refusal> {
-        self.admit_at(req, peer, unix_now()).await
+        self.admit_at(req, peer, unix_now(), Instant::now()).await
     }
 
+    /// `now`: unix time for the expiry check; `received`: when the preamble
+    /// was read (the insert deadline counts from it).
     pub async fn admit_at(
         &self,
         req: &SessionRequest,
         peer: &str,
         now: u64,
+        received: Instant,
     ) -> std::result::Result<SessionStart, Refusal> {
-        self.check(req, now).await.map_err(|r| self.refuse(r))?;
+        let _peer = self
+            .check(req, now, peer)
+            .await
+            .map_err(|r| self.refuse(r))?;
+        let beacon = self
+            .beacon
+            .latest()
+            .await
+            .map_err(|e| self.refuse(Refusal::Beacon(e)))?;
+        let input = AdmitInput {
+            beacon,
+            nonce: rand::random(),
+            deadline: Some(received + self.admit_deadline),
+        };
         let (log, signer, label, host, peer, clock) = (
             self.log.clone(),
             self.signer.clone(),
@@ -175,23 +257,45 @@ impl Admission {
             peer.to_string(),
             self.clock,
         );
-        let res =
-            tokio::task::spawn_blocking(move || log.admit(&label, &host, &peer, &signer, clock))
-                .await
-                .map_err(|e| Refusal::Internal(anyhow!("session log task: {e}")))
-                .and_then(|r| {
-                    r.map_err(|e| match e {
-                        AdmitError::AlreadyStarted { started_at } => {
-                            Refusal::AlreadyStarted(started_at)
-                        }
-                        AdmitError::Internal(e) => Refusal::Internal(e),
-                    })
-                });
+        let res = tokio::task::spawn_blocking(move || {
+            log.admit(&label, &host, &peer, &signer, clock, &input)
+        })
+        .await
+        .map_err(|e| Refusal::Internal(anyhow!("session log task: {e}")))
+        .and_then(|r| {
+            r.map_err(|e| match e {
+                AdmitError::AlreadyStarted { started_at } => Refusal::AlreadyStarted(started_at),
+                AdmitError::TooLate => Refusal::TooLate,
+                AdmitError::Internal(e) => Refusal::Internal(e),
+            })
+        });
         res.map_err(|r| self.refuse(r))
     }
 
-    async fn check(&self, req: &SessionRequest, now: u64) -> std::result::Result<(), Refusal> {
-        let invalid = |s: String| Err(Refusal::Invalid(s));
+    /// Count an admission in progress for `peer`'s IP (released on drop).
+    fn enter_peer(&self, peer: &str) -> std::result::Result<PeerGuard<'_>, Refusal> {
+        let ip = peer
+            .parse::<std::net::SocketAddr>()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| peer.to_string());
+        let mut m = self.peers.lock().unwrap();
+        let n = m.entry(ip.clone()).or_insert(0);
+        if *n >= self.peer_inflight {
+            return Err(Refusal::PeerBusy);
+        }
+        *n += 1;
+        Ok(PeerGuard { adm: self, ip })
+    }
+
+    /// Everything but the insert. The in-memory checks come first; the
+    /// per-peer cap covers the chain reads, the beacon and the insert.
+    async fn check(
+        &self,
+        req: &SessionRequest,
+        now: u64,
+        peer: &str,
+    ) -> std::result::Result<PeerGuard<'_>, Refusal> {
+        let invalid = |s: String| Err::<PeerGuard<'_>, _>(Refusal::Invalid(s));
         if req.chain_id != self.chain_id {
             return invalid(format!(
                 "chainId {} is not the notary's chain {}",
@@ -214,6 +318,7 @@ impl Admission {
         if let Some(t) = self.log.started_at(&label) {
             return Err(Refusal::AlreadyStarted(t));
         }
+        let guard = self.enter_peer(peer)?;
         // The policy first (cached): a wrong host or notary costs no
         // further RPC.
         let (policy, mut block) = self.policy(&req.account).await?;
@@ -238,7 +343,7 @@ impl Admission {
             ));
         }
         let st: SlotState = {
-            let _permit = self.rpc_permit().await?;
+            let _permit = permit(&self.slot_slots).await?;
             let b = match block.take() {
                 Some(b) => b,
                 None => self.chain.block_number().await.map_err(Refusal::Chain)?,
@@ -257,14 +362,7 @@ impl Admission {
                 req.slot, st.next_slot
             ));
         }
-        Ok(())
-    }
-
-    async fn rpc_permit(&self) -> std::result::Result<tokio::sync::SemaphorePermit<'_>, Refusal> {
-        match tokio::time::timeout(RPC_QUEUE_TIMEOUT, self.rpc_slots.acquire()).await {
-            Ok(Ok(p)) => Ok(p),
-            _ => Err(Refusal::Busy),
-        }
+        Ok(guard)
     }
 
     /// The account's policy: from the cache, or read at the latest block
@@ -279,7 +377,7 @@ impl Admission {
                 return Ok((*p, None));
             }
         }
-        let _permit = self.rpc_permit().await?;
+        let _permit = permit(&self.policy_slots).await?;
         let block = self.chain.block_number().await.map_err(Refusal::Chain)?;
         // Transport errors are not cached (the next request retries);
         // "not a GuardAccount" is.
@@ -326,13 +424,15 @@ impl Admission {
                 bail!("GRD1 preamble timed out");
             }
         };
-        match self.admit(&req, peer).await {
+        let received = Instant::now();
+        match self.admit_at(&req, peer, unix_now(), received).await {
             Ok(start) => {
                 let r = Reply {
                     ok: true,
                     started_at: Some(start.started.started_at),
                     signature: Some(start.signature.clone()),
                     error: None,
+                    entropy: start.entropy,
                 };
                 write_frame(io, &serde_json::to_vec(&r)?).await?;
                 Ok(start)
@@ -340,6 +440,31 @@ impl Admission {
             Err(r) => {
                 reply_err(io, &r.reply_text()).await.ok();
                 bail!("refused {}: {r}", req.label())
+            }
+        }
+    }
+}
+
+async fn permit(s: &Semaphore) -> std::result::Result<tokio::sync::SemaphorePermit<'_>, Refusal> {
+    match tokio::time::timeout(RPC_QUEUE_TIMEOUT, s.acquire()).await {
+        Ok(Ok(p)) => Ok(p),
+        _ => Err(Refusal::Busy),
+    }
+}
+
+/// An admission in progress for one peer IP.
+struct PeerGuard<'a> {
+    adm: &'a Admission,
+    ip: String,
+}
+
+impl Drop for PeerGuard<'_> {
+    fn drop(&mut self) {
+        let mut m = self.adm.peers.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
             }
         }
     }
@@ -362,6 +487,7 @@ async fn reply_err<S: AsyncWrite + Unpin>(io: &mut S, error: &str) -> Result<()>
         started_at: None,
         signature: None,
         error: Some(error.into()),
+        entropy: None,
     };
     write_frame(io, &serde_json::to_vec(&r)?).await?;
     io.close().await.ok();
@@ -431,6 +557,39 @@ pub(crate) mod tests {
         }
     }
 
+    /// The local test beacon at [`NOW`]; fails on demand.
+    pub(crate) struct MockBeacon {
+        pub local: crate::tlsn::session_label::LocalBeacon,
+        pub fail: Mutex<bool>,
+    }
+
+    impl Default for MockBeacon {
+        fn default() -> Self {
+            Self {
+                local: crate::tlsn::session_label::LocalBeacon::new(
+                    &crate::tlsn::session_label::drand::LOCAL_TEST_SECRET,
+                    NOW - 300,
+                    3,
+                )
+                .unwrap(),
+                fail: Mutex::new(false),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BeaconSource for MockBeacon {
+        async fn latest(&self) -> Result<crate::tlsn::session_label::VerifiedBeacon> {
+            if *self.fail.lock().unwrap() {
+                bail!("beacon down");
+            }
+            self.local
+                .latest_at(NOW)
+                .unwrap()
+                .verify(&self.local.info.verifier()?)
+        }
+    }
+
     #[derive(Clone, Default)]
     struct MemStore(Arc<Mutex<Vec<u8>>>);
     impl LogStore for MemStore {
@@ -468,9 +627,15 @@ pub(crate) mod tests {
         (
             // No policy cache by default: the tests change the chain between
             // requests (the cache has its own test).
-            Admission::new(Arc::new(log), notary, chain.clone(), 31337)
-                .with_policy_ttl(Duration::ZERO)
-                .with_clock(fixed_now),
+            Admission::new(
+                Arc::new(log),
+                notary,
+                chain.clone(),
+                31337,
+                Arc::new(MockBeacon::default()),
+            )
+            .with_policy_ttl(Duration::ZERO)
+            .with_clock(fixed_now),
             chain,
             host,
             MemStoreHandle(store.0),
@@ -578,7 +743,10 @@ pub(crate) mod tests {
             let mut st = good;
             tweak(&mut st);
             *chain.state.lock().unwrap() = st;
-            let r = adm.admit_at(req, "p", NOW).await.unwrap_err();
+            let r = adm
+                .admit_at(req, "p", NOW, Instant::now())
+                .await
+                .unwrap_err();
             assert!(
                 r.reply_text().contains(text) || r.to_string().contains(text),
                 "{what}: {r}"
@@ -591,19 +759,22 @@ pub(crate) mod tests {
         *chain.state.lock().unwrap() = good;
         *chain.fail.lock().unwrap() = true;
         assert!(matches!(
-            adm.admit_at(&ok_req, "p", NOW).await,
+            adm.admit_at(&ok_req, "p", NOW, Instant::now()).await,
             Err(Refusal::Chain(_))
         ));
         *chain.fail.lock().unwrap() = false;
         assert_eq!(store.len(), 0);
 
         // The honest request is still admitted, exactly once.
-        let start = adm.admit_at(&ok_req, "p", NOW).await.unwrap();
+        let start = adm
+            .admit_at(&ok_req, "p", NOW, Instant::now())
+            .await
+            .unwrap();
         assert_eq!(start.started.host, host.address);
         assert_eq!(start.recover_signer().unwrap(), adm.signer.address);
         let len = store.len();
         assert!(matches!(
-            adm.admit_at(&ok_req, "p", NOW).await,
+            adm.admit_at(&ok_req, "p", NOW, Instant::now()).await,
             Err(Refusal::AlreadyStarted(NOW))
         ));
         assert_eq!(store.len(), len, "a refusal was logged");
@@ -671,7 +842,10 @@ pub(crate) mod tests {
         let stranger = SessionSigner::new(&[0x22; 32]).unwrap();
         let bad = stranger.sign_request(&vector_label(), NOW + 60).unwrap();
         for _ in 0..5 {
-            let r = adm.admit_at(&bad, "p", NOW).await.unwrap_err();
+            let r = adm
+                .admit_at(&bad, "p", NOW, Instant::now())
+                .await
+                .unwrap_err();
             assert!(r.to_string().contains("sessionHost"), "{r}");
         }
         // blockNumber + sessionPolicy once; never paused()/nextSlot().
@@ -684,7 +858,12 @@ pub(crate) mod tests {
         *chain.not_account.lock().unwrap() = true;
         for _ in 0..5 {
             let r = adm
-                .admit_at(&stranger.sign_request(&other, NOW + 60).unwrap(), "p", NOW)
+                .admit_at(
+                    &stranger.sign_request(&other, NOW + 60).unwrap(),
+                    "p",
+                    NOW,
+                    Instant::now(),
+                )
                 .await
                 .unwrap_err();
             assert!(r.to_string().contains("not a GuardAccount"), "{r}");
@@ -693,7 +872,7 @@ pub(crate) mod tests {
         *chain.not_account.lock().unwrap() = false;
         // The host: the cached policy, then one block number + slot state at it.
         let ok = host.sign_request(&vector_label(), NOW + 60).unwrap();
-        adm.admit_at(&ok, "p", NOW).await.unwrap();
+        adm.admit_at(&ok, "p", NOW, Instant::now()).await.unwrap();
         assert_eq!(chain.calls(), [3, 2, 1]);
         // Uncached: the policy and the slot state at the same block, one
         // eth_blockNumber.
@@ -702,6 +881,7 @@ pub(crate) mod tests {
             &host.sign_request(&vector_label(), NOW + 60).unwrap(),
             "p",
             NOW,
+            Instant::now(),
         )
         .await
         .unwrap();
@@ -716,9 +896,9 @@ pub(crate) mod tests {
         *chain.delay.lock().unwrap() = RPC_QUEUE_TIMEOUT * 2;
         let req = host.sign_request(&vector_label(), NOW + 60).unwrap();
         let (a1, r1) = (adm.clone(), req.clone());
-        let first = tokio::spawn(async move { a1.admit_at(&r1, "p1", NOW).await });
+        let first = tokio::spawn(async move { a1.admit_at(&r1, "p1", NOW, Instant::now()).await });
         tokio::task::yield_now().await;
-        let second = adm.admit_at(&req, "p2", NOW).await;
+        let second = adm.admit_at(&req, "p2", NOW, Instant::now()).await;
         assert!(matches!(second, Err(Refusal::Busy)), "{second:?}");
         assert!(first.await.unwrap().is_ok());
         assert_eq!(adm.log.len(), 1);
@@ -732,7 +912,7 @@ pub(crate) mod tests {
         let (adm, _chain, host, _store) = setup();
         let adm = adm.with_clock(later);
         let req = host.sign_request(&vector_label(), NOW + 60).unwrap();
-        let st = adm.admit_at(&req, "p", NOW).await.unwrap();
+        let st = adm.admit_at(&req, "p", NOW, Instant::now()).await.unwrap();
         assert_eq!(st.started.started_at, NOW + 5);
         assert_eq!(st.recover_signer().unwrap(), adm.signer.address);
     }
@@ -761,5 +941,188 @@ pub(crate) mod tests {
         a.write_all(MAGIC).await.unwrap();
         let err = adm.serve(&mut b.compat(), "p").await.unwrap_err();
         assert!(format!("{err:#}").contains("timed out"));
+    }
+
+    /// v1.2: the start carries a verified drand round, a nonce and the client
+    /// random derived from them, in the reply and in the log line.
+    #[tokio::test]
+    async fn admission_carries_drand_round_nonce_and_client_random() {
+        let (adm, _chain, host, store) = setup();
+        let (a, b) = tokio::io::duplex(4096);
+        let adm = Arc::new(adm);
+        let a2 = adm.clone();
+        let server = tokio::spawn(async move { a2.serve(&mut b.compat(), "p").await });
+        let req = host.sign_request(&vector_label(), unix_now() + 60).unwrap();
+        let start = request_session_start(&mut a.compat(), &req).await.unwrap();
+        let notary_side = server.await.unwrap().unwrap();
+        assert_eq!(notary_side, start);
+        let e = start.checked_entropy().unwrap();
+        assert_eq!(e.drand_round, 101, "latest local round at NOW");
+        let line = String::from_utf8(store.0.lock().unwrap().clone()).unwrap();
+        for (k, v) in [
+            ("drandRound", e.drand_round.to_string()),
+            ("clientRandom", format!("\"{}\"", hex0x(&e.client_random))),
+            ("nonce", format!("\"{}\"", hex0x(&e.nonce))),
+            (
+                "drandSignature",
+                format!("\"{}\"", hex0x(&e.drand_signature)),
+            ),
+        ] {
+            assert!(line.contains(&format!("\"{k}\":{v}")), "{k} not in {line}");
+        }
+        // Two admissions draw different nonces.
+        let (adm2, chain2, host2, _) = setup();
+        chain2.state.lock().unwrap().next_slot = 8;
+        let other = host2
+            .sign_request(
+                &SessionLabel {
+                    slot: 8,
+                    ..vector_label()
+                },
+                NOW + 60,
+            )
+            .unwrap();
+        let s2 = adm2
+            .admit_at(&other, "p", NOW, Instant::now())
+            .await
+            .unwrap();
+        assert_ne!(s2.entropy.unwrap().nonce, e.nonce);
+    }
+
+    #[tokio::test]
+    async fn beacon_failure_refuses_without_consuming() {
+        let (adm, _chain, host, store) = setup();
+        let beacon = Arc::new(MockBeacon::default());
+        *beacon.fail.lock().unwrap() = true;
+        let adm = Admission {
+            beacon: beacon.clone(),
+            ..adm
+        };
+        let req = host.sign_request(&vector_label(), NOW + 60).unwrap();
+        let r = adm
+            .admit_at(&req, "p", NOW, Instant::now())
+            .await
+            .unwrap_err();
+        assert!(matches!(r, Refusal::Beacon(_)), "{r}");
+        assert!(r.reply_text().contains("drand"));
+        assert_eq!(store.len(), 0);
+        *beacon.fail.lock().unwrap() = false;
+        adm.admit_at(&req, "p", NOW, Instant::now()).await.unwrap();
+    }
+
+    /// Round-3 M-1: an admission that reaches the log lock after the
+    /// deadline (counted from reading the preamble) is refused, unconsumed.
+    #[tokio::test]
+    async fn too_late_admission_is_refused_without_consuming() {
+        let (adm, _chain, host, store) = setup();
+        let req = host.sign_request(&vector_label(), NOW + 60).unwrap();
+        let received = Instant::now() - ADMIT_DEADLINE - Duration::from_millis(1);
+        let r = adm.admit_at(&req, "p", NOW, received).await.unwrap_err();
+        assert!(matches!(r, Refusal::TooLate), "{r}");
+        assert_eq!(r.reply_text(), TOO_LATE);
+        assert_eq!(store.len(), 0);
+        assert!(adm.log.is_empty());
+        adm.admit_at(&req, "p", NOW, Instant::now()).await.unwrap();
+        // A slow chain read eats the budget too.
+        let (adm, chain, host, store) = setup();
+        let adm = adm.with_admit_deadline(Duration::from_millis(50));
+        *chain.delay.lock().unwrap() = Duration::from_millis(100);
+        let r = adm
+            .admit_at(
+                &host.sign_request(&vector_label(), NOW + 60).unwrap(),
+                "p",
+                NOW,
+                Instant::now(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(r, Refusal::TooLate), "{r}");
+        assert_eq!(store.len(), 0);
+    }
+
+    /// Round-3 M-2: strangers saturating the policy-read pool do not delay a
+    /// host whose policy is cached (slot-state reads have their own pool),
+    /// and one peer IP cannot hold more than PEER_MAX_INFLIGHT admissions.
+    #[tokio::test(start_paused = true)]
+    async fn strangers_cannot_starve_the_host() {
+        let (adm, chain, host, _store) = setup();
+        let adm = Arc::new(
+            adm.with_policy_ttl(Duration::from_secs(3600))
+                .with_rpc_concurrency(2),
+        );
+        // Warm the host's policy cache (the honest host's first admission).
+        adm.admit_at(
+            &host.sign_request(&vector_label(), NOW + 60).unwrap(),
+            "10.0.0.1:1",
+            NOW,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        chain.state.lock().unwrap().next_slot = 8;
+        // Strangers (other accounts, distinct IPs) hold every policy slot.
+        *chain.delay.lock().unwrap() = Duration::from_secs(4);
+        let mut strangers = Vec::new();
+        for i in 0..6u8 {
+            let k = SessionSigner::new(&[0x30 + i; 32]).unwrap();
+            let l = SessionLabel {
+                account: [0xe0 + i; 20],
+                ..vector_label()
+            };
+            let r = k.sign_request(&l, NOW + 60).unwrap();
+            let a = adm.clone();
+            strangers.push(tokio::spawn(async move {
+                a.admit_at(&r, &format!("10.9.9.{i}:1"), NOW, Instant::now())
+                    .await
+            }));
+        }
+        tokio::task::yield_now().await;
+        let t0 = tokio::time::Instant::now();
+        let req = host
+            .sign_request(
+                &SessionLabel {
+                    slot: 8,
+                    ..vector_label()
+                },
+                NOW + 60,
+            )
+            .unwrap();
+        // Delay applies to the host's reads too; it must not wait behind the
+        // strangers (it would be refused Busy after RPC_QUEUE_TIMEOUT).
+        let st = adm.admit_at(&req, "10.0.0.1:2", NOW, Instant::now()).await;
+        assert!(st.is_ok(), "{st:?}");
+        // eth_blockNumber + slot state (4 s each), no queueing behind strangers.
+        assert_eq!(t0.elapsed(), Duration::from_secs(8));
+        let busy = futures::future::join_all(strangers)
+            .await
+            .into_iter()
+            .filter(|r| matches!(r, Ok(Err(Refusal::Busy))))
+            .count();
+        assert!(busy >= 1, "the strangers' pool was not saturated");
+
+        // Per-peer cap.
+        let (adm, chain, host, _store) = setup();
+        let adm = Arc::new(adm);
+        *chain.delay.lock().unwrap() = Duration::from_secs(1);
+        let req = host.sign_request(&vector_label(), NOW + 60).unwrap();
+        let mut tasks = Vec::new();
+        for port in 0..PEER_MAX_INFLIGHT {
+            let (a, r) = (adm.clone(), req.clone());
+            tasks.push(tokio::spawn(async move {
+                a.admit_at(&r, &format!("10.1.1.1:{port}"), NOW, Instant::now())
+                    .await
+            }));
+        }
+        tokio::task::yield_now().await;
+        let r = adm
+            .admit_at(&req, "10.1.1.1:999", NOW, Instant::now())
+            .await;
+        assert!(matches!(r, Err(Refusal::PeerBusy)), "{r:?}");
+        // Another IP is not affected; and the cap is released afterwards.
+        let other = adm.admit_at(&req, "10.2.2.2:1", NOW, Instant::now());
+        let results = futures::future::join_all(tasks).await;
+        let _ = other.await;
+        assert_eq!(results.len(), PEER_MAX_INFLIGHT);
+        assert!(adm.peers.lock().unwrap().is_empty(), "peer counts leaked");
     }
 }

@@ -8,8 +8,8 @@
 
 use ai_passport::notary::{notarize, root_store, NotaryPolicy, NotarySignature};
 use ai_passport::session_label::{
-    parse_address, Admission, ChainView, RpcChainView, SessionLabel, SessionLog, SessionSigner,
-    FEED_MAX_LIMIT,
+    parse_address, Admission, ChainInfo, ChainView, DrandClient, RpcChainView, SessionLabel,
+    SessionLog, SessionSigner, FEED_MAX_LIMIT,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
@@ -78,7 +78,7 @@ struct Args {
     #[arg(long, env = "NOTARY_TLS_KEY", requires = "tls_cert")]
     tls_key: Option<PathBuf>,
 
-    /// GUARD session label v1.1: admit at most one session per
+    /// GUARD session label v1.2: admit at most one session per
     /// (chainId, account, slot), only for the account's host and only for its
     /// current slot. Every stream must start with a host-signed GRD1 preamble.
     /// Admissions are appended to this JSON-lines log, fsync'ed before
@@ -95,15 +95,20 @@ struct Args {
 
     /// Serve the public feed of session starts over HTTP on this address
     /// (e.g. 127.0.0.1:7050): GET /sessions?chainId=..&account=0x..
-    /// [&fromSlot=..][&limit=..] (at most 1000 per query),
+    /// [&fromSlot=..][&limit=..] (at most 1000 per query; without fromSlot
+    /// the newest ones), each start with its drand round, nonce and TLS client
+    /// random,
     /// GET /sessions/<chainId>/<account>/<slot>, GET /stats. Watchers need it
     /// to report a withheld start.
     #[arg(long, env = "NOTARY_SESSION_FEED", requires = "session_log")]
     session_feed: Option<String>,
 
     /// How long an account's sessionPolicy() (or "not a GuardAccount") is
-    /// cached, in ms (0: read it for every admission). A root that changes
-    /// its sessionHost sees the old host admitted for up to this long.
+    /// cached, in ms (0: read it for every admission). Stale-cache
+    /// stranding: a root that changes its sessionHost sees the old host
+    /// admitted, and the new one refused, for up to this long; an account
+    /// that just named this notary is refused for up to this long (refusals
+    /// consume nothing; retry). Pause the account while rotating a host key.
     #[arg(
         long,
         env = "NOTARY_SESSION_POLICY_TTL_MS",
@@ -111,6 +116,29 @@ struct Args {
         requires = "session_log"
     )]
     session_policy_ttl_ms: u64,
+
+    /// drand HTTP endpoint the notary takes each admission's round from
+    /// (required with --session-log; session label v1.2): `<url>/info`,
+    /// `<url>/public/latest`. Real quicknet:
+    /// https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971;
+    /// local demos: `drand-local`. Every round used is BLS-verified.
+    #[arg(long, env = "NOTARY_DRAND_URL", requires = "session_log")]
+    drand_url: Option<String>,
+
+    /// Pin the drand chain: its /info JSON (public key, period, genesis,
+    /// schemeID). The --drand-url endpoint must serve this chain. Without it
+    /// the notary trusts the /info it fetches at startup (logged).
+    #[arg(long, env = "NOTARY_DRAND_CHAIN", requires = "drand_url")]
+    drand_chain: Option<PathBuf>,
+
+    /// Admissions in progress per peer IP (past the in-memory checks: chain
+    /// reads, drand, insert); more are refused "retry"
+    #[arg(long, default_value_t = ai_passport::session_label::admission::PEER_MAX_INFLIGHT, requires = "session_log")]
+    session_peer_inflight: usize,
+
+    /// Refuse admissions while the latest drand round is older than this
+    #[arg(long, default_value_t = 30, requires = "drand_url")]
+    drand_max_age_secs: u64,
 
     /// LOCAL TESTS ONLY: allow --session-log without --tls-cert/--tls-key.
     /// Over plaintext an on-path attacker can forward the host's signed
@@ -179,8 +207,41 @@ async fn main() -> Result<()> {
         }
     }
 
+    if args.session_log.is_some() && args.drand_url.is_none() {
+        anyhow::bail!(
+            "--session-log needs --drand-url (session label v1.2: each admission takes the latest \
+             drand round; local demos: run drand-local and pass --drand-url http://127.0.0.1:8081)"
+        );
+    }
+
     let guard = match (&args.session_log, &args.session_rpc) {
         (Some(path), Some(rpc)) => {
+            let url = args.drand_url.as_deref().expect("checked above");
+            let pinned = args
+                .drand_chain
+                .as_deref()
+                .map(ChainInfo::from_file)
+                .transpose()?;
+            let pinned_given = pinned.is_some();
+            let drand = DrandClient::connect(url, pinned)
+                .await
+                .with_context(|| format!("--drand-url {url}"))?
+                .with_max_age(Duration::from_secs(args.drand_max_age_secs));
+            if !pinned_given {
+                warn!(
+                    "drand chain not pinned (--drand-chain): trusting {url}/info = chain {} key {}",
+                    drand.info.hash, drand.info.public_key
+                );
+            }
+            use ai_passport::session_label::BeaconSource;
+            let latest = drand
+                .latest()
+                .await
+                .with_context(|| format!("first drand round from {url}"))?;
+            info!(
+                "drand chain {} (period {} s) via {url}: latest round {} verified",
+                drand.info.hash, drand.info.period, latest.round
+            );
             let signer = SessionSigner::new(&policy.signing_key)?;
             let chain = RpcChainView::new(rpc)?;
             let chain_id = chain
@@ -195,8 +256,15 @@ async fn main() -> Result<()> {
                 to_hex(&signer.address)
             );
             Some(Arc::new(
-                Admission::new(Arc::new(log), Arc::new(signer), Arc::new(chain), chain_id)
-                    .with_policy_ttl(Duration::from_millis(args.session_policy_ttl_ms)),
+                Admission::new(
+                    Arc::new(log),
+                    Arc::new(signer),
+                    Arc::new(chain),
+                    chain_id,
+                    Arc::new(drand),
+                )
+                .with_policy_ttl(Duration::from_millis(args.session_policy_ttl_ms))
+                .with_peer_inflight(args.session_peer_inflight),
             ))
         }
         _ => None,
@@ -254,23 +322,32 @@ async fn main() -> Result<()> {
     }
 }
 
-/// With `--session-log`, admit the GRD1 label first and attest it.
+/// With `--session-log`, admit the GRD1 label first (its start, drand round
+/// and client random are logged and on the feed before the reply), then run
+/// the session with the client random enforced and attest it
+/// (`guard.session.v2`).
 async fn serve<S: ai_passport::notary::NotaryIo>(
     mut io: S,
     policy: &NotaryPolicy,
     guard: Option<&Arc<Admission>>,
     peer: &str,
 ) -> Result<()> {
-    let extension = match guard {
+    let start = match guard {
         None => None,
         Some(adm) => {
             // Only reading the preamble is under a timeout (inside serve).
             let start = adm.serve(&mut io, peer).await?;
-            info!("session admitted for {peer}: {}", start.started);
-            Some(start.started.extension())
+            let e = start.checked_entropy()?;
+            info!(
+                "session admitted for {peer}: {} drandRound {} clientRandom 0x{}",
+                start.started,
+                e.drand_round,
+                to_hex(&e.client_random)
+            );
+            Some(start)
         }
     };
-    notarize(io, policy, extension).await
+    notarize(io, policy, start.as_ref()).await
 }
 
 /// The public feed of session starts (spec v1.1 D).
@@ -323,9 +400,10 @@ mod feed {
             .into_response()
     }
 
-    /// GET /sessions?chainId=..&account=0x..[&fromSlot=..][&limit=..] -> the
-    /// starts with slot >= fromSlot (default 0), newest last, at most limit
-    /// (default and cap 1000). Page with fromSlot = last slot + 1.
+    /// GET /sessions?chainId=..&account=0x..[&fromSlot=..][&limit=..], newest
+    /// last, at most limit (default and cap 1000): without fromSlot the
+    /// NEWEST `limit` starts; with fromSlot the oldest `limit` starts with
+    /// slot >= fromSlot (page forward with fromSlot = last slot + 1).
     async fn list(State(f): St, Query(q): Query<HashMap<String, String>>) -> Response {
         let Ok(_permit) = f.slots.try_acquire() else {
             return busy();
@@ -340,8 +418,8 @@ mod feed {
             None => return bad("account is required".into()),
         };
         let from_slot = match q.get("fromSlot").map(|v| v.parse::<u64>()) {
-            None => 0,
-            Some(Ok(v)) => v,
+            None => None,
+            Some(Ok(v)) => Some(v),
             Some(Err(_)) => return bad("fromSlot must be a u64".into()),
         };
         let limit = match q.get("limit").map(|v| v.parse::<usize>()) {

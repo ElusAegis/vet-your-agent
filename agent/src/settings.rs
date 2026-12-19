@@ -52,6 +52,10 @@ pub struct Settings {
     pub notary_session_label: bool,
     /// GUARD: the notary's public session feed (base URL)
     pub notary_session_feed: Option<String>,
+    /// GUARD: the drand chain the notary admits on (session label v1.2)
+    pub drand_chain: Option<ai_passport::session_label::ChainInfo>,
+    /// GUARD: session label over plaintext (flag only, local tests)
+    pub allow_plaintext_notary: bool,
 }
 
 pub const ALL_TOOLS: &[&str] = &["portfolio", "coingecko", "polymarket"];
@@ -235,6 +239,13 @@ impl Settings {
                 .notary_session_feed
                 .clone()
                 .or(file.notary.session_feed.clone()),
+            drand_chain: args
+                .drand_chain
+                .clone()
+                .or(file.notary.drand_chain.clone())
+                .map(|p| ai_passport::session_label::ChainInfo::from_file(&p))
+                .transpose()?,
+            allow_plaintext_notary: args.allow_plaintext_notary,
         })
     }
 

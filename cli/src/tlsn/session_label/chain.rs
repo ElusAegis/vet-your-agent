@@ -77,8 +77,10 @@ pub trait ChainView: Send + Sync {
     async fn chain_id(&self) -> Result<u64>;
     /// `eth_blockNumber`.
     async fn block_number(&self) -> Result<u64>;
-    /// `sessionPolicy()` at `block`; `None` if the address does not answer
-    /// it (no code, a revert or malformed return data: not a GuardAccount).
+    /// `sessionPolicy()` at `block`; `None` only if the address has no code
+    /// (empty `0x` return data) or the call reverts: not a GuardAccount
+    /// (cached by the admission). Malformed return data and every other RPC
+    /// error are errors (not cached: the next request retries).
     async fn session_policy(&self, account: &[u8; 20], block: u64)
         -> Result<Option<SessionPolicy>>;
     /// `paused()` and `nextSlot()` at `block`.
@@ -245,6 +247,39 @@ fn hex_u64(v: &Value, what: &str) -> Result<u64> {
     u64::from_str_radix(s.trim_start_matches("0x"), 16).with_context(|| what.to_string())
 }
 
+/// Classify a `sessionPolicy()` eth_call (spec round-3 L-1): empty return
+/// data (no code) or a revert -> `Ok(None)`; well-formed data -> the policy;
+/// malformed data, other node errors (rate limits, "header not found", ...)
+/// and transport failures -> `Err`.
+pub fn policy_from_call(res: Result<Vec<u8>>) -> Result<Option<SessionPolicy>> {
+    match res {
+        Ok(b) if b.is_empty() => Ok(None),
+        Ok(b) => decode_session_policy(&b)
+            .map(Some)
+            .context("sessionPolicy() returned malformed data"),
+        Err(e)
+            if e.downcast_ref::<NodeError>()
+                .is_some_and(NodeError::is_revert) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+impl NodeError {
+    /// An execution revert (EIP-1474 code 3, or a message saying so).
+    pub fn is_revert(&self) -> bool {
+        let v: Value = serde_json::from_str(&self.0).unwrap_or(Value::Null);
+        v["code"].as_i64() == Some(3)
+            || v["message"]
+                .as_str()
+                .unwrap_or(&self.0)
+                .to_ascii_lowercase()
+                .contains("revert")
+    }
+}
+
 #[async_trait]
 impl ChainView for RpcChainView {
     async fn chain_id(&self) -> Result<u64> {
@@ -263,12 +298,7 @@ impl ChainView for RpcChainView {
         account: &[u8; 20],
         block: u64,
     ) -> Result<Option<SessionPolicy>> {
-        match self.call(account, SESSION_POLICY_SIG, block).await {
-            Ok(b) => Ok(decode_session_policy(&b).ok()),
-            // The node answered with an error (a revert): not a GuardAccount.
-            Err(e) if e.downcast_ref::<NodeError>().is_some() => Ok(None),
-            Err(e) => Err(e),
-        }
+        policy_from_call(self.call(account, SESSION_POLICY_SIG, block).await)
     }
 
     async fn slot_state(&self, account: &[u8; 20], block: u64) -> Result<SlotState> {
@@ -316,5 +346,31 @@ mod tests {
         assert!(decode_bool(&w).unwrap());
         w[31] = 2;
         assert!(decode_bool(&w).is_err());
+    }
+
+    #[test]
+    fn only_empty_data_and_reverts_mean_not_a_guard_account() {
+        let node = |j: &str| -> Result<Vec<u8>> {
+            Err(anyhow::Error::new(NodeError(j.into())).context("eth_call"))
+        };
+        assert_eq!(policy_from_call(Ok(vec![])).unwrap(), None);
+        assert_eq!(
+            policy_from_call(node(
+                r#"{"code":3,"message":"execution reverted","data":"0x"}"#
+            ))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            policy_from_call(node(r#"{"code":-32000,"message":"execution reverted"}"#)).unwrap(),
+            None
+        );
+        let good = vec![0u8; 160];
+        assert!(policy_from_call(Ok(good)).unwrap().is_some());
+        // Not "not a GuardAccount": errors (so never cached).
+        assert!(policy_from_call(Ok(vec![0u8; 32])).is_err(), "malformed");
+        assert!(policy_from_call(node(r#"{"code":-32005,"message":"rate limited"}"#)).is_err());
+        assert!(policy_from_call(node(r#"{"code":-32000,"message":"header not found"}"#)).is_err());
+        assert!(policy_from_call(Err(anyhow::anyhow!("connection refused"))).is_err());
     }
 }

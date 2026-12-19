@@ -8,6 +8,7 @@ ai-passport = { path = "../cli" }
 anyhow = { workspace = true }
 axum = { workspace = true }
 serde_json = { workspace = true }
+hex = { workspace = true }
 tower-http = { workspace = true, features = ["timeout"] }
 clap = { workspace = true }
 dotenvy = { workspace = true }
@@ -25,3 +26,4 @@ tokio = { workspace = true, features = ["net", "io-util", "time", "sync"] }
 reqwest = { version = "0.12.23", features = ["json"] }
 hex = { workspace = true }
 async-trait = "0.1.89"
+rand = { workspace = true }

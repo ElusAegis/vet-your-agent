@@ -40,7 +40,7 @@ pub struct NotaryConfig {
     /// Signature algorithm to request for the attestation
     #[builder(default)]
     pub signature: NotarySignature,
-    /// GUARD session label v1.1: send a host-signed GRD1 preamble for this
+    /// GUARD session label v1.2: send a host-signed GRD1 preamble for this
     /// (chainId, account, slot) before the session. Only for remote notaries
     /// run with `--session-log`; an error with the ephemeral one. Runtime only
     /// (holds the host key), never serialised.
@@ -62,6 +62,9 @@ pub struct GuardSession {
     /// Local tests only: on-path, anyone can replay the signed request first
     /// and burn the slot under the host's name.
     pub allow_plaintext: bool,
+    /// The drand chain the notary admits on (optional): when set, the
+    /// notary's drand round is verified here too and must be fresh.
+    pub drand_chain: Option<crate::tlsn::session_label::ChainInfo>,
 }
 
 impl NotaryConfig {

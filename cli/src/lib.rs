@@ -21,7 +21,7 @@ pub use providers::{
 };
 pub use tlsn::disclosure::Disclosure;
 pub use tlsn::{disclosure, notarise, save_proof, session_label, setup};
-pub use verify::{inspect_presentation, PresentationSummary};
+pub use verify::{inspect_presentation, presentation_client_random, PresentationSummary};
 /// Verifier-as-notary implementation shared by the ephemeral notary and the
 /// standalone `notary` binary.
 pub mod notary {

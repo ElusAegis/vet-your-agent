@@ -29,6 +29,12 @@ chrono = { workspace = true }
 # --- Crypto ---
 k256 = { workspace = true }
 tiny-keccak = { version = "2", features = ["keccak"] }
+sha2 = "0.10"
+rand = { workspace = true }
+# drand quicknet (session label v1.2): verification, and a local test beacon
+drand-verify = "0.6.2"
+bls12_381 = { version = "0.8", features = ["experimental"] }
+sha2_09 = { package = "sha2", version = "0.9" }
 
 # --- Networking (HTTP) ---
 # JSON-RPC eth_call for the session-label notary (already in the lockfile via agent)
@@ -62,7 +68,8 @@ ambassador = "0.4.2"
 strum = { workspace = true }
 
 [dev-dependencies]
-rand = { workspace = true }
+# test-server.io certificate for the in-process MPC-TLS test (no dependencies)
+tlsn-server-fixture-certs = { git = "https://github.com/tlsnotary/tlsn", tag = "v0.1.0-beta.1" }
 tokio = { workspace = true, features = ["test-util", "time", "io-util"] }
 
 [features]
