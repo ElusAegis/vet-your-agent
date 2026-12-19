@@ -1,0 +1,932 @@
+//! Runs the real `notary` binary with `--session-log` on localhost and talks
+//! the GRD1 preamble to it (no MPC-TLS: the session-label admission happens
+//! before the tlsn session). The chain is a mock JSON-RPC server in this
+//! process (or anvil, when installed, for the eth_call latency). Full
+//! notarisations with labels are covered by `scripts/e2e-session-label.sh`.
+
+use ai_passport::session_label::chain::{NEXT_SLOT_SIG, PAUSED_SIG, SESSION_POLICY_SIG};
+use ai_passport::session_label::{
+    chain::selector, eth_address, hex0x, request_session_start, AccountState, Admission,
+    BeaconSource, ChainInfo, ChainView, DrandClient, LocalBeacon, RpcChainView, SessionLabel,
+    SessionLog, SessionPolicy, SessionRequest, SessionSigner, SessionStart, SlotState,
+    ALREADY_STARTED,
+};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::compat::TokioAsyncReadCompatExt;
+
+/// Compressed public key of the notary's `--insecure-test-key`.
+const TEST_KEY_PUB: &str = "037b48f19c139b6888fb5e383a4d72c2335186fd5858e7ae743ab4bf8e071b06e7";
+const HOST_KEY: [u8; 32] = [0x48; 32];
+const ACCOUNT: &str = "0x00000000000000000000000000000000000A11CE";
+
+fn notary_addr() -> [u8; 20] {
+    eth_address(&hex::decode(TEST_KEY_PUB).unwrap()).unwrap()
+}
+
+fn host() -> SessionSigner {
+    SessionSigner::new(&HOST_KEY).unwrap()
+}
+
+// ------------------------------------------------------------- mock chain
+
+/// Minimal JSON-RPC server: eth_chainId = 31337, and eth_call answers
+/// sessionPolicy()/paused()/nextSlot() of ACCOUNT from `state` (any other
+/// address has no code: empty return data).
+struct MockRpc {
+    url: String,
+    state: Arc<Mutex<AccountState>>,
+}
+
+async fn mock_rpc(state: AccountState) -> MockRpc {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let state = Arc::new(Mutex::new(state));
+    let st = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let st = st.clone();
+            tokio::spawn(async move {
+                // keep-alive: serve requests until the client closes
+                let mut buf = Vec::new();
+                loop {
+                    let Some(body) = read_http_body(&mut tcp, &mut buf).await else {
+                        return;
+                    };
+                    let resp = answer(&body, &st.lock().unwrap());
+                    let out = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{resp}",
+                        resp.len()
+                    );
+                    if tcp.write_all(out.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    MockRpc { url, state }
+}
+
+async fn read_http_body(tcp: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map(|v| v.trim().parse().unwrap())
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + len {
+                let body = buf[end + 4..end + 4 + len].to_vec();
+                buf.drain(..end + 4 + len);
+                return Some(body);
+            }
+        }
+        let mut chunk = [0u8; 4096];
+        let n = tcp.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn word_u(v: u128) -> String {
+    format!("{v:064x}")
+}
+
+fn word_a(a: &[u8; 20]) -> String {
+    format!("{:0>64}", hex::encode(a))
+}
+
+fn answer(body: &[u8], s: &AccountState) -> String {
+    let req: serde_json::Value = serde_json::from_slice(body).unwrap();
+    let id = req["id"].clone();
+    let result = match req["method"].as_str().unwrap() {
+        "eth_chainId" => "0x7a69".to_string(),
+        "eth_blockNumber" => "0x2a".to_string(),
+        "eth_call" => {
+            let to = req["params"][0]["to"].as_str().unwrap().to_lowercase();
+            let data = req["params"][0]["data"].as_str().unwrap();
+            let sel = |sig| hex0x(&selector(sig));
+            if to != ACCOUNT.to_lowercase() {
+                "0x".into()
+            } else if data == sel(SESSION_POLICY_SIG) {
+                format!(
+                    "0x{}{}{}{}{}",
+                    word_a(&s.session_notary),
+                    word_a(&s.session_host),
+                    word_u(s.abort_grace as u128),
+                    word_u(s.abort_penalty),
+                    word_u(s.reporter_reward)
+                )
+            } else if data == sel(PAUSED_SIG) {
+                format!("0x{}", word_u(s.paused as u128))
+            } else if data == sel(NEXT_SLOT_SIG) {
+                format!("0x{}", word_u(s.next_slot as u128))
+            } else {
+                "0x".into()
+            }
+        }
+        m => panic!("unexpected RPC method {m}"),
+    };
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+}
+
+fn good_state(next_slot: u64) -> AccountState {
+    AccountState {
+        session_notary: notary_addr(),
+        session_host: host().address,
+        abort_grace: 60,
+        next_slot,
+        ..Default::default()
+    }
+}
+
+// ------------------------------------------------------------- notary
+
+struct Notary {
+    child: Child,
+    port: u16,
+    feed: u16,
+    _drand: Drand,
+}
+
+impl Drop for Notary {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A `drand-local` child (quicknet scheme, test key).
+struct Drand {
+    child: Child,
+    url: String,
+    info: PathBuf,
+}
+
+impl Drop for Drand {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_drand(dir: &Path, period: u64) -> Drand {
+    let port = free_port();
+    let info = dir.join(format!("drand-info-{port}.json"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drand-local"))
+        .args(["--listen", &format!("127.0.0.1:{port}")])
+        .args(["--period", &period.to_string()])
+        .arg("--write-info")
+        .arg(&info)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(dir.join(format!("drand-{port}.log"))).unwrap(),
+        ))
+        .spawn()
+        .expect("spawning drand-local");
+    for _ in 0..400 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() && info.exists() {
+            return Drand {
+                child,
+                url: format!("http://127.0.0.1:{port}"),
+                info,
+            };
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("drand-local never listened on {port}");
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn spawn_notary(log: &Path, out: &Path, rpc: &str, drand: &Drand) -> (Child, u16, u16) {
+    spawn_notary_with(log, out, rpc, drand, &[])
+}
+
+fn spawn_notary_with(
+    log: &Path,
+    out: &Path,
+    rpc: &str,
+    drand: &Drand,
+    extra: &[&str],
+) -> (Child, u16, u16) {
+    let (port, feed) = (free_port(), free_port());
+    let child = Command::new(env!("CARGO_BIN_EXE_notary"))
+        .args(extra)
+        .args(["--drand-url", &drand.url])
+        .arg("--drand-chain")
+        .arg(&drand.info)
+        // drand-local's default (public) test key.
+        .arg("--allow-test-beacon")
+        // Tests fire many admissions from 127.0.0.1 at once.
+        .args(["--session-peer-inflight", "1000"])
+        .args(["--listen", "127.0.0.1", "--port", &port.to_string()])
+        .arg("--insecure-test-key")
+        .arg("--session-log")
+        .arg(log)
+        // GRD1 over plain TCP here (local test); the binary refuses
+        // --session-log without TLS otherwise.
+        .arg("--allow-plaintext-sessions")
+        // These tests change the chain between requests.
+        .args(["--session-policy-ttl-ms", "0"])
+        .args(["--session-rpc", rpc])
+        .args(["--session-feed", &format!("127.0.0.1:{feed}")])
+        .env("RUST_LOG", "info")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .stdout(Stdio::from(std::fs::File::create(out).unwrap()))
+        .stderr(Stdio::from(
+            std::fs::File::create(out.with_extension("err")).unwrap(),
+        ))
+        .spawn()
+        .expect("spawning notary");
+    (child, port, feed)
+}
+
+async fn start_notary(log: &Path, out: &Path, rpc: &str) -> Notary {
+    start_notary_with(log, out, rpc, &[]).await
+}
+
+async fn start_notary_with(log: &Path, out: &Path, rpc: &str, extra: &[&str]) -> Notary {
+    let drand = spawn_drand(log.parent().unwrap(), 3);
+    let (child, port, feed) = spawn_notary_with(log, out, rpc, &drand, extra);
+    let notary = Notary {
+        child,
+        port,
+        feed,
+        _drand: drand,
+    };
+    for _ in 0..200 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return notary;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("notary never listened on {port}");
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("notary-session-log-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn label(slot: u64) -> SessionLabel {
+    format!("31337:{ACCOUNT}:{slot}").parse().unwrap()
+}
+
+fn request(signer: &SessionSigner, slot: u64) -> SessionRequest {
+    signer
+        .sign_request(&label(slot), ai_passport::session_label::unix_now() + 120)
+        .unwrap()
+}
+
+async fn start_with(port: u16, req: &SessionRequest) -> anyhow::Result<SessionStart> {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    tcp.set_nodelay(true)?;
+    request_session_start(&mut tcp.compat(), req).await
+}
+
+fn http() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
+// ------------------------------------------------------------- tests
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admits_first_start_refuses_second_and_survives_restart() {
+    let dir = tmp("restart");
+    let log = dir.join("sessions.jsonl");
+    let rpc = mock_rpc(good_state(7)).await;
+
+    let n = start_notary(&log, &dir.join("notary1.log"), &rpc.url).await;
+    let first = start_with(n.port, &request(&host(), 7))
+        .await
+        .expect("first start admitted");
+    assert_eq!(
+        first.notary,
+        hex0x(&notary_addr()),
+        "signed by the notary key"
+    );
+    assert_eq!(first.started.host, host().address);
+    let second = start_with(n.port, &request(&host(), 7)).await.unwrap_err();
+    assert!(
+        format!("{second:#}").contains(ALREADY_STARTED),
+        "{second:#}"
+    );
+
+    // A stream without the preamble is refused with an error reply.
+    let mut raw = TcpStream::connect(("127.0.0.1", n.port)).await.unwrap();
+    raw.write_all(b"\x16\x03\x01\x00\x10not a preamble..")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    raw.read_to_end(&mut reply).await.unwrap();
+    let text = String::from_utf8_lossy(&reply[4..]);
+    assert!(
+        text.contains(r#""ok":false"#) && text.contains("GRD1"),
+        "{text}"
+    );
+
+    // A second notary on the same log fails fast (exclusive lock).
+    let drand = spawn_drand(&dir, 3);
+    let (mut child, _, _) = spawn_notary(&log, &dir.join("notary-dup.log"), &rpc.url, &drand);
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.success());
+    let dup = std::fs::read_to_string(dir.join("notary-dup.err")).unwrap();
+    assert!(dup.contains("locked by another process"), "{dup}");
+
+    // Restart: the log is reloaded, slot 7 stays burnt; the chain moves on.
+    drop(n);
+    let n = start_notary(&log, &dir.join("notary2.log"), &rpc.url).await;
+    let again = start_with(n.port, &request(&host(), 7)).await.unwrap_err();
+    assert!(format!("{again:#}").contains(ALREADY_STARTED), "{again:#}");
+    rpc.state.lock().unwrap().next_slot = 8;
+    let other = start_with(n.port, &request(&host(), 8))
+        .await
+        .expect("slot 8 admitted");
+    assert!(other.started.started_at >= first.started.started_at);
+
+    // Only admissions are logged.
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(text.lines().all(|l| l.contains(r#""kind":"start""#)));
+    assert!(text.contains(r#""account":"0x00000000000000000000000000000000000a11ce""#));
+    drop(n);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusals_do_not_consume_the_slot_and_feed_serves_starts() {
+    let dir = tmp("refusals");
+    let log = dir.join("sessions.jsonl");
+    let rpc = mock_rpc(good_state(5)).await;
+    let n = start_notary(&log, &dir.join("notary.log"), &rpc.url).await;
+    let stranger = SessionSigner::new(&[0x22; 32]).unwrap();
+
+    let refused = |r: anyhow::Result<SessionStart>, text: &str| {
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains(text), "expected '{text}' in: {e}");
+    };
+    // Anyone but the host: refused.
+    refused(
+        start_with(n.port, &request(&stranger, 5)).await,
+        "sessionHost",
+    );
+    // The host's request with a forged field: bad signature.
+    let mut forged = request(&host(), 5);
+    forged.slot = 6;
+    refused(
+        start_with(n.port, &forged).await,
+        "bad SessionRequest signature",
+    );
+    // Expired.
+    let expired = host().sign_request(&label(5), 1).unwrap();
+    refused(start_with(n.port, &expired).await, "expired");
+    // Lookahead (slot != nextSlot).
+    refused(start_with(n.port, &request(&host(), 6)).await, "nextSlot 5");
+    // Paused; another notary configured on the account.
+    rpc.state.lock().unwrap().paused = true;
+    refused(start_with(n.port, &request(&host(), 5)).await, "paused");
+    *rpc.state.lock().unwrap() = AccountState {
+        session_notary: [9; 20],
+        ..good_state(5)
+    };
+    refused(
+        start_with(n.port, &request(&host(), 5)).await,
+        "sessionNotary",
+    );
+    *rpc.state.lock().unwrap() = good_state(5);
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "",
+        "a refusal was logged"
+    );
+
+    // The feed has nothing yet, then the honest start.
+    let base = format!("http://127.0.0.1:{}", n.feed);
+    let c = http();
+    let list_url = format!("{base}/sessions?chainId=31337&account={ACCOUNT}");
+    let empty: Vec<SessionStart> = c.get(&list_url).send().await.unwrap().json().await.unwrap();
+    assert!(empty.is_empty());
+    let start = start_with(n.port, &request(&host(), 5))
+        .await
+        .expect("admitted");
+
+    let list: Vec<SessionStart> = c.get(&list_url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(list, std::slice::from_ref(&start));
+    // v1.2: the published start carries the drand round, nonce and client
+    // random (before the handshake), and they re-derive.
+    let e = list[0].checked_entropy().unwrap();
+    assert!(e.drand_round > 0);
+    let one = c
+        .get(format!("{base}/sessions/31337/{ACCOUNT}/5"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(one.status(), 200);
+    let one: SessionStart = one.json().await.unwrap();
+    assert_eq!(one, start);
+    assert_eq!(one.recover_signer().unwrap(), notary_addr());
+    let missing = c
+        .get(format!("{base}/sessions/31337/{ACCOUNT}/6"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    let page: Vec<SessionStart> = c
+        .get(format!("{list_url}&fromSlot=6&limit=10"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(page.is_empty(), "fromSlot");
+    for q in ["limit=0", "limit=1001", "fromSlot=x"] {
+        let r = c.get(format!("{list_url}&{q}")).send().await.unwrap();
+        assert_eq!(r.status(), 400, "{q}");
+    }
+    let bad = c
+        .get(format!("{base}/sessions?chainId=31337&account=0x12"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    let stats: serde_json::Value = c
+        .get(format!("{base}/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    println!("feed /stats: {stats}");
+    println!("feed /sessions: {}", serde_json::to_string(&list).unwrap());
+    assert_eq!(stats["starts"], 1);
+    // 6 refusals above + the readiness probe of start_notary (connect, EOF).
+    assert_eq!(stats["refused"], 7);
+    assert_eq!(stats["notary"], hex0x(&notary_addr()));
+    // drand-local runs with period 3: the default bound is 2 periods.
+    assert_eq!(stats["drandMaxAgeSecs"], 6);
+    drop(n);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifty_simultaneous_provers_one_admitted() {
+    let dir = tmp("race");
+    let rpc = mock_rpc(good_state(42)).await;
+    let n = start_notary(
+        &dir.join("sessions.jsonl"),
+        &dir.join("notary.log"),
+        &rpc.url,
+    )
+    .await;
+    let req = request(&host(), 42);
+    let tasks: Vec<_> = (0..50)
+        .map(|_| {
+            let (port, req) = (n.port, req.clone());
+            tokio::spawn(async move { start_with(port, &req).await })
+        })
+        .collect();
+    let mut ok = 0;
+    for t in tasks {
+        match t.await.unwrap() {
+            Ok(_) => ok += 1,
+            Err(e) => assert!(format!("{e:#}").contains(ALREADY_STARTED), "{e:#}"),
+        }
+    }
+    assert_eq!(ok, 1);
+    drop(n);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn stats(v: &mut [Duration]) -> String {
+    v.sort();
+    let q = |p: f64| v[((v.len() as f64 * p).ceil() as usize).min(v.len()) - 1];
+    format!(
+        "median {:.3} ms, p95 {:.3} ms, max {:.3} ms",
+        q(0.5).as_secs_f64() * 1e3,
+        q(0.95).as_secs_f64() * 1e3,
+        v[v.len() - 1].as_secs_f64() * 1e3
+    )
+}
+
+/// In-process chain view (no RPC at all).
+struct StaticChain(Mutex<AccountState>);
+
+#[async_trait::async_trait]
+impl ChainView for StaticChain {
+    async fn chain_id(&self) -> anyhow::Result<u64> {
+        Ok(31337)
+    }
+    async fn block_number(&self) -> anyhow::Result<u64> {
+        Ok(1)
+    }
+    async fn session_policy(&self, _: &[u8; 20], _: u64) -> anyhow::Result<Option<SessionPolicy>> {
+        Ok(Some(self.0.lock().unwrap().policy()))
+    }
+    async fn slot_state(&self, _: &[u8; 20], _: u64) -> anyhow::Result<SlotState> {
+        Ok(self.0.lock().unwrap().slot_state())
+    }
+}
+
+/// Admission latency over 200 fresh slots, each the account's nextSlot:
+/// (a) in process, mocked chain view, real fsync'ed log file: signature
+///     verification + check-and-insert + sign + fsync + wire round trip;
+/// (b) the real binary over TCP with a localhost mock JSON-RPC (3 eth_calls).
+/// `cargo test -p notary --release --test session_log -- --nocapture admission_latency`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_latency() {
+    let dir = tmp("latency");
+    let runs = 200u64;
+
+    // (a)
+    let notary = Arc::new(SessionSigner::new(&[0x4e; 32]).unwrap());
+    let chain = Arc::new(StaticChain(Mutex::new(AccountState {
+        session_notary: notary.address,
+        ..good_state(0)
+    })));
+    let log = Arc::new(SessionLog::open(&dir.join("inproc.jsonl"), notary.address).unwrap());
+    let drand = spawn_drand(&dir, 3);
+    let beacon = Arc::new(
+        DrandClient::connect(&drand.url, Some(ChainInfo::from_file(&drand.info).unwrap()))
+            .await
+            .unwrap(),
+    );
+    let adm = Arc::new(Admission::new(
+        log,
+        notary,
+        chain.clone(),
+        31337,
+        beacon.clone(),
+    ));
+    let mut inproc = Vec::new();
+    for slot in 0..runs {
+        chain.0.lock().unwrap().next_slot = slot;
+        let req = request(&host(), slot);
+        let (a, b) = tokio::io::duplex(4096);
+        let adm2 = adm.clone();
+        let server = tokio::spawn(async move { adm2.serve(&mut b.compat(), "p").await });
+        let t0 = Instant::now();
+        request_session_start(&mut a.compat(), &req).await.unwrap();
+        inproc.push(t0.elapsed());
+        server.await.unwrap().unwrap();
+    }
+
+    // (b)
+    let rpc = mock_rpc(good_state(0)).await;
+    let n = start_notary(
+        &dir.join("sessions.jsonl"),
+        &dir.join("notary.log"),
+        &rpc.url,
+    )
+    .await;
+    let (mut total, mut rt) = (Vec::new(), Vec::new());
+    for slot in 0..runs {
+        rpc.state.lock().unwrap().next_slot = slot;
+        let req = request(&host(), slot);
+        let t0 = Instant::now();
+        let tcp = TcpStream::connect(("127.0.0.1", n.port)).await.unwrap();
+        tcp.set_nodelay(true).unwrap();
+        let t1 = Instant::now();
+        request_session_start(&mut tcp.compat(), &req)
+            .await
+            .unwrap();
+        let t2 = Instant::now();
+        total.push(t2 - t0);
+        rt.push(t2 - t1);
+    }
+    println!(
+        "admission x{runs}, in process, mocked chain view (verify + fsync + sign): {}",
+        stats(&mut inproc)
+    );
+    println!(
+        "admission x{runs}, notary binary + localhost mock RPC (round trip):      {}",
+        stats(&mut rt)
+    );
+    println!(
+        "admission x{runs}, notary binary + localhost mock RPC (connect + rt):    {}",
+        stats(&mut total)
+    );
+    // (c) the drand part alone: fetch /public/latest + BLS verify (what an
+    // admission pays once per period; cached otherwise), and verify alone.
+    let mut fetch = Vec::new();
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        beacon.fetch(None).await.unwrap();
+        fetch.push(t0.elapsed());
+    }
+    let b = beacon.fetch(None).await.unwrap();
+    let chain_v = beacon.info.verifier().unwrap();
+    let mut verify = Vec::new();
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        chain_v.verify(b.round, &b.signature).unwrap();
+        verify.push(t0.elapsed());
+    }
+    let mut nonce = Vec::new();
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        std::hint::black_box(rand::random::<[u8; 32]>());
+        nonce.push(t0.elapsed());
+    }
+    println!(
+        "drand x{runs}: GET /public/latest + BLS verify (drand-local, uncached):  {}",
+        stats(&mut fetch)
+    );
+    println!(
+        "drand x{runs}: BLS verify only (quicknet scheme):                       {}",
+        stats(&mut verify)
+    );
+    println!(
+        "nonce x{runs}: 32 bytes from the CSPRNG:                                 {}",
+        stats(&mut nonce)
+    );
+    drop(n);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Tiny GuardAccount stand-in for anvil (`anvil_setCode`): storage slots
+/// 0..6 = sessionNotary, sessionHost, abortGrace, abortPenalty,
+/// reporterReward, nextSlot, paused; answers sessionPolicy(), nextSlot(),
+/// paused(). Same code as `scripts/e2e-session-label.sh`.
+pub const MOCK_ACCOUNT_CODE: &str = "0x60003560e01c80639cfa8f021461002b578063448bdfd71461004f5780635c975abb1461005b57600080fd5b60005460005260015460205260025460405260035460605260045460805260a06000f35b60055460005260206000f35b60065460005260206000f3";
+
+/// eth_call latency of the notary's chain view against anvil (skipped when
+/// anvil is not installed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anvil_chain_view_latency() {
+    let anvil = std::env::var("HOME")
+        .map(|h| PathBuf::from(h).join(".foundry/bin/anvil"))
+        .ok()
+        .filter(|p| p.exists());
+    let Some(anvil) = anvil else {
+        println!("anvil not installed: skipped");
+        return;
+    };
+    let port = free_port();
+    let mut child = Command::new(anvil)
+        .args(["--port", &port.to_string(), "--silent"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{port}");
+    let c = http();
+    let rpc = |method: &str, params: serde_json::Value| {
+        let (c, url) = (c.clone(), url.clone());
+        let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        async move { c.post(&url).json(&body).send().await }
+    };
+    let mut up = false;
+    for _ in 0..100 {
+        if rpc("eth_chainId", serde_json::json!([])).await.is_ok() {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(up, "anvil did not start");
+    let word = |s: String| format!("0x{s:0>64}");
+    rpc(
+        "anvil_setCode",
+        serde_json::json!([ACCOUNT, MOCK_ACCOUNT_CODE]),
+    )
+    .await
+    .unwrap();
+    for (slot, v) in [
+        (0, hex::encode(notary_addr())),
+        (1, hex::encode(host().address)),
+        (5, "7".to_string()),
+    ] {
+        rpc(
+            "anvil_setStorageAt",
+            serde_json::json!([ACCOUNT, format!("0x{slot}"), word(v)]),
+        )
+        .await
+        .unwrap();
+    }
+    let view =
+        RpcChainView::with_client(&url, reqwest::Client::builder().no_proxy().build().unwrap())
+            .unwrap();
+    let acct = ai_passport::session_label::parse_address(ACCOUNT).unwrap();
+    let t0 = Instant::now();
+    let st = view.account_state(&acct).await.unwrap();
+    let first = t0.elapsed();
+    assert_eq!(st, good_state(7).with_grace(0));
+    let mut v = Vec::new();
+    for _ in 0..50 {
+        let t = Instant::now();
+        view.account_state(&acct).await.unwrap();
+        v.push(t.elapsed());
+    }
+    println!(
+        "anvil account_state (eth_blockNumber, then 3 eth_calls at that block): first {:.3} ms; x50 {}",
+        first.as_secs_f64() * 1e3,
+        stats(&mut v)
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+trait WithGrace {
+    fn with_grace(self, g: u64) -> Self;
+}
+
+impl WithGrace for AccountState {
+    fn with_grace(mut self, g: u64) -> Self {
+        self.abort_grace = g;
+        self
+    }
+}
+
+/// drand-local serves drand's API; DrandClient verifies every round against
+/// the pinned chain, caches per period, and refuses another chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drand_local_round_trip() {
+    let dir = tmp("drand");
+    let d = spawn_drand(&dir, 1);
+    let pinned = ChainInfo::from_file(&d.info).unwrap();
+    let client = DrandClient::connect(&d.url, Some(pinned.clone()))
+        .await
+        .unwrap();
+    let a = client.latest().await.unwrap();
+    assert!(a.round > 0);
+    assert_eq!(a.round_time, pinned.round_time(a.round));
+    // The same test key recomputes the same round.
+    let local = LocalBeacon::new(
+        &ai_passport::session_label::drand::LOCAL_TEST_SECRET,
+        pinned.genesis_time,
+        1,
+    )
+    .unwrap();
+    assert_eq!(local.info, pinned);
+    assert_eq!(
+        hex::encode(a.signature),
+        local.beacon(a.round).signature,
+        "drand-local signs with the test key"
+    );
+    let one = client.fetch(Some(1)).await.unwrap();
+    assert_eq!(one.round, 1);
+    // A round in the future is not served.
+    assert!(client.fetch(Some(a.round + 100)).await.is_err());
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let b = client.latest().await.unwrap();
+    assert!(b.round > a.round, "{} then {}", a.round, b.round);
+    println!(
+        "drand-local chain {} round {} -> {} (randomness {})",
+        pinned.hash,
+        a.round,
+        b.round,
+        hex::encode(b.randomness())
+    );
+    // Pinned to another chain (another key): refused at connect.
+    let other = LocalBeacon::new(&[0x55; 32], pinned.genesis_time, 1).unwrap();
+    let err = DrandClient::connect(&d.url, Some(other.info))
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("not the pinned"), "{err:#}");
+    // The real quicknet chain is not what drand-local serves either.
+    assert!(DrandClient::connect(&d.url, Some(ChainInfo::quicknet()))
+        .await
+        .is_err());
+    drop(d);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// --session-log needs --drand-url; a --drand-chain the endpoint does not
+/// serve stops the notary at startup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notary_needs_a_verified_drand_chain() {
+    let dir = tmp("drand-flags");
+    let rpc = mock_rpc(good_state(1)).await;
+    let run = |extra: Vec<String>| {
+        let out = Command::new(env!("CARGO_BIN_EXE_notary"))
+            .args(["--listen", "127.0.0.1", "--port", &free_port().to_string()])
+            .arg("--insecure-test-key")
+            .arg("--session-log")
+            .arg(dir.join("s.jsonl"))
+            .arg("--allow-plaintext-sessions")
+            .args(["--session-rpc", &rpc.url])
+            .args(extra)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout)
+    };
+    // The mock RPC runs on another worker while this one blocks.
+    let e = tokio::task::block_in_place(|| run(vec![]));
+    assert!(e.contains("--session-log needs --drand-url"), "{e}");
+    let d = spawn_drand(&dir, 3);
+    let wrong = dir.join("quicknet.json");
+    std::fs::write(
+        &wrong,
+        serde_json::to_string(&ChainInfo::quicknet()).unwrap(),
+    )
+    .unwrap();
+    let e = tokio::task::block_in_place(|| {
+        run(vec![
+            "--drand-url".into(),
+            d.url.clone(),
+            "--drand-chain".into(),
+            wrong.display().to_string(),
+        ])
+    });
+    assert!(e.contains("not the pinned"), "{e}");
+    // The right chain, but it is the public local test beacon: refused
+    // without --allow-test-beacon (pinned or not; unpinned also warns).
+    let e = tokio::task::block_in_place(|| {
+        run(vec![
+            "--drand-url".into(),
+            d.url.clone(),
+            "--drand-chain".into(),
+            d.info.display().to_string(),
+        ])
+    });
+    assert!(e.contains("public local test beacon"), "{e}");
+    let e = tokio::task::block_in_place(|| run(vec!["--drand-url".into(), d.url.clone()]));
+    assert!(e.contains("public local test beacon"), "{e}");
+    assert!(e.contains("drand chain NOT PINNED"), "{e}");
+    drop(d);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Whether the notary closes `tcp` within `within` (EOF or reset, after
+/// any error reply).
+async fn closed_within(tcp: &mut TcpStream, within: Duration) -> bool {
+    let mut buf = [0u8; 256];
+    tokio::time::timeout(within, async {
+        loop {
+            match tcp.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Idle connections cannot lock out admissions: past --max-connections a
+/// connection is closed at once (the accept loop keeps running), idle ones
+/// are dropped after --handshake-timeout-ms, and then a host is admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_connections_do_not_block_a_later_admission() {
+    let dir = tmp("conn-cap");
+    let rpc = mock_rpc(good_state(1)).await;
+    let n = start_notary_with(
+        &dir.join("s.jsonl"),
+        &dir.join("notary.out"),
+        &rpc.url,
+        &["--max-connections", "3", "--handshake-timeout-ms", "1500"],
+    )
+    .await;
+    // Let the readiness probe's connection go.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut idle = Vec::new();
+    for _ in 0..3 {
+        idle.push(TcpStream::connect(("127.0.0.1", n.port)).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Full: the next connection is closed right away (well before the idle
+    // ones time out), and admitting on it fails.
+    let mut extra = TcpStream::connect(("127.0.0.1", n.port)).await.unwrap();
+    assert!(closed_within(&mut extra, Duration::from_millis(700)).await);
+    assert!(start_with(n.port, &request(&host(), 1)).await.is_err());
+    // The idle ones are closed after the handshake timeout...
+    for t in &mut idle {
+        assert!(closed_within(t, Duration::from_secs(5)).await);
+    }
+    // ...and the slot is admitted afterwards (the loop survived).
+    let st = start_with(n.port, &request(&host(), 1)).await.unwrap();
+    assert_eq!(st.label(), label(1));
+    let err = std::fs::read_to_string(dir.join("notary.err")).unwrap_or_default()
+        + &std::fs::read_to_string(dir.join("notary.out")).unwrap_or_default();
+    assert!(err.contains("connection limit (3) reached"), "{err}");
+    drop(n);
+    std::fs::remove_dir_all(&dir).ok();
+}

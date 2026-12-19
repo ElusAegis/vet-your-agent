@@ -1,0 +1,247 @@
+diff -ru --label upstream/crates/mpc-tls/src --label vendor/tlsn-mpc-tls/src upstream/crates/mpc-tls/src vendor/tlsn-mpc-tls/src
+--- upstream/crates/mpc-tls/src
++++ vendor/tlsn-mpc-tls/src
+@@ -62,6 +62,11 @@
+     /// Network mode for the PRF.
+     #[builder(setter(custom))]
+     pub(crate) prf: NetworkMode,
++    /// GUARD patch: a fixed TLS client random. The leader sends it in its
++    /// ClientHello instead of a fresh random one; the follower refuses the
++    /// session if the leader's client random differs.
++    #[builder(setter(strip_option))]
++    pub(crate) client_random: Option<[u8; 32]>,
+ }
+ 
+ impl Config {
+@@ -110,7 +115,10 @@
+ 
+         let prf = self.prf.unwrap_or(NetworkMode::Normal);
+ 
++        let client_random = self.client_random.flatten();
++
+         Ok(Config {
++            client_random,
+             defer_decryption,
+             max_sent_records,
+             max_sent,
+diff -ru --label upstream/crates/mpc-tls/src --label vendor/tlsn-mpc-tls/src upstream/crates/mpc-tls/src vendor/tlsn-mpc-tls/src
+--- upstream/crates/mpc-tls/src
++++ vendor/tlsn-mpc-tls/src
+@@ -225,6 +225,18 @@
+                         return Err(MpcTlsError::hs("client random already set"));
+                     }
+ 
++                    // GUARD patch: refuse a client random other than the
++                    // expected one.
++                    if let Some(expected) = self.config.client_random
++                        && random != expected
++                    {
++                        return Err(MpcTlsError::hs(format!(
++                            "client random mismatch: the leader sent {}, the follower expects {}",
++                            hex32(&random),
++                            hex32(&expected)
++                        )));
++                    }
++
+                     prf.set_client_random(random);
+                     client_random = Some(random);
+                 }
+@@ -415,3 +427,8 @@
+         })
+     }
+ }
++
++/// GUARD patch: lowercase hex of a client random (for the mismatch error).
++fn hex32(b: &[u8; 32]) -> String {
++    b.iter().map(|x| format!("{x:02x}")).collect()
++}
+diff -ru --label upstream/crates/mpc-tls/src --label vendor/tlsn-mpc-tls/src upstream/crates/mpc-tls/src vendor/tlsn-mpc-tls/src
+--- upstream/crates/mpc-tls/src
++++ vendor/tlsn-mpc-tls/src
+@@ -118,7 +118,11 @@
+             return Err(MpcTlsError::state("must be in init state to allocate"));
+         };
+ 
+-        let client_random = Random::new().expect("rng is available");
++        // GUARD patch: a configured client random replaces the fresh one.
++        let client_random = match self.config.client_random {
++            Some(random) => Random(random),
++            None => Random::new().expect("rng is available"),
++        };
+ 
+         let (keys, cf_vd_fut, sf_vd_fut) = {
+             let mut vm = core
+diff -ru upstream/crates/tlsn/src/deps/prover.rs tlsn/src/deps/prover.rs
+--- upstream/crates/tlsn/src/deps/prover.rs
++++ vendor/tlsn/src/deps/prover.rs
+@@ -50,7 +50,7 @@
+ }
+ 
+ impl ProverMpcDeps {
+-    pub(crate) fn new(config: &MpcTlsConfig, ctx: Context) -> Self {
++    pub(crate) fn new(config: &MpcTlsConfig, ctx: Context, client_random: Option<[u8; 32]>) -> Self {
+         let mut rng = rand::rng();
+         let delta = Delta::new(Block::random(&mut rng));
+ 
+@@ -84,7 +84,7 @@
+ 
+         let vm = Arc::new(Mutex::new(Deap::new(tlsn_deap::Role::Leader, mpc, zk)));
+         let mpc_tls = MpcTlsLeader::new(
+-            build_mpc_tls_config(config),
++            build_mpc_tls_config(config, client_random),
+             ctx,
+             vm.clone(),
+             (rcot_send.clone(), rcot_send.clone(), rcot_send),
+diff -ru upstream/crates/tlsn/src/deps/verifier.rs tlsn/src/deps/verifier.rs
+--- upstream/crates/tlsn/src/deps/verifier.rs
++++ vendor/tlsn/src/deps/verifier.rs
+@@ -51,7 +51,7 @@
+ }
+ 
+ impl VerifierMpcDeps {
+-    pub(crate) fn new(config: &MpcTlsConfig, ctx: Context) -> Self {
++    pub(crate) fn new(config: &MpcTlsConfig, ctx: Context, client_random: Option<[u8; 32]>) -> Self {
+         let mut rng = rand::rng();
+ 
+         let delta = Delta::random(&mut rng);
+@@ -84,7 +84,7 @@
+ 
+         let vm = Arc::new(Mutex::new(Deap::new(tlsn_deap::Role::Follower, mpc, zk)));
+         let mpc_tls = MpcTlsFollower::new(
+-            build_mpc_tls_config(config),
++            build_mpc_tls_config(config, client_random),
+             ctx,
+             vm.clone(),
+             rcot_send,
+diff -ru upstream/crates/tlsn/src/deps.rs tlsn/src/deps.rs
+--- upstream/crates/tlsn/src/deps.rs
++++ vendor/tlsn/src/deps.rs
+@@ -20,9 +20,9 @@
+ }
+ 
+ impl ProverDeps {
+-    pub(crate) fn new(config: TlsCommitConfig, ctx: Context) -> Self {
++    pub(crate) fn new(config: TlsCommitConfig, ctx: Context, client_random: Option<[u8; 32]>) -> Self {
+         match config {
+-            TlsCommitConfig::Mpc(config) => Self::Mpc(Box::new(ProverMpcDeps::new(&config, ctx))),
++            TlsCommitConfig::Mpc(config) => Self::Mpc(Box::new(ProverMpcDeps::new(&config, ctx, client_random))),
+             TlsCommitConfig::Proxy(config) => Self::Proxy(ProverProxyDeps::new(&config, ctx)),
+             _ => unreachable!("unknown TLS commit config variant"),
+         }
+@@ -43,9 +43,9 @@
+ }
+ 
+ impl VerifierDeps {
+-    pub(crate) fn new(config: &TlsCommitConfig, ctx: Context) -> Self {
++    pub(crate) fn new(config: &TlsCommitConfig, ctx: Context, client_random: Option<[u8; 32]>) -> Self {
+         match config {
+-            TlsCommitConfig::Mpc(config) => Self::Mpc(VerifierMpcDeps::new(config, ctx)),
++            TlsCommitConfig::Mpc(config) => Self::Mpc(VerifierMpcDeps::new(config, ctx, client_random)),
+             TlsCommitConfig::Proxy(config) => Self::Proxy(VerifierProxyDeps::new(config, ctx)),
+             _ => unreachable!("unknown TLS commit config variant"),
+         }
+@@ -59,9 +59,14 @@
+     }
+ }
+ 
+-fn build_mpc_tls_config(config: &MpcTlsConfig) -> mpc_tls::Config {
++fn build_mpc_tls_config(config: &MpcTlsConfig, client_random: Option<[u8; 32]>) -> mpc_tls::Config {
+     let mut builder = mpc_tls::Config::builder();
+ 
++    // GUARD patch: leader: the ClientHello random; follower: the expected one.
++    if let Some(client_random) = client_random {
++        builder.client_random(client_random);
++    }
++
+     builder
+         .defer_decryption(config.defer_decryption_from_start())
+         .max_sent(config.max_sent_data())
+diff -ru upstream/crates/tlsn/src/prover.rs tlsn/src/prover.rs
+--- upstream/crates/tlsn/src/prover.rs
++++ vendor/tlsn/src/prover.rs
+@@ -106,8 +106,33 @@
+     /// * `config` - The TLS commitment configuration.
+     #[instrument(parent = &self.span, level = "debug", skip_all, err)]
+     pub async fn commit<P: ProtocolConfig>(
++        self,
++        config: P,
++    ) -> Result<Prover<state::CommitAccepted<P::Commit>>> {
++        self.commit_inner(config, None).await
++    }
++
++    /// GUARD patch: like [`Prover::commit`], but MPC-TLS sends
++    /// `client_random` as the ClientHello random (the verifier must expect
++    /// it, see `Verifier::accept_with_client_random`).
++    #[instrument(parent = &self.span, level = "debug", skip_all, err)]
++    pub async fn commit_with_client_random<P: ProtocolConfig>(
++        self,
++        config: P,
++        client_random: [u8; 32],
++    ) -> Result<Prover<state::CommitAccepted<P::Commit>>> {
++        let commit_config: TlsCommitConfig = config.clone().into();
++        if matches!(commit_config, TlsCommitConfig::Proxy(_)) {
++            return Err(Error::config()
++                .with_msg("a fixed client random needs MPC-TLS; proxy-TLS cannot set it"));
++        }
++        self.commit_inner(config, Some(client_random)).await
++    }
++
++    async fn commit_inner<P: ProtocolConfig>(
+         mut self,
+         config: P,
++        client_random: Option<[u8; 32]>,
+     ) -> Result<Prover<state::CommitAccepted<P::Commit>>> {
+         let mut ctx = self
+             .ctx
+@@ -143,7 +168,7 @@
+             })?;
+ 
+         let commit_config: TlsCommitConfig = config.into();
+-        let mut deps = ProverDeps::new(commit_config, ctx);
++        let mut deps = ProverDeps::new(commit_config, ctx, client_random);
+         deps.setup().await?;
+ 
+         debug!("setup complete");
+diff -ru upstream/crates/tlsn/src/verifier.rs tlsn/src/verifier.rs
+--- upstream/crates/tlsn/src/verifier.rs
++++ vendor/tlsn/src/verifier.rs
+@@ -157,7 +157,29 @@
+ impl<P> Verifier<state::CommitStart<P>> {
+     /// Accepts the proposed protocol configuration.
+     #[instrument(parent = &self.span, level = "info", skip_all, err)]
+-    pub async fn accept(mut self) -> Result<Verifier<state::CommitAccepted<P>>> {
++    pub async fn accept(self) -> Result<Verifier<state::CommitAccepted<P>>> {
++        self.accept_inner(None).await
++    }
++
++    /// GUARD patch: like [`Verifier::accept`], but MPC-TLS refuses the
++    /// session unless the prover's ClientHello random is `client_random`.
++    #[instrument(parent = &self.span, level = "info", skip_all, err)]
++    pub async fn accept_with_client_random(
++        self,
++        client_random: [u8; 32],
++    ) -> Result<Verifier<state::CommitAccepted<P>>> {
++        if matches!(self.state.config, TlsCommitConfig::Proxy(_)) {
++            const MSG: &str = "a fixed client random needs MPC-TLS; proxy-TLS cannot check it";
++            self.reject(Some(MSG)).await?;
++            return Err(Error::config().with_msg(MSG));
++        }
++        self.accept_inner(Some(client_random)).await
++    }
++
++    async fn accept_inner(
++        mut self,
++        client_random: Option<[u8; 32]>,
++    ) -> Result<Verifier<state::CommitAccepted<P>>> {
+         let mut ctx = self
+             .ctx
+             .take()
+@@ -169,7 +191,7 @@
+                 .with_source(e)
+         })?;
+ 
+-        let mut deps = VerifierDeps::new(&self.state.config, ctx);
++        let mut deps = VerifierDeps::new(&self.state.config, ctx, client_random);
+         deps.setup().await?;
+ 
+         debug!("setup complete");

@@ -51,6 +51,12 @@ impl TlsPerMessageProver {
 #[async_trait]
 impl Prover for TlsPerMessageProver {
     async fn run(&self, config: &ProveConfig) -> Result<Vec<PathBuf>> {
+        if let Some(g) = &self.notary.guard_session {
+            let label = g.label;
+            anyhow::bail!(
+                "GUARD session label {label} admits one session; use tls-single, not tls-per-message"
+            );
+        }
         let domain = &config.provider.domain;
         let port = config.provider.port;
 

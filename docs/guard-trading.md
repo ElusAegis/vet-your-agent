@@ -218,6 +218,7 @@ missing `temperature`/`max_tokens`, more than one user message, a
 | `aid` | path, `aidHash = keccak256(JCS(aid))`, name, notary keys, freshness bounds |
 | `model`, `systemPromptSha256`, `prover` | what was called (with temperature and maxTokens) and how it was proven |
 | `notary` | the presentation's notary key, signature algorithm, session time, and whether `--insecure-test-notary` was set |
+| `sessionStart` | with the session label: the notary-signed start (`chainId`, `account`, `slot`, `host`, `startedAt`, `signature`, `notary`, `file`) and, since v1.2, `drandRound`, `drandSignature`, `nonce`, `clientRandom`, `finishedAt`, `roundTime`, `drandChain` |
 | `presentations` | the one presentation file, relative to the manifest's directory |
 | `guardBlock`, `envelope` | the block's text as the model wrote it, and its decoding |
 | `chosenCandidate`, `candidates` | menu bookkeeping (only permitted candidates are listed) |
@@ -259,6 +260,299 @@ which the attester recomputes the menu itself, and an attester- or
 notary-issued per-slot ticket bound into the session so that only one model
 call per slot can be proven at all.
 
+## Session label v1.1 (notary and prover side)
+
+"First started session counts": a notary run with `notary --session-log <PATH>
+--session-rpc <URL> --tls-cert <PEM> --tls-key <PEM>` admits at most one
+MPC-TLS session per `(chainId, account, slot)`, only for the account's host,
+and only for its current slot.
+
+**TLS to the notary is required.** Over plaintext an on-path attacker can
+forward the host's signed SessionRequest to the notary first, run its own
+session under the host's label, burn the slot and get the host slashed. So
+the notary refuses `--session-log` without `--tls-cert/--tls-key` unless
+`--allow-plaintext-sessions` (local tests only; it logs a loud warning), and
+the prover (`--guard-session`) and the agent (`session_label = true`) refuse
+notary mode `remote_non_tls` unless `--allow-plaintext-notary` (each has its
+own flag of that name, deliberately without an environment variable, and
+independent of `--insecure-test-notary`). The prover
+trusts the Mozilla roots plus the CAs in `TLSN_EXTRA_ROOT_CA` for the notary
+connection (a throw-away CA in tests and the GUARD demo).
+
+Before the `tlsn` session the prover sends, on the same stream,
+`b"GRD1" || u32_be(len) || {"chainId","account","slot","host","expiry","signature"}`:
+the host's EIP-712 `SessionRequest(uint256 chainId,address account,uint64
+slot,address host,uint64 expiry)` (domain `GUARD SessionLog` / `1` / chainId).
+The notary refuses unless
+1. the chainId is the one behind `--session-rpc` (read once at start);
+2. `now <= expiry <= now + 300` and the signature recovers to `host` (low-s);
+3. the label was not started yet;
+4. by `eth_call` on the account, first `sessionPolicy()`: `.sessionNotary` is
+   the notary's own address and `.sessionHost == host`; only then `paused()
+   == false` and `slot == nextSlot()` (no lookahead: a start can only be
+   taken for the current slot). One admission reads `eth_blockNumber` once
+   and makes every `eth_call` at that block.
+
+Anyone can sign a SessionRequest with a key of their own, so the signature
+check alone does not stop strangers from making the notary read the chain:
+a wrong host is refused after `sessionPolicy()` alone; the policy (and "not a
+GuardAccount") is cached per account for `--session-policy-ttl-ms` (default
+3000; a root that replaces its sessionHost sees the old one admitted for up
+to that long); and all admission RPC shares one semaphore (16 in flight; a
+request that waits more than 5 s is refused "notary busy", consuming
+nothing). Only then does it check-and-insert the label (one admission at a
+time), take `startedAt` from the clock under that lock, append it to the
+log, fsync, and reply with `startedAt` and its EIP-712 `SessionStart(uint256
+chainId,address account,uint64 slot,address host,uint64 startedAt)` signature
+(attestation key). Refusals (bad signature, expired, wrong host or notary,
+paused, slot != nextSlot, already started, RPC unreachable) write nothing and
+never consume the slot; they only bump an in-memory counter (`/stats`). Only
+reading the preamble is under the 10 s timeout. The attestation carries one
+notary-added extension (v1.1: `guard.session.v1`; since v1.2
+`guard.session.v2`, see below); prover-requested extensions stay rejected
+(tlsn's default extension validator; tested).
+
+**The session log is safety-critical state.** It is the only thing that stops
+a second session for a slot. One notary process per log (it takes an
+exclusive `flock` and fails fast if another process holds it); never restore
+an older copy or run two notaries with the same key on different logs (that
+is equivocation, provable against the notary: two attestations or
+SessionStarts for one label). A failed append is cut back to the previous
+length; after an fsync failure the notary refuses every admission until it is
+restarted. On reload only newline-terminated lines count (an unterminated
+tail was never acknowledged and is dropped), and every start's signature must
+recover to this notary's address (a log of another key, or an edited line,
+and the notary refuses to start). Readers (the admission pre-check, the feed)
+use an in-memory index behind an `RwLock` and never wait for an admission's
+fsync.
+
+**Public feed.** With `--session-feed <addr:port>` the notary serves
+`GET /sessions?chainId=..&account=0x..[&fromSlot=N][&limit=L]` (newest last,
+at most `limit`, default and cap 1000; without `fromSlot` the NEWEST `limit`
+starts, which is what a watcher wants first; with `fromSlot` the oldest
+`limit` starts with slot >= fromSlot: page forward with `fromSlot` = last
+slot + 1),
+`GET /sessions/<chainId>/<account>/<slot>` (one start or 404) and
+`GET /stats`; at most 64 feed requests are served at once (more get 503). A host that starts a session and withholds the outcome can
+be reported (`reportAbort(slot, startedAt, signature)`) by anyone **only
+because the notary publishes the start on this feed**: the SessionStart is
+otherwise known to the host alone. Watchers poll the feed; an attester or
+user relying on "withholding is reportable" relies on the notary running the
+feed.
+
+- `ai-passport prove --guard-session <chainId>:<account>:<slot>` signs the
+  request with the host key in `$GUARD_HOST_KEY` (`--guard-host-key-env` to
+  name another variable) and sends the preamble (an error with the ephemeral
+  notary; the reply wait is bounded to 30 s). The signed `SessionStart` is
+  written (fsync'ed) to `<proofs_dir>/session-start-<chainId>-<account>-<slot>.json`
+  as soon as the notary admits the session, before the MPC, so it survives a
+  run that dies; an existing file of that name is moved aside, never
+  overwritten; if that save fails the run warns and goes on (the session is
+  admitted, the slot burnt either way; the start is on the feed). After
+  notarisation the CLI checks that the attestation carries exactly that label
+  and that the SessionStart signer is the attestation's notary key. Notary
+  mode must be `remote` (TLS); `--allow-plaintext-notary` (no environment
+  variable) allows `remote_non_tls` for local tests (the CLI's flag; the
+  agent has its own of the same name, below).
+- The agent's GUARD mode sends its label with `[notary] session_label = true`
+  or `--notary-session-label` (opt-in: a notary without `--session-log` does
+  not understand the preamble). The host key comes from the environment
+  variable named by `[guard] host_key_env` (default `GUARD_HOST_KEY`). It
+  checks the `SessionStart` against the presentation (label, host, startedAt,
+  signer = notary key) and writes it to `manifest.sessionStart` (`chainId`,
+  `account`, `slot`, `host`, `startedAt`, `signature`, `notary`) for a
+  watcher's `reportAbort`. `--force` moves an earlier slot directory aside
+  (`slot-N.replaced-<ns>`) instead of deleting it. With `[notary]
+  session_feed = "<feed base URL>"` (or `--notary-session-feed`), after a run
+  that fails without a definite refusal (a dropped connection or timeout
+  around the GRD1 reply, or a failure after admission) the agent asks the
+  feed whether the slot was started, checks the start (label, host, signer in
+  `aid.notaryKeys`, client random) and saves it in the slot directory; it
+  also fetches it there when the prover could not save it. A refusal "slot
+  already started" is also looked up (the start may be the agent's own, from
+  a run whose reply was lost). "Not on the feed" right after a failure is
+  tentative: the notary never inserts later than 20 s after reading the
+  preamble (it refuses "notary admission too slow, retry" instead), so the
+  agent re-polls once 30 s later (the prover's reply timeout) and only then
+  reports "not started".
+- Plaintext: the agent refuses `session_label` over `remote_non_tls` unless
+  `--allow-plaintext-notary` is given (local tests only; deliberately no
+  environment variable or config key, and independent of
+  `--insecure-test-notary`, which only accepts the public test key).
+- **Honest failures after admission are slashable.** Once admitted, a session
+  that fails (model server down, MPC error, crash) cannot be retried: the
+  slot is burnt and its start is reportable after `abortGrace` like a
+  withheld one, and the host bond is slashed. The operator keeps the
+  SessionStart (slot directory or feed) and asks the account's root to call
+  `skipSlots` before the grace runs out; the rule prices honest failures too.
+- Adversarial testing only: `GUARD_SESSION_LABEL_OVERRIDE=<chainId>:<account>:<slot>`
+  together with `--insecure-test-notary` (ignored otherwise) makes the agent
+  ask the notary for that label instead of its own (what a host with a
+  patched agent could do). Since v1.1 the notary refuses labels that are not
+  the account's next slot or not the host's account; if one gets through, the
+  agent records the mismatch as a problem and an attester refuses the
+  presentation.
+- This does not remove the preview residual above (a direct, un-notarised
+  model call is still possible); it stops a host from starting several
+  notarised sessions for a slot and keeping the one it likes, and makes an
+  abandoned started slot provable.
+- **Notary DoS bounds.** Policy reads (anyone can cause one with a key of
+  their own) and slot-state reads (only a request signed by the account's
+  sessionHost gets there) have separate permit pools of 16, each waited on
+  for at most 5 s ("notary busy, retry"); strangers flooding policy reads do
+  not delay a host whose policy is cached. Each peer IP may have at most
+  `--session-peer-inflight` (default 4) admissions past the in-memory checks.
+  This cap is keyed on the TCP source address only: behind a reverse proxy or
+  load balancer every client shares the proxy's address (raise the cap, or
+  terminate TCP at the notary), and on IPv6 a single client can rotate
+  through its /64 to get a fresh cap per address. It limits accidental
+  overload, not a determined attacker; the global bounds are the RPC pools
+  above and the connection cap below.
+- **Connections.** The accept loop never exits on a client's account: accept
+  errors (e.g. EMFILE when out of file descriptors) are logged and retried
+  after 100 ms, a failed `set_nodelay` is only logged. At most
+  `--max-connections` (default 256) connections are served at once; one
+  accepted past that is closed immediately. The TLS handshake and the GRD1
+  preamble read each have `--handshake-timeout-ms` (default 10 s), so idle
+  connections are dropped and free their slot. Raise the process's
+  file-descriptor limit above `--max-connections` plus the feed's 64.
+  Only an empty `0x` result or a revert of `sessionPolicy()` means "not a
+  GuardAccount" (cached); malformed data and other RPC errors are refused
+  and not cached.
+- **Stale-cache stranding.** The policy cache (`--session-policy-ttl-ms`,
+  default 3 s) can strand an account for up to that long: after the root
+  replaces its sessionHost the OLD host is still admitted and the NEW one
+  refused; an account that just named this notary (or was just deployed) is
+  refused. Refusals consume nothing; retry after the TTL. A root rotating a
+  compromised host key should pause the account first (`paused()` is read
+  live, never cached).
+- Tests: `cargo test -p ai-passport session_label -- --nocapture` (spec v1.1
+  and v1.2 test vectors, refusal paths, 50 concurrent admissions, restart, failed
+  appends, timeout scope, admission deadline, RPC pools, per-peer cap), `cargo test -p ai-passport
+  prover_requested_extensions_are_rejected`, `cargo test -p notary --test
+  session_log -- --nocapture` (real binary with a mock JSON-RPC chain: feed,
+  flock, refusals, latency; eth_call latency against anvil when installed),
+  `scripts/e2e-session-label.sh` (anvil + full notarisations, GUARD agent,
+  timings).
+
+## Session label v1.2: drand and the notary's entropy in the TLS handshake
+
+The freshness anchor is drand, not a block hash, and the randomness goes into
+the TLS handshake through the notary's participation (not the prompt, not a
+header). drand "quicknet" (`bls-unchained-g1-rfc9380`: BLS signature on G1,
+public key on G2, message sha256(u64_be(round)); a round is public at
+`genesis_time + (round - 1) * period`) is verified with `drand-verify`; a real
+quicknet round (123, from that crate's test vectors) is pinned in a test.
+
+- **Admission.** After the v1.1 checks the notary takes the latest drand round
+  R (`--drand-url`, every round BLS-verified against `--drand-chain`, cached
+  until the next round is due, refused when older than `--drand-max-age-secs`,
+  default 2 drand periods from the chain info, i.e. 6 s on quicknet) and a
+  fresh 32-byte nonce N from its CSPRNG. Under the log lock
+  it takes `startedAt` and derives
+
+      client_random = sha256("GUARD-TLS-CR-v1" || u64_be(R) || sig_R (48 B) || N ||
+                             abi.encode(chainId, account, slot, host, startedAt))
+
+  and writes `drandRound`, `drandSignature`, `nonce`, `clientRandom` into the
+  same fsync'ed start line, the feed and the GRD1 reply, all BEFORE the
+  handshake: the notary commits to the request and its entropy on a public
+  bulletin board. A drand failure refuses ("notary cannot read the drand
+  beacon, retry") without consuming the slot. On reload every line's client
+  random must re-derive. The on-chain `SessionStart` is unchanged (contracts
+  need no change).
+- **Handshake.** The prover sends exactly that value as its ClientHello random
+  (it re-derives it first); the notary, as the MPC-TLS follower, refuses any
+  other ("client random mismatch"). This needs a small patch of tlsn
+  v0.1.0-beta.1, vendored in `vendor/` (see `vendor/README-GUARD-PATCH.md`).
+  The ECDHE key shares stay secret and random. In TLS 1.2 the server signs
+  client_random in ServerKeyExchange, and the presentation's server identity
+  proof (`CertBindingV1_2`) is checked by stock tlsn-attestation: anyone can
+  recompute client_random and learn that the connection began after drand
+  round R was published, without trusting the notary's clock.
+- **Attestation.** `guard.session.v2` = `abi.encode(uint256 chainId, address
+  account, uint64 slot, address host, uint64 startedAt, uint64 finishedAt,
+  uint64 drandRound, bytes32 nonce, bytes drandSignature)`, `finishedAt` = the
+  notary's clock when the MPC-TLS session closed (after verify).
+- **Prover / agent.** `ai-passport prove --guard-session ... [--guard-drand-chain
+  <info.json>]`; the agent's `[notary] drand_chain = "<info.json>"` or
+  `--drand-chain`. The agent checks the presentation as the attester will
+  (exactly one v2 extension equal to the SessionStart; the handshake's client
+  random equals the derivation; startedAt <= connection time <= finishedAt;
+  with a drand chain also the round's signature, roundTime(R) <= connection
+  time and finishedAt - roundTime(R) <= 60 s) and records `drandRound`,
+  `drandSignature`, `nonce`, `clientRandom`, `finishedAt`, `roundTime` and
+  `drandChain` in `manifest.sessionStart`.
+- **Time budget.** The attesters refuse a session whose `finishedAt -
+  roundTime(R)` exceeds their `--max-session-age` (default 60 s), and an
+  admitted session has burnt its slot whatever happens next, so a session that
+  runs out of time leaves the host slashable. The budget is
+
+      round age at admission (<= --drand-max-age-secs, default 2 periods = 6 s)
+        + session time (admission to finishedAt)  <=  --max-session-age (60 s)
+
+  The prover (`--guard-max-session-age`, `--guard-expected-session-secs`) and
+  the agent (`--max-session-age` / `[notary] max_session_age_secs`,
+  `--expected-session-secs` / `[notary] expected_session_secs`, env
+  `GUARD_EXPECTED_SESSION_SECS`; defaults 60 s and 20 s) refuse to request a
+  slot when 2 periods + the expected session time exceed the max-session-age
+  they are configured with (the agent already at startup), and warn after
+  admission when the actual round age leaves less than the estimate. Set the
+  max-session-age to what the attesters use. The notary reports its actual
+  round-age bound as `drandMaxAgeSecs` on the feed's `/stats`; with
+  `--notary-session-feed` the agent checks the budget against it at startup
+  (an operator who raised `--drand-max-age-secs` is caught there; the
+  standalone prover assumes the 2-period default). The notary re-checks the
+  round age under the log lock with the clock that takes `startedAt`, so an
+  admission that is slow after fetching the round is refused ("notary
+  admission too slow, retry", nothing consumed) rather than admitted on a
+  round older than `--drand-max-age-secs`.
+
+  **The session time includes the model's response time.** `finishedAt` is
+  taken when the MPC-TLS session closes, i.e. after the model has answered,
+  and nothing (neither the prover nor the agent) cuts the HTTP exchange off
+  at the remaining max-session-age. A slow model (long generation, queueing,
+  a retry inside the exchange) burns the slot and gets the session refused by
+  the attesters just like a slow link. Size `--expected-session-secs` for the
+  slowest model response you accept (plus the MPC-TLS overhead), and cap the
+  response length (`aid.model.maxTokens`) accordingly.
+- **Known limitation: the notary must be co-located with the prover (same
+  region).** One MPC-TLS session moves about 347 MB from prover to notary; in
+  the cloud smoke test an honest session over a cross-continent link took about
+  64-65 s, past the 60 s default, so it would burn the slot and then be
+  refused. Cross-continent operation is not supported with the default
+  `--max-session-age`; the prover's budget check refuses to request a slot
+  when its estimate says so.
+- **Local beacon.** The real quicknet (`https://api.drand.sh/52db9ba7...`) is
+  the production `--drand-url`. Offline demos run `drand-local` (same scheme,
+  same HTTP API `/info`, `/public/latest`, `/public/{round}`) with a TEST key:
+  `drand-local --listen 127.0.0.1:8081 --period 3 --write-info drand-info.json`,
+  then `notary ... --drand-url http://127.0.0.1:8081 --drand-chain drand-info.json
+  --allow-test-beacon`. Anyone who knows the test key can forge its rounds, so
+  every party here refuses a chain keyed by the default test key (seed
+  `0x44..44`) unless explicitly allowed: the notary (`--allow-test-beacon`,
+  at startup), the prover (`--guard-drand-chain` needs
+  `--guard-allow-test-beacon`, checked before the slot is requested) and the
+  agent (`--drand-chain` / `[notary] drand_chain` needs `--allow-test-beacon`
+  / `[notary] allow_test_beacon = true`, checked at startup and again when it
+  checks each presentation). The guard repo's attester has its own
+  `--allow-test-beacon`. Without `--drand-chain` the notary trusts whatever
+  `<url>/info` serves and warns loudly at startup.
+- **Proxy-TLS.** The vendored patch fixes the client random only in MPC-TLS;
+  `commit_with_client_random` / `accept_with_client_random` return an error
+  for a proxy-TLS config instead of running without the check.
+- **Deterministic local tools (design note).** Local tools may use only
+  `seed = sha256("GUARD-TOOL-SEED-v1" || client_random)` as randomness, so
+  their execution is reproducible from the presentation; the AID can require
+  it.
+- **Remaining trust.** A notary colluding with the host can admit twice,
+  choose its nonce, or lie about `finishedAt`; a notary that withholds is a
+  liveness failure, not a safety one. drand bounds the start from below
+  publicly; `finishedAt` is the notary's word.
+- Shared test vectors (client random derivation, v2 extension, local beacon
+  chain and round) are pinned in `cli/src/tlsn/session_label.rs`
+  (`v1_2_test_vectors`) and `cli/src/tlsn/session_label/drand.rs`.
+
 ## Running it
 
 Offline, as in `scripts/e2e-local.sh` (mock model server with a throw-away CA,
@@ -276,6 +570,8 @@ target/release/notary --signing-key notary.key --listen 127.0.0.1
 # terminal 3
 export TLSN_EXTRA_ROOT_CA=ca.pem MODEL_API_KEY=dev
 target/release/agent --config agent.toml --slot 100   # mode = "guard", notary mode remote_non_tls
+# (with session_label = true: notary --tls-cert/--tls-key --session-log ... --drand-url,
+#  a drand-local beacon, notary mode remote, [notary] drand_chain)
 target/release/ai-passport verify guard-out/slot-100/tls_*.json --expect-key 0x<notary pubkey>
 ```
 
@@ -291,3 +587,17 @@ target/release/agent --mode guard --rpc-url http://127.0.0.1:8545   # slot = acc
 The AID must list the notary's compressed public key (printed at startup) in
 `notaryKeys`; `agent/guard/aid.example.json` is a template with the
 `systemPromptSha256` of `agent/guard/system-prompt.txt`.
+
+### Network latency between prover and notary
+
+Everything above runs the prover and the notary on one machine, which gives
+optimistic numbers: an MPC-TLS session is chatty and moves a few hundred MB
+from prover to notary. The guard repository's measurement harness
+(`scripts/bench-session.sh`, docs/DEMO.md "Measuring") puts a userspace network
+emulator (`scripts/netem-proxy.py`: one-way delay, shared bandwidth cap and
+jitter per direction; no root, macOS and Linux) between the agent and the
+notary's MPC-TLS port and feed, with profiles `lan` (0.5 ms one way, 1 Gbit/s),
+`region` (5 ms, 200 Mbit/s) and `continent` (60 ms, 50 Mbit/s). By hand: run
+`python3 -I scripts/netem-proxy.py --profile region --forward
+127.0.0.1:17047=127.0.0.1:7047 --forward 127.0.0.1:17050=127.0.0.1:7050` and
+point the agent's `[notary] port` and `session_feed` at 17047 / 17050.

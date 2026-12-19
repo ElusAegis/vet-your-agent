@@ -48,6 +48,20 @@ pub struct Settings {
     pub force: bool,
     /// GUARD: accept the ephemeral notary / public test key
     pub insecure_test_notary: bool,
+    /// GUARD: send the session label to the notary (session label v1)
+    pub notary_session_label: bool,
+    /// GUARD: the notary's public session feed (base URL)
+    pub notary_session_feed: Option<String>,
+    /// GUARD: the drand chain the notary admits on (session label v1.2)
+    pub drand_chain: Option<ai_passport::session_label::ChainInfo>,
+    /// GUARD: accept the public local test beacon as drand chain (tests)
+    pub allow_test_beacon: bool,
+    /// GUARD: bound on finishedAt - roundTime(drandRound), seconds
+    pub max_session_age: u64,
+    /// GUARD: estimate of one session (admission to finishedAt), seconds
+    pub expected_session_secs: u64,
+    /// GUARD: session label over plaintext (flag only, local tests)
+    pub allow_plaintext_notary: bool,
 }
 
 pub const ALL_TOOLS: &[&str] = &["portfolio", "coingecko", "polymarket"];
@@ -225,6 +239,29 @@ impl Settings {
             guard,
             force: args.force,
             insecure_test_notary: args.insecure_test_notary,
+            notary_session_label: args.notary_session_label
+                || file.notary.session_label.unwrap_or(false),
+            notary_session_feed: args
+                .notary_session_feed
+                .clone()
+                .or(file.notary.session_feed.clone()),
+            drand_chain: args
+                .drand_chain
+                .clone()
+                .or(file.notary.drand_chain.clone())
+                .map(|p| ai_passport::session_label::ChainInfo::from_file(&p))
+                .transpose()?,
+            allow_test_beacon: args.allow_test_beacon
+                || file.notary.allow_test_beacon.unwrap_or(false),
+            max_session_age: args
+                .max_session_age
+                .or(file.notary.max_session_age_secs)
+                .unwrap_or(crate::guard::MAX_SESSION_AGE_SECS),
+            expected_session_secs: args
+                .expected_session_secs
+                .or(file.notary.expected_session_secs)
+                .unwrap_or(ai_passport::session_label::DEFAULT_EXPECTED_SESSION_SECS),
+            allow_plaintext_notary: args.allow_plaintext_notary,
         })
     }
 
@@ -246,6 +283,31 @@ mod tests {
         assert!(matches!(s.prover, ProverKind::Direct));
         assert!(matches!(s.notary.mode, NotaryMode::Ephemeral));
         assert_eq!(s.tools.len(), 3);
+    }
+
+    #[test]
+    fn session_label_from_file_or_flag() {
+        let off = AgentConfig::parse("").unwrap();
+        let on = AgentConfig::parse("[notary]\nsession_label = true\n").unwrap();
+        let flag = AgentArgs {
+            notary_session_label: true,
+            ..Default::default()
+        };
+        assert!(
+            !Settings::resolve(&AgentArgs::default(), &off, None)
+                .unwrap()
+                .notary_session_label
+        );
+        assert!(
+            Settings::resolve(&AgentArgs::default(), &on, None)
+                .unwrap()
+                .notary_session_label
+        );
+        assert!(
+            Settings::resolve(&flag, &off, None)
+                .unwrap()
+                .notary_session_label
+        );
     }
 
     #[test]

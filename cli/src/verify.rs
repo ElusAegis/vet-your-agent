@@ -1,4 +1,5 @@
 use crate::config::VerifyConfig;
+use crate::tlsn::session_label::{self, SessionExtension};
 use anyhow::{Context, Result};
 use dialoguer::console::style;
 use dialoguer::{theme::ColorfulTheme, Input};
@@ -51,12 +52,14 @@ pub(crate) fn run_verify(app_conf: &VerifyConfig) -> Result<()> {
         ..Default::default()
     };
 
+    let client_random = presentation_client_random(&presentation)?;
     // Verify the presentation.
     let PresentationOutput {
         attestation,
         server_name,
         connection_info,
         transcript,
+        extensions,
         ..
     } = presentation
         .verify(&provider)
@@ -66,6 +69,20 @@ pub(crate) fn run_verify(app_conf: &VerifyConfig) -> Result<()> {
         "Attestation signature algorithm: {}",
         attestation.signature.alg
     )).dim());
+    for s in guard_sessions(&extensions)? {
+        let ok = client_random == Some(s.client_random());
+        info!(target: "plain", "{}", style(format!(
+            "GUARD session label (guard.session.v2): {} host {} startedAt {} finishedAt {} drandRound {} \
+             clientRandom {} ({})",
+            s.started.label, session_label::hex0x(&s.started.host), s.started.started_at, s.finished_at,
+            s.drand_round, session_label::hex0x(&s.client_random()),
+            if ok { "matches the TLS handshake" } else { "DOES NOT match the TLS handshake" }
+        )).dim());
+        anyhow::ensure!(
+            ok,
+            "the TLS handshake's client random is not the GUARD session's"
+        );
+    }
 
     // The time at which the connection was started.
     let time = chrono::DateTime::UNIX_EPOCH + Duration::from_secs(connection_info.time);
@@ -131,6 +148,49 @@ pub struct PresentationSummary {
     /// Disclosed ranges of `sent` and `recv`.
     pub sent_disclosed: Vec<std::ops::Range<usize>>,
     pub recv_disclosed: Vec<std::ops::Range<usize>>,
+    /// Decoded `guard.session.v2` extensions (an attester requiring a label
+    /// wants exactly one).
+    pub guard_sessions: Vec<SessionExtension>,
+    /// The TLS client random from the presentation's server identity proof
+    /// (`CertBindingV1_2`), verified by tlsn-attestation; None without an
+    /// identity proof.
+    pub client_random: Option<[u8; 32]>,
+}
+
+/// Decode every `guard.session.v2` extension.
+fn guard_sessions(extensions: &[tlsn::attestation::Extension]) -> Result<Vec<SessionExtension>> {
+    extensions
+        .iter()
+        .filter(|e| e.id == session_label::EXTENSION_ID)
+        .map(|e| SessionExtension::abi_decode(&e.value))
+        .collect()
+}
+
+/// The TLS client random in the presentation's server identity proof
+/// (`identity.opening.data.binding.v1_2.client_random`): stock
+/// tlsn-attestation exposes no accessor, so read it from the serialised
+/// presentation. Only meaningful once `presentation.verify()` succeeded (the
+/// opening is checked against the attestation's server cert commitment, and
+/// the server's signature over client_random || server_random || key).
+pub fn presentation_client_random(presentation: &Presentation) -> Result<Option<[u8; 32]>> {
+    let v = serde_json::to_value(presentation).context("serialising presentation")?;
+    let identity = &v["identity"];
+    if identity.is_null() {
+        return Ok(None);
+    }
+    let cr = &identity["opening"]["data"]["binding"]["v1_2"]["client_random"];
+    let bytes: Vec<u8> = match cr {
+        serde_json::Value::Array(a) => a
+            .iter()
+            .map(|x| x.as_u64().and_then(|b| u8::try_from(b).ok()))
+            .collect::<Option<_>>()
+            .context("client_random: not a byte array")?,
+        serde_json::Value::String(h) => hex::decode(h.trim_start_matches("0x"))?,
+        _ => anyhow::bail!("presentation identity proof without a TLS 1.2 client_random"),
+    };
+    Ok(Some(bytes.try_into().map_err(|_| {
+        anyhow::anyhow!("client_random must be 32 bytes")
+    })?))
 }
 
 /// Verify the presentation at `path` (server certificate against Mozilla's
@@ -142,6 +202,7 @@ pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummar
     let presentation: Presentation =
         serde_json::from_str(&text).context("decoding presentation")?;
     let notary_key = presentation.verifying_key().data.clone();
+    let client_random = presentation_client_random(&presentation)?;
     let provider = CryptoProvider {
         cert: ServerCertVerifier::new(&crate::tlsn::roots::root_store()?)
             .context("building server certificate verifier")?,
@@ -152,6 +213,7 @@ pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummar
         server_name,
         connection_info,
         transcript,
+        extensions,
         ..
     } = presentation
         .verify(&provider)
@@ -168,6 +230,8 @@ pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummar
         recv: t.received_unsafe(t.len_received())?,
         sent_disclosed: t.sent_authed().clone().into_inner(),
         recv_disclosed: t.received_authed().clone().into_inner(),
+        guard_sessions: guard_sessions(&extensions)?,
+        client_random,
     })
 }
 

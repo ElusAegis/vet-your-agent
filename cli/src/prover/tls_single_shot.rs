@@ -43,8 +43,14 @@ impl TlsSingleShotProver {
 impl Prover for TlsSingleShotProver {
     async fn run(&self, config: &ProveConfig) -> Result<Vec<PathBuf>> {
         // 1) Estimate optimal capacity using provider's expected overhead
-        let optimal_notary = estimate_single_shot_capacity(&self.notary, config)
+        let mut optimal_notary = estimate_single_shot_capacity(&self.notary, config)
             .context("Error estimating single-shot capacity")?;
+        // GUARD: the notary's SessionStart is saved as soon as it is admitted
+        // (in setup, before the MPC), next to the proofs unless set otherwise.
+        if let Some(g) = optimal_notary.guard_session.as_mut() {
+            g.start_dir
+                .get_or_insert_with(|| config.proofs_dir().to_path_buf());
+        }
 
         // 2) Setup TLS connection and prover with sized capacity
         let (prover_session, mut request_sender) = with_spinner_future(

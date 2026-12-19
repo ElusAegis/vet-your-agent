@@ -1,0 +1,376 @@
+//! What the notary reads from the chain before admitting a session: the
+//! account's `sessionPolicy()`, `paused()` and `nextSlot()` (spec v1.1 B),
+//! over plain JSON-RPC `eth_call` with hand-encoded selectors, all at one
+//! block (`eth_blockNumber` read once per admission).
+
+use super::{hex0x, keccak256};
+use anyhow::{bail, Context, Result};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+/// The parts of a GuardAccount the notary checks (policy and slot state).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccountState {
+    pub session_notary: [u8; 20],
+    pub session_host: [u8; 20],
+    pub abort_grace: u64,
+    pub abort_penalty: u128,
+    pub reporter_reward: u128,
+    pub paused: bool,
+    pub next_slot: u64,
+}
+
+/// `sessionPolicy()` of a GuardAccount.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionPolicy {
+    pub session_notary: [u8; 20],
+    pub session_host: [u8; 20],
+    pub abort_grace: u64,
+    pub abort_penalty: u128,
+    pub reporter_reward: u128,
+}
+
+/// `paused()` and `nextSlot()` of a GuardAccount.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotState {
+    pub paused: bool,
+    pub next_slot: u64,
+}
+
+impl AccountState {
+    pub fn policy(&self) -> SessionPolicy {
+        SessionPolicy {
+            session_notary: self.session_notary,
+            session_host: self.session_host,
+            abort_grace: self.abort_grace,
+            abort_penalty: self.abort_penalty,
+            reporter_reward: self.reporter_reward,
+        }
+    }
+
+    pub fn slot_state(&self) -> SlotState {
+        SlotState {
+            paused: self.paused,
+            next_slot: self.next_slot,
+        }
+    }
+
+    pub fn from_parts(p: SessionPolicy, s: SlotState) -> Self {
+        Self {
+            session_notary: p.session_notary,
+            session_host: p.session_host,
+            abort_grace: p.abort_grace,
+            abort_penalty: p.abort_penalty,
+            reporter_reward: p.reporter_reward,
+            paused: s.paused,
+            next_slot: s.next_slot,
+        }
+    }
+}
+
+/// Read-only view of the chain the notary serves. Every read of one
+/// admission is made at one block (`block_number()` read once).
+#[async_trait]
+pub trait ChainView: Send + Sync {
+    /// `eth_chainId`.
+    async fn chain_id(&self) -> Result<u64>;
+    /// `eth_blockNumber`.
+    async fn block_number(&self) -> Result<u64>;
+    /// `sessionPolicy()` at `block`; `None` only if the address has no code
+    /// (empty `0x` return data) or the call reverts: not a GuardAccount
+    /// (cached by the admission). Malformed return data and every other RPC
+    /// error are errors (not cached: the next request retries).
+    async fn session_policy(&self, account: &[u8; 20], block: u64)
+        -> Result<Option<SessionPolicy>>;
+    /// `paused()` and `nextSlot()` at `block`.
+    async fn slot_state(&self, account: &[u8; 20], block: u64) -> Result<SlotState>;
+
+    /// Everything at the latest block (tests, tools).
+    async fn account_state(&self, account: &[u8; 20]) -> Result<AccountState> {
+        let block = self.block_number().await?;
+        let p = self
+            .session_policy(account, block)
+            .await?
+            .with_context(|| format!("{} is not a GuardAccount", hex0x(account)))?;
+        Ok(AccountState::from_parts(
+            p,
+            self.slot_state(account, block).await?,
+        ))
+    }
+}
+
+/// 4-byte function selector of a signature such as `nextSlot()`.
+pub fn selector(signature: &str) -> [u8; 4] {
+    keccak256(signature.as_bytes())[..4].try_into().unwrap()
+}
+
+pub const SESSION_POLICY_SIG: &str = "sessionPolicy()";
+pub const NEXT_SLOT_SIG: &str = "nextSlot()";
+pub const PAUSED_SIG: &str = "paused()";
+
+fn word(b: &[u8], i: usize) -> Result<&[u8]> {
+    b.get(i * 32..(i + 1) * 32)
+        .with_context(|| format!("return data too short for word {i}"))
+}
+
+fn uint(b: &[u8], i: usize, bits: usize) -> Result<u128> {
+    let w = word(b, i)?;
+    let lead = 32 - bits / 8;
+    if w[..lead].iter().any(|&x| x != 0) {
+        bail!("word {i} exceeds uint{bits}");
+    }
+    let mut v = [0u8; 16];
+    v[16 - bits / 8..].copy_from_slice(&w[lead..]);
+    Ok(u128::from_be_bytes(v))
+}
+
+fn address(b: &[u8], i: usize) -> Result<[u8; 20]> {
+    let w = word(b, i)?;
+    if w[..12].iter().any(|&x| x != 0) {
+        bail!("word {i} is not an address");
+    }
+    Ok(w[12..].try_into().unwrap())
+}
+
+/// Decode `sessionPolicy() returns (address, address, uint64, uint128, uint128)`.
+pub fn decode_session_policy(b: &[u8]) -> Result<SessionPolicy> {
+    if b.len() != 160 {
+        bail!("sessionPolicy(): expected 160 bytes, got {}", b.len());
+    }
+    Ok(SessionPolicy {
+        session_notary: address(b, 0)?,
+        session_host: address(b, 1)?,
+        abort_grace: uint(b, 2, 64)? as u64,
+        abort_penalty: uint(b, 3, 128)?,
+        reporter_reward: uint(b, 4, 128)?,
+    })
+}
+
+pub fn decode_u64(b: &[u8]) -> Result<u64> {
+    if b.len() != 32 {
+        bail!("expected one ABI word, got {} bytes", b.len());
+    }
+    Ok(uint(b, 0, 64)? as u64)
+}
+
+pub fn decode_bool(b: &[u8]) -> Result<bool> {
+    if b.len() != 32 {
+        bail!("expected one ABI word, got {} bytes", b.len());
+    }
+    match uint(b, 0, 8)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        v => bail!("not a bool: {v}"),
+    }
+}
+
+/// A JSON-RPC error object from the node (e.g. "execution reverted"), as
+/// opposed to a transport failure.
+#[derive(Debug)]
+pub struct NodeError(pub String);
+
+impl std::fmt::Display for NodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RPC error {}", self.0)
+    }
+}
+
+impl std::error::Error for NodeError {}
+
+/// [`ChainView`] over a JSON-RPC endpoint.
+pub struct RpcChainView {
+    url: String,
+    client: reqwest::Client,
+}
+
+impl RpcChainView {
+    pub fn new(url: &str) -> Result<Self> {
+        Self::with_client(
+            url,
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .context("building the RPC client")?,
+        )
+    }
+
+    /// Over a caller-built client (e.g. one with `.no_proxy()` in tests).
+    pub fn with_client(url: &str, client: reqwest::Client) -> Result<Self> {
+        Ok(Self {
+            url: url.to_string(),
+            client,
+        })
+    }
+
+    async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+        let resp: Value = self
+            .client
+            .post(&self.url)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+            .send()
+            .await
+            .with_context(|| format!("{method} request to {}", self.url))?
+            .error_for_status()?
+            .json()
+            .await
+            .with_context(|| format!("{method}: invalid JSON response"))?;
+        if let Some(err) = resp.get("error") {
+            return Err(anyhow::Error::new(NodeError(err.to_string())).context(method.to_string()));
+        }
+        resp.get("result")
+            .cloned()
+            .with_context(|| format!("{method}: no result"))
+    }
+
+    /// `eth_call` of a no-argument function at `block`.
+    pub async fn call(&self, to: &[u8; 20], signature: &str, block: u64) -> Result<Vec<u8>> {
+        let out = self
+            .rpc(
+                "eth_call",
+                json!([
+                    {"to": hex0x(to), "data": hex0x(&selector(signature))},
+                    format!("0x{block:x}")
+                ]),
+            )
+            .await
+            .with_context(|| format!("{signature} on {}", hex0x(to)))?;
+        let s = out.as_str().context("eth_call: result is not a string")?;
+        hex::decode(s.trim_start_matches("0x")).context("eth_call: result hex")
+    }
+}
+
+fn hex_u64(v: &Value, what: &str) -> Result<u64> {
+    let s = v
+        .as_str()
+        .with_context(|| format!("{what}: not a string"))?;
+    u64::from_str_radix(s.trim_start_matches("0x"), 16).with_context(|| what.to_string())
+}
+
+/// Classify a `sessionPolicy()` eth_call (spec round-3 L-1): empty return
+/// data (no code) or a revert -> `Ok(None)`; well-formed data -> the policy;
+/// malformed data, other node errors (rate limits, "header not found", ...)
+/// and transport failures -> `Err`.
+pub fn policy_from_call(res: Result<Vec<u8>>) -> Result<Option<SessionPolicy>> {
+    match res {
+        Ok(b) if b.is_empty() => Ok(None),
+        Ok(b) => decode_session_policy(&b)
+            .map(Some)
+            .context("sessionPolicy() returned malformed data"),
+        Err(e)
+            if e.downcast_ref::<NodeError>()
+                .is_some_and(NodeError::is_revert) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+impl NodeError {
+    /// An execution revert (EIP-1474 code 3, or a message saying so).
+    pub fn is_revert(&self) -> bool {
+        let v: Value = serde_json::from_str(&self.0).unwrap_or(Value::Null);
+        v["code"].as_i64() == Some(3)
+            || v["message"]
+                .as_str()
+                .unwrap_or(&self.0)
+                .to_ascii_lowercase()
+                .contains("revert")
+    }
+}
+
+#[async_trait]
+impl ChainView for RpcChainView {
+    async fn chain_id(&self) -> Result<u64> {
+        hex_u64(&self.rpc("eth_chainId", json!([])).await?, "eth_chainId")
+    }
+
+    async fn block_number(&self) -> Result<u64> {
+        hex_u64(
+            &self.rpc("eth_blockNumber", json!([])).await?,
+            "eth_blockNumber",
+        )
+    }
+
+    async fn session_policy(
+        &self,
+        account: &[u8; 20],
+        block: u64,
+    ) -> Result<Option<SessionPolicy>> {
+        policy_from_call(self.call(account, SESSION_POLICY_SIG, block).await)
+    }
+
+    async fn slot_state(&self, account: &[u8; 20], block: u64) -> Result<SlotState> {
+        let (paused, next) = tokio::try_join!(
+            self.call(account, PAUSED_SIG, block),
+            self.call(account, NEXT_SLOT_SIG, block),
+        )?;
+        Ok(SlotState {
+            paused: decode_bool(&paused).context("paused()")?,
+            next_slot: decode_u64(&next).context("nextSlot()")?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selectors_and_decoding() {
+        // keccak(sig)[..4], as GuardAccount's ABI has them (`cast sig`).
+        println!("sessionPolicy() = {}", hex0x(&selector(SESSION_POLICY_SIG)));
+        println!("nextSlot()      = {}", hex0x(&selector(NEXT_SLOT_SIG)));
+        println!("paused()        = {}", hex0x(&selector(PAUSED_SIG)));
+        assert_eq!(hex0x(&selector(SESSION_POLICY_SIG)), "0x9cfa8f02");
+        assert_eq!(hex0x(&selector(NEXT_SLOT_SIG)), "0x448bdfd7");
+        assert_eq!(hex0x(&selector(PAUSED_SIG)), "0x5c975abb");
+        let mut b = vec![0u8; 160];
+        b[12..32].copy_from_slice(&[0xaa; 20]);
+        b[44..64].copy_from_slice(&[0xbb; 20]);
+        b[95] = 60;
+        b[127] = 5;
+        b[159] = 1;
+        let s = decode_session_policy(&b).unwrap();
+        assert_eq!(s.session_notary, [0xaa; 20]);
+        assert_eq!(s.session_host, [0xbb; 20]);
+        assert_eq!(
+            (s.abort_grace, s.abort_penalty, s.reporter_reward),
+            (60, 5, 1)
+        );
+        b[64] = 1; // abortGrace > uint64
+        assert!(decode_session_policy(&b).is_err());
+        let mut w = [0u8; 32];
+        w[31] = 1;
+        assert!(decode_bool(&w).unwrap());
+        w[31] = 2;
+        assert!(decode_bool(&w).is_err());
+    }
+
+    #[test]
+    fn only_empty_data_and_reverts_mean_not_a_guard_account() {
+        let node = |j: &str| -> Result<Vec<u8>> {
+            Err(anyhow::Error::new(NodeError(j.into())).context("eth_call"))
+        };
+        assert_eq!(policy_from_call(Ok(vec![])).unwrap(), None);
+        assert_eq!(
+            policy_from_call(node(
+                r#"{"code":3,"message":"execution reverted","data":"0x"}"#
+            ))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            policy_from_call(node(r#"{"code":-32000,"message":"execution reverted"}"#)).unwrap(),
+            None
+        );
+        let good = vec![0u8; 160];
+        assert!(policy_from_call(Ok(good)).unwrap().is_some());
+        // Not "not a GuardAccount": errors (so never cached).
+        assert!(policy_from_call(Ok(vec![0u8; 32])).is_err(), "malformed");
+        assert!(policy_from_call(node(r#"{"code":-32005,"message":"rate limited"}"#)).is_err());
+        assert!(policy_from_call(node(r#"{"code":-32000,"message":"header not found"}"#)).is_err());
+        assert!(policy_from_call(Err(anyhow::anyhow!("connection refused"))).is_err());
+    }
+}

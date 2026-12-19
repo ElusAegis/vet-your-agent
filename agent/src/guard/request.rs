@@ -208,7 +208,7 @@ pub fn presentation_problems(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -279,10 +279,12 @@ mod tests {
         assert!(!request_shape_problems(&dev, ApiShape::OpenAi, &m, "SYS", "U").is_empty());
     }
 
-    fn summary(sent: &str, hidden: Range<usize>) -> PresentationSummary {
+    pub(crate) fn summary(sent: &str, hidden: Range<usize>) -> PresentationSummary {
         let mut bytes = sent.as_bytes().to_vec();
         bytes[hidden.clone()].fill(0);
         PresentationSummary {
+            guard_sessions: vec![],
+            client_random: None,
             notary_key: vec![],
             signature_alg: String::new(),
             server_name: "s".into(),

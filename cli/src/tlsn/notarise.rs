@@ -1,11 +1,12 @@
 use super::disclosure::{full_disclosure_ranges, Disclosure};
+use super::session_label::{eth_address, hex0x, SessionExtension, SessionStart, EXTENSION_ID};
 use super::setup::ProverSession;
 use anyhow::{anyhow, Context, Result};
 use futures::{AsyncReadExt, AsyncWriteExt};
 use tlsn::attestation::request::{Request as AttestationRequest, RequestConfig};
 use tlsn::attestation::{Attestation, CryptoProvider, Secrets};
 use tlsn::config::prove::ProveConfig;
-use tlsn::connection::{HandshakeData, ServerName};
+use tlsn::connection::{CertBinding, HandshakeData, ServerName};
 use tlsn::prover::ProverOutput;
 use tlsn::transcript::TranscriptCommitConfig;
 use tlsn_formats::http::{DefaultHttpCommitter, HttpCommit, HttpTranscript};
@@ -28,6 +29,7 @@ pub async fn notarise_session(
         driver_task,
         server_name,
         signature,
+        session_start,
     } = session;
     let mut prover = prover_task.await.context("prover task panicked")??;
 
@@ -88,6 +90,20 @@ pub async fn notarise_session(
 
     let prover_transcript = prover.transcript().clone();
     let tls_transcript = prover.tls_transcript().clone();
+    if let Some(start) = &session_start {
+        // The handshake used the notary's client random (the notary refuses
+        // otherwise; checked here too, before asking for an attestation).
+        let e = start.checked_entropy()?;
+        let CertBinding::V1_2(b) = tls_transcript.certificate_binding() else {
+            anyhow::bail!("unsupported TLS certificate binding version");
+        };
+        anyhow::ensure!(
+            b.client_random == e.client_random,
+            "the TLS handshake used client random {}, not the notary's {}",
+            hex0x(&b.client_random),
+            hex0x(&e.client_random)
+        );
+    }
     prover.close().await?;
 
     let mut builder = AttestationRequest::builder(&request_config);
@@ -127,7 +143,54 @@ pub async fn notarise_session(
     request
         .validate(&attestation, &CryptoProvider::default())
         .context("attestation does not match the request")?;
+    if let Some(start) = &session_start {
+        check_session_start(&attestation, start)?;
+    }
 
     debug!("Notarization complete!");
     Ok((attestation, secrets))
+}
+
+/// The attestation must carry exactly one `guard.session.v2` extension for
+/// the admitted start (label, host, startedAt, drand round, nonce, with
+/// finishedAt >= startedAt), and the SessionStart must be signed by the
+/// attestation's notary key.
+fn check_session_start(
+    attestation: &Attestation,
+    start: &SessionStart,
+) -> Result<SessionExtension> {
+    let found: Vec<_> = attestation
+        .body
+        .extensions()
+        .filter(|e| e.id == EXTENSION_ID)
+        .collect();
+    let [ext] = found.as_slice() else {
+        anyhow::bail!(
+            "attestation carries {} guard.session.v2 extensions, expected exactly one for {}",
+            found.len(),
+            start.started
+        );
+    };
+    let ext = SessionExtension::abi_decode(&ext.value)?;
+    let expected = start.extension_at(ext.finished_at)?;
+    anyhow::ensure!(
+        ext == expected,
+        "attestation's guard.session.v2 {ext:?} is not the admitted start {expected:?}"
+    );
+    anyhow::ensure!(
+        ext.finished_at >= ext.started.started_at,
+        "finishedAt {} before startedAt {}",
+        ext.finished_at,
+        ext.started.started_at
+    );
+    let key = eth_address(&attestation.body.verifying_key().data)
+        .context("the attestation's notary key")?;
+    let signer = start.recover_signer()?;
+    anyhow::ensure!(
+        signer == key,
+        "SessionStart signed by {}, not by the attestation's notary key {}",
+        hex0x(&signer),
+        hex0x(&key)
+    );
+    Ok(ext)
 }

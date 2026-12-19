@@ -150,6 +150,55 @@ pub struct AgentArgs {
     /// (anyone can sign with it; local tests only)
     #[arg(long = "insecure-test-notary", env = "GUARD_INSECURE_TEST_NOTARY")]
     pub insecure_test_notary: bool,
+
+    /// GUARD: ask the (remote) notary to admit each slot's session under the
+    /// label (chainId, account, slot) before proving (session label v1; the
+    /// notary must run with --session-log)
+    #[arg(long = "notary-session-label", env = "GUARD_NOTARY_SESSION_LABEL")]
+    pub notary_session_label: bool,
+
+    /// GUARD: base URL of the notary's public session feed (e.g.
+    /// http://notary.example:7050). After a run that failed without a clear
+    /// refusal the agent asks it whether the slot's session was admitted and
+    /// saves the SessionStart (also when the prover could not save it)
+    #[arg(long = "notary-session-feed", env = "GUARD_NOTARY_SESSION_FEED")]
+    pub notary_session_feed: Option<String>,
+
+    /// GUARD: the drand chain the notary admits on (its /info JSON, e.g.
+    /// written by `drand-local --write-info`): the agent verifies the drand
+    /// round of each admitted session and records its round time in the
+    /// manifest (session label v1.2)
+    #[arg(long = "drand-chain", env = "GUARD_DRAND_CHAIN", value_hint = ValueHint::FilePath)]
+    pub drand_chain: Option<PathBuf>,
+
+    /// GUARD, TESTS AND DEMOS ONLY: accept a --drand-chain that is the public
+    /// local test beacon (drand-local's default key, seed 0x44..44), whose
+    /// rounds anyone can sign; refused otherwise ([notary] allow_test_beacon)
+    #[arg(long = "allow-test-beacon")]
+    pub allow_test_beacon: bool,
+
+    /// GUARD: the longest an admitted session may run, from its drand round's
+    /// time to the notary's finishedAt, in seconds (default 60, the attester's
+    /// --max-session-age default; set both alike: over a slow link to the
+    /// notary an MPC-TLS session can take longer)
+    #[arg(long = "max-session-age", env = "GUARD_MAX_SESSION_AGE")]
+    pub max_session_age: Option<u64>,
+
+    /// GUARD: estimate of one session, admission to the notary's finishedAt,
+    /// in seconds (default 20). The agent does not request a slot unless the
+    /// drand round age (up to 2 periods) plus this fits in --max-session-age:
+    /// an admitted session burns the slot, and one refused for its age is
+    /// slashable. The notary must be co-located with the agent (same region)
+    #[arg(long = "expected-session-secs", env = "GUARD_EXPECTED_SESSION_SECS")]
+    pub expected_session_secs: Option<u64>,
+
+    /// GUARD, LOCAL TESTS ONLY: send the session label over a PLAINTEXT
+    /// notary connection ([notary] mode = "remote_non_tls"). On-path, anyone
+    /// can replay the host-signed SessionRequest first, burn the slot and get
+    /// the host slashed. Deliberately no environment variable and no config
+    /// key; independent of --insecure-test-notary.
+    #[arg(long = "allow-plaintext-notary")]
+    pub allow_plaintext_notary: bool,
 }
 
 /// Parse prover kind from string (mirrors CLI crate's parser).

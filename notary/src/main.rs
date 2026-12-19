@@ -3,13 +3,18 @@
 //! tlsn >= v0.1.0-alpha.13 no longer ships `notary-server`; this binary runs the
 //! verifier-as-notary from `ai_passport::notary` behind a TCP (optionally TLS)
 //! listener. Use it with `ai-passport prove --notary-type remote_non_tls`
-//! (or `remote` when `--tls-cert/--tls-key` are given).
+//! (or `remote` when `--tls-cert/--tls-key` are given). With `--session-log`
+//! (GUARD session label) TLS is required.
 
 use ai_passport::notary::{notarize, root_store, NotaryPolicy, NotarySignature};
+use ai_passport::session_label::{
+    parse_address, Admission, ChainInfo, ChainView, DrandClient, RpcChainView, SessionLabel,
+    SessionLog, SessionSigner, FEED_MAX_LIMIT,
+};
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use k256::{pkcs8::DecodePrivateKey, SecretKey};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::compat::TokioAsyncReadCompatExt;
@@ -72,7 +77,109 @@ struct Args {
     /// TLS private key (PEM)
     #[arg(long, env = "NOTARY_TLS_KEY", requires = "tls_cert")]
     tls_key: Option<PathBuf>,
+
+    /// GUARD session label v1.2: admit at most one session per
+    /// (chainId, account, slot), only for the account's host and only for its
+    /// current slot. Every stream must start with a host-signed GRD1 preamble.
+    /// Admissions are appended to this JSON-lines log, fsync'ed before
+    /// replying, and reloaded on start. SAFETY-CRITICAL STATE: one notary
+    /// process per log (exclusively locked), never roll it back.
+    #[arg(long, env = "NOTARY_SESSION_LOG", requires = "session_rpc")]
+    session_log: Option<PathBuf>,
+
+    /// JSON-RPC endpoint of the chain the GUARD accounts live on (required
+    /// with --session-log): sessionPolicy(), paused() and nextSlot() are read
+    /// with eth_call before each admission
+    #[arg(long, env = "NOTARY_SESSION_RPC", requires = "session_log")]
+    session_rpc: Option<String>,
+
+    /// Serve the public feed of session starts over HTTP on this address
+    /// (e.g. 127.0.0.1:7050): GET /sessions?chainId=..&account=0x..
+    /// [&fromSlot=..][&limit=..] (at most 1000 per query; without fromSlot
+    /// the newest ones), each start with its drand round, nonce and TLS client
+    /// random,
+    /// GET /sessions/<chainId>/<account>/<slot>, GET /stats. Watchers need it
+    /// to report a withheld start.
+    #[arg(long, env = "NOTARY_SESSION_FEED", requires = "session_log")]
+    session_feed: Option<String>,
+
+    /// How long an account's sessionPolicy() (or "not a GuardAccount") is
+    /// cached, in ms (0: read it for every admission). Stale-cache
+    /// stranding: a root that changes its sessionHost sees the old host
+    /// admitted, and the new one refused, for up to this long; an account
+    /// that just named this notary is refused for up to this long (refusals
+    /// consume nothing; retry). Pause the account while rotating a host key.
+    #[arg(
+        long,
+        env = "NOTARY_SESSION_POLICY_TTL_MS",
+        default_value_t = 3000,
+        requires = "session_log"
+    )]
+    session_policy_ttl_ms: u64,
+
+    /// drand HTTP endpoint the notary takes each admission's round from
+    /// (required with --session-log; session label v1.2): `<url>/info`,
+    /// `<url>/public/latest`. Real quicknet:
+    /// https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971;
+    /// local demos: `drand-local`. Every round used is BLS-verified.
+    #[arg(long, env = "NOTARY_DRAND_URL", requires = "session_log")]
+    drand_url: Option<String>,
+
+    /// Pin the drand chain: its /info JSON (public key, period, genesis,
+    /// schemeID). The --drand-url endpoint must serve this chain. Without it
+    /// the notary trusts the /info it fetches at startup (logged).
+    #[arg(long, env = "NOTARY_DRAND_CHAIN", requires = "drand_url")]
+    drand_chain: Option<PathBuf>,
+
+    /// Admissions in progress per peer IP (past the in-memory checks: chain
+    /// reads, drand, insert); more are refused "retry"
+    #[arg(long, default_value_t = ai_passport::session_label::admission::PEER_MAX_INFLIGHT, requires = "session_log")]
+    session_peer_inflight: usize,
+
+    /// Refuse admissions while the latest drand round is older than this
+    /// (default: 2 drand periods, from the chain info; quicknet: 6 s). Keep
+    /// it small: the attesters refuse sessions finishing more than their
+    /// --max-session-age (default 60 s) after the round, so round age +
+    /// session time must fit in it, or an admitted session burns the slot
+    /// and is then refused
+    #[arg(long, requires = "drand_url")]
+    drand_max_age_secs: Option<u64>,
+
+    /// TESTS AND DEMOS ONLY: admit on the public local test beacon
+    /// (drand-local's default key, seed 0x44..44), whose rounds anyone can
+    /// sign
+    #[arg(long, requires = "drand_url")]
+    allow_test_beacon: bool,
+
+    /// Connections served at once (TLS handshake, GRD1 admission and
+    /// notarization); a connection accepted while all are taken is closed
+    /// at once
+    #[arg(long, env = "NOTARY_MAX_CONNECTIONS", default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..))]
+    max_connections: u32,
+
+    /// How long a new connection may take to finish the TLS handshake, and
+    /// (with --session-log) to send its GRD1 preamble, in ms each; idle or
+    /// slow connections are closed after it
+    #[arg(long, env = "NOTARY_HANDSHAKE_TIMEOUT_MS", default_value_t = 10_000)]
+    handshake_timeout_ms: u64,
+
+    /// LOCAL TESTS ONLY: allow --session-log without --tls-cert/--tls-key.
+    /// Over plaintext an on-path attacker can forward the host's signed
+    /// SessionRequest first, run its own session under the host's label,
+    /// burn the slot and get the host slashed.
+    #[arg(long, requires = "session_log")]
+    allow_plaintext_sessions: bool,
 }
+
+/// Feed requests served at once (more get 503).
+const FEED_CONCURRENCY: usize = 64;
+
+/// How long a feed request may take.
+const FEED_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Pause after a failed accept (e.g. EMFILE: out of file descriptors) before
+/// accepting again, so the loop neither dies nor spins.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -111,6 +218,123 @@ async fn main() -> Result<()> {
         root_store: root_store()?,
     });
 
+    if args.session_log.is_some() && args.tls_cert.is_none() {
+        if !args.allow_plaintext_sessions {
+            anyhow::bail!(
+                "--session-log needs --tls-cert/--tls-key: over plaintext an on-path attacker can take \
+                 the host's signed SessionRequest, run its own session under the host's label and burn \
+                 the slot (the host gets slashed). --allow-plaintext-sessions is for local tests only."
+            );
+        }
+        for _ in 0..3 {
+            warn!(
+                "!!! --allow-plaintext-sessions: GUARD sessions over PLAINTEXT. An on-path attacker can \
+                 hijack the host's SessionRequest and burn its slots. LOCAL TESTS ONLY !!!"
+            );
+        }
+    }
+
+    if args.session_log.is_some() && args.drand_url.is_none() {
+        anyhow::bail!(
+            "--session-log needs --drand-url (session label v1.2: each admission takes the latest \
+             drand round; local demos: run drand-local and pass --drand-url http://127.0.0.1:8081)"
+        );
+    }
+
+    let guard = match (&args.session_log, &args.session_rpc) {
+        (Some(path), Some(rpc)) => {
+            let url = args.drand_url.as_deref().expect("checked above");
+            let pinned = args
+                .drand_chain
+                .as_deref()
+                .map(ChainInfo::from_file)
+                .transpose()?;
+            let pinned_given = pinned.is_some();
+            let mut drand = DrandClient::connect(url, pinned)
+                .await
+                .with_context(|| format!("--drand-url {url}"))?;
+            if let Some(secs) = args.drand_max_age_secs {
+                drand = drand.with_max_age(Duration::from_secs(secs));
+            }
+            if !pinned_given {
+                for _ in 0..3 {
+                    warn!(
+                        "!!! drand chain NOT PINNED (no --drand-chain): trusting whatever {url}/info serves \
+                         (chain {} key {}). Whoever controls that endpoint picks the beacon. Pin the chain's \
+                         /info JSON with --drand-chain !!!",
+                        drand.info.hash, drand.info.public_key
+                    );
+                }
+            }
+            if drand.info.is_local_test_beacon() {
+                if !args.allow_test_beacon {
+                    anyhow::bail!(
+                        "the drand chain at {url} is the public local test beacon (drand-local's default \
+                         key, seed 0x44..44): anyone can sign its rounds, so they prove nothing about time. \
+                         --allow-test-beacon is for tests and demos only"
+                    );
+                }
+                warn!("--allow-test-beacon: admitting on the PUBLIC local test beacon (tests and demos only)");
+            }
+            info!(
+                "drand rounds older than {} s are refused ({})",
+                drand.max_age().as_secs(),
+                match args.drand_max_age_secs {
+                    Some(_) => "--drand-max-age-secs",
+                    None => "default: 2 periods",
+                }
+            );
+            use ai_passport::session_label::BeaconSource;
+            let latest = drand
+                .latest()
+                .await
+                .with_context(|| format!("first drand round from {url}"))?;
+            info!(
+                "drand chain {} (period {} s) via {url}: latest round {} verified",
+                drand.info.hash, drand.info.period, latest.round
+            );
+            let signer = SessionSigner::new(&policy.signing_key)?;
+            let chain = RpcChainView::new(rpc)?;
+            let chain_id = chain
+                .chain_id()
+                .await
+                .with_context(|| format!("--session-rpc {rpc}"))?;
+            let log = SessionLog::open(path, signer.address)?;
+            info!(
+                "session log {} ({} started label(s)), chain {chain_id} via {rpc}, SessionStart signer 0x{}",
+                path.display(),
+                log.len(),
+                to_hex(&signer.address)
+            );
+            Some(Arc::new(
+                Admission::new(
+                    Arc::new(log),
+                    Arc::new(signer),
+                    Arc::new(chain),
+                    chain_id,
+                    Arc::new(drand),
+                )
+                .with_policy_ttl(Duration::from_millis(args.session_policy_ttl_ms))
+                .with_preamble_timeout(Duration::from_millis(args.handshake_timeout_ms))
+                .with_peer_inflight(args.session_peer_inflight),
+            ))
+        }
+        _ => None,
+    };
+
+    if let (Some(addr), Some(adm)) = (&args.session_feed, &guard) {
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("--session-feed {addr}"))?;
+        info!("session feed on http://{}", listener.local_addr()?);
+        let app = feed::router(adm.clone());
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                error!("session feed stopped: {e}");
+            }
+        });
+    }
+
     let acceptor = match (&args.tls_cert, &args.tls_key) {
         (Some(cert), Some(key)) => Some(tls_acceptor(cert, key)?),
         _ => None,
@@ -126,25 +350,207 @@ async fn main() -> Result<()> {
         to_hex(&pubkey)
     );
 
+    // The only admission point for GUARD slots: nothing a client does may
+    // end this loop. Accept errors (EMFILE, ECONNABORTED, ...) are logged and
+    // retried after a pause; connections past --max-connections are closed at
+    // once; a TLS handshake or GRD1 preamble slower than
+    // --handshake-timeout-ms is dropped.
+    let conns = Arc::new(tokio::sync::Semaphore::new(args.max_connections as usize));
+    let handshake_timeout = Duration::from_millis(args.handshake_timeout_ms);
     loop {
-        let (tcp, peer) = listener.accept().await?;
-        tcp.set_nodelay(true)?;
+        let (tcp, peer) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                error!(
+                    "accept failed: {e}; retrying in {} ms",
+                    ACCEPT_BACKOFF.as_millis()
+                );
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
+        let Ok(permit) = conns.clone().try_acquire_owned() else {
+            warn!(
+                "connection limit ({}) reached: closing {peer}",
+                args.max_connections
+            );
+            drop(tcp);
+            continue;
+        };
+        if let Err(e) = tcp.set_nodelay(true) {
+            warn!("set_nodelay for {peer}: {e}");
+        }
         let policy = policy.clone();
         let acceptor = acceptor.clone();
+        let guard = guard.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             info!("notarization started for {peer}");
+            let peer = peer.to_string();
             let res = match acceptor {
-                Some(acceptor) => match acceptor.accept(tcp).await {
-                    Ok(tls) => notarize(tls.compat(), &policy).await,
-                    Err(e) => Err(e.into()),
-                },
-                None => notarize(tcp.compat(), &policy).await,
+                Some(acceptor) => {
+                    match tokio::time::timeout(handshake_timeout, acceptor.accept(tcp)).await {
+                        Ok(Ok(tls)) => serve(tls.compat(), &policy, guard.as_ref(), &peer).await,
+                        Ok(Err(e)) => Err(e.into()),
+                        Err(_) => Err(anyhow::anyhow!(
+                            "TLS handshake timed out after {} ms",
+                            handshake_timeout.as_millis()
+                        )),
+                    }
+                }
+                None => serve(tcp.compat(), &policy, guard.as_ref(), &peer).await,
             };
             match res {
                 Ok(()) => info!("notarization finished for {peer}"),
                 Err(e) => error!("notarization failed for {peer}: {e:#}"),
             }
         });
+    }
+}
+
+/// With `--session-log`, admit the GRD1 label first (its start, drand round
+/// and client random are logged and on the feed before the reply), then run
+/// the session with the client random enforced and attest it
+/// (`guard.session.v2`).
+async fn serve<S: ai_passport::notary::NotaryIo>(
+    mut io: S,
+    policy: &NotaryPolicy,
+    guard: Option<&Arc<Admission>>,
+    peer: &str,
+) -> Result<()> {
+    let start = match guard {
+        None => None,
+        Some(adm) => {
+            // Only reading the preamble is under a timeout (inside serve,
+            // --handshake-timeout-ms).
+            let start = adm.serve(&mut io, peer).await?;
+            let e = start.checked_entropy()?;
+            info!(
+                "session admitted for {peer}: {} drandRound {} clientRandom 0x{}",
+                start.started,
+                e.drand_round,
+                to_hex(&e.client_random)
+            );
+            Some(start)
+        }
+    };
+    notarize(io, policy, start.as_ref()).await
+}
+
+/// The public feed of session starts (spec v1.1 D).
+mod feed {
+    use super::*;
+    use axum::extract::{Path, Query, State};
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::collections::HashMap;
+    use tokio::sync::Semaphore;
+
+    #[derive(Clone)]
+    pub struct Feed {
+        adm: Arc<Admission>,
+        slots: Arc<Semaphore>,
+    }
+
+    type St = State<Feed>;
+
+    pub fn router(adm: Arc<Admission>) -> Router {
+        Router::new()
+            .route("/sessions", get(list))
+            .route("/sessions/{chain_id}/{account}/{slot}", get(one))
+            .route("/stats", get(stats))
+            .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                FEED_TIMEOUT,
+            ))
+            .with_state(Feed {
+                adm,
+                slots: Arc::new(Semaphore::new(FEED_CONCURRENCY)),
+            })
+    }
+
+    fn busy() -> Response {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "feed busy, retry"})),
+        )
+            .into_response()
+    }
+
+    fn bad(msg: String) -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": msg})),
+        )
+            .into_response()
+    }
+
+    /// GET /sessions?chainId=..&account=0x..[&fromSlot=..][&limit=..], newest
+    /// last, at most limit (default and cap 1000): without fromSlot the
+    /// NEWEST `limit` starts; with fromSlot the oldest `limit` starts with
+    /// slot >= fromSlot (page forward with fromSlot = last slot + 1).
+    async fn list(State(f): St, Query(q): Query<HashMap<String, String>>) -> Response {
+        let Ok(_permit) = f.slots.try_acquire() else {
+            return busy();
+        };
+        let chain_id = match q.get("chainId").map(|c| c.parse::<u64>()) {
+            Some(Ok(c)) => c,
+            _ => return bad("chainId (u64) is required".into()),
+        };
+        let account = match q.get("account").map(|a| parse_address(a)) {
+            Some(Ok(a)) => a,
+            Some(Err(e)) => return bad(format!("{e:#}")),
+            None => return bad("account is required".into()),
+        };
+        let from_slot = match q.get("fromSlot").map(|v| v.parse::<u64>()) {
+            None => None,
+            Some(Ok(v)) => Some(v),
+            Some(Err(_)) => return bad("fromSlot must be a u64".into()),
+        };
+        let limit = match q.get("limit").map(|v| v.parse::<usize>()) {
+            None => FEED_MAX_LIMIT,
+            Some(Ok(v)) if (1..=FEED_MAX_LIMIT).contains(&v) => v,
+            _ => return bad(format!("limit must be 1..={FEED_MAX_LIMIT}")),
+        };
+        // The log's index is behind an RwLock that admissions hold only to
+        // insert (never across their fsync), and the result is capped.
+        Json(f.adm.log.starts_for(chain_id, &account, from_slot, limit)).into_response()
+    }
+
+    /// GET /sessions/<chainId>/<account>/<slot> -> the start, or 404.
+    async fn one(State(f): St, Path((c, a, n)): Path<(String, String, String)>) -> Response {
+        let Ok(_permit) = f.slots.try_acquire() else {
+            return busy();
+        };
+        let label: SessionLabel = match format!("{c}:{a}:{n}").parse() {
+            Ok(l) => l,
+            Err(e) => return bad(format!("{e:#}")),
+        };
+        match f.adm.log.get(&label) {
+            Some(s) => Json(s).into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "not started"})),
+            )
+                .into_response(),
+        }
+    }
+
+    /// GET /stats -> {"chainId", "notary", "starts", "refused",
+    /// "drandMaxAgeSecs"}: the last is the round-age bound admissions use
+    /// (--drand-max-age-secs or 2 periods), for the provers' time budget.
+    async fn stats(State(f): St) -> Response {
+        let adm = &f.adm;
+        Json(serde_json::json!({
+            "chainId": adm.chain_id,
+            "notary": format!("0x{}", to_hex(&adm.signer.address)),
+            "starts": adm.log.len(),
+            "refused": adm.refused(),
+            "drandMaxAgeSecs": adm.beacon.max_age().map(|d| d.as_secs()),
+        }))
+        .into_response()
     }
 }
 

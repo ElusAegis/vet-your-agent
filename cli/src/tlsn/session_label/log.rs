@@ -1,0 +1,843 @@
+//! The notary's session log: SAFETY-CRITICAL STATE.
+//!
+//! One JSON line per admitted session start, fsync'ed before the prover hears
+//! "ok". It is the only thing that stops the notary from admitting a second
+//! session for a slot: losing, rolling back, or sharing it between two notary
+//! processes with the same key lets a host cherry-pick sessions (and makes the
+//! notary equivocate, which is provable against it). Hence:
+//! - one process per log: [`SessionLog::open`] takes an exclusive `flock` and
+//!   fails fast if another process holds it;
+//! - a failed append is truncated back to the pre-append length; after an
+//!   fsync failure the log refuses every admission until the notary restarts
+//!   (the page cache state is unknown);
+//! - on reload, only newline-terminated lines count (an unterminated tail was
+//!   never fsync'ed and acknowledged, so it is dropped);
+//! - refusals are not logged (no I/O for unauthenticated input);
+//! - on reload every start line's signature must recover to this notary's
+//!   address (a log of another key, or an edited line, refuses to start);
+//! - readers (the admission pre-check, the feed) use an index behind an
+//!   `RwLock` and never wait for an admission's fsync;
+//! - v1.2: every start line carries the drand round, its signature, the
+//!   notary's nonce and the derived client random (written in the same line,
+//!   under the same fsync, BEFORE the prover hears "ok" and so before the
+//!   handshake); on reload the client random must re-derive (v1.1 lines
+//!   without these fields still load);
+//! - an admission whose preamble was read more than
+//!   [`super::ADMIT_DEADLINE`] ago is refused under the lock, without
+//!   writing (the prover may have given up waiting).
+//!
+//! Back it up like a key; never restore an older copy.
+
+use super::{
+    hex0x, parse_address, parse_signature, recover, SessionLabel, SessionSigner, SessionStart,
+};
+use super::{SessionEntropy, StartedSession, VerifiedBeacon, ALREADY_STARTED};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
+use std::time::Instant;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum LogLine {
+    #[serde(rename = "start", rename_all = "camelCase")]
+    Start {
+        chain_id: u64,
+        account: String,
+        slot: u64,
+        host: String,
+        started_at: u64,
+        peer: String,
+        signature: String,
+        /// v1.2 (absent in v1.1 lines).
+        #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+        entropy: Option<SessionEntropy>,
+    },
+}
+
+/// What an admission brings besides the label: the verified drand round and
+/// the nonce (drawn before the lock), and the deadline for inserting.
+#[derive(Clone, Copy, Debug)]
+pub struct AdmitInput {
+    pub beacon: VerifiedBeacon,
+    pub nonce: [u8; 32],
+    /// Refuse (without writing) if the lock is taken after this instant.
+    pub deadline: Option<Instant>,
+    /// Refuse (without writing) if `startedAt` (taken under the lock) is
+    /// more than this many seconds after the beacon's round time: the round
+    /// age is checked when the round is fetched and again here, so a slow
+    /// admission cannot stretch it by up to the deadline.
+    pub max_round_age: Option<u64>,
+}
+
+/// Why an admission was not granted.
+#[derive(Debug)]
+pub enum AdmitError {
+    /// The label was already started.
+    AlreadyStarted { started_at: u64 },
+    /// The admission took too long (past [`AdmitInput::deadline`], or the
+    /// round older than [`AdmitInput::max_round_age`] at `startedAt`);
+    /// nothing was admitted.
+    TooLate,
+    /// Logging or signing failed; nothing was admitted.
+    Internal(anyhow::Error),
+}
+
+impl AdmitError {
+    /// Text sent to the prover.
+    pub fn reply_text(&self) -> String {
+        match self {
+            AdmitError::AlreadyStarted { .. } => ALREADY_STARTED.into(),
+            AdmitError::TooLate => super::admission::TOO_LATE.into(),
+            AdmitError::Internal(_) => "notary session log unavailable".into(),
+        }
+    }
+}
+
+/// Where the log's bytes go (a file; a fault-injecting store in tests).
+pub trait LogStore: Send {
+    /// Append `bytes` at the end.
+    fn append(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+    /// Make everything appended so far durable.
+    fn sync(&mut self) -> std::io::Result<()>;
+    /// Cut the log back to `len` bytes (and make that durable).
+    fn truncate(&mut self, len: u64) -> std::io::Result<()>;
+}
+
+/// The log file, opened for append and exclusively locked.
+pub struct FileStore(File);
+
+impl LogStore for FileStore {
+    fn append(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.0.write_all(bytes)
+    }
+
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.0.sync_data()
+    }
+
+    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+        self.0.set_len(len)?;
+        self.0.seek(SeekFrom::End(0))?;
+        self.0.sync_data()
+    }
+}
+
+struct Record {
+    started: StartedSession,
+    signature: [u8; 65],
+    entropy: Option<SessionEntropy>,
+}
+
+/// The in-memory index of admitted starts.
+#[derive(Default)]
+struct Index {
+    records: Vec<Record>,
+    by_label: HashMap<(u64, [u8; 20], u64), usize>,
+    by_account: HashMap<(u64, [u8; 20]), Vec<usize>>,
+}
+
+impl Index {
+    fn insert(&mut self, rec: Record) {
+        let l = rec.started.label;
+        let i = self.records.len();
+        self.by_label.insert(l.key(), i);
+        self.by_account
+            .entry((l.chain_id, l.account))
+            .or_default()
+            .push(i);
+        self.records.push(rec);
+    }
+}
+
+/// The durable side: serialises admissions (check-and-insert).
+struct Writer {
+    store: Box<dyn LogStore>,
+    /// Durable length of the log (end of the last fsync'ed line).
+    len: u64,
+    /// Set after an fsync failure: refuse everything until restart.
+    poisoned: bool,
+}
+
+impl Writer {
+    /// Append one line: all or nothing.
+    fn append(&mut self, line: &[u8]) -> Result<()> {
+        if self.poisoned {
+            bail!("session log disabled after an fsync failure; restart the notary");
+        }
+        let before = self.len;
+        if let Err(e) = self.store.append(line) {
+            if let Err(t) = self.store.truncate(before) {
+                self.poisoned = true;
+                tracing::error!("session log: truncating a failed append failed: {t}");
+            }
+            return Err(e).context("appending to session log");
+        }
+        if let Err(e) = self.store.sync() {
+            // fsync failed: what is on disk is unknown. Cut the line and stop
+            // admitting until an operator restarts (and reloads) the notary.
+            self.poisoned = true;
+            if let Err(t) = self.store.truncate(before) {
+                tracing::error!("session log: truncating after a failed fsync failed: {t}");
+            }
+            return Err(e).context("fsync session log (admissions stopped until restart)");
+        }
+        self.len = before + line.len() as u64;
+        Ok(())
+    }
+}
+
+/// Most starts one feed query returns.
+pub const FEED_MAX_LIMIT: usize = 1000;
+
+/// Append-only JSON-lines log of admitted session starts, indexed in memory.
+pub struct SessionLog {
+    path: PathBuf,
+    /// The notary's Ethereum address (the signer of every record).
+    notary: [u8; 20],
+    /// Held for a whole admission (check, sign, append, fsync, insert).
+    writer: Mutex<Writer>,
+    /// Read by everyone; written only briefly, after the fsync.
+    index: RwLock<Index>,
+}
+
+impl SessionLog {
+    /// Open (or create) the log, lock it exclusively (failing fast if another
+    /// process holds it), and reload the admitted labels.
+    pub fn open(path: &Path, notary: [u8; 20]) -> Result<Self> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("opening session log {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => bail!(
+                "session log {} is locked by another process (one notary per log)",
+                path.display()
+            ),
+            Err(TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("locking {}", path.display()))
+            }
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .with_context(|| format!("reading session log {}", path.display()))?;
+        let keep = text.rfind('\n').map_or(0, |i| i + 1);
+        if keep < text.len() {
+            // Unterminated tail: never fsync'ed and acknowledged. Drop it (even
+            // if it parses) so that the next append starts a new line.
+            tracing::warn!(
+                "session log {}: dropping {} byte(s) of an unterminated last line",
+                path.display(),
+                text.len() - keep
+            );
+            file.set_len(keep as u64)?;
+            file.sync_data()?;
+        }
+        file.seek(SeekFrom::End(0))?;
+        Self::from_parts(path, notary, Box::new(FileStore(file)), &text[..keep])
+    }
+
+    /// Build a log over `store` whose current (terminated) content is `text`.
+    pub fn from_parts(
+        path: &Path,
+        notary: [u8; 20],
+        store: Box<dyn LogStore>,
+        text: &str,
+    ) -> Result<Self> {
+        let writer = Writer {
+            store,
+            len: text.len() as u64,
+            poisoned: false,
+        };
+        let mut index = Index::default();
+        for (i, line) in text.split_terminator('\n').enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let at = || format!("{}:{}", path.display(), i + 1);
+            let LogLine::Start {
+                chain_id,
+                account,
+                slot,
+                host,
+                started_at,
+                signature,
+                entropy,
+                ..
+            } = serde_json::from_str(line)
+                .with_context(|| format!("{}: malformed session log line", at()))?;
+            let label = SessionLabel {
+                chain_id,
+                account: parse_address(&account).with_context(at)?,
+                slot,
+            };
+            if index.by_label.contains_key(&label.key()) {
+                bail!("{}: second start for {label}", at());
+            }
+            let started = StartedSession {
+                label,
+                host: parse_address(&host).with_context(at)?,
+                started_at,
+            };
+            let signature = parse_signature(&signature).with_context(at)?;
+            // Only this notary's own, unedited starts: a log of another key
+            // (or a hand-edited line) would make it serve starts nobody can
+            // use on-chain, or forget slots it did start.
+            let signer = recover(&started.digest(), &signature)
+                .with_context(|| format!("{}: start signature", at()))?;
+            if signer != notary {
+                bail!(
+                    "{}: start for {label} is signed by {}, not this notary {} \
+                     (wrong --signing-key for this log, or an edited line)",
+                    at(),
+                    hex0x(&signer),
+                    hex0x(&notary)
+                );
+            }
+            if let Some(e) = &entropy {
+                e.check(&started)
+                    .with_context(|| format!("{}: edited line?", at()))?;
+            }
+            index.insert(Record {
+                started,
+                signature,
+                entropy,
+            });
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            notary,
+            writer: Mutex::new(writer),
+            index: RwLock::new(index),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Index> {
+        self.index.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn len(&self) -> usize {
+        self.read().records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// When `label` was started, if it was.
+    pub fn started_at(&self, label: &SessionLabel) -> Option<u64> {
+        let g = self.read();
+        g.by_label
+            .get(&label.key())
+            .map(|&i| g.records[i].started.started_at)
+    }
+
+    fn to_start(&self, r: &Record) -> SessionStart {
+        SessionStart {
+            started: r.started,
+            signature: hex0x(&r.signature),
+            notary: hex0x(&self.notary),
+            entropy: r.entropy,
+        }
+    }
+
+    /// The signed start of `label` (feed).
+    pub fn get(&self, label: &SessionLabel) -> Option<SessionStart> {
+        let g = self.read();
+        g.by_label
+            .get(&label.key())
+            .map(|&i| self.to_start(&g.records[i]))
+    }
+
+    /// The signed starts of `(chainId, account)`, in admission order (newest
+    /// last), at most `limit` (capped at [`FEED_MAX_LIMIT`]) (feed):
+    /// - `from_slot = None`: the NEWEST `limit` starts (what a watcher wants
+    ///   first);
+    /// - `from_slot = Some(s)`: the oldest `limit` starts with slot >= s
+    ///   (page forward with s = last slot + 1).
+    pub fn starts_for(
+        &self,
+        chain_id: u64,
+        account: &[u8; 20],
+        from_slot: Option<u64>,
+        limit: usize,
+    ) -> Vec<SessionStart> {
+        let limit = limit.min(FEED_MAX_LIMIT);
+        let g = self.read();
+        let Some(ix) = g.by_account.get(&(chain_id, *account)) else {
+            return Vec::new();
+        };
+        match from_slot {
+            None => ix[ix.len().saturating_sub(limit)..]
+                .iter()
+                .map(|&i| self.to_start(&g.records[i]))
+                .collect(),
+            Some(from) => ix
+                .iter()
+                .map(|&i| &g.records[i])
+                .filter(|r| r.started.label.slot >= from)
+                .take(limit)
+                .map(|r| self.to_start(r))
+                .collect(),
+        }
+    }
+
+    /// Atomically check-and-insert `label` for `host`: take `startedAt` from
+    /// `clock` under the lock, derive the client random from `input`, sign,
+    /// append, fsync, then return the start. Blocking (fsync); call off the
+    /// async runtime. A refusal writes nothing.
+    pub fn admit(
+        &self,
+        label: &SessionLabel,
+        host: &[u8; 20],
+        peer: &str,
+        signer: &SessionSigner,
+        clock: impl FnOnce() -> u64,
+        input: &AdmitInput,
+    ) -> std::result::Result<SessionStart, AdmitError> {
+        let mut w = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        if input.deadline.is_some_and(|d| Instant::now() > d) {
+            return Err(AdmitError::TooLate);
+        }
+        // Only admissions write the index, and they hold `writer`: this read
+        // cannot go stale before the insert below.
+        if let Some(t) = self.started_at(label) {
+            return Err(AdmitError::AlreadyStarted { started_at: t });
+        }
+        let now = clock();
+        if input
+            .max_round_age
+            .is_some_and(|max| now.saturating_sub(input.beacon.round_time) > max)
+        {
+            return Err(AdmitError::TooLate);
+        }
+        let started = StartedSession {
+            label: *label,
+            host: *host,
+            started_at: now,
+        };
+        let signature = signer.sign_start(&started).map_err(AdmitError::Internal)?;
+        let entropy = SessionEntropy::new(&input.beacon, input.nonce, &started);
+        let line = LogLine::Start {
+            chain_id: label.chain_id,
+            account: hex0x(&label.account),
+            slot: label.slot,
+            host: hex0x(host),
+            started_at: now,
+            peer: peer.into(),
+            signature: hex0x(&signature),
+            entropy: Some(entropy),
+        };
+        let mut b = serde_json::to_vec(&line).map_err(|e| AdmitError::Internal(e.into()))?;
+        b.push(b'\n');
+        w.append(&b).map_err(AdmitError::Internal)?;
+        let rec = Record {
+            started,
+            signature,
+            entropy: Some(entropy),
+        };
+        let start = self.to_start(&rec);
+        self.index
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(rec);
+        Ok(start)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{vector_label, NOTARY_KEY};
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    pub(crate) fn tmp_log(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "guard-session-{name}-{}-{}.jsonl",
+            std::process::id(),
+            super::super::unix_now()
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    fn signer() -> SessionSigner {
+        SessionSigner::new(&NOTARY_KEY).unwrap()
+    }
+
+    const HOST: [u8; 20] = [0x11; 20];
+
+    /// A fixed beacon (local test chain, round 7) and nonce.
+    pub(crate) fn input() -> AdmitInput {
+        let local = super::super::LocalBeacon::new(
+            &super::super::drand::LOCAL_TEST_SECRET,
+            1_766_000_000,
+            3,
+        )
+        .unwrap();
+        AdmitInput {
+            beacon: local
+                .beacon(7)
+                .verify(&local.info.verifier().unwrap())
+                .unwrap(),
+            nonce: [0x6e; 32],
+            deadline: None,
+            max_round_age: None,
+        }
+    }
+
+    #[test]
+    fn concurrent_admissions_admit_exactly_one() {
+        let path = tmp_log("concurrency");
+        let s = Arc::new(signer());
+        let log = Arc::new(SessionLog::open(&path, s.address).unwrap());
+        let n = 50;
+        let barrier = Arc::new(Barrier::new(n));
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let (log, s, barrier) = (log.clone(), s.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    log.admit(
+                        &vector_label(),
+                        &HOST,
+                        &format!("p{i}"),
+                        &s,
+                        || 100,
+                        &input(),
+                    )
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        let refused = results
+            .iter()
+            .filter(|r| matches!(r, Err(AdmitError::AlreadyStarted { .. })))
+            .count();
+        assert_eq!((ok, refused), (1, n - 1));
+        // Refusals write nothing.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains(r#""kind":"start""#));
+        drop(log);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn second_open_fails_fast_while_locked() {
+        let path = tmp_log("flock");
+        let log = SessionLog::open(&path, [0; 20]).unwrap();
+        let err = SessionLog::open(&path, [0; 20]).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("locked by another process"),
+            "{err:#}"
+        );
+        drop(log);
+        SessionLog::open(&path, [0; 20]).expect("lock released on drop");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn restart_reloads_and_drops_unterminated_tails() {
+        let path = tmp_log("restart");
+        let s = signer();
+        let other = SessionLabel {
+            slot: 8,
+            ..vector_label()
+        };
+        let first_line;
+        {
+            let log = SessionLog::open(&path, s.address).unwrap();
+            let st = log
+                .admit(&vector_label(), &HOST, "p1", &s, || 100, &input())
+                .unwrap();
+            assert_eq!(st.started.started_at, 100);
+            first_line = std::fs::read_to_string(&path).unwrap();
+        }
+        // A crash mid-append, garbage tail.
+        let append = |b: &[u8]| {
+            OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b)
+                .unwrap()
+        };
+        append(br#"{"kind":"start","chainId":31337,"acc"#);
+        let log = SessionLog::open(&path, s.address).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.started_at(&vector_label()), Some(100));
+        assert!(matches!(
+            log.admit(&vector_label(), &HOST, "p2", &s, || 101, &input()),
+            Err(AdmitError::AlreadyStarted { started_at: 100 })
+        ));
+        drop(log);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first_line);
+
+        // A complete, valid JSON line without its newline: it was never
+        // acknowledged, so it is neither loaded nor kept.
+        let valid = first_line.trim_end().replace(r#""slot":7"#, r#""slot":8"#);
+        append(valid.as_bytes());
+        let log = SessionLog::open(&path, s.address).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.started_at(&other), None);
+        assert!(log.admit(&other, &HOST, "p3", &s, || 102, &input()).is_ok());
+        drop(log);
+        let log = SessionLog::open(&path, s.address).unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log.started_at(&other), Some(102));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+        drop(log);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn reload_refuses_starts_not_signed_by_this_notary() {
+        let s = signer();
+        let store = FaultyStore::default();
+        let log = SessionLog::from_parts(Path::new("mem"), s.address, Box::new(store.clone()), "")
+            .unwrap();
+        log.admit(&vector_label(), &HOST, "p", &s, || 100, &input())
+            .unwrap();
+        let text = String::from_utf8(store.bytes.lock().unwrap().clone()).unwrap();
+        // Same log, this notary: fine.
+        SessionLog::from_parts(Path::new("mem"), s.address, Box::new(store.clone()), &text)
+            .unwrap();
+        // Another notary key for this log.
+        let other = SessionSigner::new(&[0x11; 32]).unwrap();
+        let e = SessionLog::from_parts(
+            Path::new("mem"),
+            other.address,
+            Box::new(store.clone()),
+            &text,
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{e:#}").contains("not this notary"), "{e:#}");
+        // An edited line (startedAt changed): the signature no longer matches.
+        let edited = text.replace(r#""startedAt":100"#, r#""startedAt":101"#);
+        assert_ne!(edited, text);
+        assert!(
+            SessionLog::from_parts(Path::new("mem"), s.address, Box::new(store), &edited).is_err()
+        );
+    }
+
+    /// In-memory store that fails on demand.
+    #[derive(Clone, Default)]
+    struct FaultyStore {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        /// Write this many bytes of the next append, then fail.
+        fail_append_after: Arc<Mutex<Option<usize>>>,
+        fail_sync: Arc<Mutex<bool>>,
+    }
+
+    impl LogStore for FaultyStore {
+        fn append(&mut self, b: &[u8]) -> std::io::Result<()> {
+            if let Some(n) = self.fail_append_after.lock().unwrap().take() {
+                self.bytes
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&b[..n.min(b.len())]);
+                return Err(std::io::Error::other("disk full"));
+            }
+            self.bytes.lock().unwrap().extend_from_slice(b);
+            Ok(())
+        }
+        fn sync(&mut self) -> std::io::Result<()> {
+            if *self.fail_sync.lock().unwrap() {
+                return Err(std::io::Error::other("EIO"));
+            }
+            Ok(())
+        }
+        fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+            self.bytes.lock().unwrap().truncate(len as usize);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_append_is_truncated_and_fsync_failure_stops_admissions() {
+        let s = signer();
+        let store = FaultyStore::default();
+        let log = SessionLog::from_parts(Path::new("mem"), s.address, Box::new(store.clone()), "")
+            .unwrap();
+        let label = |slot| SessionLabel {
+            slot,
+            ..vector_label()
+        };
+        log.admit(&label(1), &HOST, "p", &s, || 100, &input())
+            .unwrap();
+        let good = store.bytes.lock().unwrap().clone();
+
+        // Partial write, then an error: cut back, nothing admitted.
+        *store.fail_append_after.lock().unwrap() = Some(17);
+        assert!(matches!(
+            log.admit(&label(2), &HOST, "p", &s, || 101, &input()),
+            Err(AdmitError::Internal(_))
+        ));
+        assert_eq!(*store.bytes.lock().unwrap(), good);
+        assert_eq!(log.started_at(&label(2)), None);
+        // The failure was transient: the slot can still be admitted.
+        log.admit(&label(2), &HOST, "p", &s, || 102, &input())
+            .unwrap();
+        let good = store.bytes.lock().unwrap().clone();
+
+        // fsync fails: cut back, and every later admission is refused.
+        *store.fail_sync.lock().unwrap() = true;
+        assert!(log
+            .admit(&label(3), &HOST, "p", &s, || 103, &input())
+            .is_err());
+        assert_eq!(*store.bytes.lock().unwrap(), good);
+        *store.fail_sync.lock().unwrap() = false;
+        let e = log
+            .admit(&label(4), &HOST, "p", &s, || 104, &input())
+            .unwrap_err();
+        assert!(
+            matches!(&e, AdmitError::Internal(e) if format!("{e:#}").contains("restart")),
+            "{e:?}"
+        );
+        assert_eq!(*store.bytes.lock().unwrap(), good);
+        assert_eq!(log.len(), 2);
+
+        // What is left reloads cleanly.
+        let text = String::from_utf8(good).unwrap();
+        let again =
+            SessionLog::from_parts(Path::new("mem"), s.address, Box::new(store), &text).unwrap();
+        assert_eq!(again.len(), 2);
+    }
+
+    #[test]
+    fn feed_queries() {
+        let s = signer();
+        let log = SessionLog::from_parts(
+            Path::new("mem"),
+            s.address,
+            Box::new(FaultyStore::default()),
+            "",
+        )
+        .unwrap();
+        for slot in [3, 1, 2] {
+            let l = SessionLabel {
+                slot,
+                ..vector_label()
+            };
+            log.admit(&l, &HOST, "p", &s, || 100 + slot, &input())
+                .unwrap();
+        }
+        let acct = vector_label().account;
+        let slots = |from, limit| {
+            log.starts_for(31337, &acct, from, limit)
+                .iter()
+                .map(|s| s.started.label.slot)
+                .collect::<Vec<_>>()
+        };
+        let all = log.starts_for(31337, &acct, Some(0), usize::MAX);
+        assert_eq!(slots(Some(0), usize::MAX), [3, 1, 2], "newest last");
+        assert_eq!(slots(Some(2), usize::MAX), [3, 2], "fromSlot");
+        assert_eq!(slots(Some(0), 2), [3, 1], "fromSlot pages forward");
+        assert_eq!(slots(Some(4), 10), Vec::<u64>::new());
+        // No fromSlot: the NEWEST `limit` starts, still newest last.
+        assert_eq!(slots(None, 2), [1, 2], "default: newest");
+        assert_eq!(slots(None, 10), [3, 1, 2]);
+        assert!(all
+            .iter()
+            .all(|st| st.recover_signer().unwrap() == s.address));
+        assert!(all.iter().all(|st| st.checked_entropy().is_ok()));
+        assert!(log.starts_for(1, &acct, None, 10).is_empty());
+        assert_eq!(
+            log.get(&SessionLabel {
+                slot: 1,
+                ..vector_label()
+            })
+            .unwrap()
+            .started
+            .started_at,
+            101
+        );
+    }
+
+    #[test]
+    fn entropy_is_logged_checked_on_reload_and_deadline_enforced() {
+        let s = signer();
+        let store = FaultyStore::default();
+        let log = SessionLog::from_parts(Path::new("mem"), s.address, Box::new(store.clone()), "")
+            .unwrap();
+        // Past the deadline: refused under the lock, nothing written.
+        let late = AdmitInput {
+            deadline: Some(Instant::now() - std::time::Duration::from_millis(1)),
+            ..input()
+        };
+        assert!(matches!(
+            log.admit(&vector_label(), &HOST, "p", &s, || 100, &late),
+            Err(AdmitError::TooLate)
+        ));
+        assert!(store.bytes.lock().unwrap().is_empty());
+        // The round is older than max_round_age when startedAt is taken
+        // (under the lock): refused, nothing written; at exactly the bound
+        // it is admitted (below).
+        let rt = input().beacon.round_time;
+        let stale = AdmitInput {
+            max_round_age: Some(6),
+            ..input()
+        };
+        assert!(matches!(
+            log.admit(&vector_label(), &HOST, "p", &s, || rt + 7, &stale),
+            Err(AdmitError::TooLate)
+        ));
+        assert!(store.bytes.lock().unwrap().is_empty());
+        assert!(log.is_empty());
+        let st = log
+            .admit(&vector_label(), &HOST, "p", &s, || rt + 6, &stale)
+            .unwrap();
+        assert_eq!(st.started.started_at, rt + 6);
+        store.bytes.lock().unwrap().clear();
+        let log = SessionLog::from_parts(Path::new("mem"), s.address, Box::new(store.clone()), "")
+            .unwrap();
+        let st = log
+            .admit(&vector_label(), &HOST, "p", &s, || 100, &input())
+            .unwrap();
+        let e = st.checked_entropy().unwrap();
+        assert_eq!(e.drand_round, 7);
+        assert_eq!(e.nonce, [0x6e; 32]);
+        let text = String::from_utf8(store.bytes.lock().unwrap().clone()).unwrap();
+        let again =
+            SessionLog::from_parts(Path::new("mem"), s.address, Box::new(store.clone()), &text)
+                .unwrap();
+        assert_eq!(again.get(&vector_label()).unwrap(), st);
+        // An edited client random (or nonce) no longer re-derives: refused.
+        let cr = hex0x(&e.client_random);
+        let edited = text.replace(&cr[..10], "0xdeadbeef");
+        assert_ne!(edited, text);
+        let err = SessionLog::from_parts(
+            Path::new("mem"),
+            s.address,
+            Box::new(store.clone()),
+            &edited,
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{err:#}").contains("clientRandom"), "{err:#}");
+        // A v1.1 line (no entropy) still loads; its start has no entropy.
+        let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        let mut o = v.as_object().unwrap().clone();
+        for k in ["drandRound", "drandSignature", "nonce", "clientRandom"] {
+            o.remove(k).unwrap();
+        }
+        let v11 = format!("{}\n", serde_json::to_string(&o).unwrap());
+        let old =
+            SessionLog::from_parts(Path::new("mem"), s.address, Box::new(store), &v11).unwrap();
+        assert!(old.get(&vector_label()).unwrap().entropy.is_none());
+    }
+}

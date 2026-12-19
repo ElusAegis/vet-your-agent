@@ -36,3 +36,6 @@ toml = "0.8"
 hex = { workspace = true }
 sha2 = "0.10"
 tiny-keccak = { version = "2", features = ["keccak"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }

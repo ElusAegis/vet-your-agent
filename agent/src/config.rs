@@ -70,6 +70,20 @@ pub struct NotarySection {
     pub signature: Option<String>,
     pub max_sent_kib: Option<usize>,
     pub max_recv_kib: Option<usize>,
+    /// GUARD: send the session label (chainId, account, slot) to the notary
+    /// (session label v1; the notary must run with --session-log)
+    pub session_label: Option<bool>,
+    /// GUARD: base URL of the notary's public session feed (see
+    /// `--notary-session-feed`)
+    pub session_feed: Option<String>,
+    /// GUARD: drand chain info JSON (see `--drand-chain`)
+    pub drand_chain: Option<std::path::PathBuf>,
+    /// GUARD, tests and demos only: see `--allow-test-beacon`
+    pub allow_test_beacon: Option<bool>,
+    /// GUARD: see `--max-session-age`
+    pub max_session_age_secs: Option<u64>,
+    /// GUARD: see `--expected-session-secs`
+    pub expected_session_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -154,6 +168,10 @@ pub struct GuardSection {
     pub block_timestamp: Option<u64>,
     /// Output directory for presentations and per-slot manifests
     pub out_dir: Option<PathBuf>,
+    /// Session label v1.1: name of the environment variable holding the
+    /// account's sessionHost secret key (hex) that signs each SessionRequest
+    /// (default `GUARD_HOST_KEY`). The key itself never goes in this file.
+    pub host_key_env: Option<String>,
 }
 
 impl AgentConfig {

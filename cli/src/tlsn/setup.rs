@@ -1,5 +1,9 @@
 use super::notary::{notarize, NotaryPolicy, NotarySignature};
-use super::roots::root_store;
+use super::roots::{extra_root_certs, root_store};
+use super::session_label::drand::QUICKNET_PERIOD;
+use super::session_label::{
+    hex0x, request_session_start, save_session_start, unix_now, SessionStart, REQUEST_VALIDITY,
+};
 use super::BoxedNotaryIo;
 use crate::config::notary::{NotaryConfig, NotaryMode};
 use anyhow::{Context, Result};
@@ -26,6 +30,8 @@ pub struct ProverSession {
     pub driver_task: JoinHandle<tlsn::Result<BoxedNotaryIo>>,
     pub server_name: String,
     pub signature: NotarySignature,
+    /// The notary's signed SessionStart, when a GUARD label was admitted.
+    pub session_start: Option<SessionStart>,
 }
 
 pub async fn setup(
@@ -43,16 +49,23 @@ pub async fn setup(
         .context("Error building MPC-TLS configuration")?;
 
     // Connect to the notary and start a session over that connection.
-    let notary_io = connect_notary(nc).await?;
+    let (notary_io, session_start) = connect_notary(nc).await?;
     let session = Session::new(notary_io);
     let (driver, mut handle) = session.split();
     let driver_task = tokio::spawn(driver);
 
-    let prover = handle
-        .new_prover(ProverConfig::builder().build()?)?
-        .commit(mpc_config)
-        .await
-        .map_err(|e| notary_setup_error(nc, e.into()))?;
+    let new_prover = handle.new_prover(ProverConfig::builder().build()?)?;
+    let prover = match &session_start {
+        // v1.2: the ClientHello random is the notary's (vendored tlsn patch);
+        // the notary refuses any other.
+        Some(start) => {
+            new_prover
+                .commit_with_client_random(mpc_config, start.checked_entropy()?.client_random)
+                .await
+        }
+        None => new_prover.commit(mpc_config).await,
+    }
+    .map_err(|e| notary_setup_error(nc, e.into()))?;
     debug!("Prover setup complete!");
 
     // Open a socket to the application server.
@@ -87,12 +100,109 @@ pub async fn setup(
             driver_task,
             server_name: domain.to_string(),
             signature: nc.signature,
+            session_start,
         },
         request_sender,
     ))
 }
 
-async fn connect_notary(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
+/// Connect to the notary and, with a GUARD label, get the session admitted.
+/// The notary's SessionStart is saved (fsync'ed) right here, before the MPC
+/// starts: from now on the slot is burnt, and if this run dies the file is
+/// what a watcher needs for `reportAbort`.
+async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<SessionStart>)> {
+    if nc.guard_session.is_some() && matches!(nc.mode, NotaryMode::Ephemeral) {
+        anyhow::bail!(
+            "a GUARD session label needs a remote notary run with --session-log, not the ephemeral one"
+        );
+    }
+    if let Some(g) = &nc.guard_session {
+        if matches!(nc.mode, NotaryMode::RemoteNonTLS) && !g.allow_plaintext {
+            anyhow::bail!(
+                "a GUARD session label needs TLS to the notary (notary mode remote): over plaintext an \
+                 on-path attacker can replay the host's signed SessionRequest first, run its own session \
+                 under the host's label and burn the slot (--allow-plaintext-notary: local tests only)"
+            );
+        }
+    }
+    let mut io = connect_notary_io(nc).await?;
+    let Some(g) = &nc.guard_session else {
+        return Ok((io, None));
+    };
+    if matches!(nc.mode, NotaryMode::RemoteNonTLS) {
+        tracing::warn!(
+            "GUARD session {} over a PLAINTEXT notary connection (--allow-plaintext-notary): local tests only",
+            g.label
+        );
+    }
+    // A chain anyone can sign rounds of proves nothing about time: refuse it
+    // before the slot is requested (tests and demos opt in).
+    if let Some(chain) = &g.drand_chain {
+        chain.check_test_beacon(
+            g.allow_test_beacon,
+            "--guard-allow-test-beacon (agent: --allow-test-beacon)",
+        )?;
+    }
+    // The time budget, before anything is requested (an admitted session
+    // burns the slot): round age + session time <= the attesters' bound.
+    let period = g.drand_chain.as_ref().map_or(QUICKNET_PERIOD, |c| c.period);
+    g.budget.check(period)?;
+    let request = g
+        .host_key
+        .sign_request(&g.label, unix_now() + REQUEST_VALIDITY)?;
+    let start = request_session_start(&mut io, &request).await?;
+    let entropy = start.checked_entropy()?;
+    info!(
+        "GUARD session {} admitted by notary {} (startedAt {}, drand round {}, clientRandom {})",
+        g.label,
+        start.notary,
+        start.started.started_at,
+        entropy.drand_round,
+        hex0x(&entropy.client_random)
+    );
+    if let Some(dir) = &g.start_dir {
+        // The slot is burnt either way: failing here would throw the admitted
+        // session away. Keep going; the start is also on the notary's feed.
+        match save_session_start(dir, &start) {
+            Ok(path) => debug!("SessionStart saved to {}", path.display()),
+            Err(e) => tracing::warn!(
+                "GUARD session {} admitted but its SessionStart could not be saved in {}: {e:#}; \
+                 continuing (fetch it from the notary's session feed)",
+                g.label,
+                dir.display()
+            ),
+        }
+    }
+    if let Some(chain) = &g.drand_chain {
+        // Not saved-then-checked: a bad round is still a burnt slot, so the
+        // start was saved above; the attester would refuse the outcome.
+        let round_time = entropy
+            .verify_drand(chain)
+            .context("the notary's drand round")?;
+        let started_at = start.started.started_at;
+        anyhow::ensure!(
+            round_time <= started_at + 1 && started_at - round_time.min(started_at) <= MAX_ROUND_LAG,
+            "the notary admitted on drand round {} (round time {round_time}), not fresh for startedAt {started_at}",
+            entropy.drand_round
+        );
+        if !g.budget.fits_after_admission(round_time, started_at) {
+            tracing::warn!(
+                "GUARD session {}: admitted on a drand round {} s old; with the expected session time ({} s) \
+                 it may finish past the attesters' --max-session-age ({} s). The slot is burnt; finishing anyway",
+                g.label,
+                started_at.saturating_sub(round_time),
+                g.budget.expected_session_secs,
+                g.budget.max_session_age
+            );
+        }
+    }
+    Ok((io, Some(start)))
+}
+
+/// How far behind startedAt the notary's drand round may be (prover check).
+const MAX_ROUND_LAG: u64 = 30;
+
+async fn connect_notary_io(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
     match nc.mode {
         NotaryMode::Ephemeral => setup_ephemeral_notary(nc),
         NotaryMode::RemoteNonTLS | NotaryMode::RemoteTLS => {
@@ -105,6 +215,12 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
             }
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            // TLSN_EXTRA_ROOT_CA (local tests and demos: a throw-away CA).
+            for der in extra_root_certs()? {
+                roots
+                    .add(rustls::pki_types::CertificateDer::from(der))
+                    .context("adding an extra root CA for the notary connection")?;
+            }
             let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::aws_lc_rs::default_provider(),
             ))
@@ -144,7 +260,7 @@ fn setup_ephemeral_notary(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
     };
 
     tokio::spawn(async move {
-        if let Err(e) = notarize(notary_sock.compat(), &policy).await {
+        if let Err(e) = notarize(notary_sock.compat(), &policy, None).await {
             tracing::error!("ephemeral notary failed: {e:#}");
         }
     });
