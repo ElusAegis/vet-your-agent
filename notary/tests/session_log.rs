@@ -48,9 +48,10 @@ async fn start_notary(log: &Path, out: &Path) -> Notary {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawning notary");
+    let notary = Notary { child, port };
     for _ in 0..200 {
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            return Notary { child, port };
+            return notary;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

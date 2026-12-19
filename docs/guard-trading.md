@@ -259,6 +259,39 @@ which the attester recomputes the menu itself, and an attester- or
 notary-issued per-slot ticket bound into the session so that only one model
 call per slot can be proven at all.
 
+## Session label v1 (notary and prover side)
+
+"First started session counts": a notary run with `notary --session-log
+<PATH>` admits at most one MPC-TLS session per `(chainId, account, slot)`.
+Before the `tlsn` session the prover sends `b"GRD1" || u32_be(len) ||
+{"chainId","account","slot"}` on the same stream; the notary checks and
+inserts the label under a mutex, appends it to the JSON-lines log, fsyncs, and
+replies with `startedAt` and an EIP-712 `SessionStart` signature (domain
+`GUARD SessionLog` / `1` / chainId, signed with the attestation key). A second
+start is refused with `slot already started` (logged as `refused`); the log is
+reloaded on restart; a stream without `GRD1` is refused. The attestation
+carries one notary-added `guard.session.v1` extension, `abi.encode(uint256
+chainId, address account, uint64 slot, uint64 startedAt)`; prover-requested
+extensions stay rejected.
+
+- `ai-passport prove --guard-session <chainId>:<account>:<slot>` (or
+  `NotaryConfig.guard_session`) sends the preamble; the signed `SessionStart`
+  is written (fsync'ed) to `<proofs_dir>/session-start-<chainId>-<account>-<slot>.json`
+  right after admission, so it survives a run that dies during MPC.
+- The agent's GUARD mode sends its label with `[notary] session_label = true`
+  or `--notary-session-label` (opt-in: a notary without `--session-log` does
+  not understand the preamble). It checks the `SessionStart` against the
+  presentation and writes it to `manifest.sessionStart` (`chainId`, `account`,
+  `slot`, `startedAt`, `signature`, `notary`) for a watcher's `reportAbort`.
+- This does not remove the preview residual above (a direct, un-notarised
+  model call is still possible); it stops a host from starting several
+  notarised sessions for a slot and keeping the one it likes, and makes an
+  abandoned started slot provable.
+- Tests: `cargo test -p ai-passport session_label -- --nocapture` (spec test
+  vector, 50 concurrent admissions, restart), `cargo test -p notary --test
+  session_log` (real binary), `scripts/e2e-session-label.sh` (full
+  notarisations, GUARD agent, timings).
+
 ## Running it
 
 Offline, as in `scripts/e2e-local.sh` (mock model server with a throw-away CA,
