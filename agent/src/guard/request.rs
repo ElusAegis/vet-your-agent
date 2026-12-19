@@ -283,6 +283,7 @@ mod tests {
         let mut bytes = sent.as_bytes().to_vec();
         bytes[hidden.clone()].fill(0);
         PresentationSummary {
+            guard_sessions: vec![],
             notary_key: vec![],
             signature_alg: String::new(),
             server_name: "s".into(),

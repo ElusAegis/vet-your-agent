@@ -111,6 +111,11 @@ pub struct NotaryArgs {
         default_value_t = DEFAULT_MAX_RECV_BYTES
     )]
     pub max_recv_bytes: usize,
+
+    /// GUARD session label <chainId>:<account>:<slot>: ask a notary run with
+    /// --session-log to admit this session (first started session counts).
+    #[arg(long = "guard-session", env = "GUARD_SESSION")]
+    pub guard_session: Option<crate::tlsn::session_label::SessionLabel>,
 }
 
 impl TryFrom<NotaryArgs> for NotaryConfig {
@@ -127,6 +132,7 @@ impl TryFrom<NotaryArgs> for NotaryConfig {
             .max_decrypted_online(args.max_recv_bytes)
             .max_total_recv(args.max_recv_bytes)
             .max_total_sent(args.max_sent_bytes)
+            .guard_session(args.guard_session)
             .build()
             .map_err(Into::into)
     }

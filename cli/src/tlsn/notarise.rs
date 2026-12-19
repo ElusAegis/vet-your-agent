@@ -28,6 +28,7 @@ pub async fn notarise_session(
         driver_task,
         server_name,
         signature,
+        session_start,
     } = session;
     let mut prover = prover_task.await.context("prover task panicked")??;
 
@@ -127,6 +128,20 @@ pub async fn notarise_session(
     request
         .validate(&attestation, &CryptoProvider::default())
         .context("attestation does not match the request")?;
+    if let Some(start) = &session_start {
+        let expected = start.label.extension(start.started_at);
+        let found: Vec<_> = attestation
+            .body
+            .extensions()
+            .filter(|e| e.id == expected.id)
+            .collect();
+        anyhow::ensure!(
+            found == [&expected],
+            "attestation does not carry the admitted guard.session.v1 label {} (startedAt {})",
+            start.label,
+            start.started_at
+        );
+    }
 
     debug!("Notarization complete!");
     Ok((attestation, secrets))

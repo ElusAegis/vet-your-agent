@@ -287,13 +287,28 @@ pub struct SessionStart {
     pub notary: String,
 }
 
-/// `<presentation>.session-start.json` next to a presentation file.
-pub fn sidecar_path(presentation: &Path) -> PathBuf {
-    let stem = presentation
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    presentation.with_file_name(format!("{stem}.session-start.json"))
+impl SessionLabel {
+    /// File name under which a prover stores the notary's SessionStart
+    /// (`session-start-<chainId>-<account>-<slot>.json`).
+    pub fn session_start_file(&self) -> String {
+        format!(
+            "session-start-{}-{}-{}.json",
+            self.chain_id,
+            hex0x(&self.account),
+            self.slot
+        )
+    }
+}
+
+/// Write `start` into `dir` (see [`SessionLabel::session_start_file`]),
+/// fsync'ed: it is what a watcher needs for `reportAbort` if the run dies.
+pub fn save_session_start(dir: &Path, start: &SessionStart) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(start.label.session_start_file());
+    let mut f = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(serde_json::to_string_pretty(start)?.as_bytes())?;
+    f.sync_all()?;
+    Ok(path)
 }
 
 // ---------------------------------------------------------------- session log

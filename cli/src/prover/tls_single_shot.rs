@@ -16,6 +16,7 @@ use crate::providers::interaction::single_interaction_round;
 use crate::providers::Provider;
 use crate::tlsn::notarise::notarise_session;
 use crate::tlsn::save_proof::save_to_file;
+use crate::tlsn::session_label::save_session_start;
 use crate::tlsn::setup::setup;
 use crate::ui::spinner::with_spinner_future;
 use crate::ui::user_messages::display_proofs;
@@ -56,6 +57,13 @@ impl Prover for TlsSingleShotProver {
             ),
         )
         .await?;
+
+        // Keep the notary's signed SessionStart before anything can fail: if
+        // this run dies, it is what a watcher needs for reportAbort.
+        if let Some(start) = &prover_session.session_start {
+            let path = save_session_start(config.proofs_dir(), start)?;
+            debug!("SessionStart saved to {}", path.display());
+        }
 
         // 3) Create budget for tracking actual usage during the session
         let mut budget = ChannelBudget::from_config(&optimal_notary, config);

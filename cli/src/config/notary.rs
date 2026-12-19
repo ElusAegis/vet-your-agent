@@ -1,4 +1,5 @@
 use crate::tlsn::notary::NotarySignature;
+use crate::tlsn::session_label::SessionLabel;
 use derive_builder::Builder;
 use serde::{Deserialize, Serialize};
 use tlsn::config::tls_commit::mpc::NetworkSetting;
@@ -37,6 +38,12 @@ pub struct NotaryConfig {
     /// Signature algorithm to request for the attestation
     #[builder(default)]
     pub signature: NotarySignature,
+    /// GUARD session label v1: send a GRD1 preamble with this
+    /// (chainId, account, slot) before the session. Only for remote notaries
+    /// run with `--session-log`; ignored (with a warning) by the ephemeral one.
+    #[builder(default)]
+    #[serde(default)]
+    pub guard_session: Option<SessionLabel>,
 }
 
 impl NotaryConfig {

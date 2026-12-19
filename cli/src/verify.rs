@@ -1,4 +1,5 @@
 use crate::config::VerifyConfig;
+use crate::tlsn::session_label::{self, SessionLabel};
 use anyhow::{Context, Result};
 use dialoguer::console::style;
 use dialoguer::{theme::ColorfulTheme, Input};
@@ -57,6 +58,7 @@ pub(crate) fn run_verify(app_conf: &VerifyConfig) -> Result<()> {
         server_name,
         connection_info,
         transcript,
+        extensions,
         ..
     } = presentation
         .verify(&provider)
@@ -66,6 +68,11 @@ pub(crate) fn run_verify(app_conf: &VerifyConfig) -> Result<()> {
         "Attestation signature algorithm: {}",
         attestation.signature.alg
     )).dim());
+    for (label, started_at) in guard_sessions(&extensions)? {
+        info!(target: "plain", "{}", style(format!(
+            "GUARD session label (guard.session.v1): {label} startedAt {started_at}"
+        )).dim());
+    }
 
     // The time at which the connection was started.
     let time = chrono::DateTime::UNIX_EPOCH + Duration::from_secs(connection_info.time);
@@ -131,6 +138,18 @@ pub struct PresentationSummary {
     /// Disclosed ranges of `sent` and `recv`.
     pub sent_disclosed: Vec<std::ops::Range<usize>>,
     pub recv_disclosed: Vec<std::ops::Range<usize>>,
+    /// Decoded `guard.session.v1` extensions (an attester requiring a label
+    /// wants exactly one) as (label, startedAt).
+    pub guard_sessions: Vec<(SessionLabel, u64)>,
+}
+
+/// Decode every `guard.session.v1` extension.
+fn guard_sessions(extensions: &[tlsn::attestation::Extension]) -> Result<Vec<(SessionLabel, u64)>> {
+    extensions
+        .iter()
+        .filter(|e| e.id == session_label::EXTENSION_ID)
+        .map(|e| SessionLabel::abi_decode(&e.value))
+        .collect()
 }
 
 /// Verify the presentation at `path` (server certificate against Mozilla's
@@ -152,6 +171,7 @@ pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummar
         server_name,
         connection_info,
         transcript,
+        extensions,
         ..
     } = presentation
         .verify(&provider)
@@ -168,6 +188,7 @@ pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummar
         recv: t.received_unsafe(t.len_received())?,
         sent_disclosed: t.sent_authed().clone().into_inner(),
         recv_disclosed: t.received_authed().clone().into_inner(),
+        guard_sessions: guard_sessions(&extensions)?,
     })
 }
 

@@ -1,5 +1,6 @@
 use super::notary::{notarize, NotaryPolicy, NotarySignature};
 use super::roots::root_store;
+use super::session_label::{request_session_start, SessionStart};
 use super::BoxedNotaryIo;
 use crate::config::notary::{NotaryConfig, NotaryMode};
 use anyhow::{Context, Result};
@@ -26,6 +27,8 @@ pub struct ProverSession {
     pub driver_task: JoinHandle<tlsn::Result<BoxedNotaryIo>>,
     pub server_name: String,
     pub signature: NotarySignature,
+    /// The notary's signed SessionStart, when a GUARD label was admitted.
+    pub session_start: Option<SessionStart>,
 }
 
 pub async fn setup(
@@ -43,7 +46,7 @@ pub async fn setup(
         .context("Error building MPC-TLS configuration")?;
 
     // Connect to the notary and start a session over that connection.
-    let notary_io = connect_notary(nc).await?;
+    let (notary_io, session_start) = connect_notary(nc).await?;
     let session = Session::new(notary_io);
     let (driver, mut handle) = session.split();
     let driver_task = tokio::spawn(driver);
@@ -87,12 +90,36 @@ pub async fn setup(
             driver_task,
             server_name: domain.to_string(),
             signature: nc.signature,
+            session_start,
         },
         request_sender,
     ))
 }
 
-async fn connect_notary(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
+/// Connect to the notary and, with a GUARD label, get the session admitted.
+async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<SessionStart>)> {
+    let mut io = connect_notary_io(nc).await?;
+    let session_start = match (&nc.guard_session, nc.mode) {
+        (None, _) => None,
+        (Some(label), NotaryMode::Ephemeral) => {
+            tracing::warn!(
+                "GUARD session label {label} ignored: the ephemeral notary keeps no session log"
+            );
+            None
+        }
+        (Some(label), _) => {
+            let start = request_session_start(&mut io, label).await?;
+            info!(
+                "GUARD session {label} admitted by notary {} (startedAt {})",
+                start.notary, start.started_at
+            );
+            Some(start)
+        }
+    };
+    Ok((io, session_start))
+}
+
+async fn connect_notary_io(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
     match nc.mode {
         NotaryMode::Ephemeral => setup_ephemeral_notary(nc),
         NotaryMode::RemoteNonTLS | NotaryMode::RemoteTLS => {
