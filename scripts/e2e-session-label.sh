@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Offline end-to-end test of GUARD session label v1 ("first started session
-# counts"): a notary with --session-log, two provers for the same
-# (chainId, account, slot) -> one admitted and attested, one refused; the log
+# Local end-to-end test of GUARD session label v1.1 ("first started session
+# counts"): anvil with a stand-in GuardAccount (sessionPolicy/paused/nextSlot
+# from storage), a notary with --session-log/--session-rpc/--session-feed, two
+# provers for the same (chainId, account, slot) -> one admitted and attested,
+# one refused; a stranger (not the sessionHost) and a lookahead slot are
+# refused without touching the log; the feed serves the start; the log
 # survives a restart; the agent's GUARD mode records the SessionStart.
 # Also times `ai-passport prove` with and without the label.
 #
 #   scripts/e2e-session-label.sh [BIN_DIR]     # default: target/release
 #   TIMING_RUNS=5 (default) proves per variant for the timing table
+#   needs Foundry (anvil, cast) in PATH or ~/.foundry/bin
 set -euo pipefail
 
 BIN_DIR="$(cd "${1:-target/release}" && pwd)"
@@ -15,6 +19,10 @@ WORK="$(mktemp -d)"
 MODEL_PORT="${MODEL_PORT:-3444}"
 NOTARY_PORT_LOG="${NOTARY_PORT_LOG:-7048}"
 NOTARY_PORT_PLAIN="${NOTARY_PORT_PLAIN:-7049}"
+FEED_PORT="${FEED_PORT:-7050}"
+ANVIL_PORT="${ANVIL_PORT:-8546}"
+export PATH="$PATH:$HOME/.foundry/bin"
+command -v anvil > /dev/null && command -v cast > /dev/null || { echo "needs Foundry (anvil, cast)"; exit 1; }
 TIMING_RUNS="${TIMING_RUNS:-5}"
 PIDS=()
 cleanup() {
@@ -49,20 +57,39 @@ export NO_PROXY="localhost,127.0.0.1${NO_PROXY:+,$NO_PROXY}" no_proxy="localhost
 MODEL_SERVER_TLS_CERT=fullchain.pem MODEL_SERVER_TLS_KEY=server.key \
   "$BIN_DIR/model-server" > model-server.log 2>&1 & PIDS+=($!)
 
+# Chain: anvil, and at ACCOUNT a stand-in GuardAccount whose storage slots
+# 0..6 are sessionNotary, sessionHost, abortGrace, abortPenalty,
+# reporterReward, nextSlot, paused (same code as notary/tests/session_log.rs).
+RPC="http://127.0.0.1:$ANVIL_PORT"
+anvil --port "$ANVIL_PORT" --silent > anvil.log 2>&1 & PIDS+=($!)
+wait_port "$ANVIL_PORT"
+ACCOUNT=0x00000000000000000000000000000000000000a1
+MOCK_ACCOUNT_CODE=0x60003560e01c80639cfa8f021461002b578063448bdfd71461004f5780635c975abb1461005b57600080fd5b60005460005260015460205260025460405260035460605260045460805260a06000f35b60055460005260206000f35b60065460005260206000f3
+cast rpc --rpc-url "$RPC" anvil_setCode "$ACCOUNT" "$MOCK_ACCOUNT_CODE" > /dev/null
+set_word() { cast rpc --rpc-url "$RPC" anvil_setStorageAt "$ACCOUNT" "$1" "$(cast to-uint256 "$2")" > /dev/null; }
+set_next_slot() { set_word 0x5 "$1"; }
+# The account's sessionHost: this key signs every SessionRequest.
+export GUARD_HOST_KEY=0x4848484848484848484848484848484848484848484848484848484848484848
+HOST_ADDR="$(cast wallet address --private-key "$GUARD_HOST_KEY")"
+set_word 0x1 "$HOST_ADDR"
+
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp256k1 -out notary.key 2>/dev/null
 start_log_notary() {
   "$BIN_DIR/notary" --listen 127.0.0.1 --port "$NOTARY_PORT_LOG" --signing-key notary.key \
-    --session-log sessions.jsonl >> notary-log.log 2>&1 & NOTARY_LOG_PID=$!; PIDS+=($NOTARY_LOG_PID)
+    --session-log sessions.jsonl --session-rpc "$RPC" --session-feed "127.0.0.1:$FEED_PORT" \
+    >> notary-log.log 2>&1 & NOTARY_LOG_PID=$!; PIDS+=($NOTARY_LOG_PID)
   wait_port "$NOTARY_PORT_LOG"
 }
 start_log_notary
+NOTARY_ADDR="$(grep -o 'SessionStart signer 0x[0-9a-f]*' notary-log.log | head -1 | cut -d' ' -f3)"
+set_word 0x0 "$NOTARY_ADDR"
+set_next_slot 7
 "$BIN_DIR/notary" --listen 127.0.0.1 --port "$NOTARY_PORT_PLAIN" --signing-key notary.key \
   > notary-plain.log 2>&1 & PIDS+=($!)
 wait_port "$MODEL_PORT"
 wait_port "$NOTARY_PORT_PLAIN"
 NOTARY_PUB="$(grep -o 'pubkey: 0x[0-9a-f]*' notary-log.log | head -1 | cut -d' ' -f2)"
 
-ACCOUNT=0x00000000000000000000000000000000000000a1
 # prove NAME PORT [ARGS...]: one exchange, proofs into NAME/
 prove() {
   local name="$1" port="$2"; shift 2
@@ -81,7 +108,7 @@ SS="proofs/session-start-31337-$ACCOUNT-7.json"
 [ -f "$SS" ] || { echo "missing $SS"; ls proofs; exit 1; }
 "$BIN_DIR/ai-passport" verify "$(proofs_of)" --expect-key "$NOTARY_PUB" > first.verify.log 2>&1 \
   || { echo "verify failed"; cat first.verify.log; exit 1; }
-grep -q "GUARD session label (guard.session.v1): 31337:$ACCOUNT:7 startedAt $(jq -r .startedAt "$SS")" first.verify.log \
+grep -q "GUARD session label (guard.session.v1): 31337:$ACCOUNT:7 host $(echo "$HOST_ADDR" | tr A-F a-f) startedAt $(jq -r .startedAt "$SS")" first.verify.log \
   || { echo "label not in the attestation"; cat first.verify.log; exit 1; }
 mv proofs proofs-first
 SS="proofs-first/session-start-31337-$ACCOUNT-7.json"
@@ -92,18 +119,38 @@ grep -q "slot already started" second.log || { echo "expected the notary's refus
 [ -z "$(proofs_of)" ] || { echo "a refused prover produced a proof"; exit 1; }
 # A stream without the preamble is refused by a --session-log notary.
 if prove nolabel "$NOTARY_PORT_LOG"; then echo "unlabelled session admitted"; exit 1; fi
-echo "    first admitted + attested (startedAt $(jq .startedAt "$SS"), signer $(jq -r .notary "$SS")); second refused; unlabelled refused"
+# Not the account's sessionHost, and a slot ahead of nextSlot: refused, nothing logged.
+set_next_slot 8
+if GUARD_HOST_KEY=0x2222222222222222222222222222222222222222222222222222222222222222 \
+  prove stranger "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:8"; then
+  echo "a stranger's session was admitted"; exit 1
+fi
+grep -q "is not the account's sessionHost" stranger.log || { echo "expected the host refusal"; tail -20 stranger.log; exit 1; }
+if prove lookahead "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:9"; then
+  echo "a lookahead slot was admitted"; exit 1
+fi
+grep -q "is not the account's nextSlot 8" lookahead.log || { echo "expected the nextSlot refusal"; tail -20 lookahead.log; exit 1; }
+[ "$(wc -l < sessions.jsonl)" = 1 ] || { echo "refusals touched the log"; cat sessions.jsonl; exit 1; }
+# The public feed serves the start (what a watcher needs for reportAbort).
+FEED="http://127.0.0.1:$FEED_PORT"
+[ "$(curl -sf --noproxy '*' "$FEED/sessions/31337/$ACCOUNT/7" | jq -r .signature)" = "$(jq -r .signature "$SS")" ] \
+  || { echo "feed does not serve the start"; exit 1; }
+[ "$(curl -sf --noproxy '*' "$FEED/sessions?chainId=31337&account=$ACCOUNT" | jq length)" = 1 ] || { echo "feed list"; exit 1; }
+[ "$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' "$FEED/sessions/31337/$ACCOUNT/8")" = 404 ] || { echo "feed 404"; exit 1; }
+echo "    first admitted + attested (startedAt $(jq .startedAt "$SS"), signer $(jq -r .notary "$SS"), host $(jq -r .host "$SS"));"
+echo "    second refused; unlabelled refused; stranger host refused; lookahead slot refused; log untouched; feed: $(curl -sf --noproxy '*' "$FEED/stats")"
 
 echo "=== restart: the log is reloaded"
 kill "$NOTARY_LOG_PID"; wait "$NOTARY_LOG_PID" 2>/dev/null || true
 start_log_notary
-grep -q "session log sessions.jsonl (1 started label(s))" notary-log.log \
+grep -q "session log sessions.jsonl (1 started label(s)), chain 31337" notary-log.log \
   || { echo "log not reloaded"; tail notary-log.log; exit 1; }
+set_next_slot 7
 if prove third "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:7"; then
   echo "label admitted again after restart"; exit 1
 fi
 grep -q "slot already started" third.log
-[ "$(jq -s 'map(.kind) | join(",")' -r sessions.jsonl)" = "start,refused,refused" ] \
+[ "$(jq -s 'map(.kind) | join(",")' -r sessions.jsonl)" = "start" ] \
   || { echo "unexpected log"; cat sessions.jsonl; exit 1; }
 echo "    still refused after restart; log: $(jq -s 'map(.kind) | join(",")' -r sessions.jsonl)"
 
@@ -167,11 +214,13 @@ out_dir = "$2"
 TOML
 }
 write_agent_toml agent.toml guard-out
+set_next_slot 100
 timeout 600 "$BIN_DIR/agent" --config agent.toml > guard.log 2>&1 \
   || { echo "agent failed"; tail -30 guard.log; exit 1; }
 M=guard-out/slot-100/manifest.json
 jq -e '.accepted and .sessionStart.slot == 100 and .sessionStart.chainId == 31337
-       and .sessionStart.account == "'"$ACCOUNT"'" and (.sessionStart.signature | length) == 132' "$M" > /dev/null \
+       and .sessionStart.account == "'"$ACCOUNT"'" and (.sessionStart.signature | length) == 132
+       and (.sessionStart.host | ascii_downcase) == ("'"$HOST_ADDR"'" | ascii_downcase)' "$M" > /dev/null \
   || { echo "manifest without a valid sessionStart"; jq '{accepted, problems, sessionStart}' "$M"; exit 1; }
 # A second agent (another host, fresh out dir) for the same slot is refused.
 write_agent_toml agent2.toml guard-out2
@@ -189,6 +238,7 @@ for i in $(seq 1 "$TIMING_RUNS"); do
   rm -rf proofs; t0=$(ms)
   prove "time-plain-$i" "$NOTARY_PORT_PLAIN" || { echo "plain prove failed"; tail time-plain-$i.log; exit 1; }
   echo $(( $(ms) - t0 )) >> t-plain
+  set_next_slot $((1000 + i))
   rm -rf proofs; t0=$(ms)
   prove "time-label-$i" "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:$((1000 + i))" \
     || { echo "labelled prove failed"; tail time-label-$i.log; exit 1; }

@@ -259,43 +259,95 @@ which the attester recomputes the menu itself, and an attester- or
 notary-issued per-slot ticket bound into the session so that only one model
 call per slot can be proven at all.
 
-## Session label v1 (notary and prover side)
+## Session label v1.1 (notary and prover side)
 
-"First started session counts": a notary run with `notary --session-log
-<PATH>` admits at most one MPC-TLS session per `(chainId, account, slot)`.
-Before the `tlsn` session the prover sends `b"GRD1" || u32_be(len) ||
-{"chainId","account","slot"}` on the same stream; the notary checks and
-inserts the label under a mutex, appends it to the JSON-lines log, fsyncs, and
-replies with `startedAt` and an EIP-712 `SessionStart` signature (domain
-`GUARD SessionLog` / `1` / chainId, signed with the attestation key). A second
-start is refused with `slot already started` (logged as `refused`); the log is
-reloaded on restart; a stream without `GRD1` is refused. The attestation
-carries one notary-added `guard.session.v1` extension, `abi.encode(uint256
-chainId, address account, uint64 slot, uint64 startedAt)`; prover-requested
-extensions stay rejected.
+"First started session counts": a notary run with `notary --session-log <PATH>
+--session-rpc <URL>` admits at most one MPC-TLS session per `(chainId,
+account, slot)`, only for the account's host, and only for its current slot.
 
-- `ai-passport prove --guard-session <chainId>:<account>:<slot>` (or
-  `NotaryConfig.guard_session`) sends the preamble; the signed `SessionStart`
-  is written (fsync'ed) to `<proofs_dir>/session-start-<chainId>-<account>-<slot>.json`
-  right after admission, so it survives a run that dies during MPC.
+Before the `tlsn` session the prover sends, on the same stream,
+`b"GRD1" || u32_be(len) || {"chainId","account","slot","host","expiry","signature"}`:
+the host's EIP-712 `SessionRequest(uint256 chainId,address account,uint64
+slot,address host,uint64 expiry)` (domain `GUARD SessionLog` / `1` / chainId).
+The notary refuses unless
+1. the chainId is the one behind `--session-rpc` (read once at start);
+2. `now <= expiry <= now + 300` and the signature recovers to `host` (low-s);
+3. the label was not started yet;
+4. by `eth_call` on the account: `sessionPolicy().sessionNotary` is the
+   notary's own address, `.sessionHost == host`, `paused() == false` and
+   `slot == nextSlot()` (no lookahead: a start can only be taken for the
+   current slot).
+
+Only then does it check-and-insert the label under a mutex, append it to the
+log, fsync, and reply with `startedAt` and its EIP-712 `SessionStart(uint256
+chainId,address account,uint64 slot,address host,uint64 startedAt)` signature
+(attestation key). Refusals (bad signature, expired, wrong host or notary,
+paused, slot != nextSlot, already started, RPC unreachable) write nothing and
+never consume the slot; they only bump an in-memory counter (`/stats`). Only
+reading the preamble is under the 10 s timeout. The attestation carries one
+notary-added `guard.session.v1` extension, `abi.encode(uint256 chainId,
+address account, uint64 slot, address host, uint64 startedAt)`;
+prover-requested extensions stay rejected (tlsn's default extension
+validator; tested).
+
+**The session log is safety-critical state.** It is the only thing that stops
+a second session for a slot. One notary process per log (it takes an
+exclusive `flock` and fails fast if another process holds it); never restore
+an older copy or run two notaries with the same key on different logs (that
+is equivocation, provable against the notary: two attestations or
+SessionStarts for one label). A failed append is cut back to the previous
+length; after an fsync failure the notary refuses every admission until it is
+restarted. On reload only newline-terminated lines count (an unterminated
+tail was never acknowledged and is dropped).
+
+**Public feed.** With `--session-feed <addr:port>` the notary serves
+`GET /sessions?chainId=..&account=0x..` (every start with its signature,
+newest last), `GET /sessions/<chainId>/<account>/<slot>` (one start or 404)
+and `GET /stats`. A host that starts a session and withholds the outcome can
+be reported (`reportAbort(slot, startedAt, signature)`) by anyone **only
+because the notary publishes the start on this feed**: the SessionStart is
+otherwise known to the host alone. Watchers poll the feed; an attester or
+user relying on "withholding is reportable" relies on the notary running the
+feed.
+
+- `ai-passport prove --guard-session <chainId>:<account>:<slot>` signs the
+  request with the host key in `$GUARD_HOST_KEY` (`--guard-host-key-env` to
+  name another variable) and sends the preamble (an error with the ephemeral
+  notary; the reply wait is bounded to 30 s). The signed `SessionStart` is
+  written (fsync'ed) to `<proofs_dir>/session-start-<chainId>-<account>-<slot>.json`
+  as soon as the notary admits the session, before the MPC, so it survives a
+  run that dies; an existing file of that name is moved aside, never
+  overwritten. After notarisation the CLI checks that the attestation carries
+  exactly that label and that the SessionStart signer is the attestation's
+  notary key.
 - The agent's GUARD mode sends its label with `[notary] session_label = true`
   or `--notary-session-label` (opt-in: a notary without `--session-log` does
-  not understand the preamble). It checks the `SessionStart` against the
-  presentation and writes it to `manifest.sessionStart` (`chainId`, `account`,
-  `slot`, `startedAt`, `signature`, `notary`) for a watcher's `reportAbort`.
+  not understand the preamble). The host key comes from the environment
+  variable named by `[guard] host_key_env` (default `GUARD_HOST_KEY`). It
+  checks the `SessionStart` against the presentation (label, host, startedAt,
+  signer = notary key) and writes it to `manifest.sessionStart` (`chainId`,
+  `account`, `slot`, `host`, `startedAt`, `signature`, `notary`) for a
+  watcher's `reportAbort`. `--force` moves an earlier slot directory aside
+  (`slot-N.replaced-<ns>`) instead of deleting it.
 - Adversarial testing only: `GUARD_SESSION_LABEL_OVERRIDE=<chainId>:<account>:<slot>`
-  makes the agent ask the notary for that label instead of its own (what a
-  host with a patched agent could do). The agent records the mismatch as a
-  problem and exits non-zero; an attester refuses the presentation. GUARD's
-  local demo uses it for its label-shopping attack (i).
+  together with `--insecure-test-notary` (ignored otherwise) makes the agent
+  ask the notary for that label instead of its own (what a host with a
+  patched agent could do). Since v1.1 the notary refuses labels that are not
+  the account's next slot or not the host's account; if one gets through, the
+  agent records the mismatch as a problem and an attester refuses the
+  presentation.
 - This does not remove the preview residual above (a direct, un-notarised
   model call is still possible); it stops a host from starting several
   notarised sessions for a slot and keeping the one it likes, and makes an
   abandoned started slot provable.
-- Tests: `cargo test -p ai-passport session_label -- --nocapture` (spec test
-  vector, 50 concurrent admissions, restart), `cargo test -p notary --test
-  session_log` (real binary), `scripts/e2e-session-label.sh` (full
-  notarisations, GUARD agent, timings).
+- Tests: `cargo test -p ai-passport session_label -- --nocapture` (spec v1.1
+  test vectors, refusal paths, 50 concurrent admissions, restart, failed
+  appends, timeout scope), `cargo test -p ai-passport
+  prover_requested_extensions_are_rejected`, `cargo test -p notary --test
+  session_log -- --nocapture` (real binary with a mock JSON-RPC chain: feed,
+  flock, refusals, latency; eth_call latency against anvil when installed),
+  `scripts/e2e-session-label.sh` (anvil + full notarisations, GUARD agent,
+  timings).
 
 ## Running it
 
