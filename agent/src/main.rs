@@ -28,28 +28,17 @@
 //! `agent --mode guard` produces one GUARD action envelope per slot plus a
 //! TLSNotary presentation and a manifest; see `docs/guard-trading.md`.
 
-mod cli;
-mod config;
-mod core;
-mod guard;
-mod portfolio;
-mod settings;
-mod tools;
-mod utils;
-
-use crate::cli::AgentArgs;
-use crate::config::AgentConfig;
-use crate::core::input_source::AgentInputSource;
-use crate::settings::{Mode, Settings};
-use crate::tools::coingecko::CoinGeckoTool;
-use crate::tools::polymarket::PolymarketTool;
-use crate::tools::portfolio::PortfolioTool;
-use crate::tools::Tool;
-use crate::utils::logging::init_logging;
-use ai_passport::{
-    with_input_source, AgentProver, ApiProvider, DirectProver, ProveConfig, Prover, ProverKind,
-    ProxyProver, TlsPerMessageProver, TlsSingleShotProver,
-};
+use agent::cli::AgentArgs;
+use agent::config::AgentConfig;
+use agent::core::input_source::AgentInputSource;
+use agent::settings::{Mode, Settings};
+use agent::tools::coingecko::CoinGeckoTool;
+use agent::tools::polymarket::PolymarketTool;
+use agent::tools::portfolio::PortfolioTool;
+use agent::tools::Tool;
+use agent::utils::logging::init_logging;
+use agent::{build_prover, guard};
+use ai_passport::{with_input_source, ApiProvider, ProveConfig, Prover, ProverKind};
 use anyhow::Context;
 use clap::Parser;
 use std::env;
@@ -57,20 +46,6 @@ use std::sync::Arc;
 use tracing::info;
 
 const KIB: usize = 1024;
-
-/// The prover for the model call, from the resolved settings.
-pub(crate) fn build_prover(s: &Settings) -> anyhow::Result<AgentProver> {
-    Ok(match s.prover {
-        ProverKind::Direct => AgentProver::Direct(DirectProver::new()),
-        ProverKind::Proxy => AgentProver::Proxy(ProxyProver::new(s.proxy.clone())),
-        ProverKind::TlsSingleShot => {
-            AgentProver::TlsSingleShot(TlsSingleShotProver::new(s.notary.clone()))
-        }
-        ProverKind::TlsPerMessage => {
-            AgentProver::TlsPerMessage(TlsPerMessageProver::new(s.notary.clone()))
-        }
-    })
-}
 
 /// The enabled data tools, in a fixed order.
 fn build_tools(s: &Settings) -> Vec<Arc<dyn Tool>> {

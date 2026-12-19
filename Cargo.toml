@@ -4,6 +4,7 @@ members = ["agent",
     "model-server",
     "notary",
     "proxy-server",
+    "tee-agent",
 ]
 exclude = ["vendor"]
 resolver = "2"
