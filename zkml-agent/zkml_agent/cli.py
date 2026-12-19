@@ -87,7 +87,7 @@ def cmd_run(a) -> None:
                        local_verify_s=round(p.verify_s, 3), logits=p.logits, proof_bytes=len(p.proof_hex) // 2 - 1)
         action, intent = c["zkml"].functions.expectedIntent(acct, slot, logits).call()
         ev = chain.evidence(proof_hex, logits)
-        if time.time() > intent[6]:
+        if w3.eth.get_block("latest")["timestamp"] >= intent[6]:  # chain time, as the account checks it
             print(json.dumps(dict(rec, skipped="deadline passed")), flush=True)
             continue
         t0 = time.time()
@@ -196,7 +196,7 @@ def main() -> None:
     m.add_argument("--deployment", required=True)
     m.add_argument("--period", type=float, default=2.0)
     m.add_argument("--start", type=int, default=2000 * 10**8)
-    m.add_argument("--seed", type=int, default=7)
+    m.add_argument("--seed", type=int, default=1)
     m.add_argument("--steps", type=int, default=0)
     be = sub.add_parser("bench")
     be.add_argument("build")

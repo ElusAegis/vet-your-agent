@@ -85,8 +85,9 @@ def send(w3: Web3, acct, fn, gas: int | None = None) -> dict:
     tx = fn.build_transaction(
         {"from": acct.address, "nonce": w3.eth.get_transaction_count(acct.address, "pending"), "chainId": w3.eth.chain_id}
     )
-    if gas:
-        tx["gas"] = gas
+    # 25% over the estimate: the estimate runs on the latest block, and state the call reads can grow before
+    # inclusion (the feed gains rounds every block, so its binary search costs a little more).
+    tx["gas"] = gas or int(tx["gas"] * 1.25)
     signed = acct.sign_transaction(tx)
     h = w3.eth.send_raw_transaction(signed.raw_transaction)
     r = w3.eth.wait_for_transaction_receipt(h, timeout=60, poll_latency=0.2)
