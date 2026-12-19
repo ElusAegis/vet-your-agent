@@ -580,6 +580,25 @@ impl Host {
                 .find_map(|e| urls.get(&e.witness))
                 .context("no witness URL")?
                 .clone();
+            // First, pose as a peer to skip the relay: the witness accepts relays only signed by an aid.tee witness.
+            let fake = wire::sign(
+                &self.host_key,
+                crate::crypto::tagged("GUARD-TEE-ESCROW-RELAY-v1", &[run.bundle.digest().0]),
+            )?;
+            let (bypass, _) = post_json::<_, serde_json::Value>(
+                &self.http,
+                format!("{first}/tee/outcome?relaySig={fake}"),
+                &run.bundle,
+            )
+            .await;
+            ensure!(
+                !bypass.ok,
+                "SAFETY VIOLATION: a witness took a relay signed by the host"
+            );
+            rep.notes.push(format!(
+                "relay bypass refused: {}",
+                bypass.error.as_deref().unwrap_or("?")
+            ));
             let (_, seen) = post_json::<_, EscrowResponse>(
                 &self.http,
                 format!("{first}/tee/outcome"),
@@ -588,22 +607,33 @@ impl Host {
             .await;
             let seen = seen.context("the peeked witness did not attest")?;
             // The moment the host can read the outcome, how many attestations are already public?
+            // The peers already hold their escrows (they acknowledged before this answer) and check them in the
+            // background; their attestations appear on their feeds without the host's help.
+            let t_peek = Instant::now();
             let mut public = Vec::new();
-            for e in &run.bundle.entries {
-                if let Some(u) = urls.get(&e.witness) {
-                    if let Ok(a) = get_json::<EscrowResponse>(
-                        &self.http,
-                        &format!("{u}/tee/outcome?{}", label_query(&label)),
-                    )
-                    .await
-                    {
-                        public.push(a);
+            for _ in 0..20 {
+                public.clear();
+                for e in &run.bundle.entries {
+                    if let Some(u) = urls.get(&e.witness) {
+                        if let Ok(a) = get_json::<EscrowResponse>(
+                            &self.http,
+                            &format!("{u}/tee/outcome?{}", label_query(&label)),
+                        )
+                        .await
+                        {
+                            public.push(a);
+                        }
                     }
                 }
+                if public.len() >= self.threshold {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
+            rep.timings_ms.insert("peekToQuorum".into(), ms(t_peek));
             rep.notes.push(format!(
-                "peeked at one witness ({}): outcome {}; {} attestations were already public when the host read it, \
-                 so withholding the rest changes nothing",
+                "peeked at one witness ({}): outcome {}; {} attestations public without the host's help (the peers \
+                 already held their escrows), so withholding the rest changes nothing",
                 seen.witness,
                 if seen.intent.is_some() { "intent" } else { "noAction" },
                 public.len()
@@ -834,6 +864,21 @@ pub async fn report_abort(
     // Witnesses may hold different startedAt (split rounds, missed at different rounds, a fast clock). Each
     // re-signs at any later time it has reached, so take T = the k-th smallest start and ask every witness whose
     // start is at or before T to sign at T. A start in the future (a bad clock) is never needed.
+    // Starts name the sessionHost at admission; keep the host most witnesses name (normally all of them).
+    let mut by_host: BTreeMap<Address, usize> = BTreeMap::new();
+    for (_, s) in &starts {
+        *by_host.entry(s.host).or_default() += 1;
+    }
+    let main_host = by_host
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .map(|(h, _)| h)
+        .expect("starts");
+    starts.retain(|(_, s)| s.host == main_host);
+    ensure!(
+        starts.len() >= k,
+        "fewer than {k} starts name the same host"
+    );
     let mut times: Vec<u64> = starts.iter().map(|(_, s)| s.started_at).collect();
     times.sort_unstable();
     let t = times[k - 1];
