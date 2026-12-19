@@ -168,6 +168,11 @@ impl<P> Verifier<state::CommitStart<P>> {
         self,
         client_random: [u8; 32],
     ) -> Result<Verifier<state::CommitAccepted<P>>> {
+        if matches!(self.state.config, TlsCommitConfig::Proxy(_)) {
+            const MSG: &str = "a fixed client random needs MPC-TLS; proxy-TLS cannot check it";
+            self.reject(Some(MSG)).await?;
+            return Err(Error::config().with_msg(MSG));
+        }
         self.accept_inner(Some(client_random)).await
     }
 

@@ -22,7 +22,7 @@ connection began after drand round R was published, without trusting the notary'
 Stock tlsn draws the client random inside `MpcTlsLeader::alloc()` (`Random::new()`), and the follower
 takes whatever the leader sends in `Message::SetClientRandom`. Neither can be set from outside.
 
-## What changed (`guard-patch.diff`: 31 changed lines in tlsn-mpc-tls, 66 in tlsn, src only)
+## What changed (`guard-patch.diff`: 31 changed lines in tlsn-mpc-tls, 76 in tlsn, src only)
 
 `tlsn-mpc-tls` (src only):
 - `Config` gains `client_random: Option<[u8; 32]>` (builder setter `client_random([u8; 32])`, default None).
@@ -34,8 +34,10 @@ takes whatever the leader sends in `Message::SetClientRandom`. Neither can be se
 - `Prover::commit_with_client_random(config, client_random)` next to `commit(config)` (which is unchanged).
 - `Verifier<CommitStart<_>>::accept_with_client_random(client_random)` next to `accept()` (unchanged).
 - `ProverDeps::new`, `VerifierDeps::new`, `ProverMpcDeps::new`, `VerifierMpcDeps::new` and
-  `build_mpc_tls_config` take the `Option<[u8; 32]>` through to `mpc_tls::Config` (proxy-TLS ignores it;
-  the GUARD notary refuses proxy-TLS anyway).
+  `build_mpc_tls_config` take the `Option<[u8; 32]>` through to `mpc_tls::Config`.
+- Proxy-TLS cannot fix or check the client random, so `commit_with_client_random` fails (config error) before
+  sending anything when the protocol config is proxy-TLS, and `accept_with_client_random` rejects such a
+  session (`reject(..)`, then a config error) instead of silently running it without the check.
 
 Without the new calls behaviour is byte-for-byte that of upstream (same wire protocol, same `VERSION`).
 

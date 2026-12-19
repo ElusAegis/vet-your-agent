@@ -121,6 +121,11 @@ impl Prover<state::Initialized> {
         config: P,
         client_random: [u8; 32],
     ) -> Result<Prover<state::CommitAccepted<P::Commit>>> {
+        let commit_config: TlsCommitConfig = config.clone().into();
+        if matches!(commit_config, TlsCommitConfig::Proxy(_)) {
+            return Err(Error::config()
+                .with_msg("a fixed client random needs MPC-TLS; proxy-TLS cannot set it"));
+        }
         self.commit_inner(config, Some(client_random)).await
     }
 
