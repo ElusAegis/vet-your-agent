@@ -3,6 +3,7 @@
     python -m zkml_agent.cli build OUT_DIR                      circuit, keys, Halo2Verifier.sol
     python -m zkml_agent.cli market --rpc .. --deployment ..    stand-in market: pushes a random-walk price feed
     python -m zkml_agent.cli run --rpc .. --deployment .. --build OUT_DIR --drand URL [--slots N]
+    python -m zkml_agent.cli bench OUT_DIR [--n 50]             proving-time benchmark (set ZKML_MACHINE)
 
 `run` needs no special key: begin, beacon submission and execution are permissionless, so the "host" here is any
 party with the public circuit (SUBMITTER_PK pays gas). Per slot it prints one JSON line with its timings.
@@ -118,6 +119,42 @@ def cmd_market(a) -> None:
         time.sleep(a.period)
 
 
+def cmd_bench(a) -> None:
+    """Proving-time benchmark on random windows: median and p95 of witness, prove and local verify."""
+    import statistics
+
+    from .prover import prove
+
+    rng = random.Random(a.seed)
+    rows = []
+    for _ in range(a.n):
+        p0 = 2000 * 10**8
+        prices = [p0]
+        for _ in range(WINDOW):
+            prices.append(max(1, int(prices[-1] * (10_000 + rng.gauss(0, 80)) / 10_000)))
+        pr = prove(Path(a.build), prices)
+        rows.append((pr.witness_s, pr.prove_s, pr.verify_s))
+
+    def stats(xs):
+        xs = sorted(xs)
+        return {"median_ms": round(statistics.median(xs) * 1000, 1), "p95_ms": round(xs[int(0.95 * (len(xs) - 1))] * 1000, 1)}
+
+    build = json.loads((Path(a.build) / "build.json").read_text())
+    out = {
+        "machine": os.environ.get("ZKML_MACHINE", "unlabelled"),
+        "n": a.n,
+        "witness": stats([r[0] for r in rows]),
+        "prove": stats([r[1] for r in rows]),
+        "verify_local": stats([r[2] for r in rows]),
+        "logrows": build["logrows"],
+        "build_timings_s": build["timings"],
+        "build_machine": build["machine"],
+        "pk_bytes": (Path(a.build) / "pk.key").stat().st_size,
+        "vk_bytes": (Path(a.build) / "vk.key").stat().st_size,
+    }
+    print(json.dumps(out), flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="zkml-agent")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -137,6 +174,10 @@ def main() -> None:
     m.add_argument("--start", type=int, default=2000 * 10**8)
     m.add_argument("--seed", type=int, default=7)
     m.add_argument("--steps", type=int, default=0)
+    be = sub.add_parser("bench")
+    be.add_argument("build")
+    be.add_argument("--n", type=int, default=50)
+    be.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     if a.cmd == "build":
         sys.argv = ["build", a.out, "--seed", str(a.seed)]
@@ -145,6 +186,8 @@ def main() -> None:
         build_main()
     elif a.cmd == "run":
         cmd_run(a)
+    elif a.cmd == "bench":
+        cmd_bench(a)
     else:
         cmd_market(a)
 

@@ -27,6 +27,9 @@ zkml-agent build out/zkml                       # train (seeded), compile, keys,
 ZKML_PY=$(which python) scripts/demo-zkml.sh 6
 ```
 
+`zkml-agent bench out/zkml --n 50` times witness, proof and local verification on random windows. Set
+`ZKML_MACHINE` to label the numbers.
+
 `zkml-agent run` needs only `SUBMITTER_PK` for gas. `zkml-agent market` is the stand-in market used in local runs:
 a random walk pushed to the feed, the mock DEX and the oracle.
 
