@@ -137,6 +137,25 @@ pub struct NotaryArgs {
     /// it and must be fresh (session label v1.2)
     #[arg(long = "guard-drand-chain", requires = "guard_session")]
     pub guard_drand_chain: Option<std::path::PathBuf>,
+
+    /// The attesters' --max-session-age (s): with --guard-session the slot is
+    /// not requested unless drand round age (<= 2 periods) + the expected
+    /// session time fits in it
+    #[arg(
+        long = "guard-max-session-age",
+        default_value_t = crate::tlsn::session_label::DEFAULT_MAX_SESSION_AGE,
+        requires = "guard_session"
+    )]
+    pub guard_max_session_age: u64,
+
+    /// Estimate of one session, admission to the notary's finishedAt (s), for
+    /// the --guard-max-session-age budget
+    #[arg(
+        long = "guard-expected-session-secs",
+        default_value_t = crate::tlsn::session_label::DEFAULT_EXPECTED_SESSION_SECS,
+        requires = "guard_session"
+    )]
+    pub guard_expected_session_secs: u64,
 }
 
 impl TryFrom<NotaryArgs> for NotaryConfig {
@@ -170,6 +189,10 @@ impl TryFrom<NotaryArgs> for NotaryConfig {
                         .as_deref()
                         .map(crate::tlsn::session_label::ChainInfo::from_file)
                         .transpose()?,
+                    budget: crate::tlsn::session_label::SessionBudget {
+                        max_session_age: args.guard_max_session_age,
+                        expected_session_secs: args.guard_expected_session_secs,
+                    },
                 })
             }
         };

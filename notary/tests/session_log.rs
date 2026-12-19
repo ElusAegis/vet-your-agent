@@ -222,6 +222,8 @@ fn spawn_notary(log: &Path, out: &Path, rpc: &str, drand: &Drand) -> (Child, u16
         .args(["--drand-url", &drand.url])
         .arg("--drand-chain")
         .arg(&drand.info)
+        // drand-local's default (public) test key.
+        .arg("--allow-test-beacon")
         // Tests fire many admissions from 127.0.0.1 at once.
         .args(["--session-peer-inflight", "1000"])
         .args(["--listen", "127.0.0.1", "--port", &port.to_string()])
@@ -838,6 +840,20 @@ async fn notary_needs_a_verified_drand_chain() {
         ])
     });
     assert!(e.contains("not the pinned"), "{e}");
+    // The right chain, but it is the public local test beacon: refused
+    // without --allow-test-beacon (pinned or not; unpinned also warns).
+    let e = tokio::task::block_in_place(|| {
+        run(vec![
+            "--drand-url".into(),
+            d.url.clone(),
+            "--drand-chain".into(),
+            d.info.display().to_string(),
+        ])
+    });
+    assert!(e.contains("public local test beacon"), "{e}");
+    let e = tokio::task::block_in_place(|| run(vec!["--drand-url".into(), d.url.clone()]));
+    assert!(e.contains("public local test beacon"), "{e}");
+    assert!(e.contains("drand chain NOT PINNED"), "{e}");
     drop(d);
     std::fs::remove_dir_all(&dir).ok();
 }

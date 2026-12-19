@@ -40,8 +40,10 @@ use crate::guard::request::{presentation_problems, ApiShape};
 use crate::portfolio::PortfolioState;
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
+use ai_passport::session_label::drand::QUICKNET_PERIOD;
 use ai_passport::session_label::{
-    self, ChainInfo, SessionExtension, SessionLabel, SessionSigner, SessionStart, REPLY_TIMEOUT,
+    self, ChainInfo, SessionBudget, SessionExtension, SessionLabel, SessionSigner, SessionStart,
+    REPLY_TIMEOUT,
 };
 use ai_passport::{
     inspect_presentation, with_input_source, AgentProver, ChannelBudget, ChatMessage, Disclosure,
@@ -162,6 +164,25 @@ fn check_session_transport(s: &Settings) -> Result<()> {
     Ok(())
 }
 
+/// The session time budget (spec v1.2 K): round age + session time <=
+/// `--max-session-age`.
+fn session_budget(s: &Settings) -> SessionBudget {
+    SessionBudget {
+        max_session_age: s.max_session_age,
+        expected_session_secs: s.expected_session_secs,
+    }
+}
+
+/// With the session label: refuse to start when the budget cannot hold (no
+/// slot would be requested anyway; the prover checks again per slot).
+fn check_session_budget(s: &Settings) -> Result<()> {
+    if s.notary_session_label {
+        let period = s.drand_chain.as_ref().map_or(QUICKNET_PERIOD, |c| c.period);
+        session_budget(s).check(period)?;
+    }
+    Ok(())
+}
+
 /// Run GUARD mode for `settings.rounds` consecutive slots.
 pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> {
     let g = &s.guard;
@@ -185,6 +206,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         );
     }
     check_session_transport(s)?;
+    check_session_budget(s)?;
     // Session label v1.1: the host (the account's sessionHost) signs each
     // SessionRequest; without its key the notary refuses every session.
     let host_key = match s.notary_session_label {
@@ -490,6 +512,7 @@ impl Run<'_> {
                     start_dir: Some(slot_dir.clone()),
                     allow_plaintext: s.allow_plaintext_notary,
                     drand_chain: s.drand_chain.clone(),
+                    budget: session_budget(s),
                 });
                 AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
             }
@@ -1256,6 +1279,39 @@ mod tests {
         assert_eq!(label_override(None, true).unwrap(), None);
         assert_eq!(label_override(Some(""), true).unwrap(), None);
         assert!(label_override(Some("x"), true).is_err());
+    }
+
+    #[test]
+    fn session_budget_is_checked_before_any_slot() {
+        let toml = "mode = \"guard\"\n[notary]\nmode = \"remote\"\nsession_label = true\n\
+                    [prover]\nkind = \"tls-single\"\n";
+        // Defaults: 2 quicknet periods (6 s) + 20 s <= 60 s.
+        let s = settings(AgentArgs::default(), toml);
+        assert_eq!((s.max_session_age, s.expected_session_secs), (60, 20));
+        check_session_budget(&s).unwrap();
+        // A cross-continent estimate does not fit the attesters' 60 s.
+        let slow = AgentArgs {
+            expected_session_secs: Some(65),
+            ..Default::default()
+        };
+        let e = check_session_budget(&settings(slow, toml)).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("not requesting the slot"),
+            "{e:#}"
+        );
+        // The config key, and a matching --max-session-age.
+        let toml3 = "mode = \"guard\"\n[notary]\nmode = \"remote\"\nsession_label = true\n\
+                     expected_session_secs = 50\nmax_session_age_secs = 56\n\
+                     [prover]\nkind = \"tls-single\"\n";
+        check_session_budget(&settings(AgentArgs::default(), toml3)).unwrap();
+        // Without the session label nothing is requested: no budget.
+        let off =
+            "mode = \"guard\"\n[notary]\nmode = \"remote\"\n[prover]\nkind = \"tls-single\"\n";
+        let slow = AgentArgs {
+            expected_session_secs: Some(65),
+            ..Default::default()
+        };
+        check_session_budget(&settings(slow, off)).unwrap();
     }
 
     #[test]

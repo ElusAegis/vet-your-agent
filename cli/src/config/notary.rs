@@ -65,6 +65,9 @@ pub struct GuardSession {
     /// The drand chain the notary admits on (optional): when set, the
     /// notary's drand round is verified here too and must be fresh.
     pub drand_chain: Option<crate::tlsn::session_label::ChainInfo>,
+    /// Checked before the slot is requested: worst-case drand round age +
+    /// expected session time must fit the attesters' `--max-session-age`.
+    pub budget: crate::tlsn::session_label::SessionBudget,
 }
 
 impl NotaryConfig {

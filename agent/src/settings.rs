@@ -56,6 +56,8 @@ pub struct Settings {
     pub drand_chain: Option<ai_passport::session_label::ChainInfo>,
     /// GUARD: bound on finishedAt - roundTime(drandRound), seconds
     pub max_session_age: u64,
+    /// GUARD: estimate of one session (admission to finishedAt), seconds
+    pub expected_session_secs: u64,
     /// GUARD: session label over plaintext (flag only, local tests)
     pub allow_plaintext_notary: bool,
 }
@@ -251,6 +253,10 @@ impl Settings {
                 .max_session_age
                 .or(file.notary.max_session_age_secs)
                 .unwrap_or(crate::guard::MAX_SESSION_AGE_SECS),
+            expected_session_secs: args
+                .expected_session_secs
+                .or(file.notary.expected_session_secs)
+                .unwrap_or(ai_passport::session_label::DEFAULT_EXPECTED_SESSION_SECS),
             allow_plaintext_notary: args.allow_plaintext_notary,
         })
     }

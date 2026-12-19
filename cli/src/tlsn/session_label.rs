@@ -54,6 +54,81 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tiny_keccak::{Hasher, Keccak};
 use tlsn::attestation::Extension;
 
+/// The attesters' default `--max-session-age` (spec v1.2 K): bound on
+/// `finishedAt - roundTime(drandRound)`.
+pub const DEFAULT_MAX_SESSION_AGE: u64 = 60;
+/// Default estimate of one admitted session (admission to the notary's
+/// finishedAt) used for [`SessionBudget`]: a co-located (same region) MPC-TLS
+/// session takes well under it; cross-continent ones do not fit (~347 MB
+/// prover -> notary per session; ~64-65 s measured).
+pub const DEFAULT_EXPECTED_SESSION_SECS: u64 = 20;
+
+/// The time budget of an admitted session: the drand round the notary takes
+/// may be up to [`drand::DEFAULT_MAX_BEACON_AGE_PERIODS`] periods old, and the
+/// attesters refuse a session whose `finishedAt - roundTime` exceeds their
+/// `--max-session-age`, so
+///
+/// ```text
+/// round age (<= 2 periods) + session time (estimate) <= max-session-age
+/// ```
+///
+/// must hold *before* the slot is requested: an admitted session burns the
+/// slot, and one refused for its age afterwards leaves the host slashable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionBudget {
+    /// The attesters' `--max-session-age` (seconds).
+    pub max_session_age: u64,
+    /// Estimate of one session, admission to finishedAt (seconds).
+    pub expected_session_secs: u64,
+}
+
+impl Default for SessionBudget {
+    fn default() -> Self {
+        Self {
+            max_session_age: DEFAULT_MAX_SESSION_AGE,
+            expected_session_secs: DEFAULT_EXPECTED_SESSION_SECS,
+        }
+    }
+}
+
+impl SessionBudget {
+    /// Worst-case age of the notary's round for a chain of `period` seconds
+    /// (the notary's default `--drand-max-age-secs`).
+    pub fn max_round_age(period: u64) -> u64 {
+        drand::DEFAULT_MAX_BEACON_AGE_PERIODS.saturating_mul(period)
+    }
+
+    /// Refuse to request a slot when the worst-case round age plus the
+    /// expected session time does not fit in `max_session_age`. `period`:
+    /// the drand chain's (quicknet's 3 s when no chain is pinned).
+    pub fn check(&self, period: u64) -> Result<()> {
+        let round = Self::max_round_age(period);
+        let need = round.saturating_add(self.expected_session_secs);
+        if need > self.max_session_age {
+            bail!(
+                "not requesting the slot: drand round age (up to {round} s, {} periods of {period} s) + expected \
+                 session time ({} s) = {need} s exceeds the attesters' --max-session-age ({} s); the session \
+                 would burn the slot and then be refused. Run the notary co-located with the prover (same \
+                 region), or set --max-session-age to what the attesters use",
+                drand::DEFAULT_MAX_BEACON_AGE_PERIODS,
+                self.expected_session_secs,
+                self.max_session_age
+            );
+        }
+        Ok(())
+    }
+
+    /// After admission: whether the actual round age at `started_at` still
+    /// leaves the expected session time (a warning only: the slot is burnt
+    /// already, and finishing gives the best chance).
+    pub fn fits_after_admission(&self, round_time: u64, started_at: u64) -> bool {
+        started_at
+            .saturating_sub(round_time)
+            .saturating_add(self.expected_session_secs)
+            <= self.max_session_age
+    }
+}
+
 /// Preamble magic.
 pub const MAGIC: &[u8; 4] = b"GRD1";
 /// Maximum preamble / reply JSON length.
@@ -849,6 +924,56 @@ pub(crate) mod tests {
         "31337:0x00000000000000000000000000000000000a11ce:7"
             .parse()
             .unwrap()
+    }
+
+    #[test]
+    fn session_budget() {
+        let b = SessionBudget::default();
+        // quicknet: 6 s + 20 s <= 60 s.
+        b.check(3).unwrap();
+        assert_eq!(SessionBudget::max_round_age(3), 6);
+        // A cross-continent estimate (~65 s measured) does not fit.
+        let slow = SessionBudget {
+            expected_session_secs: 65,
+            ..b
+        };
+        let e = format!("{:#}", slow.check(3).unwrap_err());
+        assert!(
+            e.contains("not requesting the slot") && e.contains("co-located"),
+            "{e}"
+        );
+        // Edge: exactly the budget.
+        SessionBudget {
+            max_session_age: 26,
+            expected_session_secs: 20,
+        }
+        .check(3)
+        .unwrap();
+        assert!(SessionBudget {
+            max_session_age: 25,
+            expected_session_secs: 20,
+        }
+        .check(3)
+        .is_err());
+        // A slow chain eats the budget too (period 30 s: 60 s of round age).
+        assert!(b.check(30).is_err());
+        assert!(b.fits_after_admission(100, 106));
+        assert!(!b.fits_after_admission(100, 141));
+    }
+
+    #[test]
+    fn local_test_beacon_key_is_recognised() {
+        let t = LocalBeacon::new(&drand::LOCAL_TEST_SECRET, 1_766_000_000, 3).unwrap();
+        assert!(t.info.is_local_test_beacon());
+        assert!(!ChainInfo::quicknet().is_local_test_beacon());
+        assert!(!LocalBeacon::new(&[0x45; 32], 1_766_000_000, 3)
+            .unwrap()
+            .info
+            .is_local_test_beacon());
+        assert_eq!(
+            drand::default_max_beacon_age(&ChainInfo::quicknet()),
+            Duration::from_secs(6)
+        );
     }
 
     /// Spec v1.1 G test vectors.

@@ -178,6 +178,14 @@ pub struct AgentArgs {
     #[arg(long = "max-session-age", env = "GUARD_MAX_SESSION_AGE")]
     pub max_session_age: Option<u64>,
 
+    /// GUARD: estimate of one session, admission to the notary's finishedAt,
+    /// in seconds (default 20). The agent does not request a slot unless the
+    /// drand round age (up to 2 periods) plus this fits in --max-session-age:
+    /// an admitted session burns the slot, and one refused for its age is
+    /// slashable. The notary must be co-located with the agent (same region)
+    #[arg(long = "expected-session-secs", env = "GUARD_EXPECTED_SESSION_SECS")]
+    pub expected_session_secs: Option<u64>,
+
     /// GUARD, LOCAL TESTS ONLY: send the session label over a PLAINTEXT
     /// notary connection ([notary] mode = "remote_non_tls"). On-path, anyone
     /// can replay the host-signed SessionRequest first, burn the slot and get

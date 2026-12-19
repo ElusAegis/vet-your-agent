@@ -80,6 +80,8 @@ pub struct NotarySection {
     pub drand_chain: Option<std::path::PathBuf>,
     /// GUARD: see `--max-session-age`
     pub max_session_age_secs: Option<u64>,
+    /// GUARD: see `--expected-session-secs`
+    pub expected_session_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -433,7 +433,8 @@ quicknet round (123, from that crate's test vectors) is pinned in a test.
 - **Admission.** After the v1.1 checks the notary takes the latest drand round
   R (`--drand-url`, every round BLS-verified against `--drand-chain`, cached
   until the next round is due, refused when older than `--drand-max-age-secs`,
-  default 30) and a fresh 32-byte nonce N from its CSPRNG. Under the log lock
+  default 2 drand periods from the chain info, i.e. 6 s on quicknet) and a
+  fresh 32-byte nonce N from its CSPRNG. Under the log lock
   it takes `startedAt` and derives
 
       client_random = sha256("GUARD-TLS-CR-v1" || u64_be(R) || sig_R (48 B) || N ||
@@ -468,12 +469,41 @@ quicknet round (123, from that crate's test vectors) is pinned in a test.
   time and finishedAt - roundTime(R) <= 60 s) and records `drandRound`,
   `drandSignature`, `nonce`, `clientRandom`, `finishedAt`, `roundTime` and
   `drandChain` in `manifest.sessionStart`.
+- **Time budget.** The attesters refuse a session whose `finishedAt -
+  roundTime(R)` exceeds their `--max-session-age` (default 60 s), and an
+  admitted session has burnt its slot whatever happens next, so a session that
+  runs out of time leaves the host slashable. The budget is
+
+      round age at admission (<= --drand-max-age-secs, default 2 periods = 6 s)
+        + session time (admission to finishedAt)  <=  --max-session-age (60 s)
+
+  The prover (`--guard-max-session-age`, `--guard-expected-session-secs`) and
+  the agent (`--max-session-age` / `[notary] max_session_age_secs`,
+  `--expected-session-secs` / `[notary] expected_session_secs`, env
+  `GUARD_EXPECTED_SESSION_SECS`; defaults 60 s and 20 s) refuse to request a
+  slot when 2 periods + the expected session time exceed the max-session-age
+  they are configured with (the agent already at startup), and warn after
+  admission when the actual round age leaves less than the estimate. Set the
+  max-session-age to what the attesters use.
+- **Known limitation: the notary must be co-located with the prover (same
+  region).** One MPC-TLS session moves about 347 MB from prover to notary; in
+  the cloud smoke test an honest session over a cross-continent link took about
+  64-65 s, past the 60 s default, so it would burn the slot and then be
+  refused. Cross-continent operation is not supported with the default
+  `--max-session-age`; the prover's budget check refuses to request a slot
+  when its estimate says so.
 - **Local beacon.** The real quicknet (`https://api.drand.sh/52db9ba7...`) is
   the production `--drand-url`. Offline demos run `drand-local` (same scheme,
   same HTTP API `/info`, `/public/latest`, `/public/{round}`) with a TEST key:
   `drand-local --listen 127.0.0.1:8081 --period 3 --write-info drand-info.json`,
-  then `notary ... --drand-url http://127.0.0.1:8081 --drand-chain drand-info.json`.
-  Anyone who knows the test key can forge its rounds.
+  then `notary ... --drand-url http://127.0.0.1:8081 --drand-chain drand-info.json
+  --allow-test-beacon`. Anyone who knows the test key can forge its rounds, so
+  the notary refuses the default test key (seed `0x44..44`) without
+  `--allow-test-beacon` (the guard attester likewise). Without `--drand-chain`
+  the notary trusts whatever `<url>/info` serves and warns loudly at startup.
+- **Proxy-TLS.** The vendored patch fixes the client random only in MPC-TLS;
+  `commit_with_client_random` / `accept_with_client_random` return an error
+  for a proxy-TLS config instead of running without the check.
 - **Deterministic local tools (design note).** Local tools may use only
   `seed = sha256("GUARD-TOOL-SEED-v1" || client_random)` as randomness, so
   their execution is reproducible from the presentation; the AID can require

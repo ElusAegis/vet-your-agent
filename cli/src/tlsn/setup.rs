@@ -1,5 +1,6 @@
 use super::notary::{notarize, NotaryPolicy, NotarySignature};
 use super::roots::{extra_root_certs, root_store};
+use super::session_label::drand::QUICKNET_PERIOD;
 use super::session_label::{
     hex0x, request_session_start, save_session_start, unix_now, SessionStart, REQUEST_VALIDITY,
 };
@@ -134,6 +135,10 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
             g.label
         );
     }
+    // The time budget, before anything is requested (an admitted session
+    // burns the slot): round age + session time <= the attesters' bound.
+    let period = g.drand_chain.as_ref().map_or(QUICKNET_PERIOD, |c| c.period);
+    g.budget.check(period)?;
     let request = g
         .host_key
         .sign_request(&g.label, unix_now() + REQUEST_VALIDITY)?;
@@ -172,6 +177,16 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
             "the notary admitted on drand round {} (round time {round_time}), not fresh for startedAt {started_at}",
             entropy.drand_round
         );
+        if !g.budget.fits_after_admission(round_time, started_at) {
+            tracing::warn!(
+                "GUARD session {}: admitted on a drand round {} s old; with the expected session time ({} s) \
+                 it may finish past the attesters' --max-session-age ({} s). The slot is burnt; finishing anyway",
+                g.label,
+                started_at.saturating_sub(round_time),
+                g.budget.expected_session_secs,
+                g.budget.max_session_age
+            );
+        }
     }
     Ok((io, Some(start)))
 }

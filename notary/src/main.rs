@@ -137,8 +137,19 @@ struct Args {
     session_peer_inflight: usize,
 
     /// Refuse admissions while the latest drand round is older than this
-    #[arg(long, default_value_t = 30, requires = "drand_url")]
-    drand_max_age_secs: u64,
+    /// (default: 2 drand periods, from the chain info; quicknet: 6 s). Keep
+    /// it small: the attesters refuse sessions finishing more than their
+    /// --max-session-age (default 60 s) after the round, so round age +
+    /// session time must fit in it, or an admitted session burns the slot
+    /// and is then refused
+    #[arg(long, requires = "drand_url")]
+    drand_max_age_secs: Option<u64>,
+
+    /// TESTS AND DEMOS ONLY: admit on the public local test beacon
+    /// (drand-local's default key, seed 0x44..44), whose rounds anyone can
+    /// sign
+    #[arg(long, requires = "drand_url")]
+    allow_test_beacon: bool,
 
     /// LOCAL TESTS ONLY: allow --session-log without --tls-cert/--tls-key.
     /// Over plaintext an on-path attacker can forward the host's signed
@@ -223,16 +234,40 @@ async fn main() -> Result<()> {
                 .map(ChainInfo::from_file)
                 .transpose()?;
             let pinned_given = pinned.is_some();
-            let drand = DrandClient::connect(url, pinned)
+            let mut drand = DrandClient::connect(url, pinned)
                 .await
-                .with_context(|| format!("--drand-url {url}"))?
-                .with_max_age(Duration::from_secs(args.drand_max_age_secs));
-            if !pinned_given {
-                warn!(
-                    "drand chain not pinned (--drand-chain): trusting {url}/info = chain {} key {}",
-                    drand.info.hash, drand.info.public_key
-                );
+                .with_context(|| format!("--drand-url {url}"))?;
+            if let Some(secs) = args.drand_max_age_secs {
+                drand = drand.with_max_age(Duration::from_secs(secs));
             }
+            if !pinned_given {
+                for _ in 0..3 {
+                    warn!(
+                        "!!! drand chain NOT PINNED (no --drand-chain): trusting whatever {url}/info serves \
+                         (chain {} key {}). Whoever controls that endpoint picks the beacon. Pin the chain's \
+                         /info JSON with --drand-chain !!!",
+                        drand.info.hash, drand.info.public_key
+                    );
+                }
+            }
+            if drand.info.is_local_test_beacon() {
+                if !args.allow_test_beacon {
+                    anyhow::bail!(
+                        "the drand chain at {url} is the public local test beacon (drand-local's default \
+                         key, seed 0x44..44): anyone can sign its rounds, so they prove nothing about time. \
+                         --allow-test-beacon is for tests and demos only"
+                    );
+                }
+                warn!("--allow-test-beacon: admitting on the PUBLIC local test beacon (tests and demos only)");
+            }
+            info!(
+                "drand rounds older than {} s are refused ({})",
+                drand.max_age().as_secs(),
+                match args.drand_max_age_secs {
+                    Some(_) => "--drand-max-age-secs",
+                    None => "default: 2 periods",
+                }
+            );
             use ai_passport::session_label::BeaconSource;
             let latest = drand
                 .latest()

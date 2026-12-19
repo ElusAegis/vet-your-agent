@@ -42,6 +42,10 @@ max_recv_kib = 64
 # Longest session from its drand round to the notary's finishedAt (default 60 s, as the
 # attesters' --max-session-age; over a slow link to the notary a session can take longer).
 # max_session_age_secs = 60
+# Estimate of one session, admission to finishedAt (default 20 s). No slot is requested unless
+# 2 drand periods (the notary's round age bound) + this fit in max_session_age_secs: run the
+# notary in the same region as the agent (cross-continent sessions took ~65 s).
+# expected_session_secs = 20
 
 [proxy]                 # attestation (TEE) proxy: tools with attestation = "proxy", prover = "proxy"
 host = "localhost"

@@ -215,9 +215,41 @@ pub trait BeaconSource: Send + Sync {
     async fn latest(&self) -> Result<VerifiedBeacon>;
 }
 
-/// How old (by its round time) the latest beacon may be before the notary
-/// refuses to admit on it: drand is late or unreachable.
-pub const DEFAULT_MAX_BEACON_AGE: Duration = Duration::from_secs(30);
+/// How old (by its round time), in drand periods, the latest beacon may be
+/// before the notary refuses to admit on it (drand is late or unreachable):
+/// 2 periods (quicknet: 6 s). Kept small because the attesters bound
+/// `finishedAt - roundTime` by `--max-session-age` (default 60 s): every
+/// second of round age is a second less for the session itself, and a
+/// session admitted on an old round burns the slot and then is refused.
+/// The budget is `round age + session time <= max-session-age`
+/// ([`super::SessionBudget`]).
+pub const DEFAULT_MAX_BEACON_AGE_PERIODS: u64 = 2;
+
+/// [`DEFAULT_MAX_BEACON_AGE_PERIODS`] periods of `info`'s chain.
+pub fn default_max_beacon_age(info: &ChainInfo) -> Duration {
+    Duration::from_secs(DEFAULT_MAX_BEACON_AGE_PERIODS.saturating_mul(info.period))
+}
+
+/// Public key of the local test beacon ([`LOCAL_TEST_SECRET`], `drand-local`'s
+/// default): anyone can sign any of its rounds.
+pub fn local_test_public_key() -> &'static str {
+    static K: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    K.get_or_init(|| {
+        LocalBeacon::new(&LOCAL_TEST_SECRET, 1, 1)
+            .expect("test beacon")
+            .info
+            .public_key
+    })
+}
+
+impl ChainInfo {
+    /// Whether this chain is keyed by the public local test beacon.
+    pub fn is_local_test_beacon(&self) -> bool {
+        self.public_key
+            .trim_start_matches("0x")
+            .eq_ignore_ascii_case(local_test_public_key())
+    }
+}
 
 /// A drand HTTP endpoint with a pinned chain. Every round is verified; the
 /// latest verified round is cached until the clock says a newer one is due,
@@ -279,9 +311,9 @@ impl DrandClient {
         Ok(Self {
             base: base.trim_end_matches('/').to_string(),
             chain: info.verifier()?,
+            max_age: default_max_beacon_age(&info),
             info,
             client,
-            max_age: DEFAULT_MAX_BEACON_AGE,
             cache: Mutex::new(None),
             clock: unix_now,
         })
@@ -290,6 +322,10 @@ impl DrandClient {
     pub fn with_max_age(mut self, max_age: Duration) -> Self {
         self.max_age = max_age;
         self
+    }
+
+    pub fn max_age(&self) -> Duration {
+        self.max_age
     }
 
     pub fn with_clock(mut self, clock: fn() -> u64) -> Self {
