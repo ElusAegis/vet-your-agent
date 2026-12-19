@@ -607,7 +607,7 @@ impl Host {
             .await;
             let seen = seen.context("the peeked witness did not attest")?;
             // The moment the host can read the outcome, how many attestations are already public?
-            // The peers already hold their escrows (they acknowledged before this answer) and check them in the
+            // At least k - 1 peers already hold their escrows (they acknowledged before this answer) and check them in the
             // background; their attestations appear on their feeds without the host's help.
             let t_peek = Instant::now();
             let mut public = Vec::new();
@@ -690,12 +690,26 @@ impl Host {
     ) -> Vec<(WitnessResult, Option<EscrowResponse>)> {
         let urls = self.urls.lock().expect("witness urls").clone();
         join_all(bundle.entries.iter().filter_map(|e| {
-            let w = urls.get(&e.witness)?;
-            Some(post_json::<_, EscrowResponse>(
-                &self.http,
-                format!("{w}/tee/outcome"),
-                bundle,
-            ))
+            let w = urls.get(&e.witness)?.clone();
+            Some(async move {
+                // 503: not enough of the witness's peers hold the bundle yet; post again a few times.
+                let mut r =
+                    post_json::<_, EscrowResponse>(&self.http, format!("{w}/tee/outcome"), bundle)
+                        .await;
+                for _ in 0..3 {
+                    if r.0.status != 503 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    r = post_json::<_, EscrowResponse>(
+                        &self.http,
+                        format!("{w}/tee/outcome"),
+                        bundle,
+                    )
+                    .await;
+                }
+                r
+            })
         }))
         .await
     }
@@ -865,7 +879,11 @@ pub async fn report_abort(
     // re-signs at any later time it has reached, so take T = the k-th smallest start and ask every witness whose
     // start is at or before T to sign at T. A start in the future (a bad clock) is never needed.
     // Starts name the sessionHost at admission; the contract checks the one it holds now, so keep only those.
-    let main_host = ITeeAccount::new(account, &rp).sessionPolicy().call().await?.sessionHost;
+    let main_host = ITeeAccount::new(account, &rp)
+        .sessionPolicy()
+        .call()
+        .await?
+        .sessionHost;
     starts.retain(|(_, s)| s.host == main_host);
     ensure!(
         starts.len() >= k,
@@ -875,7 +893,6 @@ pub async fn report_abort(
     times.sort_unstable();
     let t = times[k - 1];
     let mut sigs: Vec<(Address, Bytes)> = Vec::new();
-    let mut host = None;
     for (w, s) in &starts {
         if s.started_at > t {
             continue;
@@ -891,8 +908,7 @@ pub async fn report_abort(
             .ok()
         };
         if let Some(s) = s {
-            if host.is_none_or(|h| h == s.host) && s.started_at == t {
-                host = Some(s.host);
+            if s.host == main_host && s.started_at == t {
                 sigs.push((s.witness, s.signature));
             }
         }
