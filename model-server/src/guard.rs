@@ -16,6 +16,16 @@
 //! - `first-candidate` (default): the first `CANDIDATE` line, else no action
 //! - `no-action`: always `{"noAction": true, ...}`
 //! - `candidate:<id>`: the candidate with that id, else no action
+//! - `random`: a uniformly random candidate or no action, drawn per request
+//!   (a stand-in for provider-side sampling in cherry-picking experiments)
+//!
+//! A request whose user message has the line `ANSWER-FORMAT distribution`
+//! (the TEE agent's stated-distribution mode, guard.tee.v1) gets one
+//! ```` ```distribution ```` block instead: integer weights in basis points
+//! over the candidate ids and `noAction`, summing to 10000. Deterministic
+//! (first candidate 4000, `noAction` 2000, the rest split the remaining
+//! 4000, remainder to `noAction`) except under `random`, where the weights
+//! are drawn per request.
 //!
 //! A GUARD request (any message carrying a `GUARD-CONTEXT` line) must have
 //! the v1.1 shape, on both `/v1/messages` and `/v1/chat/completions`, or the
@@ -121,6 +131,7 @@ pub enum GuardPolicy {
     FirstCandidate,
     NoAction,
     Candidate(String),
+    Random,
 }
 
 impl GuardPolicy {
@@ -129,12 +140,13 @@ impl GuardPolicy {
         Ok(match s.to_ascii_lowercase().as_str() {
             "" | "first" | "first-candidate" => Self::FirstCandidate,
             "no-action" | "noaction" | "none" => Self::NoAction,
+            "random" => Self::Random,
             _ => match s.split_once(':') {
                 Some((k, id)) if k.eq_ignore_ascii_case("candidate") && !id.is_empty() => {
                     Self::Candidate(id.to_string())
                 }
                 _ => anyhow::bail!(
-                    "invalid MODEL_SERVER_GUARD_POLICY '{s}'; expected first-candidate, no-action or candidate:<id>"
+                    "invalid MODEL_SERVER_GUARD_POLICY '{s}'; expected first-candidate, no-action, random or candidate:<id>"
                 ),
             },
         })
@@ -162,13 +174,72 @@ fn candidates(text: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// Build the deterministic assistant text for a GUARD request.
+/// The line that asks for a stated distribution instead of a decision.
+pub const DISTRIBUTION_FORMAT_LINE: &str = "ANSWER-FORMAT distribution";
+
+/// Weights (basis points) over `n` candidates and `noAction` (last).
+fn distribution_weights(n: usize, policy: &GuardPolicy) -> Vec<u64> {
+    let mut w = vec![0u64; n + 1];
+    if n == 0 {
+        w[0] = 10_000;
+        return w;
+    }
+    if *policy == GuardPolicy::Random {
+        // Random cut points over [0, 10000].
+        let mut cuts: Vec<u64> = (0..n).map(|_| rand::random::<u64>() % 10_001).collect();
+        cuts.sort_unstable();
+        let mut prev = 0;
+        for (i, c) in cuts.iter().enumerate() {
+            w[i] = c - prev;
+            prev = *c;
+        }
+        w[n] = 10_000 - prev;
+        return w;
+    }
+    w[0] = 4_000;
+    w[n] = 2_000;
+    if n > 1 {
+        let each = 4_000 / (n as u64 - 1);
+        for x in w.iter_mut().take(n).skip(1) {
+            *x = each;
+        }
+        w[n] += 4_000 - each * (n as u64 - 1);
+    } else {
+        w[n] += 4_000;
+    }
+    w
+}
+
+/// The assistant text for a stated-distribution request.
+pub fn distribution_reply(user_text: &str, policy: &GuardPolicy) -> String {
+    let cands = candidates(user_text);
+    let w = distribution_weights(cands.len(), policy);
+    let mut obj = serde_json::Map::new();
+    for ((id, _), x) in cands.iter().zip(&w) {
+        obj.insert((*id).to_string(), (*x).into());
+    }
+    obj.insert("noAction".into(), w[cands.len()].into());
+    format!(
+        "Mock distribution over {} candidates.\n\n```distribution\n{}\n```\n",
+        cands.len(),
+        Value::Object(obj)
+    )
+}
+
+/// Build the assistant text for a GUARD request (deterministic unless `random`).
 pub fn guard_reply(user_text: &str, policy: &GuardPolicy) -> String {
+    if user_text.lines().any(|l| l.trim() == DISTRIBUTION_FORMAT_LINE) {
+        return distribution_reply(user_text, policy);
+    }
     let cands = candidates(user_text);
     let chosen = match policy {
         GuardPolicy::NoAction => None,
         GuardPolicy::FirstCandidate => cands.first().copied(),
         GuardPolicy::Candidate(want) => cands.iter().copied().find(|(id, _)| id == want),
+        GuardPolicy::Random => {
+            let i = (rand::random::<u64>() % (cands.len() as u64 + 1)) as usize;
+            cands.get(i).copied()
+        }
     };
     match chosen {
         Some((id, json)) => {
@@ -244,6 +315,40 @@ mod tests {
         assert!(!is_guard_request(
             &serde_json::json!({"messages": [{"role": "user", "content": "hi"}]})
         ));
+    }
+
+    fn dist(reply: &str) -> Value {
+        let start = reply.find("```distribution\n").unwrap() + 16;
+        let end = start + reply[start..].find("\n```").unwrap();
+        serde_json::from_str(&reply[start..end]).unwrap()
+    }
+
+    #[test]
+    fn distribution_mode() {
+        let msg = format!("{MSG}{DISTRIBUTION_FORMAT_LINE}\n");
+        let v = dist(&guard_reply(&msg, &GuardPolicy::FirstCandidate));
+        assert_eq!(v["a1"], 4000);
+        assert_eq!(v["a2"], 4000);
+        assert_eq!(v["noAction"], 2000);
+        for _ in 0..50 {
+            let v = dist(&guard_reply(&msg, &GuardPolicy::Random));
+            let sum: u64 = v.as_object().unwrap().values().map(|x| x.as_u64().unwrap()).sum();
+            assert_eq!(sum, 10_000);
+        }
+        let v = dist(&guard_reply(
+            &format!("GUARD-CONTEXT x=1\n{DISTRIBUTION_FORMAT_LINE}"),
+            &GuardPolicy::FirstCandidate,
+        ));
+        assert_eq!(v["noAction"], 10_000);
+    }
+
+    #[test]
+    fn random_policy_varies() {
+        let p = GuardPolicy::parse("random").unwrap();
+        let picks: std::collections::BTreeSet<String> = (0..200)
+            .map(|_| block(&guard_reply(MSG, &p)).to_string())
+            .collect();
+        assert_eq!(picks.len(), 3, "a1, a2 and noAction all drawn");
     }
 
     #[test]
