@@ -238,6 +238,11 @@ impl SessionSigner {
         Ok(Self { key, address })
     }
 
+    /// Compressed SEC1 public key (as in attestations).
+    pub fn public_key_sec1(&self) -> Vec<u8> {
+        self.key.verifying_key().to_sec1_bytes().to_vec()
+    }
+
     pub fn sign(&self, label: &SessionLabel, started_at: u64) -> Result<[u8; 65]> {
         let (sig, rec) = self
             .key
