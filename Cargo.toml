@@ -5,6 +5,7 @@ members = ["agent",
     "notary",
     "proxy-server",
 ]
+exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -74,3 +75,10 @@ rand = "0.9.1"
 uuid = { version = "1", features = ["v4"] }
 subtle = "2.6.1"
 time = "0.3"
+
+# GUARD session label v1.2: tlsn v0.1.0-beta.1 with a configurable TLS client
+# random (prover) and an enforced expected client random (notary/verifier).
+# See vendor/README-GUARD-PATCH.md.
+[patch."https://github.com/tlsnotary/tlsn"]
+tlsn = { path = "vendor/tlsn" }
+tlsn-mpc-tls = { path = "vendor/tlsn-mpc-tls" }
