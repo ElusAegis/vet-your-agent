@@ -57,6 +57,22 @@ pub struct NotaryPolicy {
     pub root_store: RootCertStore,
 }
 
+/// The notary's attestation config. It keeps tlsn's default extension
+/// validator, which rejects every extension the prover requests: only the
+/// notary adds extensions (the GUARD `guard.session.v1` label), so a prover
+/// cannot smuggle in a label of its choosing.
+pub fn attestation_config(policy: &NotaryPolicy) -> Result<AttestationConfig> {
+    Ok(AttestationConfig::builder()
+        .supported_signature_algs(
+            policy
+                .signatures
+                .iter()
+                .map(|s| s.alg_id())
+                .collect::<Vec<_>>(),
+        )
+        .build()?)
+}
+
 /// Serve one notarization over `socket`.
 ///
 /// `extension` is added to the attestation by the notary itself (e.g. the
@@ -141,15 +157,7 @@ pub async fn notarize<S: NotaryIo>(
             }
         };
     }
-    let att_config = AttestationConfig::builder()
-        .supported_signature_algs(
-            policy
-                .signatures
-                .iter()
-                .map(|s| s.alg_id())
-                .collect::<Vec<_>>(),
-        )
-        .build()?;
+    let att_config = attestation_config(policy)?;
 
     let CertBinding::V1_2(binding) = tls_transcript.certificate_binding() else {
         return Err(anyhow!("unsupported TLS certificate binding version"));
@@ -176,4 +184,50 @@ pub async fn notarize<S: NotaryIo>(
     socket.close().await?;
     debug!("attestation issued");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A prover-requested `guard.session.v1` extension (any extension) in the
+    /// attestation request is rejected by the notary's config.
+    #[test]
+    fn prover_requested_extensions_are_rejected() {
+        let policy = NotaryPolicy {
+            max_sent_data: 1,
+            max_recv_data: 1,
+            signing_key: [0x4e; 32],
+            signatures: vec![NotarySignature::Secp256k1Eth],
+            root_store: RootCertStore::empty(),
+        };
+        let config = attestation_config(&policy).unwrap();
+        let request = |extensions: serde_json::Value| -> AttestationRequest {
+            serde_json::from_value(serde_json::json!({
+                "signature_alg": NotarySignature::Secp256k1Eth.alg_id(),
+                "hash_alg": 2,
+                "server_cert_commitment": {"alg": 2, "value": vec![0u8; 32]},
+                "extensions": extensions,
+            }))
+            .unwrap()
+        };
+        assert!(Attestation::builder(&config)
+            .accept_request(request(serde_json::json!([])))
+            .is_ok());
+        let ext = crate::tlsn::session_label::StartedSession {
+            label: "31337:0x00000000000000000000000000000000000a11ce:7"
+                .parse()
+                .unwrap(),
+            host: [0x11; 20],
+            started_at: 1,
+        }
+        .extension();
+        let err = Attestation::builder(&config)
+            .accept_request(request(
+                serde_json::json!([{"id": ext.id, "value": ext.value}]),
+            ))
+            .expect_err("a prover-requested guard.session.v1 extension must be rejected");
+        println!("rejected: {err}");
+        assert!(err.to_string().contains("extension"), "{err}");
+    }
 }

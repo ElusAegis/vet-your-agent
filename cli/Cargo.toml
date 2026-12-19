@@ -19,7 +19,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 # --- Async Runtime & Utilities ---
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 tokio-util = { workspace = true }
 futures = { workspace = true }
 
@@ -31,6 +31,8 @@ k256 = { workspace = true }
 tiny-keccak = { version = "2", features = ["keccak"] }
 
 # --- Networking (HTTP) ---
+# JSON-RPC eth_call for the session-label notary (already in the lockfile via agent)
+reqwest = { version = "0.12.23", features = ["json"] }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
@@ -61,6 +63,7 @@ strum = { workspace = true }
 
 [dev-dependencies]
 rand = { workspace = true }
+tokio = { workspace = true, features = ["test-util", "time", "io-util"] }
 
 [features]
 ephemeral-notary = []

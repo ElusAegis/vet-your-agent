@@ -1,31 +1,42 @@
-//! GUARD session label v1 ("first started session counts").
+//! GUARD session label v1.1 ("first started session counts").
 //!
 //! A notary run with `--session-log` admits at most one MPC-TLS session per
-//! `(chainId, account, slot)`. Before the `tlsn::Session` starts, on the same
-//! stream:
+//! `(chainId, account, slot)`, and only for the account's host. Before the
+//! `tlsn::Session` starts, on the same stream:
 //!
 //! ```text
-//! prover -> notary:  b"GRD1" || u32_be(len) || {"chainId":..,"account":"0x..","slot":..}
+//! prover -> notary:  b"GRD1" || u32_be(len) ||
+//!                    {"chainId":..,"account":"0x..","slot":..,"host":"0x..","expiry":..,"signature":"0x<65>"}
 //! notary -> prover:  u32_be(len) || {"ok":true,"startedAt":..,"signature":"0x<r||s||v>"}
 //!                                 | {"ok":false,"error":"<text>"}   (then the notary closes)
 //! ```
 //!
-//! Admission is a check-and-insert under a mutex, appended to a JSON-lines log
-//! and fsync'ed before the reply. The notary signs an EIP-712 `SessionStart`
-//! with its attestation key and, after the session, adds a `guard.session.v1`
+//! The request is the host's EIP-712 `SessionRequest`. The notary checks it
+//! (signature, expiry, and over RPC the account's `sessionPolicy()`,
+//! `paused()` and `nextSlot()`, see [`admission`]), then check-and-inserts the
+//! label in its fsync'ed log ([`log`]) and replies with its EIP-712
+//! `SessionStart` signature. After the session it adds a `guard.session.v1`
 //! extension `abi.encode(uint256 chainId, address account, uint64 slot,
-//! uint64 startedAt)` to the attestation.
+//! address host, uint64 startedAt)` to the attestation. Starts are published
+//! on the notary's HTTP feed (`--session-feed`) so that a withheld start is
+//! reportable by anyone.
+
+pub mod admission;
+pub mod chain;
+pub mod log;
+
+pub use admission::{Admission, Refusal};
+pub use chain::{AccountState, ChainView, RpcChainView};
+pub use log::{AdmitError, FileStore, LogStore, SessionLog};
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tiny_keccak::{Hasher, Keccak};
 use tlsn::attestation::Extension;
 
@@ -37,12 +48,21 @@ pub const MAX_LEN: usize = 1024;
 pub const EXTENSION_ID: &[u8] = b"guard.session.v1";
 /// Refusal text for a second start of the same label.
 pub const ALREADY_STARTED: &str = "slot already started";
+/// A SessionRequest may expire at most this far in the future (spec v1.1 B).
+pub const MAX_EXPIRY_AHEAD: u64 = 300;
+/// How long ahead the prover dates its SessionRequest's expiry.
+pub const REQUEST_VALIDITY: u64 = 120;
+/// How long the prover waits for the notary's GRD1 reply (the notary reads
+/// the chain before admitting).
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const DOMAIN_NAME: &str = "GUARD SessionLog";
 pub const DOMAIN_VERSION: &str = "1";
 const DOMAIN_TYPE: &str = "EIP712Domain(string name,string version,uint256 chainId)";
+const SESSION_REQUEST_TYPE: &str =
+    "SessionRequest(uint256 chainId,address account,uint64 slot,address host,uint64 expiry)";
 const SESSION_START_TYPE: &str =
-    "SessionStart(uint256 chainId,address account,uint64 slot,uint64 startedAt)";
+    "SessionStart(uint256 chainId,address account,uint64 slot,address host,uint64 startedAt)";
 
 pub fn keccak256(data: &[u8]) -> [u8; 32] {
     let mut k = Keccak::v256();
@@ -52,7 +72,7 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn hex0x(b: &[u8]) -> String {
+pub fn hex0x(b: &[u8]) -> String {
     format!("0x{}", hex::encode(b))
 }
 
@@ -62,7 +82,13 @@ fn u64_word(v: u64) -> [u8; 32] {
     w
 }
 
-fn unix_now() -> u64 {
+fn addr_word(a: &[u8; 20]) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[12..].copy_from_slice(a);
+    w
+}
+
+pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock after 1970")
@@ -79,7 +105,7 @@ pub struct SessionLabel {
     pub slot: u64,
 }
 
-mod addr_hex {
+pub(crate) mod addr_hex {
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(a: &[u8; 20], s: S) -> Result<S::Ok, S::Error> {
@@ -104,6 +130,13 @@ pub fn parse_address(s: &str) -> Result<[u8; 20]> {
     let mut a = [0u8; 20];
     hex::decode_to_slice(h, &mut a).with_context(|| format!("invalid address '{s}'"))?;
     Ok(a)
+}
+
+/// Parse a `0x` hex 65-byte `r || s || v` signature.
+pub fn parse_signature(s: &str) -> Result<[u8; 65]> {
+    let b = hex::decode(s.trim_start_matches("0x")).context("signature hex")?;
+    b.try_into()
+        .map_err(|b: Vec<u8>| anyhow!("signature must be 65 bytes, got {}", b.len()))
 }
 
 impl std::str::FromStr for SessionLabel {
@@ -136,51 +169,17 @@ impl std::fmt::Display for SessionLabel {
 }
 
 impl SessionLabel {
-    /// `abi.encode(uint256 chainId, address account, uint64 slot, uint64 startedAt)`.
-    pub fn abi_encode(&self, started_at: u64) -> Vec<u8> {
-        let mut v = Vec::with_capacity(128);
+    /// `abi.encode(uint256 chainId, address account, uint64 slot, address host, uint64 x)`:
+    /// the struct fields of both `SessionRequest` (x = expiry) and
+    /// `SessionStart` (x = startedAt), and the extension value.
+    fn words(&self, host: &[u8; 20], x: u64) -> Vec<u8> {
+        let mut v = Vec::with_capacity(160);
         v.extend_from_slice(&u64_word(self.chain_id));
-        let mut a = [0u8; 32];
-        a[12..].copy_from_slice(&self.account);
-        v.extend_from_slice(&a);
+        v.extend_from_slice(&addr_word(&self.account));
         v.extend_from_slice(&u64_word(self.slot));
-        v.extend_from_slice(&u64_word(started_at));
+        v.extend_from_slice(&addr_word(host));
+        v.extend_from_slice(&u64_word(x));
         v
-    }
-
-    /// Decode a `guard.session.v1` extension value into (label, startedAt).
-    pub fn abi_decode(v: &[u8]) -> Result<(Self, u64)> {
-        if v.len() != 128 {
-            bail!("guard.session.v1 value must be 128 bytes, got {}", v.len());
-        }
-        let word = |i: usize| -> Result<u64> {
-            let w = &v[i * 32..(i + 1) * 32];
-            if w[..24].iter().any(|&b| b != 0) {
-                bail!("guard.session.v1 word {i} exceeds 64 bits");
-            }
-            Ok(u64::from_be_bytes(w[24..].try_into().unwrap()))
-        };
-        if v[32..44].iter().any(|&b| b != 0) {
-            bail!("guard.session.v1 account is not an address");
-        }
-        let mut account = [0u8; 20];
-        account.copy_from_slice(&v[44..64]);
-        Ok((
-            Self {
-                chain_id: word(0)?,
-                account,
-                slot: word(2)?,
-            },
-            word(3)?,
-        ))
-    }
-
-    /// The attestation extension for a session started at `started_at`.
-    pub fn extension(&self, started_at: u64) -> Extension {
-        Extension {
-            id: EXTENSION_ID.to_vec(),
-            value: self.abi_encode(started_at),
-        }
     }
 
     pub fn domain_separator(&self) -> [u8; 32] {
@@ -192,24 +191,114 @@ impl SessionLabel {
         keccak256(&b)
     }
 
-    pub fn struct_hash(&self, started_at: u64) -> [u8; 32] {
-        let mut b = Vec::with_capacity(160);
-        b.extend_from_slice(&keccak256(SESSION_START_TYPE.as_bytes()));
-        b.extend_from_slice(&self.abi_encode(started_at));
-        keccak256(&b)
-    }
-
-    /// EIP-712 digest `keccak256(0x1901 || domainSeparator || structHash)`.
-    pub fn digest(&self, started_at: u64) -> [u8; 32] {
+    fn typed_digest(&self, type_string: &str, host: &[u8; 20], x: u64) -> [u8; 32] {
+        let mut s = Vec::with_capacity(192);
+        s.extend_from_slice(&keccak256(type_string.as_bytes()));
+        s.extend_from_slice(&self.words(host, x));
         let mut b = Vec::with_capacity(66);
         b.extend_from_slice(&[0x19, 0x01]);
         b.extend_from_slice(&self.domain_separator());
-        b.extend_from_slice(&self.struct_hash(started_at));
+        b.extend_from_slice(&keccak256(&s));
         keccak256(&b)
     }
 
-    fn key(&self) -> (u64, [u8; 20], u64) {
+    /// EIP-712 digest of the host's `SessionRequest`.
+    pub fn request_digest(&self, host: &[u8; 20], expiry: u64) -> [u8; 32] {
+        self.typed_digest(SESSION_REQUEST_TYPE, host, expiry)
+    }
+
+    /// EIP-712 digest of the notary's `SessionStart`.
+    pub fn start_digest(&self, host: &[u8; 20], started_at: u64) -> [u8; 32] {
+        self.typed_digest(SESSION_START_TYPE, host, started_at)
+    }
+
+    /// File name under which a prover stores the notary's SessionStart
+    /// (`session-start-<chainId>-<account>-<slot>.json`).
+    pub fn session_start_file(&self) -> String {
+        format!(
+            "session-start-{}-{}-{}.json",
+            self.chain_id,
+            hex0x(&self.account),
+            self.slot
+        )
+    }
+
+    pub(crate) fn key(&self) -> (u64, [u8; 20], u64) {
         (self.chain_id, self.account, self.slot)
+    }
+}
+
+/// A started session as the notary attests it: the label, the host that
+/// requested it and when it started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartedSession {
+    #[serde(flatten)]
+    pub label: SessionLabel,
+    #[serde(with = "addr_hex")]
+    pub host: [u8; 20],
+    pub started_at: u64,
+}
+
+impl StartedSession {
+    /// `abi.encode(uint256 chainId, address account, uint64 slot, address host, uint64 startedAt)`.
+    pub fn abi_encode(&self) -> Vec<u8> {
+        self.label.words(&self.host, self.started_at)
+    }
+
+    /// Decode a `guard.session.v1` extension value (5 ABI words).
+    pub fn abi_decode(v: &[u8]) -> Result<Self> {
+        if v.len() != 160 {
+            bail!("guard.session.v1 value must be 160 bytes, got {}", v.len());
+        }
+        let word = |i: usize| -> Result<u64> {
+            let w = &v[i * 32..(i + 1) * 32];
+            if w[..24].iter().any(|&b| b != 0) {
+                bail!("guard.session.v1 word {i} exceeds 64 bits");
+            }
+            Ok(u64::from_be_bytes(w[24..].try_into().unwrap()))
+        };
+        let addr = |i: usize| -> Result<[u8; 20]> {
+            let w = &v[i * 32..(i + 1) * 32];
+            if w[..12].iter().any(|&b| b != 0) {
+                bail!("guard.session.v1 word {i} is not an address");
+            }
+            Ok(w[12..].try_into().unwrap())
+        };
+        Ok(Self {
+            label: SessionLabel {
+                chain_id: word(0)?,
+                account: addr(1)?,
+                slot: word(2)?,
+            },
+            host: addr(3)?,
+            started_at: word(4)?,
+        })
+    }
+
+    /// The attestation extension for this start.
+    pub fn extension(&self) -> Extension {
+        Extension {
+            id: EXTENSION_ID.to_vec(),
+            value: self.abi_encode(),
+        }
+    }
+
+    /// EIP-712 `SessionStart` digest.
+    pub fn digest(&self) -> [u8; 32] {
+        self.label.start_digest(&self.host, self.started_at)
+    }
+}
+
+impl std::fmt::Display for StartedSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} host {} startedAt {}",
+            self.label,
+            hex0x(&self.host),
+            self.started_at
+        )
     }
 }
 
@@ -225,17 +314,39 @@ fn vk_address(vk: &VerifyingKey) -> [u8; 20] {
     h[12..].try_into().unwrap()
 }
 
-/// Signs `SessionStart` with the notary key (RFC 6979, low-s, `v` = 27/28).
+/// A secp256k1 key that signs EIP-712 digests (RFC 6979, low-s, `v` = 27/28):
+/// the notary's (`SessionStart`) or the host's (`SessionRequest`).
 pub struct SessionSigner {
     key: SigningKey,
     pub address: [u8; 20],
 }
 
+impl std::fmt::Debug for SessionSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SessionSigner({})", hex0x(&self.address))
+    }
+}
+
 impl SessionSigner {
     pub fn new(secret: &[u8; 32]) -> Result<Self> {
-        let key = SigningKey::from_slice(secret).context("invalid notary secret key")?;
+        let key = SigningKey::from_slice(secret).context("invalid secp256k1 secret key")?;
         let address = vk_address(key.verifying_key());
         Ok(Self { key, address })
+    }
+
+    /// From a (`0x`-prefixed or bare) 32-byte hex secret.
+    pub fn from_hex(secret: &str) -> Result<Self> {
+        let mut k = [0u8; 32];
+        hex::decode_to_slice(secret.trim().trim_start_matches("0x"), &mut k)
+            .context("secret key must be 32 bytes of hex")?;
+        Self::new(&k)
+    }
+
+    /// From the hex secret in environment variable `var`.
+    pub fn from_env(var: &str) -> Result<Self> {
+        let v = std::env::var(var)
+            .with_context(|| format!("the host key: set ${var} (32-byte hex secret)"))?;
+        Self::from_hex(&v).with_context(|| format!("${var}"))
     }
 
     /// Compressed SEC1 public key (as in attestations).
@@ -243,11 +354,11 @@ impl SessionSigner {
         self.key.verifying_key().to_sec1_bytes().to_vec()
     }
 
-    pub fn sign(&self, label: &SessionLabel, started_at: u64) -> Result<[u8; 65]> {
+    pub fn sign_digest(&self, digest: &[u8; 32]) -> Result<[u8; 65]> {
         let (sig, rec) = self
             .key
-            .sign_prehash_recoverable(&label.digest(started_at))
-            .map_err(|e| anyhow!("signing SessionStart: {e}"))?;
+            .sign_prehash_recoverable(digest)
+            .map_err(|e| anyhow!("signing EIP-712 digest: {e}"))?;
         // k256 returns low-s; normalise defensively and flip v accordingly.
         let (sig, rec) = match sig.normalize_s() {
             Some(n) => (n, RecoveryId::new(!rec.is_y_odd(), rec.is_x_reduced())),
@@ -258,274 +369,162 @@ impl SessionSigner {
         out[64] = 27 + rec.to_byte();
         Ok(out)
     }
+
+    /// Notary: sign a `SessionStart`.
+    pub fn sign_start(&self, s: &StartedSession) -> Result<[u8; 65]> {
+        self.sign_digest(&s.digest())
+    }
+
+    /// Host: a signed `SessionRequest` for `label`, valid until `expiry`.
+    pub fn sign_request(&self, label: &SessionLabel, expiry: u64) -> Result<SessionRequest> {
+        let sig = self.sign_digest(&label.request_digest(&self.address, expiry))?;
+        Ok(SessionRequest {
+            chain_id: label.chain_id,
+            account: label.account,
+            slot: label.slot,
+            host: self.address,
+            expiry,
+            signature: hex0x(&sig),
+        })
+    }
 }
 
-/// Recover the signer address of a `SessionStart` signature (`r||s||v`).
-pub fn recover_signer(label: &SessionLabel, started_at: u64, sig: &[u8]) -> Result<[u8; 20]> {
+/// Recover the signer of an EIP-712 digest from `r || s || v` (low-s only,
+/// `v` in {27, 28}).
+pub fn recover(digest: &[u8; 32], sig: &[u8]) -> Result<[u8; 20]> {
     if sig.len() != 65 {
-        bail!("SessionStart signature must be 65 bytes");
+        bail!("signature must be 65 bytes");
     }
-    let s = Signature::from_slice(&sig[..64]).context("invalid SessionStart signature")?;
+    let s = Signature::from_slice(&sig[..64]).context("invalid signature")?;
     if s.normalize_s().is_some() {
-        bail!("SessionStart signature is not low-s");
+        bail!("signature is not low-s");
     }
     let v = match sig[64] {
         27 | 28 => sig[64] - 27,
-        o => bail!("SessionStart signature v = {o}, expected 27 or 28"),
+        o => bail!("signature v = {o}, expected 27 or 28"),
     };
     let rec = RecoveryId::from_byte(v).expect("0 or 1");
-    let vk = VerifyingKey::recover_from_prehash(&label.digest(started_at), &s, rec)
-        .context("recovering SessionStart signer")?;
+    let vk = VerifyingKey::recover_from_prehash(digest, &s, rec).context("recovering signer")?;
     Ok(vk_address(&vk))
 }
 
-/// What the prover gets back from an admitted start.
+/// The host's signed request for a session (the GRD1 preamble body).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionRequest {
+    pub chain_id: u64,
+    #[serde(with = "addr_hex")]
+    pub account: [u8; 20],
+    pub slot: u64,
+    #[serde(with = "addr_hex")]
+    pub host: [u8; 20],
+    pub expiry: u64,
+    /// `0x` hex `r || s || v` over the EIP-712 `SessionRequest`.
+    pub signature: String,
+}
+
+impl SessionRequest {
+    pub fn label(&self) -> SessionLabel {
+        SessionLabel {
+            chain_id: self.chain_id,
+            account: self.account,
+            slot: self.slot,
+        }
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.label().request_digest(&self.host, self.expiry)
+    }
+
+    /// Fails unless the signature is a valid low-s signature by `host`.
+    pub fn verify_signature(&self) -> Result<()> {
+        let sig = parse_signature(&self.signature)?;
+        let signer = recover(&self.digest(), &sig)?;
+        if signer != self.host {
+            bail!(
+                "SessionRequest signed by {}, not host {}",
+                hex0x(&signer),
+                hex0x(&self.host)
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A notary-signed `SessionStart`: what the prover keeps, what the feed
+/// serves, and what a watcher passes to `reportAbort(slot, startedAt, signature)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStart {
     #[serde(flatten)]
-    pub label: SessionLabel,
-    pub started_at: u64,
+    pub started: StartedSession,
     /// `0x` hex `r || s || v`.
     pub signature: String,
-    /// Address recovered from the signature (the notary's Ethereum address).
+    /// The signer (the notary's Ethereum address).
     pub notary: String,
 }
 
-impl SessionLabel {
-    /// File name under which a prover stores the notary's SessionStart
-    /// (`session-start-<chainId>-<account>-<slot>.json`).
-    pub fn session_start_file(&self) -> String {
-        format!(
-            "session-start-{}-{}-{}.json",
-            self.chain_id,
-            hex0x(&self.account),
-            self.slot
-        )
+impl SessionStart {
+    pub fn label(&self) -> SessionLabel {
+        self.started.label
+    }
+
+    /// Address recovered from the signature.
+    pub fn recover_signer(&self) -> Result<[u8; 20]> {
+        recover(&self.started.digest(), &parse_signature(&self.signature)?)
     }
 }
 
 /// Write `start` into `dir` (see [`SessionLabel::session_start_file`]),
 /// fsync'ed: it is what a watcher needs for `reportAbort` if the run dies.
+/// An existing file of that name is never overwritten: it is moved aside to
+/// `<name>.replaced-<unix ns>` first.
 pub fn save_session_start(dir: &Path, start: &SessionStart) -> Result<PathBuf> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(start.label.session_start_file());
-    let mut f = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+    let name = start.label().session_start_file();
+    let path = dir.join(&name);
+    if path.exists() {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after 1970")
+            .as_nanos();
+        let aside = dir.join(format!("{name}.replaced-{ns}"));
+        std::fs::rename(&path, &aside)
+            .with_context(|| format!("moving {} aside", path.display()))?;
+        tracing::warn!(
+            "an earlier SessionStart for {} was kept as {}",
+            start.label(),
+            aside.display()
+        );
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
     f.write_all(serde_json::to_string_pretty(start)?.as_bytes())?;
     f.sync_all()?;
+    if let Ok(d) = File::open(dir) {
+        d.sync_all().ok();
+    }
     Ok(path)
-}
-
-// ---------------------------------------------------------------- session log
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-enum LogLine {
-    #[serde(rename = "start", rename_all = "camelCase")]
-    Start {
-        chain_id: u64,
-        account: String,
-        slot: u64,
-        started_at: u64,
-        peer: String,
-        signature: String,
-    },
-    #[serde(rename = "refused", rename_all = "camelCase")]
-    Refused {
-        chain_id: u64,
-        account: String,
-        slot: u64,
-        at: u64,
-        peer: String,
-    },
-}
-
-/// Why an admission was not granted.
-#[derive(Debug)]
-pub enum AdmitError {
-    /// The label was already started (refusal logged).
-    AlreadyStarted { started_at: u64 },
-    /// Logging or signing failed; nothing was admitted.
-    Internal(anyhow::Error),
-}
-
-impl AdmitError {
-    /// Text sent to the prover.
-    pub fn reply_text(&self) -> String {
-        match self {
-            AdmitError::AlreadyStarted { .. } => ALREADY_STARTED.into(),
-            AdmitError::Internal(_) => "notary session log unavailable".into(),
-        }
-    }
-}
-
-struct LogInner {
-    file: File,
-    started: HashMap<(u64, [u8; 20], u64), u64>,
-}
-
-/// Append-only JSON-lines log of admitted (and refused) session starts.
-pub struct SessionLog {
-    path: PathBuf,
-    inner: Mutex<LogInner>,
-}
-
-impl SessionLog {
-    /// Open (or create) the log and reload the admitted labels. A truncated
-    /// last line (crash mid-append, never fsync'ed, so never acknowledged) is
-    /// ignored; any other malformed line is an error.
-    pub fn open(path: &Path) -> Result<Self> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(path)
-            .with_context(|| format!("opening session log {}", path.display()))?;
-        let mut text = String::new();
-        file.read_to_string(&mut text)
-            .with_context(|| format!("reading session log {}", path.display()))?;
-        let mut started = HashMap::new();
-        let lines: Vec<&str> = text.split('\n').collect();
-        for (i, line) in lines.iter().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let parsed: LogLine = match serde_json::from_str(line) {
-                Ok(l) => l,
-                Err(_) if i + 1 == lines.len() => continue, // unterminated tail
-                Err(e) => bail!(
-                    "{}:{}: malformed session log line: {e}",
-                    path.display(),
-                    i + 1
-                ),
-            };
-            if let LogLine::Start {
-                chain_id,
-                account,
-                slot,
-                started_at,
-                ..
-            } = parsed
-            {
-                let account = parse_address(&account)?;
-                started
-                    .entry((chain_id, account, slot))
-                    .or_insert(started_at);
-            }
-        }
-        if !text.is_empty() && !text.ends_with('\n') {
-            // Drop the unterminated tail so the next append starts a new line.
-            let keep = text.rfind('\n').map_or(0, |i| i + 1);
-            tracing::warn!(
-                "session log {}: dropping {} byte(s) of an unterminated last line",
-                path.display(),
-                text.len() - keep
-            );
-            file.set_len(keep as u64)?;
-            file.sync_data()?;
-        }
-        file.seek(SeekFrom::End(0))?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            inner: Mutex::new(LogInner { file, started }),
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().started.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// When `label` was started, if it was.
-    pub fn started_at(&self, label: &SessionLabel) -> Option<u64> {
-        self.inner
-            .lock()
-            .unwrap()
-            .started
-            .get(&label.key())
-            .copied()
-    }
-
-    /// Atomically check-and-insert `label`: sign, append, fsync, then return
-    /// `(startedAt, signature)`. Blocking (fsync); call off the async runtime.
-    pub fn admit(
-        &self,
-        label: &SessionLabel,
-        peer: &str,
-        signer: &SessionSigner,
-    ) -> std::result::Result<(u64, [u8; 65]), AdmitError> {
-        self.admit_at(label, peer, signer, unix_now())
-    }
-
-    pub fn admit_at(
-        &self,
-        label: &SessionLabel,
-        peer: &str,
-        signer: &SessionSigner,
-        now: u64,
-    ) -> std::result::Result<(u64, [u8; 65]), AdmitError> {
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let account = hex0x(&label.account);
-        if let Some(&started_at) = g.started.get(&label.key()) {
-            let line = LogLine::Refused {
-                chain_id: label.chain_id,
-                account,
-                slot: label.slot,
-                at: now,
-                peer: peer.into(),
-            };
-            // Best effort: the refusal is evidence, but failing to log it must
-            // not turn a refusal into anything else.
-            if let Err(e) = append(&mut g.file, &line) {
-                tracing::error!("session log: could not record refusal: {e:#}");
-            }
-            return Err(AdmitError::AlreadyStarted { started_at });
-        }
-        let sig = signer.sign(label, now).map_err(AdmitError::Internal)?;
-        let line = LogLine::Start {
-            chain_id: label.chain_id,
-            account,
-            slot: label.slot,
-            started_at: now,
-            peer: peer.into(),
-            signature: hex0x(&sig),
-        };
-        append(&mut g.file, &line).map_err(AdmitError::Internal)?;
-        g.started.insert(label.key(), now);
-        Ok((now, sig))
-    }
-}
-
-fn append(file: &mut File, line: &LogLine) -> Result<()> {
-    let mut b = serde_json::to_vec(line)?;
-    b.push(b'\n');
-    file.write_all(&b).context("appending to session log")?;
-    file.sync_data().context("fsync session log")?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------- wire
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Reply {
-    ok: bool,
+pub(crate) struct Reply {
+    pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    started_at: Option<u64>,
+    pub started_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    signature: Option<String>,
+    pub signature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    pub error: Option<String>,
 }
 
-async fn write_frame<S: AsyncWrite + Unpin>(io: &mut S, json: &[u8]) -> Result<()> {
+pub(crate) async fn write_frame<S: AsyncWrite + Unpin>(io: &mut S, json: &[u8]) -> Result<()> {
     let mut b = Vec::with_capacity(4 + json.len());
     b.extend_from_slice(&(json.len() as u32).to_be_bytes());
     b.extend_from_slice(json);
@@ -534,7 +533,7 @@ async fn write_frame<S: AsyncWrite + Unpin>(io: &mut S, json: &[u8]) -> Result<(
     Ok(())
 }
 
-async fn read_frame<S: AsyncRead + Unpin>(io: &mut S) -> Result<Vec<u8>> {
+pub(crate) async fn read_frame<S: AsyncRead + Unpin>(io: &mut S) -> Result<Vec<u8>> {
     let mut len = [0u8; 4];
     io.read_exact(&mut len).await?;
     let len = u32::from_be_bytes(len) as usize;
@@ -546,80 +545,31 @@ async fn read_frame<S: AsyncRead + Unpin>(io: &mut S) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-async fn reply_err<S: AsyncWrite + Unpin>(io: &mut S, error: &str) -> Result<()> {
-    let r = Reply {
-        ok: false,
-        started_at: None,
-        signature: None,
-        error: Some(error.into()),
-    };
-    write_frame(io, &serde_json::to_vec(&r)?).await?;
-    io.close().await.ok();
-    Ok(())
-}
-
-/// Notary side: read and validate the preamble, admit the label, reply.
-/// Returns the label and startedAt on admission; on refusal the error reply
-/// has been sent and the stream closed, and an error is returned.
-pub async fn serve_preamble<S: AsyncRead + AsyncWrite + Unpin>(
-    io: &mut S,
-    log: &Arc<SessionLog>,
-    signer: &Arc<SessionSigner>,
-    peer: &str,
-) -> Result<(SessionLabel, u64)> {
-    let mut magic = [0u8; 4];
-    io.read_exact(&mut magic)
-        .await
-        .context("reading GRD1 preamble")?;
-    if &magic != MAGIC {
-        reply_err(io, "expected GRD1 session preamble").await?;
-        bail!("stream does not start with GRD1");
-    }
-    let label: SessionLabel = match read_frame(io)
-        .await
-        .and_then(|b| serde_json::from_slice(&b).context("decoding preamble JSON"))
-    {
-        Ok(l) => l,
-        Err(e) => {
-            reply_err(io, &format!("invalid preamble: {e:#}")).await?;
-            return Err(e);
-        }
-    };
-    let (log2, signer2, peer2) = (log.clone(), signer.clone(), peer.to_string());
-    let res = tokio::task::spawn_blocking(move || log2.admit(&label, &peer2, &signer2))
-        .await
-        .context("session log task panicked")?;
-    match res {
-        Ok((started_at, sig)) => {
-            let r = Reply {
-                ok: true,
-                started_at: Some(started_at),
-                signature: Some(hex0x(&sig)),
-                error: None,
-            };
-            write_frame(io, &serde_json::to_vec(&r)?).await?;
-            Ok((label, started_at))
-        }
-        Err(e) => {
-            reply_err(io, &e.reply_text()).await?;
-            match e {
-                AdmitError::AlreadyStarted { started_at } => {
-                    bail!("refused {label}: {ALREADY_STARTED} (at {started_at})")
-                }
-                AdmitError::Internal(e) => Err(e.context(format!("admitting {label}"))),
-            }
-        }
-    }
-}
-
-/// Prover side: send the preamble and wait for the notary's answer. Fails
-/// with the notary's error text when refused. The signature is checked to
-/// recover to some address, returned in [`SessionStart::notary`].
+/// Prover side: send the host-signed request and wait (at most
+/// [`REPLY_TIMEOUT`]) for the notary's answer. Fails with the notary's error
+/// text when refused. The returned [`SessionStart::notary`] is the address
+/// recovered from the notary's signature; the caller compares it with the
+/// attestation's key.
 pub async fn request_session_start<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,
-    label: &SessionLabel,
+    request: &SessionRequest,
 ) -> Result<SessionStart> {
-    let json = serde_json::to_vec(label)?;
+    tokio::time::timeout(REPLY_TIMEOUT, request_session_start_inner(io, request))
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "the notary did not answer the GRD1 preamble within {} s",
+                REPLY_TIMEOUT.as_secs()
+            )
+        })?
+}
+
+async fn request_session_start_inner<S: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut S,
+    request: &SessionRequest,
+) -> Result<SessionStart> {
+    let label = request.label();
+    let json = serde_json::to_vec(request)?;
     let mut b = Vec::with_capacity(8 + json.len());
     b.extend_from_slice(MAGIC);
     b.extend_from_slice(&(json.len() as u32).to_be_bytes());
@@ -640,96 +590,119 @@ pub async fn request_session_start<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let started_at = reply.started_at.context("GRD1 reply without startedAt")?;
     let signature = reply.signature.context("GRD1 reply without signature")?;
-    let sig = hex::decode(signature.trim_start_matches("0x")).context("GRD1 signature hex")?;
-    let notary = recover_signer(label, started_at, &sig)?;
-    Ok(SessionStart {
-        label: *label,
+    let started = StartedSession {
+        label,
+        host: request.host,
         started_at,
+    };
+    let notary = recover(&started.digest(), &parse_signature(&signature)?)
+        .context("the notary's SessionStart signature")?;
+    Ok(SessionStart {
+        started,
         signature,
         notary: hex0x(&notary),
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::sync::Barrier;
 
-    const KEY: [u8; 32] = [0x4e; 32];
+    pub(crate) const NOTARY_KEY: [u8; 32] = [0x4e; 32];
+    pub(crate) const HOST_KEY: [u8; 32] = [0x48; 32];
 
-    fn vector_label() -> SessionLabel {
+    pub(crate) fn vector_label() -> SessionLabel {
         "31337:0x00000000000000000000000000000000000a11ce:7"
             .parse()
             .unwrap()
     }
 
-    fn tmp_log(name: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "guard-session-{name}-{}-{}.jsonl",
-            std::process::id(),
-            unix_now()
-        ));
-        let _ = std::fs::remove_file(&p);
-        p
-    }
-
+    /// Spec v1.1 G test vectors.
     #[test]
-    fn spec_test_vector() {
+    fn spec_test_vectors() {
         let label = vector_label();
-        let started_at = 1_766_000_000;
-        let signer = SessionSigner::new(&KEY).unwrap();
-        let digest = label.digest(started_at);
-        let sig = signer.sign(&label, started_at).unwrap();
-        println!("notary address  = {}", hex0x(&signer.address));
-        println!("domainSeparator = {}", hex0x(&label.domain_separator()));
+        let (started_at, expiry) = (1_766_000_000, 1_766_000_300);
+        let notary = SessionSigner::new(&NOTARY_KEY).unwrap();
+        let host = SessionSigner::new(&HOST_KEY).unwrap();
+
+        let request = host.sign_request(&label, expiry).unwrap();
+        let req_digest = request.digest();
+        request.verify_signature().unwrap();
+
+        let started = StartedSession {
+            label,
+            host: host.address,
+            started_at,
+        };
+        let start_digest = started.digest();
+        let start_sig = notary.sign_start(&started).unwrap();
+
+        println!("notary address          = {}", hex0x(&notary.address));
+        println!("host address            = {}", hex0x(&host.address));
         println!(
-            "structHash      = {}",
-            hex0x(&label.struct_hash(started_at))
+            "domainSeparator         = {}",
+            hex0x(&label.domain_separator())
         );
-        println!("digest          = {}", hex0x(&digest));
-        println!("signature       = {}", hex0x(&sig));
-        println!("extension value = {}", hex0x(&label.abi_encode(started_at)));
+        println!(
+            "SessionRequest typehash = {}",
+            hex0x(&keccak256(SESSION_REQUEST_TYPE.as_bytes()))
+        );
+        println!("SessionRequest digest   = {}", hex0x(&req_digest));
+        println!("SessionRequest sig      = {}", request.signature);
+        println!(
+            "SessionStart typehash   = {}",
+            hex0x(&keccak256(SESSION_START_TYPE.as_bytes()))
+        );
+        println!("SessionStart digest     = {}", hex0x(&start_digest));
+        println!("SessionStart sig        = {}", hex0x(&start_sig));
+        println!("extension value         = {}", hex0x(&started.abi_encode()));
+        println!(
+            "preamble JSON           = {}",
+            serde_json::to_string(&request).unwrap()
+        );
+
         // Deterministic (RFC 6979), low-s, v in {27, 28}, recovers the signer.
-        assert_eq!(sig, signer.sign(&label, started_at).unwrap());
-        assert!(sig[64] == 27 || sig[64] == 28);
+        assert_eq!(start_sig, notary.sign_start(&started).unwrap());
+        assert!(start_sig[64] == 27 || start_sig[64] == 28);
+        assert_eq!(recover(&start_digest, &start_sig).unwrap(), notary.address);
         assert_eq!(
-            recover_signer(&label, started_at, &sig).unwrap(),
-            signer.address
+            StartedSession::abi_decode(&started.abi_encode()).unwrap(),
+            started
         );
-        // Pinned; cross-checked with Foundry `cast wallet sign --data` on the
-        // equivalent EIP-712 typed data and `cast keccak` of the type strings.
+
         assert_eq!(
             hex0x(&keccak256(DOMAIN_TYPE.as_bytes())),
             "0xc2f8787176b8ac6bf7215b4adcc1e069bf4ab82d9ab1df05a57a91d425935b6e"
         );
         assert_eq!(
-            hex0x(&keccak256(SESSION_START_TYPE.as_bytes())),
-            "0xe5b918171f4a273cca4cd5a77486a33e3cff715c04980bdb8587660eb5aa3bb5"
-        );
-        assert_eq!(
-            hex0x(&signer.address),
+            hex0x(&notary.address),
             "0x2f59f55ddf70be7d77ee4cf752cf3ecf88a76846"
         );
+        assert_eq!(hex0x(&host.address), PINNED_HOST);
+        assert_eq!(hex0x(&req_digest), PINNED_REQUEST_DIGEST);
+        assert_eq!(request.signature, PINNED_REQUEST_SIG);
+        assert_eq!(hex0x(&start_digest), PINNED_START_DIGEST);
+        assert_eq!(hex0x(&start_sig), PINNED_START_SIG);
         assert_eq!(
-            hex0x(&digest),
-            "0x3569b7da30623c7f9639fd56d0f41e697a76a431204104ec6cacd1c1d6165b28"
+            hex0x(&keccak256(SESSION_START_TYPE.as_bytes())),
+            "0x4a551f8e818b212ba2b5aace5638b796606ef2debfc66ec7f86c09dabd2ccb2a"
         );
-        assert_eq!(
-            hex0x(&sig),
-            "0x8c1e5dfde5e193ef9ff22f3456a61fdc512f69aaa07234b02ce8901ec2345a9e\
-             31d11e8825fe4e6ffa38d78e5be0fc86e6d6763c166e959cc6a37365116f7e811c"
-        );
-        assert_eq!(label.abi_decode_roundtrip(started_at), (label, started_at));
     }
 
-    impl SessionLabel {
-        fn abi_decode_roundtrip(&self, t: u64) -> (SessionLabel, u64) {
-            SessionLabel::abi_decode(&self.abi_encode(t)).unwrap()
-        }
-    }
+    // Pinned. Both signatures equal Foundry's `cast wallet sign --data` on the
+    // equivalent EIP-712 typed data (RFC 6979).
+    const PINNED_HOST: &str = "0x1999bec693cfc3ffa9727070f9e2b8091ec563bf";
+    const PINNED_REQUEST_DIGEST: &str =
+        "0xc5099590368439b791e89087e52faa5bcd6cd0e112a59ba0d3f708ff297a5801";
+    const PINNED_REQUEST_SIG: &str = "0x21f7717ba49bf4c7bdf718a4d41a2b11da570b244ea531b68268fd7d32d778c8\
+                                      66d0bf8519f06ac4fbee854568bf1da93bd1783d47cd40f1173ad54db4ab6dcb1c";
+    const PINNED_START_DIGEST: &str =
+        "0xfa356e9e09bb9b3907d79eb34fdae30a4e342042bd4e91d898d05c6738761dc8";
+    const PINNED_START_SIG: &str = "0xed2a90541c480633a393867297bd11d70488ef9f8ee020c403a40bb27e657c9c\
+                                    1c54577fdad2d3d19c64e3abfb6dd3112afa71b10dd95b640e827f7cd6171c121b";
 
     #[test]
-    fn label_parsing() {
+    fn label_and_request_parsing() {
         let l = vector_label();
         assert_eq!(
             l.to_string(),
@@ -739,150 +712,64 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(upper, l);
-        assert_eq!(
-            serde_json::to_string(&l).unwrap(),
-            r#"{"chainId":31337,"account":"0x00000000000000000000000000000000000a11ce","slot":7}"#
-        );
         assert!("1:0x12:3".parse::<SessionLabel>().is_err());
-        assert!(serde_json::from_str::<SessionLabel>(
-            r#"{"chainId":1,"account":"0x00000000000000000000000000000000000a11ce","slot":7,"x":1}"#
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn concurrent_admissions_admit_exactly_one() {
-        let path = tmp_log("concurrency");
-        let log = Arc::new(SessionLog::open(&path).unwrap());
-        let signer = Arc::new(SessionSigner::new(&KEY).unwrap());
-        let n = 50;
-        let barrier = Arc::new(Barrier::new(n));
-        let handles: Vec<_> = (0..n)
-            .map(|i| {
-                let (log, signer, barrier) = (log.clone(), signer.clone(), barrier.clone());
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    log.admit(
-                        &vector_label(),
-                        &format!("127.0.0.1:{}", 40000 + i),
-                        &signer,
-                    )
-                })
-            })
-            .collect();
-        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        let ok = results.iter().filter(|r| r.is_ok()).count();
-        let refused = results
-            .iter()
-            .filter(|r| matches!(r, Err(AdmitError::AlreadyStarted { .. })))
-            .count();
-        assert_eq!((ok, refused), (1, n - 1));
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            text.lines()
-                .filter(|l| l.contains(r#""kind":"start""#))
-                .count(),
-            1
-        );
-        assert_eq!(
-            text.lines()
-                .filter(|l| l.contains(r#""kind":"refused""#))
-                .count(),
-            n - 1
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_wire_admissions_admit_exactly_one() {
-        use tokio_util::compat::TokioAsyncReadCompatExt;
-        let path = tmp_log("wire");
-        let log = Arc::new(SessionLog::open(&path).unwrap());
-        let signer = Arc::new(SessionSigner::new(&KEY).unwrap());
-        let mut tasks = Vec::new();
-        for i in 0..50 {
-            let (a, b) = tokio::io::duplex(4096);
-            let (log, signer) = (log.clone(), signer.clone());
-            tokio::spawn(async move {
-                let mut b = b.compat();
-                let _ = serve_preamble(&mut b, &log, &signer, &format!("peer{i}")).await;
-            });
-            tasks.push(tokio::spawn(async move {
-                request_session_start(&mut a.compat(), &vector_label()).await
-            }));
-        }
-        let mut ok = Vec::new();
-        let mut errs = Vec::new();
-        for t in tasks {
-            match t.await.unwrap() {
-                Ok(s) => ok.push(s),
-                Err(e) => errs.push(format!("{e:#}")),
-            }
-        }
-        assert_eq!(ok.len(), 1);
-        assert_eq!(ok[0].notary, hex0x(&signer.address));
-        assert_eq!(errs.len(), 49);
-        assert!(errs.iter().all(|e| e.contains(ALREADY_STARTED)), "{errs:?}");
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn restart_reloads_and_still_refuses() {
-        let path = tmp_log("restart");
-        let signer = SessionSigner::new(&KEY).unwrap();
-        let other = SessionLabel {
-            slot: 8,
-            ..vector_label()
-        };
-        {
-            let log = SessionLog::open(&path).unwrap();
-            let (t, _) = log.admit_at(&vector_label(), "p1", &signer, 100).unwrap();
-            assert_eq!(t, 100);
-        }
-        // Simulate a crash mid-append (unterminated, never acknowledged).
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap()
-            .write_all(br#"{"kind":"start","chainId":31337,"acc"#)
-            .unwrap();
-        let log = SessionLog::open(&path).unwrap();
-        assert_eq!(log.len(), 1);
-        assert_eq!(log.started_at(&vector_label()), Some(100));
-        assert!(matches!(
-            log.admit(&vector_label(), "p2", &signer),
-            Err(AdmitError::AlreadyStarted { started_at: 100 })
+        let host = SessionSigner::new(&HOST_KEY).unwrap();
+        let r = host.sign_request(&l, 10).unwrap();
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.starts_with(
+            r#"{"chainId":31337,"account":"0x00000000000000000000000000000000000a11ce","slot":7,"host":"0x"#
         ));
-        assert!(log.admit(&other, "p3", &signer).is_ok());
-        drop(log);
-        let log = SessionLog::open(&path).unwrap();
-        assert_eq!(log.len(), 2);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.lines().any(|l| l.contains(r#""kind":"refused""#)));
-        std::fs::remove_file(&path).ok();
+        assert_eq!(serde_json::from_str::<SessionRequest>(&json).unwrap(), r);
+        let extra = json.replace(r#""slot":7"#, r#""slot":7,"x":1"#);
+        assert!(serde_json::from_str::<SessionRequest>(&extra).is_err());
+        // Tampering with any field breaks the signature.
+        let mut bad = r.clone();
+        bad.slot = 8;
+        assert!(bad.verify_signature().is_err());
+        let mut bad = r.clone();
+        bad.host = [1; 20];
+        assert!(bad.verify_signature().is_err());
+        // High-s is refused.
+        let mut sig = parse_signature(&r.signature).unwrap();
+        let s = Signature::from_slice(&sig[..64]).unwrap();
+        let high = Signature::from_scalars(s.r().to_bytes(), (-*s.s()).to_bytes()).unwrap();
+        sig[..64].copy_from_slice(&high.to_bytes());
+        sig[64] ^= 1;
+        let mut bad = r.clone();
+        bad.signature = hex0x(&sig);
+        assert!(format!("{:#}", bad.verify_signature().unwrap_err()).contains("low-s"));
     }
 
-    #[tokio::test]
-    async fn refuses_streams_without_magic_and_oversized_preambles() {
-        use tokio_util::compat::TokioAsyncReadCompatExt;
-        let path = tmp_log("magic");
-        let log = Arc::new(SessionLog::open(&path).unwrap());
-        let signer = Arc::new(SessionSigner::new(&KEY).unwrap());
-        for bad in [b"XXXX\0\0\0\x02{}".to_vec(), {
-            let mut v = MAGIC.to_vec();
-            v.extend_from_slice(&2000u32.to_be_bytes());
-            v
-        }] {
-            let (a, b) = tokio::io::duplex(4096);
-            let mut a = a.compat();
-            a.write_all(&bad).await.unwrap();
-            let mut b = b.compat();
-            assert!(serve_preamble(&mut b, &log, &signer, "p").await.is_err());
-            drop(b);
-            let reply: Reply = serde_json::from_slice(&read_frame(&mut a).await.unwrap()).unwrap();
-            assert!(!reply.ok);
-        }
-        assert!(log.is_empty());
-        std::fs::remove_file(&path).ok();
+    #[test]
+    fn save_session_start_keeps_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!("guard-ss-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let notary = SessionSigner::new(&NOTARY_KEY).unwrap();
+        let mk = |t| {
+            let started = StartedSession {
+                label: vector_label(),
+                host: [7; 20],
+                started_at: t,
+            };
+            SessionStart {
+                started,
+                signature: hex0x(&notary.sign_start(&started).unwrap()),
+                notary: hex0x(&notary.address),
+            }
+        };
+        let p1 = save_session_start(&dir, &mk(1)).unwrap();
+        let p2 = save_session_start(&dir, &mk(2)).unwrap();
+        assert_eq!(p1, p2);
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.iter().any(|n| n.contains(".replaced-")));
+        let now: SessionStart =
+            serde_json::from_str(&std::fs::read_to_string(&p2).unwrap()).unwrap();
+        assert_eq!(now.started.started_at, 2);
+        assert_eq!(now.recover_signer().unwrap(), notary.address);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
