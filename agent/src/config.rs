@@ -78,6 +78,8 @@ pub struct NotarySection {
     pub session_feed: Option<String>,
     /// GUARD: drand chain info JSON (see `--drand-chain`)
     pub drand_chain: Option<std::path::PathBuf>,
+    /// GUARD, tests and demos only: see `--allow-test-beacon`
+    pub allow_test_beacon: Option<bool>,
     /// GUARD: see `--max-session-age`
     pub max_session_age_secs: Option<u64>,
     /// GUARD: see `--expected-session-secs`

@@ -54,6 +54,8 @@ pub struct Settings {
     pub notary_session_feed: Option<String>,
     /// GUARD: the drand chain the notary admits on (session label v1.2)
     pub drand_chain: Option<ai_passport::session_label::ChainInfo>,
+    /// GUARD: accept the public local test beacon as drand chain (tests)
+    pub allow_test_beacon: bool,
     /// GUARD: bound on finishedAt - roundTime(drandRound), seconds
     pub max_session_age: u64,
     /// GUARD: estimate of one session (admission to finishedAt), seconds
@@ -249,6 +251,8 @@ impl Settings {
                 .or(file.notary.drand_chain.clone())
                 .map(|p| ai_passport::session_label::ChainInfo::from_file(&p))
                 .transpose()?,
+            allow_test_beacon: args.allow_test_beacon
+                || file.notary.allow_test_beacon.unwrap_or(false),
             max_session_age: args
                 .max_session_age
                 .or(file.notary.max_session_age_secs)

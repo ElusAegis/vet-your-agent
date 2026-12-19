@@ -67,6 +67,11 @@ pub struct AdmitInput {
     pub nonce: [u8; 32],
     /// Refuse (without writing) if the lock is taken after this instant.
     pub deadline: Option<Instant>,
+    /// Refuse (without writing) if `startedAt` (taken under the lock) is
+    /// more than this many seconds after the beacon's round time: the round
+    /// age is checked when the round is fetched and again here, so a slow
+    /// admission cannot stretch it by up to the deadline.
+    pub max_round_age: Option<u64>,
 }
 
 /// Why an admission was not granted.
@@ -74,8 +79,9 @@ pub struct AdmitInput {
 pub enum AdmitError {
     /// The label was already started.
     AlreadyStarted { started_at: u64 },
-    /// The admission took too long (past [`AdmitInput::deadline`]); nothing
-    /// was admitted.
+    /// The admission took too long (past [`AdmitInput::deadline`], or the
+    /// round older than [`AdmitInput::max_round_age`] at `startedAt`);
+    /// nothing was admitted.
     TooLate,
     /// Logging or signing failed; nothing was admitted.
     Internal(anyhow::Error),
@@ -410,6 +416,12 @@ impl SessionLog {
             return Err(AdmitError::AlreadyStarted { started_at: t });
         }
         let now = clock();
+        if input
+            .max_round_age
+            .is_some_and(|max| now.saturating_sub(input.beacon.round_time) > max)
+        {
+            return Err(AdmitError::TooLate);
+        }
         let started = StartedSession {
             label: *label,
             host: *host,
@@ -481,6 +493,7 @@ mod tests {
                 .unwrap(),
             nonce: [0x6e; 32],
             deadline: None,
+            max_round_age: None,
         }
     }
 
@@ -771,6 +784,27 @@ mod tests {
             Err(AdmitError::TooLate)
         ));
         assert!(store.bytes.lock().unwrap().is_empty());
+        // The round is older than max_round_age when startedAt is taken
+        // (under the lock): refused, nothing written; at exactly the bound
+        // it is admitted (below).
+        let rt = input().beacon.round_time;
+        let stale = AdmitInput {
+            max_round_age: Some(6),
+            ..input()
+        };
+        assert!(matches!(
+            log.admit(&vector_label(), &HOST, "p", &s, || rt + 7, &stale),
+            Err(AdmitError::TooLate)
+        ));
+        assert!(store.bytes.lock().unwrap().is_empty());
+        assert!(log.is_empty());
+        let st = log
+            .admit(&vector_label(), &HOST, "p", &s, || rt + 6, &stale)
+            .unwrap();
+        assert_eq!(st.started.started_at, rt + 6);
+        store.bytes.lock().unwrap().clear();
+        let log = SessionLog::from_parts(Path::new("mem"), s.address, Box::new(store.clone()), "")
+            .unwrap();
         let st = log
             .admit(&vector_label(), &HOST, "p", &s, || 100, &input())
             .unwrap();

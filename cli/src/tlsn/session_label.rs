@@ -100,17 +100,25 @@ impl SessionBudget {
 
     /// Refuse to request a slot when the worst-case round age plus the
     /// expected session time does not fit in `max_session_age`. `period`:
-    /// the drand chain's (quicknet's 3 s when no chain is pinned).
+    /// the drand chain's (quicknet's 3 s when no chain is pinned). Assumes
+    /// the notary's default `--drand-max-age-secs` (2 periods); see
+    /// [`Self::check_round_age`] for a notary that reports its own.
     pub fn check(&self, period: u64) -> Result<()> {
-        let round = Self::max_round_age(period);
+        self.check_round_age(Self::max_round_age(period))
+            .map_err(|e| anyhow::anyhow!("{e:#} (2 drand periods of {period} s)"))
+    }
+
+    /// As [`Self::check`], with the notary's actual round-age bound
+    /// (`drandMaxAgeSecs` on its feed's `/stats`, set with
+    /// `--drand-max-age-secs`).
+    pub fn check_round_age(&self, round: u64) -> Result<()> {
         let need = round.saturating_add(self.expected_session_secs);
         if need > self.max_session_age {
             bail!(
-                "not requesting the slot: drand round age (up to {round} s, {} periods of {period} s) + expected \
-                 session time ({} s) = {need} s exceeds the attesters' --max-session-age ({} s); the session \
-                 would burn the slot and then be refused. Run the notary co-located with the prover (same \
+                "not requesting the slot: drand round age (up to {round} s) + expected session time \
+                 ({} s) = {need} s exceeds the attesters' --max-session-age ({} s); the session would \
+                 burn the slot and then be refused. Run the notary co-located with the prover (same \
                  region), or set --max-session-age to what the attesters use",
-                drand::DEFAULT_MAX_BEACON_AGE_PERIODS,
                 self.expected_session_secs,
                 self.max_session_age
             );
@@ -955,6 +963,9 @@ pub(crate) mod tests {
         }
         .check(3)
         .is_err());
+        // A notary run with a larger --drand-max-age-secs (its /stats).
+        b.check_round_age(40).unwrap();
+        assert!(b.check_round_age(41).is_err());
         // A slow chain eats the budget too (period 30 s: 60 s of round age).
         assert!(b.check(30).is_err());
         assert!(b.fits_after_admission(100, 106));

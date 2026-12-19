@@ -217,8 +217,19 @@ fn free_port() -> u16 {
 }
 
 fn spawn_notary(log: &Path, out: &Path, rpc: &str, drand: &Drand) -> (Child, u16, u16) {
+    spawn_notary_with(log, out, rpc, drand, &[])
+}
+
+fn spawn_notary_with(
+    log: &Path,
+    out: &Path,
+    rpc: &str,
+    drand: &Drand,
+    extra: &[&str],
+) -> (Child, u16, u16) {
     let (port, feed) = (free_port(), free_port());
     let child = Command::new(env!("CARGO_BIN_EXE_notary"))
+        .args(extra)
         .args(["--drand-url", &drand.url])
         .arg("--drand-chain")
         .arg(&drand.info)
@@ -249,8 +260,12 @@ fn spawn_notary(log: &Path, out: &Path, rpc: &str, drand: &Drand) -> (Child, u16
 }
 
 async fn start_notary(log: &Path, out: &Path, rpc: &str) -> Notary {
+    start_notary_with(log, out, rpc, &[]).await
+}
+
+async fn start_notary_with(log: &Path, out: &Path, rpc: &str, extra: &[&str]) -> Notary {
     let drand = spawn_drand(log.parent().unwrap(), 3);
-    let (child, port, feed) = spawn_notary(log, out, rpc, &drand);
+    let (child, port, feed) = spawn_notary_with(log, out, rpc, &drand, extra);
     let notary = Notary {
         child,
         port,
@@ -472,6 +487,8 @@ async fn refusals_do_not_consume_the_slot_and_feed_serves_starts() {
     // 6 refusals above + the readiness probe of start_notary (connect, EOF).
     assert_eq!(stats["refused"], 7);
     assert_eq!(stats["notary"], hex0x(&notary_addr()));
+    // drand-local runs with period 3: the default bound is 2 periods.
+    assert_eq!(stats["drandMaxAgeSecs"], 6);
     drop(n);
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -855,5 +872,61 @@ async fn notary_needs_a_verified_drand_chain() {
     assert!(e.contains("public local test beacon"), "{e}");
     assert!(e.contains("drand chain NOT PINNED"), "{e}");
     drop(d);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Whether the notary closes `tcp` within `within` (EOF or reset, after
+/// any error reply).
+async fn closed_within(tcp: &mut TcpStream, within: Duration) -> bool {
+    let mut buf = [0u8; 256];
+    tokio::time::timeout(within, async {
+        loop {
+            match tcp.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Idle connections cannot lock out admissions: past --max-connections a
+/// connection is closed at once (the accept loop keeps running), idle ones
+/// are dropped after --handshake-timeout-ms, and then a host is admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_connections_do_not_block_a_later_admission() {
+    let dir = tmp("conn-cap");
+    let rpc = mock_rpc(good_state(1)).await;
+    let n = start_notary_with(
+        &dir.join("s.jsonl"),
+        &dir.join("notary.out"),
+        &rpc.url,
+        &["--max-connections", "3", "--handshake-timeout-ms", "1500"],
+    )
+    .await;
+    // Let the readiness probe's connection go.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut idle = Vec::new();
+    for _ in 0..3 {
+        idle.push(TcpStream::connect(("127.0.0.1", n.port)).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Full: the next connection is closed right away (well before the idle
+    // ones time out), and admitting on it fails.
+    let mut extra = TcpStream::connect(("127.0.0.1", n.port)).await.unwrap();
+    assert!(closed_within(&mut extra, Duration::from_millis(700)).await);
+    assert!(start_with(n.port, &request(&host(), 1)).await.is_err());
+    // The idle ones are closed after the handshake timeout...
+    for t in &mut idle {
+        assert!(closed_within(t, Duration::from_secs(5)).await);
+    }
+    // ...and the slot is admitted afterwards (the loop survived).
+    let st = start_with(n.port, &request(&host(), 1)).await.unwrap();
+    assert_eq!(st.label(), label(1));
+    let err = std::fs::read_to_string(dir.join("notary.err")).unwrap_or_default()
+        + &std::fs::read_to_string(dir.join("notary.out")).unwrap_or_default();
+    assert!(err.contains("connection limit (3) reached"), "{err}");
+    drop(n);
     std::fs::remove_dir_all(&dir).ok();
 }

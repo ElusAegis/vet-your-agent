@@ -151,6 +151,18 @@ struct Args {
     #[arg(long, requires = "drand_url")]
     allow_test_beacon: bool,
 
+    /// Connections served at once (TLS handshake, GRD1 admission and
+    /// notarization); a connection accepted while all are taken is closed
+    /// at once
+    #[arg(long, env = "NOTARY_MAX_CONNECTIONS", default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..))]
+    max_connections: u32,
+
+    /// How long a new connection may take to finish the TLS handshake, and
+    /// (with --session-log) to send its GRD1 preamble, in ms each; idle or
+    /// slow connections are closed after it
+    #[arg(long, env = "NOTARY_HANDSHAKE_TIMEOUT_MS", default_value_t = 10_000)]
+    handshake_timeout_ms: u64,
+
     /// LOCAL TESTS ONLY: allow --session-log without --tls-cert/--tls-key.
     /// Over plaintext an on-path attacker can forward the host's signed
     /// SessionRequest first, run its own session under the host's label,
@@ -164,6 +176,10 @@ const FEED_CONCURRENCY: usize = 64;
 
 /// How long a feed request may take.
 const FEED_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Pause after a failed accept (e.g. EMFILE: out of file descriptors) before
+/// accepting again, so the loop neither dies nor spins.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -299,6 +315,7 @@ async fn main() -> Result<()> {
                     Arc::new(drand),
                 )
                 .with_policy_ttl(Duration::from_millis(args.session_policy_ttl_ms))
+                .with_preamble_timeout(Duration::from_millis(args.handshake_timeout_ms))
                 .with_peer_inflight(args.session_peer_inflight),
             ))
         }
@@ -333,20 +350,54 @@ async fn main() -> Result<()> {
         to_hex(&pubkey)
     );
 
+    // The only admission point for GUARD slots: nothing a client does may
+    // end this loop. Accept errors (EMFILE, ECONNABORTED, ...) are logged and
+    // retried after a pause; connections past --max-connections are closed at
+    // once; a TLS handshake or GRD1 preamble slower than
+    // --handshake-timeout-ms is dropped.
+    let conns = Arc::new(tokio::sync::Semaphore::new(args.max_connections as usize));
+    let handshake_timeout = Duration::from_millis(args.handshake_timeout_ms);
     loop {
-        let (tcp, peer) = listener.accept().await?;
-        tcp.set_nodelay(true)?;
+        let (tcp, peer) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                error!(
+                    "accept failed: {e}; retrying in {} ms",
+                    ACCEPT_BACKOFF.as_millis()
+                );
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
+        let Ok(permit) = conns.clone().try_acquire_owned() else {
+            warn!(
+                "connection limit ({}) reached: closing {peer}",
+                args.max_connections
+            );
+            drop(tcp);
+            continue;
+        };
+        if let Err(e) = tcp.set_nodelay(true) {
+            warn!("set_nodelay for {peer}: {e}");
+        }
         let policy = policy.clone();
         let acceptor = acceptor.clone();
         let guard = guard.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             info!("notarization started for {peer}");
             let peer = peer.to_string();
             let res = match acceptor {
-                Some(acceptor) => match acceptor.accept(tcp).await {
-                    Ok(tls) => serve(tls.compat(), &policy, guard.as_ref(), &peer).await,
-                    Err(e) => Err(e.into()),
-                },
+                Some(acceptor) => {
+                    match tokio::time::timeout(handshake_timeout, acceptor.accept(tcp)).await {
+                        Ok(Ok(tls)) => serve(tls.compat(), &policy, guard.as_ref(), &peer).await,
+                        Ok(Err(e)) => Err(e.into()),
+                        Err(_) => Err(anyhow::anyhow!(
+                            "TLS handshake timed out after {} ms",
+                            handshake_timeout.as_millis()
+                        )),
+                    }
+                }
                 None => serve(tcp.compat(), &policy, guard.as_ref(), &peer).await,
             };
             match res {
@@ -370,7 +421,8 @@ async fn serve<S: ai_passport::notary::NotaryIo>(
     let start = match guard {
         None => None,
         Some(adm) => {
-            // Only reading the preamble is under a timeout (inside serve).
+            // Only reading the preamble is under a timeout (inside serve,
+            // --handshake-timeout-ms).
             let start = adm.serve(&mut io, peer).await?;
             let e = start.checked_entropy()?;
             info!(
@@ -486,7 +538,9 @@ mod feed {
         }
     }
 
-    /// GET /stats -> {"chainId", "notary", "starts", "refused"}.
+    /// GET /stats -> {"chainId", "notary", "starts", "refused",
+    /// "drandMaxAgeSecs"}: the last is the round-age bound admissions use
+    /// (--drand-max-age-secs or 2 periods), for the provers' time budget.
     async fn stats(State(f): St) -> Response {
         let adm = &f.adm;
         Json(serde_json::json!({
@@ -494,6 +548,7 @@ mod feed {
             "notary": format!("0x{}", to_hex(&adm.signer.address)),
             "starts": adm.log.len(),
             "refused": adm.refused(),
+            "drandMaxAgeSecs": adm.beacon.max_age().map(|d| d.as_secs()),
         }))
         .into_response()
     }

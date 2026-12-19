@@ -183,6 +183,52 @@ fn check_session_budget(s: &Settings) -> Result<()> {
     Ok(())
 }
 
+/// The drand chain must not be the public local test beacon (anyone can
+/// sign its rounds) unless `--allow-test-beacon` / `[notary]
+/// allow_test_beacon` says so (tests and demos).
+fn check_drand_chain(s: &Settings) -> Result<()> {
+    if let Some(chain) = &s.drand_chain {
+        chain.check_test_beacon(
+            s.allow_test_beacon,
+            "--allow-test-beacon ([notary] allow_test_beacon)",
+        )?;
+    }
+    Ok(())
+}
+
+/// With the session label and a feed: the notary's actual round-age bound
+/// (`drandMaxAgeSecs` on `/stats`, which an operator can raise with
+/// `--drand-max-age-secs`) must fit the budget too. A feed that cannot be read
+/// only warns (the default 2-period check above still holds).
+async fn check_notary_round_age(s: &Settings) -> Result<()> {
+    let (true, Some(feed)) = (s.notary_session_label, &s.notary_session_feed) else {
+        return Ok(());
+    };
+    let url = format!("{}/stats", feed.trim_end_matches('/'));
+    let stats: Result<serde_json::Value> = async {
+        Ok(reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()?
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+    .await;
+    match stats.map(|v| v["drandMaxAgeSecs"].as_u64()) {
+        Ok(Some(age)) => session_budget(s)
+            .check_round_age(age)
+            .with_context(|| format!("the notary's {url} reports drandMaxAgeSecs {age}")),
+        Ok(None) => Ok(()),
+        Err(e) => {
+            warn!("GET {url}: {e:#}; the notary's drand round-age bound is not checked against the budget");
+            Ok(())
+        }
+    }
+}
+
 /// Run GUARD mode for `settings.rounds` consecutive slots.
 pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> {
     let g = &s.guard;
@@ -207,6 +253,8 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
     }
     check_session_transport(s)?;
     check_session_budget(s)?;
+    check_drand_chain(s)?;
+    check_notary_round_age(s).await?;
     // Session label v1.1: the host (the account's sessionHost) signs each
     // SessionRequest; without its key the notary refuses every session.
     let host_key = match s.notary_session_label {
@@ -512,6 +560,7 @@ impl Run<'_> {
                     start_dir: Some(slot_dir.clone()),
                     allow_plaintext: s.allow_plaintext_notary,
                     drand_chain: s.drand_chain.clone(),
+                    allow_test_beacon: s.allow_test_beacon,
                     budget: session_budget(s),
                 });
                 AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
@@ -589,6 +638,7 @@ impl Run<'_> {
                     &host,
                     &summary,
                     s.drand_chain.as_ref(),
+                    s.allow_test_beacon,
                     s.max_session_age,
                 )?;
                 problems.extend(checked.problems.iter().cloned());
@@ -960,13 +1010,15 @@ pub const MAX_SESSION_AGE_SECS: u64 = 60;
 /// equal to the derivation, startedAt <= connection time <= finishedAt,
 /// signed by the attestation's notary key; with `drand` also the drand
 /// signature, roundTime(R) <= connection time and finishedAt - roundTime(R)
-/// <= `max_age` (default [`MAX_SESSION_AGE_SECS`]).
+/// <= `max_age` (default [`MAX_SESSION_AGE_SECS`]), and `drand` must not be
+/// the public local test beacon unless `allow_test_beacon`.
 fn check_session_start(
     slot_dir: &Path,
     label: &SessionLabel,
     host: &[u8; 20],
     summary: &PresentationSummary,
     drand: Option<&ChainInfo>,
+    allow_test_beacon: bool,
     max_age: u64,
 ) -> Result<SessionCheck> {
     let path = slot_dir.join(label.session_start_file());
@@ -1036,6 +1088,13 @@ fn check_session_start(
             ));
         }
         if let Some(chain) = drand {
+            if chain.is_local_test_beacon() && !allow_test_beacon {
+                problems.push(format!(
+                    "drand chain {} is the public local test beacon: anyone can sign its rounds \
+                     (--allow-test-beacon is for tests and demos only)",
+                    chain.hash
+                ));
+            }
             match e.verify_drand(chain) {
                 Ok(rt) => {
                     round_time = Some(rt);
@@ -1190,14 +1249,39 @@ mod tests {
         summary.time = t0 + 2;
         let chain = Some(&local.info);
         let n = |s: &PresentationSummary, h: &[u8; 20], c: Option<&ChainInfo>| {
-            check_session_start(&dir, &label, h, s, c, MAX_SESSION_AGE_SECS)
+            check_session_start(&dir, &label, h, s, c, true, MAX_SESSION_AGE_SECS)
                 .unwrap()
                 .problems
         };
-        let ok = check_session_start(&dir, &label, &host, &summary, chain, MAX_SESSION_AGE_SECS)
-            .unwrap();
+        let ok = check_session_start(
+            &dir,
+            &label,
+            &host,
+            &summary,
+            chain,
+            true,
+            MAX_SESSION_AGE_SECS,
+        )
+        .unwrap();
         assert!(ok.problems.is_empty(), "{:?}", ok.problems);
         assert_eq!(ok.start.started.started_at, t0);
+        // The same, but the public test beacon is not allowed.
+        assert!(local.info.is_local_test_beacon());
+        let p = check_session_start(
+            &dir,
+            &label,
+            &host,
+            &summary,
+            chain,
+            false,
+            MAX_SESSION_AGE_SECS,
+        )
+        .unwrap()
+        .problems;
+        assert!(
+            p.len() == 1 && p[0].contains("public local test beacon"),
+            "{p:?}"
+        );
         assert_eq!(
             ok.round_time,
             Some(local.info.round_time(entropy.drand_round))
@@ -1219,12 +1303,18 @@ mod tests {
         let p = n(&s2, &host, chain);
         assert!(p.len() == 1 && p[0].contains("took"), "{p:?}");
         // ...accepted under a looser --max-session-age.
-        assert!(
-            check_session_start(&dir, &label, &host, &s2, chain, MAX_SESSION_AGE_SECS + 1)
-                .unwrap()
-                .problems
-                .is_empty()
-        );
+        assert!(check_session_start(
+            &dir,
+            &label,
+            &host,
+            &s2,
+            chain,
+            true,
+            MAX_SESSION_AGE_SECS + 1
+        )
+        .unwrap()
+        .problems
+        .is_empty());
         // Without a drand chain, that is not checked.
         assert!(n(&s2, &host, None).is_empty());
         // A drand chain of another key: the round does not verify.
@@ -1312,6 +1402,45 @@ mod tests {
             ..Default::default()
         };
         check_session_budget(&settings(slow, off)).unwrap();
+    }
+
+    #[test]
+    fn test_beacon_needs_its_own_flag() {
+        let dir = std::env::temp_dir().join(format!("guard-test-beacon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = dir.join("drand.json");
+        let local = ai_passport::session_label::LocalBeacon::new(
+            &ai_passport::session_label::drand::LOCAL_TEST_SECRET,
+            1,
+            3,
+        )
+        .unwrap();
+        std::fs::write(&info, serde_json::to_string(&local.info).unwrap()).unwrap();
+        let toml = format!(
+            "mode = \"guard\"\n[notary]\nmode = \"remote\"\nsession_label = true\n\
+             drand_chain = {:?}\n[prover]\nkind = \"tls-single\"\n",
+            info.display().to_string()
+        );
+        let e = check_drand_chain(&settings(AgentArgs::default(), &toml)).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("public local test beacon"),
+            "{e:#}"
+        );
+        let flag = AgentArgs {
+            allow_test_beacon: true,
+            ..Default::default()
+        };
+        check_drand_chain(&settings(flag, &toml)).unwrap();
+        let key = toml.replace(
+            "session_label = true\n",
+            "session_label = true\nallow_test_beacon = true\n",
+        );
+        check_drand_chain(&settings(AgentArgs::default(), &key)).unwrap();
+        // A chain of another key is fine without the flag.
+        let other = ai_passport::session_label::LocalBeacon::new(&[0x55; 32], 1, 3).unwrap();
+        std::fs::write(&info, serde_json::to_string(&other.info).unwrap()).unwrap();
+        check_drand_chain(&settings(AgentArgs::default(), &toml)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

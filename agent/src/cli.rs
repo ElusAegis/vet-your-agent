@@ -171,6 +171,12 @@ pub struct AgentArgs {
     #[arg(long = "drand-chain", env = "GUARD_DRAND_CHAIN", value_hint = ValueHint::FilePath)]
     pub drand_chain: Option<PathBuf>,
 
+    /// GUARD, TESTS AND DEMOS ONLY: accept a --drand-chain that is the public
+    /// local test beacon (drand-local's default key, seed 0x44..44), whose
+    /// rounds anyone can sign; refused otherwise ([notary] allow_test_beacon)
+    #[arg(long = "allow-test-beacon")]
+    pub allow_test_beacon: bool,
+
     /// GUARD: the longest an admitted session may run, from its drand round's
     /// time to the notary's finishedAt, in seconds (default 60, the attester's
     /// --max-session-age default; set both alike: over a slow link to the

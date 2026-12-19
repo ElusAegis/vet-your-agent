@@ -140,7 +140,7 @@ echo "    notary: --session-log without TLS refused; prover: --guard-session ove
 
 echo "=== two provers, same label 31337:$ACCOUNT:7"
 rm -rf proofs
-prove first "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:7" --guard-drand-chain drand-info.json \
+prove first "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:7" --guard-drand-chain drand-info.json --guard-allow-test-beacon \
   || { echo "first prover failed"; tail -30 first.log; tail -20 notary-log.log; exit 1; }
 [ "$(proofs_of | wc -l)" = 1 ] || { echo "expected one proof"; exit 1; }
 SS="proofs/session-start-31337-$ACCOUNT-7.json"
@@ -237,6 +237,8 @@ signature = "secp256k1eth"
 session_label = true
 session_feed = "http://127.0.0.1:$FEED_PORT"
 drand_chain = "drand-info.json"
+# drand-local signs with the public test key (refused otherwise).
+allow_test_beacon = true
 [tools]
 enabled = ["portfolio"]
 [portfolio]
@@ -300,7 +302,7 @@ for i in $(seq 1 "$TIMING_RUNS"); do
   echo $(( $(ms) - t0 )) >> t-plain
   set_next_slot $((1000 + i))
   rm -rf proofs; t0=$(ms)
-  prove "time-label-$i" "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:$((1000 + i))" --guard-drand-chain drand-info.json \
+  prove "time-label-$i" "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:$((1000 + i))" --guard-drand-chain drand-info.json --guard-allow-test-beacon \
     || { echo "labelled prove failed"; tail time-label-$i.log; exit 1; }
   echo $(( $(ms) - t0 )) >> t-label
 done

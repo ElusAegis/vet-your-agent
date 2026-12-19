@@ -213,6 +213,13 @@ impl Beacon {
 pub trait BeaconSource: Send + Sync {
     /// The latest round, verified, and no older than the source allows.
     async fn latest(&self) -> Result<VerifiedBeacon>;
+
+    /// The largest round age (startedAt - roundTime) admissions accept: also
+    /// re-checked under the log's lock when `startedAt` is taken. `None`: no
+    /// bound (tests).
+    fn max_age(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// How old (by its round time), in drand periods, the latest beacon may be
@@ -248,6 +255,28 @@ impl ChainInfo {
         self.public_key
             .trim_start_matches("0x")
             .eq_ignore_ascii_case(local_test_public_key())
+    }
+
+    /// Refuse the public local test beacon unless `allowed` (`flag` names
+    /// the opt-in in the error): anyone can sign its rounds, so they prove
+    /// nothing about time. Allowed, it is logged loudly.
+    pub fn check_test_beacon(&self, allowed: bool, flag: &str) -> Result<()> {
+        if self.is_local_test_beacon() {
+            if !allowed {
+                bail!(
+                    "drand chain {} is the public local test beacon (drand-local's default key, seed \
+                     0x44..44): anyone can sign its rounds, so they prove nothing about time; {flag} \
+                     is for tests and demos only",
+                    self.hash
+                );
+            }
+            tracing::warn!(
+                "!!! {flag}: accepting drand rounds of the PUBLIC local test beacon (chain {}): \
+                 tests and demos only !!!",
+                self.hash
+            );
+        }
+        Ok(())
     }
 }
 
@@ -395,6 +424,10 @@ impl BeaconSource for DrandClient {
             *c = Some(b);
         }
         Ok(b)
+    }
+
+    fn max_age(&self) -> Option<Duration> {
+        Some(self.max_age)
     }
 }
 

@@ -402,6 +402,20 @@ feed.
   for at most 5 s ("notary busy, retry"); strangers flooding policy reads do
   not delay a host whose policy is cached. Each peer IP may have at most
   `--session-peer-inflight` (default 4) admissions past the in-memory checks.
+  This cap is keyed on the TCP source address only: behind a reverse proxy or
+  load balancer every client shares the proxy's address (raise the cap, or
+  terminate TCP at the notary), and on IPv6 a single client can rotate
+  through its /64 to get a fresh cap per address. It limits accidental
+  overload, not a determined attacker; the global bounds are the RPC pools
+  above and the connection cap below.
+- **Connections.** The accept loop never exits on a client's account: accept
+  errors (e.g. EMFILE when out of file descriptors) are logged and retried
+  after 100 ms, a failed `set_nodelay` is only logged. At most
+  `--max-connections` (default 256) connections are served at once; one
+  accepted past that is closed immediately. The TLS handshake and the GRD1
+  preamble read each have `--handshake-timeout-ms` (default 10 s), so idle
+  connections are dropped and free their slot. Raise the process's
+  file-descriptor limit above `--max-connections` plus the feed's 64.
   Only an empty `0x` result or a revert of `sessionPolicy()` means "not a
   GuardAccount" (cached); malformed data and other RPC errors are refused
   and not cached.
@@ -484,7 +498,24 @@ quicknet round (123, from that crate's test vectors) is pinned in a test.
   slot when 2 periods + the expected session time exceed the max-session-age
   they are configured with (the agent already at startup), and warn after
   admission when the actual round age leaves less than the estimate. Set the
-  max-session-age to what the attesters use.
+  max-session-age to what the attesters use. The notary reports its actual
+  round-age bound as `drandMaxAgeSecs` on the feed's `/stats`; with
+  `--notary-session-feed` the agent checks the budget against it at startup
+  (an operator who raised `--drand-max-age-secs` is caught there; the
+  standalone prover assumes the 2-period default). The notary re-checks the
+  round age under the log lock with the clock that takes `startedAt`, so an
+  admission that is slow after fetching the round is refused ("notary
+  admission too slow, retry", nothing consumed) rather than admitted on a
+  round older than `--drand-max-age-secs`.
+
+  **The session time includes the model's response time.** `finishedAt` is
+  taken when the MPC-TLS session closes, i.e. after the model has answered,
+  and nothing (neither the prover nor the agent) cuts the HTTP exchange off
+  at the remaining max-session-age. A slow model (long generation, queueing,
+  a retry inside the exchange) burns the slot and gets the session refused by
+  the attesters just like a slow link. Size `--expected-session-secs` for the
+  slowest model response you accept (plus the MPC-TLS overhead), and cap the
+  response length (`aid.model.maxTokens`) accordingly.
 - **Known limitation: the notary must be co-located with the prover (same
   region).** One MPC-TLS session moves about 347 MB from prover to notary; in
   the cloud smoke test an honest session over a cross-continent link took about
@@ -498,9 +529,15 @@ quicknet round (123, from that crate's test vectors) is pinned in a test.
   `drand-local --listen 127.0.0.1:8081 --period 3 --write-info drand-info.json`,
   then `notary ... --drand-url http://127.0.0.1:8081 --drand-chain drand-info.json
   --allow-test-beacon`. Anyone who knows the test key can forge its rounds, so
-  the notary refuses the default test key (seed `0x44..44`) without
-  `--allow-test-beacon` (the guard attester likewise). Without `--drand-chain`
-  the notary trusts whatever `<url>/info` serves and warns loudly at startup.
+  every party here refuses a chain keyed by the default test key (seed
+  `0x44..44`) unless explicitly allowed: the notary (`--allow-test-beacon`,
+  at startup), the prover (`--guard-drand-chain` needs
+  `--guard-allow-test-beacon`, checked before the slot is requested) and the
+  agent (`--drand-chain` / `[notary] drand_chain` needs `--allow-test-beacon`
+  / `[notary] allow_test_beacon = true`, checked at startup and again when it
+  checks each presentation). The guard repo's attester has its own
+  `--allow-test-beacon`. Without `--drand-chain` the notary trusts whatever
+  `<url>/info` serves and warns loudly at startup.
 - **Proxy-TLS.** The vendored patch fixes the client random only in MPC-TLS;
   `commit_with_client_random` / `accept_with_client_random` return an error
   for a proxy-TLS config instead of running without the check.

@@ -135,6 +135,14 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
             g.label
         );
     }
+    // A chain anyone can sign rounds of proves nothing about time: refuse it
+    // before the slot is requested (tests and demos opt in).
+    if let Some(chain) = &g.drand_chain {
+        chain.check_test_beacon(
+            g.allow_test_beacon,
+            "--guard-allow-test-beacon (agent: --allow-test-beacon)",
+        )?;
+    }
     // The time budget, before anything is requested (an admitted session
     // burns the slot): round age + session time <= the attesters' bound.
     let period = g.drand_chain.as_ref().map_or(QUICKNET_PERIOD, |c| c.period);

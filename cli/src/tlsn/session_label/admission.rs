@@ -8,7 +8,8 @@
 //! drand round (verified, cached per period) and a fresh nonce; then
 //! check-and-insert in the log (startedAt taken and the client random derived
 //! under the log's lock, refused if [`ADMIT_DEADLINE`] has passed since the
-//! preamble was read), sign and reply. Every refusal leaves the log untouched
+//! preamble was read or if the round is then older than the beacon's
+//! max age), sign and reply. Every refusal leaves the log untouched
 //! (no I/O) and the slot unconsumed; it only bumps an in-memory counter.
 //!
 //! RPC cost of unauthenticated input. Anyone can sign a SessionRequest with
@@ -84,7 +85,8 @@ pub enum Refusal {
     PeerBusy,
     /// The drand beacon could not be read or verified.
     Beacon(anyhow::Error),
-    /// Past [`ADMIT_DEADLINE`] before the insert.
+    /// Past [`ADMIT_DEADLINE`] before the insert, or the drand round older
+    /// than the beacon's max age at `startedAt`.
     TooLate,
     /// The log could not be written (nothing admitted).
     Internal(anyhow::Error),
@@ -117,7 +119,7 @@ impl std::fmt::Display for Refusal {
             Refusal::Beacon(e) => write!(f, "drand: {e:#}"),
             Refusal::TooLate => write!(
                 f,
-                "past the {} s admission deadline",
+                "past the {} s admission deadline, or the drand round too old at startedAt",
                 ADMIT_DEADLINE.as_secs()
             ),
             Refusal::Internal(e) => write!(f, "session log: {e:#}"),
@@ -143,6 +145,7 @@ pub struct Admission {
     peers: Mutex<HashMap<String, usize>>,
     peer_inflight: usize,
     admit_deadline: Duration,
+    preamble_timeout: Duration,
     policy_ttl: Duration,
     policies: Mutex<HashMap<[u8; 20], PolicyEntry>>,
     /// Source of `startedAt` (read under the log's lock).
@@ -169,6 +172,7 @@ impl Admission {
             peers: Mutex::new(HashMap::new()),
             peer_inflight: PEER_MAX_INFLIGHT,
             admit_deadline: ADMIT_DEADLINE,
+            preamble_timeout: PREAMBLE_TIMEOUT,
             policy_ttl: POLICY_TTL,
             policies: Mutex::new(HashMap::new()),
             clock: unix_now,
@@ -192,6 +196,12 @@ impl Admission {
     /// checks).
     pub fn with_peer_inflight(mut self, n: usize) -> Self {
         self.peer_inflight = n.max(1);
+        self
+    }
+
+    /// Wait at most `d` for the GRD1 preamble (default [`PREAMBLE_TIMEOUT`]).
+    pub fn with_preamble_timeout(mut self, d: Duration) -> Self {
+        self.preamble_timeout = d;
         self
     }
 
@@ -248,6 +258,7 @@ impl Admission {
             beacon,
             nonce: rand::random(),
             deadline: Some(received + self.admit_deadline),
+            max_round_age: self.beacon.max_age().map(|d| d.as_secs()),
         };
         let (log, signer, label, host, peer, clock) = (
             self.log.clone(),
@@ -401,7 +412,7 @@ impl Admission {
     }
 
     /// Serve one GRD1 preamble on `io`. The read is bounded by
-    /// [`PREAMBLE_TIMEOUT`]; admission and reply are not. Returns the start
+    /// [`PREAMBLE_TIMEOUT`] (or [`Self::with_preamble_timeout`]); admission and reply are not. Returns the start
     /// on admission; on refusal the error reply has been sent, the stream
     /// closed and an error is returned.
     pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
@@ -409,7 +420,7 @@ impl Admission {
         io: &mut S,
         peer: &str,
     ) -> Result<SessionStart> {
-        let req = match tokio::time::timeout(PREAMBLE_TIMEOUT, read_request(io)).await {
+        let req = match tokio::time::timeout(self.preamble_timeout, read_request(io)).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 self.refuse(Refusal::Invalid(String::new()));
@@ -561,6 +572,7 @@ pub(crate) mod tests {
     pub(crate) struct MockBeacon {
         pub local: crate::tlsn::session_label::LocalBeacon,
         pub fail: Mutex<bool>,
+        pub max_age: Option<Duration>,
     }
 
     impl Default for MockBeacon {
@@ -573,6 +585,7 @@ pub(crate) mod tests {
                 )
                 .unwrap(),
                 fail: Mutex::new(false),
+                max_age: None,
             }
         }
     }
@@ -587,6 +600,10 @@ pub(crate) mod tests {
                 .latest_at(NOW)
                 .unwrap()
                 .verify(&self.local.info.verifier()?)
+        }
+
+        fn max_age(&self) -> Option<Duration> {
+            self.max_age
         }
     }
 
@@ -1038,6 +1055,41 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(matches!(r, Refusal::TooLate), "{r}");
         assert_eq!(store.len(), 0);
+    }
+
+    /// The round age is re-checked under the log's lock with the clock that
+    /// takes `startedAt`: a round fresh when fetched but older than the
+    /// beacon's max age by the insert is refused TooLate, unconsumed.
+    #[tokio::test]
+    async fn round_too_old_at_insert_is_refused_without_consuming() {
+        fn late() -> u64 {
+            NOW + 7
+        }
+        let (adm, _chain, host, store) = setup();
+        let beacon = Arc::new(MockBeacon {
+            max_age: Some(Duration::from_secs(6)),
+            ..Default::default()
+        });
+        let adm = Admission {
+            beacon: beacon.clone(),
+            ..adm
+        }
+        .with_clock(late);
+        let req = host.sign_request(&vector_label(), NOW + 60).unwrap();
+        let r = adm
+            .admit_at(&req, "p", NOW, Instant::now())
+            .await
+            .unwrap_err();
+        assert!(matches!(r, Refusal::TooLate), "{r}");
+        assert_eq!(store.len(), 0);
+        assert!(adm.log.is_empty());
+        // Within the bound (startedAt = round time + 6): admitted.
+        fn on_time() -> u64 {
+            NOW + 6
+        }
+        let adm = adm.with_clock(on_time);
+        let st = adm.admit_at(&req, "p", NOW, Instant::now()).await.unwrap();
+        assert_eq!(st.started.started_at, NOW + 6);
     }
 
     /// Round-3 M-2: strangers saturating the policy-read pool do not delay a

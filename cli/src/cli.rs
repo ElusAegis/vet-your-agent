@@ -138,6 +138,12 @@ pub struct NotaryArgs {
     #[arg(long = "guard-drand-chain", requires = "guard_session")]
     pub guard_drand_chain: Option<std::path::PathBuf>,
 
+    /// TESTS AND DEMOS ONLY: accept a --guard-drand-chain that is the public
+    /// local test beacon (drand-local's default key, seed 0x44..44), whose
+    /// rounds anyone can sign; refused otherwise
+    #[arg(long = "guard-allow-test-beacon", requires = "guard_drand_chain")]
+    pub guard_allow_test_beacon: bool,
+
     /// The attesters' --max-session-age (s): with --guard-session the slot is
     /// not requested unless drand round age (<= 2 periods) + the expected
     /// session time fits in it
@@ -189,6 +195,7 @@ impl TryFrom<NotaryArgs> for NotaryConfig {
                         .as_deref()
                         .map(crate::tlsn::session_label::ChainInfo::from_file)
                         .transpose()?,
+                    allow_test_beacon: args.guard_allow_test_beacon,
                     budget: crate::tlsn::session_label::SessionBudget {
                         max_session_age: args.guard_max_session_age,
                         expected_session_secs: args.guard_expected_session_secs,

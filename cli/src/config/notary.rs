@@ -65,6 +65,9 @@ pub struct GuardSession {
     /// The drand chain the notary admits on (optional): when set, the
     /// notary's drand round is verified here too and must be fresh.
     pub drand_chain: Option<crate::tlsn::session_label::ChainInfo>,
+    /// Accept `drand_chain` when it is the public local test beacon (tests
+    /// and demos only; refused otherwise, before the slot is requested).
+    pub allow_test_beacon: bool,
     /// Checked before the slot is requested: worst-case drand round age +
     /// expected session time must fit the attesters' `--max-session-age`.
     pub budget: crate::tlsn::session_label::SessionBudget,
