@@ -599,12 +599,21 @@ impl Host {
                 "relay bypass refused: {}",
                 bypass.error.as_deref().unwrap_or("?")
             ));
-            let (_, seen) = post_json::<_, EscrowResponse>(
-                &self.http,
-                format!("{first}/tee/outcome"),
-                &run.bundle,
-            )
-            .await;
+            let mut r = (None, None);
+            for _ in 0..4 {
+                let (wr, seen) = post_json::<_, EscrowResponse>(
+                    &self.http,
+                    format!("{first}/tee/outcome"),
+                    &run.bundle,
+                )
+                .await;
+                r = (Some(wr.status), seen);
+                if r.0 != Some(503) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            let seen = r.1;
             let seen = seen.context("the peeked witness did not attest")?;
             // The moment the host can read the outcome, how many attestations are already public?
             // At least k - 1 peers already hold their escrows (they acknowledged before this answer) and check them in the
@@ -897,6 +906,7 @@ pub async fn report_abort(
         if s.started_at > t {
             continue;
         }
+        let orig = s.witness;
         let s = if s.started_at == t {
             Some(s.clone())
         } else {
@@ -908,7 +918,7 @@ pub async fn report_abort(
             .ok()
         };
         if let Some(s) = s {
-            if s.host == main_host && s.started_at == t {
+            if s.witness == orig && s.host == main_host && s.started_at == t {
                 sigs.push((s.witness, s.signature));
             }
         }
