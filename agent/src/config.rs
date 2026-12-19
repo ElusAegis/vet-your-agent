@@ -70,6 +70,9 @@ pub struct NotarySection {
     pub signature: Option<String>,
     pub max_sent_kib: Option<usize>,
     pub max_recv_kib: Option<usize>,
+    /// GUARD: send the session label (chainId, account, slot) to the notary
+    /// (session label v1; the notary must run with --session-log)
+    pub session_label: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

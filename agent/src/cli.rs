@@ -150,6 +150,12 @@ pub struct AgentArgs {
     /// (anyone can sign with it; local tests only)
     #[arg(long = "insecure-test-notary", env = "GUARD_INSECURE_TEST_NOTARY")]
     pub insecure_test_notary: bool,
+
+    /// GUARD: ask the (remote) notary to admit each slot's session under the
+    /// label (chainId, account, slot) before proving (session label v1; the
+    /// notary must run with --session-log)
+    #[arg(long = "notary-session-label", env = "GUARD_NOTARY_SESSION_LABEL")]
+    pub notary_session_label: bool,
 }
 
 /// Parse prover kind from string (mirrors CLI crate's parser).

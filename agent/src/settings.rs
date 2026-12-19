@@ -48,6 +48,8 @@ pub struct Settings {
     pub force: bool,
     /// GUARD: accept the ephemeral notary / public test key
     pub insecure_test_notary: bool,
+    /// GUARD: send the session label to the notary (session label v1)
+    pub notary_session_label: bool,
 }
 
 pub const ALL_TOOLS: &[&str] = &["portfolio", "coingecko", "polymarket"];
@@ -225,6 +227,8 @@ impl Settings {
             guard,
             force: args.force,
             insecure_test_notary: args.insecure_test_notary,
+            notary_session_label: args.notary_session_label
+                || file.notary.session_label.unwrap_or(false),
         })
     }
 
@@ -246,6 +250,31 @@ mod tests {
         assert!(matches!(s.prover, ProverKind::Direct));
         assert!(matches!(s.notary.mode, NotaryMode::Ephemeral));
         assert_eq!(s.tools.len(), 3);
+    }
+
+    #[test]
+    fn session_label_from_file_or_flag() {
+        let off = AgentConfig::parse("").unwrap();
+        let on = AgentConfig::parse("[notary]\nsession_label = true\n").unwrap();
+        let flag = AgentArgs {
+            notary_session_label: true,
+            ..Default::default()
+        };
+        assert!(
+            !Settings::resolve(&AgentArgs::default(), &off, None)
+                .unwrap()
+                .notary_session_label
+        );
+        assert!(
+            Settings::resolve(&AgentArgs::default(), &on, None)
+                .unwrap()
+                .notary_session_label
+        );
+        assert!(
+            Settings::resolve(&flag, &off, None)
+                .unwrap()
+                .notary_session_label
+        );
     }
 
     #[test]

@@ -26,6 +26,9 @@ port = 7047
 signature = "secp256k1eth"  # secp256k1 | secp256k1eth (ecrecover-compatible; needed by GUARD)
 max_sent_kib = 64
 max_recv_kib = 64
+# GUARD session label v1: the notary (run with --session-log) admits only the first
+# session per (chainId, account, slot) and signs a SessionStart (manifest.sessionStart).
+# session_label = true
 
 [proxy]                 # attestation (TEE) proxy: tools with attestation = "proxy", prover = "proxy"
 host = "localhost"
