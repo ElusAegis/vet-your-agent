@@ -6,7 +6,9 @@
 # one refused; a stranger (not the sessionHost) and a lookahead slot are
 # refused without touching the log; the feed serves the start; the log
 # survives a restart; the agent's GUARD mode records the SessionStart.
-# Also times `ai-passport prove` with and without the label.
+# The notary runs behind TLS (throw-away CA, trusted via TLSN_EXTRA_ROOT_CA):
+# a --session-log notary refuses plaintext, and so do the prover and agent.
+# Also times `ai-passport prove` with and without the label (both over TLS).
 #
 #   scripts/e2e-session-label.sh [BIN_DIR]     # default: target/release
 #   TIMING_RUNS=5 (default) proves per variant for the timing table
@@ -74,8 +76,16 @@ HOST_ADDR="$(cast wallet address --private-key "$GUARD_HOST_KEY")"
 set_word 0x1 "$HOST_ADDR"
 
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp256k1 -out notary.key 2>/dev/null
+# Plaintext with --session-log is refused (on-path SessionRequest hijack).
+if "$BIN_DIR/notary" --listen 127.0.0.1 --port "$NOTARY_PORT_LOG" --signing-key notary.key \
+  --session-log refused.jsonl --session-rpc "$RPC" > notary-plaintext.log 2>&1; then
+  echo "notary accepted --session-log without TLS"; exit 1
+fi
+grep -q -- "--session-log needs --tls-cert/--tls-key" notary-plaintext.log \
+  || { echo "expected the TLS refusal"; cat notary-plaintext.log; exit 1; }
+NOTARY_TLS=(--tls-cert fullchain.pem --tls-key server.key)
 start_log_notary() {
-  "$BIN_DIR/notary" --listen 127.0.0.1 --port "$NOTARY_PORT_LOG" --signing-key notary.key \
+  "$BIN_DIR/notary" --listen 127.0.0.1 --port "$NOTARY_PORT_LOG" --signing-key notary.key "${NOTARY_TLS[@]}" \
     --session-log sessions.jsonl --session-rpc "$RPC" --session-feed "127.0.0.1:$FEED_PORT" \
     >> notary-log.log 2>&1 & NOTARY_LOG_PID=$!; PIDS+=($NOTARY_LOG_PID)
   wait_port "$NOTARY_PORT_LOG"
@@ -84,20 +94,29 @@ start_log_notary
 NOTARY_ADDR="$(grep -o 'SessionStart signer 0x[0-9a-f]*' notary-log.log | head -1 | cut -d' ' -f3)"
 set_word 0x0 "$NOTARY_ADDR"
 set_next_slot 7
-"$BIN_DIR/notary" --listen 127.0.0.1 --port "$NOTARY_PORT_PLAIN" --signing-key notary.key \
+"$BIN_DIR/notary" --listen 127.0.0.1 --port "$NOTARY_PORT_PLAIN" --signing-key notary.key "${NOTARY_TLS[@]}" \
   > notary-plain.log 2>&1 & PIDS+=($!)
 wait_port "$MODEL_PORT"
 wait_port "$NOTARY_PORT_PLAIN"
 NOTARY_PUB="$(grep -o 'pubkey: 0x[0-9a-f]*' notary-log.log | head -1 | cut -d' ' -f2)"
 
-# prove NAME PORT [ARGS...]: one exchange, proofs into NAME/
+# prove NAME PORT [ARGS...]: one exchange over TLS to the notary, proofs into NAME/
 prove() {
   local name="$1" port="$2"; shift 2
   printf "one\nexit\n" | timeout 300 "$BIN_DIR/ai-passport" prove --model-id demo-gpt-4o-mini \
-    --prover tls-single --notary-type remote_non_tls --notary-domain localhost --notary-port "$port" \
+    --prover tls-single --notary-type remote --notary-domain localhost --notary-port "$port" \
     --notary-sig-alg secp256k1eth "$@" > "$name.log" 2>&1
 }
 proofs_of() { ls "$WORK/proofs"/*.json 2>/dev/null | grep -v session-start || true; }
+
+echo "=== the prover refuses a label over a plaintext notary connection"
+if printf "one\nexit\n" | timeout 60 "$BIN_DIR/ai-passport" prove --model-id demo-gpt-4o-mini \
+  --prover tls-single --notary-type remote_non_tls --notary-domain localhost --notary-port "$NOTARY_PORT_LOG" \
+  --guard-session "31337:$ACCOUNT:7" > plaintext.log 2>&1; then
+  echo "prover sent a label over plaintext"; exit 1
+fi
+grep -q "needs TLS to the notary" plaintext.log || { echo "expected the prover's TLS refusal"; tail plaintext.log; exit 1; }
+echo "    notary: --session-log without TLS refused; prover: --guard-session over remote_non_tls refused"
 
 echo "=== two provers, same label 31337:$ACCOUNT:7"
 rm -rf proofs
@@ -176,11 +195,12 @@ port = $MODEL_PORT
 [prover]
 kind = "tls-single"
 [notary]
-mode = "remote_non_tls"
+mode = "remote"
 domain = "localhost"
 port = $NOTARY_PORT_LOG
 signature = "secp256k1eth"
 session_label = true
+session_feed = "http://127.0.0.1:$FEED_PORT"
 [tools]
 enabled = ["portfolio"]
 [portfolio]
@@ -230,7 +250,7 @@ fi
 grep -q "slot already started" guard2.log || { echo "expected refusal"; tail -20 guard2.log; exit 1; }
 echo "    slot 100 decided with sessionStart (startedAt $(jq .sessionStart.startedAt "$M")); a second agent for slot 100 refused"
 
-echo "=== timing: ai-passport prove, $TIMING_RUNS runs each (release, localhost)"
+echo "=== timing: ai-passport prove, $TIMING_RUNS runs each (release, localhost, TLS to the notary)"
 ms() { echo $(( $(date +%s%N) / 1000000 )); }
 stats() { sort -n | awk '{a[NR]=$1; s+=$1} END {printf "median %d ms, mean %d ms, min %d ms, max %d ms", (NR%2 ? a[(NR+1)/2] : (a[NR/2]+a[NR/2+1])/2), s/NR, a[1], a[NR]}'; }
 : > t-label; : > t-plain
