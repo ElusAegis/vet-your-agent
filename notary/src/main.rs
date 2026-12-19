@@ -6,7 +6,9 @@
 //! (or `remote` when `--tls-cert/--tls-key` are given).
 
 use ai_passport::notary::{notarize, root_store, NotaryPolicy, NotarySignature};
-use ai_passport::session_label::{serve_preamble, SessionLog, SessionSigner};
+use ai_passport::session_label::{
+    parse_address, Admission, ChainView, RpcChainView, SessionLabel, SessionLog, SessionSigner,
+};
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use k256::{pkcs8::DecodePrivateKey, SecretKey};
@@ -74,23 +76,31 @@ struct Args {
     #[arg(long, env = "NOTARY_TLS_KEY", requires = "tls_cert")]
     tls_key: Option<PathBuf>,
 
-    /// GUARD session label v1: admit at most one session per
-    /// (chainId, account, slot). Every stream must start with a GRD1 preamble;
-    /// admissions (and refusals) are appended to this JSON-lines log, fsync'ed
-    /// before replying, and reloaded on start.
-    #[arg(long, env = "NOTARY_SESSION_LOG")]
+    /// GUARD session label v1.1: admit at most one session per
+    /// (chainId, account, slot), only for the account's host and only for its
+    /// current slot. Every stream must start with a host-signed GRD1 preamble.
+    /// Admissions are appended to this JSON-lines log, fsync'ed before
+    /// replying, and reloaded on start. SAFETY-CRITICAL STATE: one notary
+    /// process per log (exclusively locked), never roll it back.
+    #[arg(long, env = "NOTARY_SESSION_LOG", requires = "session_rpc")]
     session_log: Option<PathBuf>,
+
+    /// JSON-RPC endpoint of the chain the GUARD accounts live on (required
+    /// with --session-log): sessionPolicy(), paused() and nextSlot() are read
+    /// with eth_call before each admission
+    #[arg(long, env = "NOTARY_SESSION_RPC", requires = "session_log")]
+    session_rpc: Option<String>,
+
+    /// Serve the public feed of session starts over HTTP on this address
+    /// (e.g. 127.0.0.1:7050): GET /sessions?chainId=..&account=0x..,
+    /// GET /sessions/<chainId>/<account>/<slot>, GET /stats. Watchers need it
+    /// to report a withheld start.
+    #[arg(long, env = "NOTARY_SESSION_FEED", requires = "session_log")]
+    session_feed: Option<String>,
 }
 
-/// Session-label state, present with `--session-log`.
-#[derive(Clone)]
-struct Guard {
-    log: Arc<SessionLog>,
-    signer: Arc<SessionSigner>,
-}
-
-/// How long a client may take to send its GRD1 preamble.
-const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a feed request may take.
+const FEED_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -129,23 +139,43 @@ async fn main() -> Result<()> {
         root_store: root_store()?,
     });
 
-    let guard = match &args.session_log {
-        Some(path) => {
-            let log = SessionLog::open(path)?;
+    let guard = match (&args.session_log, &args.session_rpc) {
+        (Some(path), Some(rpc)) => {
             let signer = SessionSigner::new(&policy.signing_key)?;
+            let chain = RpcChainView::new(rpc)?;
+            let chain_id = chain
+                .chain_id()
+                .await
+                .with_context(|| format!("--session-rpc {rpc}"))?;
+            let log = SessionLog::open(path, signer.address)?;
             info!(
-                "session log {} ({} started label(s)), SessionStart signer 0x{}",
+                "session log {} ({} started label(s)), chain {chain_id} via {rpc}, SessionStart signer 0x{}",
                 path.display(),
                 log.len(),
                 to_hex(&signer.address)
             );
-            Some(Guard {
-                log: Arc::new(log),
-                signer: Arc::new(signer),
-            })
+            Some(Arc::new(Admission::new(
+                Arc::new(log),
+                Arc::new(signer),
+                Arc::new(chain),
+                chain_id,
+            )))
         }
-        None => None,
+        _ => None,
     };
+
+    if let (Some(addr), Some(adm)) = (&args.session_feed, &guard) {
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("--session-feed {addr}"))?;
+        info!("session feed on http://{}", listener.local_addr()?);
+        let app = feed::router(adm.clone());
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                error!("session feed stopped: {e}");
+            }
+        });
+    }
 
     let acceptor = match (&args.tls_cert, &args.tls_key) {
         (Some(cert), Some(key)) => Some(tls_acceptor(cert, key)?),
@@ -190,23 +220,93 @@ async fn main() -> Result<()> {
 async fn serve<S: ai_passport::notary::NotaryIo>(
     mut io: S,
     policy: &NotaryPolicy,
-    guard: Option<&Guard>,
+    guard: Option<&Arc<Admission>>,
     peer: &str,
 ) -> Result<()> {
     let extension = match guard {
         None => None,
-        Some(g) => {
-            let (label, started_at) = tokio::time::timeout(
-                PREAMBLE_TIMEOUT,
-                serve_preamble(&mut io, &g.log, &g.signer, peer),
-            )
-            .await
-            .context("GRD1 preamble timed out")??;
-            info!("session admitted for {peer}: {label} startedAt={started_at}");
-            Some(label.extension(started_at))
+        Some(adm) => {
+            // Only reading the preamble is under a timeout (inside serve).
+            let start = adm.serve(&mut io, peer).await?;
+            info!("session admitted for {peer}: {}", start.started);
+            Some(start.started.extension())
         }
     };
     notarize(io, policy, extension).await
+}
+
+/// The public feed of session starts (spec v1.1 D).
+mod feed {
+    use super::*;
+    use axum::extract::{Path, Query, State};
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::collections::HashMap;
+
+    type St = State<Arc<Admission>>;
+
+    pub fn router(adm: Arc<Admission>) -> Router {
+        Router::new()
+            .route("/sessions", get(list))
+            .route("/sessions/{chain_id}/{account}/{slot}", get(one))
+            .route("/stats", get(stats))
+            .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                FEED_TIMEOUT,
+            ))
+            .with_state(adm)
+    }
+
+    fn bad(msg: String) -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": msg})),
+        )
+            .into_response()
+    }
+
+    /// GET /sessions?chainId=..&account=0x.. -> every start, newest last.
+    async fn list(State(adm): St, Query(q): Query<HashMap<String, String>>) -> Response {
+        let chain_id = match q.get("chainId").map(|c| c.parse::<u64>()) {
+            Some(Ok(c)) => c,
+            _ => return bad("chainId (u64) is required".into()),
+        };
+        let account = match q.get("account").map(|a| parse_address(a)) {
+            Some(Ok(a)) => a,
+            Some(Err(e)) => return bad(format!("{e:#}")),
+            None => return bad("account is required".into()),
+        };
+        Json(adm.log.starts_for(chain_id, &account)).into_response()
+    }
+
+    /// GET /sessions/<chainId>/<account>/<slot> -> the start, or 404.
+    async fn one(State(adm): St, Path((c, a, n)): Path<(String, String, String)>) -> Response {
+        let label: SessionLabel = match format!("{c}:{a}:{n}").parse() {
+            Ok(l) => l,
+            Err(e) => return bad(format!("{e:#}")),
+        };
+        match adm.log.get(&label) {
+            Some(s) => Json(s).into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "not started"})),
+            )
+                .into_response(),
+        }
+    }
+
+    /// GET /stats -> {"chainId", "notary", "starts", "refused"}.
+    async fn stats(State(adm): St) -> Response {
+        Json(serde_json::json!({
+            "chainId": adm.chain_id,
+            "notary": format!("0x{}", to_hex(&adm.signer.address)),
+            "starts": adm.log.len(),
+            "refused": adm.refused(),
+        }))
+        .into_response()
+    }
 }
 
 fn tls_acceptor(cert: &PathBuf, key: &PathBuf) -> Result<TlsAcceptor> {

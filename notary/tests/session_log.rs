@@ -1,24 +1,158 @@
 //! Runs the real `notary` binary with `--session-log` on localhost and talks
 //! the GRD1 preamble to it (no MPC-TLS: the session-label admission happens
-//! before the tlsn session). Full notarisations with labels are covered by
-//! `scripts/e2e-session-label.sh`.
+//! before the tlsn session). The chain is a mock JSON-RPC server in this
+//! process (or anvil, when installed, for the eth_call latency). Full
+//! notarisations with labels are covered by `scripts/e2e-session-label.sh`.
 
+use ai_passport::session_label::chain::{NEXT_SLOT_SIG, PAUSED_SIG, SESSION_POLICY_SIG};
 use ai_passport::session_label::{
-    eth_address, request_session_start, SessionLabel, SessionStart, ALREADY_STARTED,
+    chain::selector, eth_address, hex0x, request_session_start, AccountState, Admission, ChainView,
+    RpcChainView, SessionLabel, SessionLog, SessionRequest, SessionSigner, SessionStart,
+    ALREADY_STARTED,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 /// Compressed public key of the notary's `--insecure-test-key`.
 const TEST_KEY_PUB: &str = "037b48f19c139b6888fb5e383a4d72c2335186fd5858e7ae743ab4bf8e071b06e7";
+const HOST_KEY: [u8; 32] = [0x48; 32];
+const ACCOUNT: &str = "0x00000000000000000000000000000000000A11CE";
+
+fn notary_addr() -> [u8; 20] {
+    eth_address(&hex::decode(TEST_KEY_PUB).unwrap()).unwrap()
+}
+
+fn host() -> SessionSigner {
+    SessionSigner::new(&HOST_KEY).unwrap()
+}
+
+// ------------------------------------------------------------- mock chain
+
+/// Minimal JSON-RPC server: eth_chainId = 31337, and eth_call answers
+/// sessionPolicy()/paused()/nextSlot() of ACCOUNT from `state` (any other
+/// address has no code: empty return data).
+struct MockRpc {
+    url: String,
+    state: Arc<Mutex<AccountState>>,
+}
+
+async fn mock_rpc(state: AccountState) -> MockRpc {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let state = Arc::new(Mutex::new(state));
+    let st = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let st = st.clone();
+            tokio::spawn(async move {
+                // keep-alive: serve requests until the client closes
+                let mut buf = Vec::new();
+                loop {
+                    let Some(body) = read_http_body(&mut tcp, &mut buf).await else {
+                        return;
+                    };
+                    let resp = answer(&body, &st.lock().unwrap());
+                    let out = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{resp}",
+                        resp.len()
+                    );
+                    if tcp.write_all(out.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    MockRpc { url, state }
+}
+
+async fn read_http_body(tcp: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map(|v| v.trim().parse().unwrap())
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + len {
+                let body = buf[end + 4..end + 4 + len].to_vec();
+                buf.drain(..end + 4 + len);
+                return Some(body);
+            }
+        }
+        let mut chunk = [0u8; 4096];
+        let n = tcp.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn word_u(v: u128) -> String {
+    format!("{v:064x}")
+}
+
+fn word_a(a: &[u8; 20]) -> String {
+    format!("{:0>64}", hex::encode(a))
+}
+
+fn answer(body: &[u8], s: &AccountState) -> String {
+    let req: serde_json::Value = serde_json::from_slice(body).unwrap();
+    let id = req["id"].clone();
+    let result = match req["method"].as_str().unwrap() {
+        "eth_chainId" => "0x7a69".to_string(),
+        "eth_call" => {
+            let to = req["params"][0]["to"].as_str().unwrap().to_lowercase();
+            let data = req["params"][0]["data"].as_str().unwrap();
+            let sel = |sig| hex0x(&selector(sig));
+            if to != ACCOUNT.to_lowercase() {
+                "0x".into()
+            } else if data == sel(SESSION_POLICY_SIG) {
+                format!(
+                    "0x{}{}{}{}{}",
+                    word_a(&s.session_notary),
+                    word_a(&s.session_host),
+                    word_u(s.abort_grace as u128),
+                    word_u(s.abort_penalty),
+                    word_u(s.reporter_reward)
+                )
+            } else if data == sel(PAUSED_SIG) {
+                format!("0x{}", word_u(s.paused as u128))
+            } else if data == sel(NEXT_SLOT_SIG) {
+                format!("0x{}", word_u(s.next_slot as u128))
+            } else {
+                "0x".into()
+            }
+        }
+        m => panic!("unexpected RPC method {m}"),
+    };
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+}
+
+fn good_state(next_slot: u64) -> AccountState {
+    AccountState {
+        session_notary: notary_addr(),
+        session_host: host().address,
+        abort_grace: 60,
+        next_slot,
+        ..Default::default()
+    }
+}
+
+// ------------------------------------------------------------- notary
 
 struct Notary {
     child: Child,
     port: u16,
+    feed: u16,
 }
 
 impl Drop for Notary {
@@ -36,19 +170,29 @@ fn free_port() -> u16 {
         .port()
 }
 
-async fn start_notary(log: &Path, out: &Path) -> Notary {
-    let port = free_port();
+fn spawn_notary(log: &Path, out: &Path, rpc: &str) -> (Child, u16, u16) {
+    let (port, feed) = (free_port(), free_port());
     let child = Command::new(env!("CARGO_BIN_EXE_notary"))
         .args(["--listen", "127.0.0.1", "--port", &port.to_string()])
         .arg("--insecure-test-key")
         .arg("--session-log")
         .arg(log)
+        .args(["--session-rpc", rpc])
+        .args(["--session-feed", &format!("127.0.0.1:{feed}")])
         .env("RUST_LOG", "info")
+        .env("NO_PROXY", "127.0.0.1,localhost")
         .stdout(Stdio::from(std::fs::File::create(out).unwrap()))
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(out.with_extension("err")).unwrap(),
+        ))
         .spawn()
         .expect("spawning notary");
-    let notary = Notary { child, port };
+    (child, port, feed)
+}
+
+async fn start_notary(log: &Path, out: &Path, rpc: &str) -> Notary {
+    let (child, port, feed) = spawn_notary(log, out, rpc);
+    let notary = Notary { child, port, feed };
     for _ in 0..200 {
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
             return notary;
@@ -65,36 +209,45 @@ fn tmp(name: &str) -> PathBuf {
     d
 }
 
-async fn start(port: u16, label: &SessionLabel) -> anyhow::Result<SessionStart> {
-    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
-    tcp.set_nodelay(true)?;
-    request_session_start(&mut tcp.compat(), label).await
+fn label(slot: u64) -> SessionLabel {
+    format!("31337:{ACCOUNT}:{slot}").parse().unwrap()
 }
 
-fn label(slot: u64) -> SessionLabel {
-    format!("31337:0x00000000000000000000000000000000000A11CE:{slot}")
-        .parse()
+fn request(signer: &SessionSigner, slot: u64) -> SessionRequest {
+    signer
+        .sign_request(&label(slot), ai_passport::session_label::unix_now() + 120)
         .unwrap()
 }
+
+async fn start_with(port: u16, req: &SessionRequest) -> anyhow::Result<SessionStart> {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    tcp.set_nodelay(true)?;
+    request_session_start(&mut tcp.compat(), req).await
+}
+
+fn http() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
+// ------------------------------------------------------------- tests
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admits_first_start_refuses_second_and_survives_restart() {
     let dir = tmp("restart");
     let log = dir.join("sessions.jsonl");
-    let notary_addr = format!(
-        "0x{}",
-        hex_lower(&eth_address(&hex_decode(TEST_KEY_PUB)).unwrap())
-    );
+    let rpc = mock_rpc(good_state(7)).await;
 
-    let n = start_notary(&log, &dir.join("notary1.log")).await;
-    let first = start(n.port, &label(7))
+    let n = start_notary(&log, &dir.join("notary1.log"), &rpc.url).await;
+    let first = start_with(n.port, &request(&host(), 7))
         .await
         .expect("first start admitted");
     assert_eq!(
-        first.notary, notary_addr,
-        "SessionStart signed by the notary key"
+        first.notary,
+        hex0x(&notary_addr()),
+        "signed by the notary key"
     );
-    let second = start(n.port, &label(7)).await.unwrap_err();
+    assert_eq!(first.started.host, host().address);
+    let second = start_with(n.port, &request(&host(), 7)).await.unwrap_err();
     assert!(
         format!("{second:#}").contains(ALREADY_STARTED),
         "{second:#}"
@@ -113,27 +266,130 @@ async fn admits_first_start_refuses_second_and_survives_restart() {
         "{text}"
     );
 
-    // Restart: the log is reloaded, slot 7 stays burnt, slot 8 is new.
-    drop(n);
-    let n = start_notary(&log, &dir.join("notary2.log")).await;
-    let again = start(n.port, &label(7)).await.unwrap_err();
-    assert!(format!("{again:#}").contains(ALREADY_STARTED), "{again:#}");
-    let other = start(n.port, &label(8)).await.expect("slot 8 admitted");
-    assert!(other.started_at >= first.started_at);
+    // A second notary on the same log fails fast (exclusive lock).
+    let (mut child, _, _) = spawn_notary(&log, &dir.join("notary-dup.log"), &rpc.url);
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.success());
+    let dup = std::fs::read_to_string(dir.join("notary-dup.err")).unwrap();
+    assert!(dup.contains("locked by another process"), "{dup}");
 
+    // Restart: the log is reloaded, slot 7 stays burnt; the chain moves on.
+    drop(n);
+    let n = start_notary(&log, &dir.join("notary2.log"), &rpc.url).await;
+    let again = start_with(n.port, &request(&host(), 7)).await.unwrap_err();
+    assert!(format!("{again:#}").contains(ALREADY_STARTED), "{again:#}");
+    rpc.state.lock().unwrap().next_slot = 8;
+    let other = start_with(n.port, &request(&host(), 8))
+        .await
+        .expect("slot 8 admitted");
+    assert!(other.started.started_at >= first.started.started_at);
+
+    // Only admissions are logged.
     let text = std::fs::read_to_string(&log).unwrap();
-    let kinds: Vec<&str> = text
-        .lines()
-        .map(|l| {
-            if l.contains(r#""kind":"start""#) {
-                "start"
-            } else {
-                "refused"
-            }
-        })
-        .collect();
-    assert_eq!(kinds, ["start", "refused", "refused", "start"]);
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(text.lines().all(|l| l.contains(r#""kind":"start""#)));
     assert!(text.contains(r#""account":"0x00000000000000000000000000000000000a11ce""#));
+    drop(n);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusals_do_not_consume_the_slot_and_feed_serves_starts() {
+    let dir = tmp("refusals");
+    let log = dir.join("sessions.jsonl");
+    let rpc = mock_rpc(good_state(5)).await;
+    let n = start_notary(&log, &dir.join("notary.log"), &rpc.url).await;
+    let stranger = SessionSigner::new(&[0x22; 32]).unwrap();
+
+    let refused = |r: anyhow::Result<SessionStart>, text: &str| {
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains(text), "expected '{text}' in: {e}");
+    };
+    // Anyone but the host: refused.
+    refused(
+        start_with(n.port, &request(&stranger, 5)).await,
+        "sessionHost",
+    );
+    // The host's request with a forged field: bad signature.
+    let mut forged = request(&host(), 5);
+    forged.slot = 6;
+    refused(
+        start_with(n.port, &forged).await,
+        "bad SessionRequest signature",
+    );
+    // Expired.
+    let expired = host().sign_request(&label(5), 1).unwrap();
+    refused(start_with(n.port, &expired).await, "expired");
+    // Lookahead (slot != nextSlot).
+    refused(start_with(n.port, &request(&host(), 6)).await, "nextSlot 5");
+    // Paused; another notary configured on the account.
+    rpc.state.lock().unwrap().paused = true;
+    refused(start_with(n.port, &request(&host(), 5)).await, "paused");
+    *rpc.state.lock().unwrap() = AccountState {
+        session_notary: [9; 20],
+        ..good_state(5)
+    };
+    refused(
+        start_with(n.port, &request(&host(), 5)).await,
+        "sessionNotary",
+    );
+    *rpc.state.lock().unwrap() = good_state(5);
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "",
+        "a refusal was logged"
+    );
+
+    // The feed has nothing yet, then the honest start.
+    let base = format!("http://127.0.0.1:{}", n.feed);
+    let c = http();
+    let list_url = format!("{base}/sessions?chainId=31337&account={ACCOUNT}");
+    let empty: Vec<SessionStart> = c.get(&list_url).send().await.unwrap().json().await.unwrap();
+    assert!(empty.is_empty());
+    let start = start_with(n.port, &request(&host(), 5))
+        .await
+        .expect("admitted");
+
+    let list: Vec<SessionStart> = c.get(&list_url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(list, std::slice::from_ref(&start));
+    let one = c
+        .get(format!("{base}/sessions/31337/{ACCOUNT}/5"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(one.status(), 200);
+    let one: SessionStart = one.json().await.unwrap();
+    assert_eq!(one, start);
+    assert_eq!(one.recover_signer().unwrap(), notary_addr());
+    let missing = c
+        .get(format!("{base}/sessions/31337/{ACCOUNT}/6"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    let bad = c
+        .get(format!("{base}/sessions?chainId=31337&account=0x12"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    let stats: serde_json::Value = c
+        .get(format!("{base}/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    println!("feed /stats: {stats}");
+    println!("feed /sessions: {}", serde_json::to_string(&list).unwrap());
+    assert_eq!(stats["starts"], 1);
+    // 6 refusals above + the readiness probe of start_notary (connect, EOF).
+    assert_eq!(stats["refused"], 7);
+    assert_eq!(stats["notary"], hex0x(&notary_addr()));
     drop(n);
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -141,11 +397,18 @@ async fn admits_first_start_refuses_second_and_survives_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifty_simultaneous_provers_one_admitted() {
     let dir = tmp("race");
-    let n = start_notary(&dir.join("sessions.jsonl"), &dir.join("notary.log")).await;
+    let rpc = mock_rpc(good_state(42)).await;
+    let n = start_notary(
+        &dir.join("sessions.jsonl"),
+        &dir.join("notary.log"),
+        &rpc.url,
+    )
+    .await;
+    let req = request(&host(), 42);
     let tasks: Vec<_> = (0..50)
         .map(|_| {
-            let port = n.port;
-            tokio::spawn(async move { start(port, &label(42)).await })
+            let (port, req) = (n.port, req.clone());
+            tokio::spawn(async move { start_with(port, &req).await })
         })
         .collect();
     let mut ok = 0;
@@ -160,56 +423,189 @@ async fn fifty_simultaneous_provers_one_admitted() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Admission latency: TCP connect + GRD1 round trip (incl. the notary's
-/// fsync) over 200 fresh labels. `cargo test -p notary --release --test
-/// session_log -- --nocapture admission_latency`.
+fn stats(v: &mut [Duration]) -> String {
+    v.sort();
+    let q = |p: f64| v[((v.len() as f64 * p).ceil() as usize).min(v.len()) - 1];
+    format!(
+        "median {:.3} ms, p95 {:.3} ms, max {:.3} ms",
+        q(0.5).as_secs_f64() * 1e3,
+        q(0.95).as_secs_f64() * 1e3,
+        v[v.len() - 1].as_secs_f64() * 1e3
+    )
+}
+
+/// In-process chain view (no RPC at all).
+struct StaticChain(Mutex<AccountState>);
+
+#[async_trait::async_trait]
+impl ChainView for StaticChain {
+    async fn chain_id(&self) -> anyhow::Result<u64> {
+        Ok(31337)
+    }
+    async fn account_state(&self, _: &[u8; 20]) -> anyhow::Result<AccountState> {
+        Ok(*self.0.lock().unwrap())
+    }
+}
+
+/// Admission latency over 200 fresh slots, each the account's nextSlot:
+/// (a) in process, mocked chain view, real fsync'ed log file: signature
+///     verification + check-and-insert + sign + fsync + wire round trip;
+/// (b) the real binary over TCP with a localhost mock JSON-RPC (3 eth_calls).
+/// `cargo test -p notary --release --test session_log -- --nocapture admission_latency`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admission_latency() {
     let dir = tmp("latency");
-    let n = start_notary(&dir.join("sessions.jsonl"), &dir.join("notary.log")).await;
-    let runs = 200;
+    let runs = 200u64;
+
+    // (a)
+    let notary = Arc::new(SessionSigner::new(&[0x4e; 32]).unwrap());
+    let chain = Arc::new(StaticChain(Mutex::new(AccountState {
+        session_notary: notary.address,
+        ..good_state(0)
+    })));
+    let log = Arc::new(SessionLog::open(&dir.join("inproc.jsonl"), notary.address).unwrap());
+    let adm = Arc::new(Admission::new(log, notary, chain.clone(), 31337));
+    let mut inproc = Vec::new();
+    for slot in 0..runs {
+        chain.0.lock().unwrap().next_slot = slot;
+        let req = request(&host(), slot);
+        let (a, b) = tokio::io::duplex(4096);
+        let adm2 = adm.clone();
+        let server = tokio::spawn(async move { adm2.serve(&mut b.compat(), "p").await });
+        let t0 = Instant::now();
+        request_session_start(&mut a.compat(), &req).await.unwrap();
+        inproc.push(t0.elapsed());
+        server.await.unwrap().unwrap();
+    }
+
+    // (b)
+    let rpc = mock_rpc(good_state(0)).await;
+    let n = start_notary(
+        &dir.join("sessions.jsonl"),
+        &dir.join("notary.log"),
+        &rpc.url,
+    )
+    .await;
     let (mut total, mut rt) = (Vec::new(), Vec::new());
     for slot in 0..runs {
+        rpc.state.lock().unwrap().next_slot = slot;
+        let req = request(&host(), slot);
         let t0 = Instant::now();
         let tcp = TcpStream::connect(("127.0.0.1", n.port)).await.unwrap();
         tcp.set_nodelay(true).unwrap();
         let t1 = Instant::now();
-        request_session_start(&mut tcp.compat(), &label(1000 + slot))
+        request_session_start(&mut tcp.compat(), &req)
             .await
             .unwrap();
         let t2 = Instant::now();
         total.push(t2 - t0);
         rt.push(t2 - t1);
     }
-    let stats = |v: &mut Vec<Duration>| {
-        v.sort();
-        let q = |p: f64| v[((v.len() as f64 * p).ceil() as usize).min(v.len()) - 1];
-        format!(
-            "median {:.3} ms, p95 {:.3} ms, max {:.3} ms",
-            q(0.5).as_secs_f64() * 1e3,
-            q(0.95).as_secs_f64() * 1e3,
-            v[v.len() - 1].as_secs_f64() * 1e3
-        )
-    };
     println!(
-        "admission over {runs} runs (preamble round trip incl. fsync): {}",
+        "admission x{runs}, in process, mocked chain view (verify + fsync + sign): {}",
+        stats(&mut inproc)
+    );
+    println!(
+        "admission x{runs}, notary binary + localhost mock RPC (round trip):      {}",
         stats(&mut rt)
     );
     println!(
-        "admission over {runs} runs (TCP connect + round trip):       {}",
+        "admission x{runs}, notary binary + localhost mock RPC (connect + rt):    {}",
         stats(&mut total)
     );
     drop(n);
     std::fs::remove_dir_all(&dir).ok();
 }
 
-fn hex_decode(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-        .collect()
+/// Tiny GuardAccount stand-in for anvil (`anvil_setCode`): storage slots
+/// 0..6 = sessionNotary, sessionHost, abortGrace, abortPenalty,
+/// reporterReward, nextSlot, paused; answers sessionPolicy(), nextSlot(),
+/// paused(). Same code as `scripts/e2e-session-label.sh`.
+pub const MOCK_ACCOUNT_CODE: &str = "0x60003560e01c80639cfa8f021461002b578063448bdfd71461004f5780635c975abb1461005b57600080fd5b60005460005260015460205260025460405260035460605260045460805260a06000f35b60055460005260206000f35b60065460005260206000f3";
+
+/// eth_call latency of the notary's chain view against anvil (skipped when
+/// anvil is not installed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anvil_chain_view_latency() {
+    let anvil = std::env::var("HOME")
+        .map(|h| PathBuf::from(h).join(".foundry/bin/anvil"))
+        .ok()
+        .filter(|p| p.exists());
+    let Some(anvil) = anvil else {
+        println!("anvil not installed: skipped");
+        return;
+    };
+    let port = free_port();
+    let mut child = Command::new(anvil)
+        .args(["--port", &port.to_string(), "--silent"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{port}");
+    let c = http();
+    let rpc = |method: &str, params: serde_json::Value| {
+        let (c, url) = (c.clone(), url.clone());
+        let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        async move { c.post(&url).json(&body).send().await }
+    };
+    let mut up = false;
+    for _ in 0..100 {
+        if rpc("eth_chainId", serde_json::json!([])).await.is_ok() {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(up, "anvil did not start");
+    let word = |s: String| format!("0x{s:0>64}");
+    rpc(
+        "anvil_setCode",
+        serde_json::json!([ACCOUNT, MOCK_ACCOUNT_CODE]),
+    )
+    .await
+    .unwrap();
+    for (slot, v) in [
+        (0, hex::encode(notary_addr())),
+        (1, hex::encode(host().address)),
+        (5, "7".to_string()),
+    ] {
+        rpc(
+            "anvil_setStorageAt",
+            serde_json::json!([ACCOUNT, format!("0x{slot}"), word(v)]),
+        )
+        .await
+        .unwrap();
+    }
+    std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+    let view = RpcChainView::new(&url).unwrap();
+    let acct = ai_passport::session_label::parse_address(ACCOUNT).unwrap();
+    let t0 = Instant::now();
+    let st = view.account_state(&acct).await.unwrap();
+    let first = t0.elapsed();
+    assert_eq!(st, good_state(7).with_grace(0));
+    let mut v = Vec::new();
+    for _ in 0..50 {
+        let t = Instant::now();
+        view.account_state(&acct).await.unwrap();
+        v.push(t.elapsed());
+    }
+    println!(
+        "anvil account_state (3 concurrent eth_calls): first {:.3} ms; x50 {}",
+        first.as_secs_f64() * 1e3,
+        stats(&mut v)
+    );
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
-fn hex_lower(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+trait WithGrace {
+    fn with_grace(self, g: u64) -> Self;
+}
+
+impl WithGrace for AccountState {
+    fn with_grace(mut self, g: u64) -> Self {
+        self.abort_grace = g;
+        self
+    }
 }
