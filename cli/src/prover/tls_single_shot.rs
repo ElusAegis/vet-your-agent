@@ -16,7 +16,6 @@ use crate::providers::interaction::single_interaction_round;
 use crate::providers::Provider;
 use crate::tlsn::notarise::notarise_session;
 use crate::tlsn::save_proof::save_to_file;
-use crate::tlsn::session_label::save_session_start;
 use crate::tlsn::setup::setup;
 use crate::ui::spinner::with_spinner_future;
 use crate::ui::user_messages::display_proofs;
@@ -44,8 +43,14 @@ impl TlsSingleShotProver {
 impl Prover for TlsSingleShotProver {
     async fn run(&self, config: &ProveConfig) -> Result<Vec<PathBuf>> {
         // 1) Estimate optimal capacity using provider's expected overhead
-        let optimal_notary = estimate_single_shot_capacity(&self.notary, config)
+        let mut optimal_notary = estimate_single_shot_capacity(&self.notary, config)
             .context("Error estimating single-shot capacity")?;
+        // GUARD: the notary's SessionStart is saved as soon as it is admitted
+        // (in setup, before the MPC), next to the proofs unless set otherwise.
+        if let Some(g) = optimal_notary.guard_session.as_mut() {
+            g.start_dir
+                .get_or_insert_with(|| config.proofs_dir().to_path_buf());
+        }
 
         // 2) Setup TLS connection and prover with sized capacity
         let (prover_session, mut request_sender) = with_spinner_future(
@@ -57,13 +62,6 @@ impl Prover for TlsSingleShotProver {
             ),
         )
         .await?;
-
-        // Keep the notary's signed SessionStart before anything can fail: if
-        // this run dies, it is what a watcher needs for reportAbort.
-        if let Some(start) = &prover_session.session_start {
-            let path = save_session_start(config.proofs_dir(), start)?;
-            debug!("SessionStart saved to {}", path.display());
-        }
 
         // 3) Create budget for tracking actual usage during the session
         let mut budget = ChannelBudget::from_config(&optimal_notary, config);

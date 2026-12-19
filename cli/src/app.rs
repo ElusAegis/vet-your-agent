@@ -17,7 +17,7 @@ pub async fn run() -> anyhow::Result<()> {
     match cli.cmd {
         Command::Prove(prove_args) => {
             let config = ProveConfig::from_args(&prove_args).await?;
-            let prover = AgentProver::try_from(prove_args)?;
+            let prover = AgentProver::try_from(*prove_args)?;
 
             with_input_source(StdinInputSource {}, prover.run(&config))
                 .await

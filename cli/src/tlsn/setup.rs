@@ -1,6 +1,8 @@
 use super::notary::{notarize, NotaryPolicy, NotarySignature};
 use super::roots::root_store;
-use super::session_label::{request_session_start, SessionStart};
+use super::session_label::{
+    request_session_start, save_session_start, unix_now, SessionStart, REQUEST_VALIDITY,
+};
 use super::BoxedNotaryIo;
 use crate::config::notary::{NotaryConfig, NotaryMode};
 use anyhow::{Context, Result};
@@ -97,26 +99,32 @@ pub async fn setup(
 }
 
 /// Connect to the notary and, with a GUARD label, get the session admitted.
+/// The notary's SessionStart is saved (fsync'ed) right here, before the MPC
+/// starts: from now on the slot is burnt, and if this run dies the file is
+/// what a watcher needs for `reportAbort`.
 async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<SessionStart>)> {
+    if nc.guard_session.is_some() && matches!(nc.mode, NotaryMode::Ephemeral) {
+        anyhow::bail!(
+            "a GUARD session label needs a remote notary run with --session-log, not the ephemeral one"
+        );
+    }
     let mut io = connect_notary_io(nc).await?;
-    let session_start = match (&nc.guard_session, nc.mode) {
-        (None, _) => None,
-        (Some(label), NotaryMode::Ephemeral) => {
-            tracing::warn!(
-                "GUARD session label {label} ignored: the ephemeral notary keeps no session log"
-            );
-            None
-        }
-        (Some(label), _) => {
-            let start = request_session_start(&mut io, label).await?;
-            info!(
-                "GUARD session {label} admitted by notary {} (startedAt {})",
-                start.notary, start.started_at
-            );
-            Some(start)
-        }
+    let Some(g) = &nc.guard_session else {
+        return Ok((io, None));
     };
-    Ok((io, session_start))
+    let request = g
+        .host_key
+        .sign_request(&g.label, unix_now() + REQUEST_VALIDITY)?;
+    let start = request_session_start(&mut io, &request).await?;
+    info!(
+        "GUARD session {} admitted by notary {} (startedAt {})",
+        g.label, start.notary, start.started.started_at
+    );
+    if let Some(dir) = &g.start_dir {
+        let path = save_session_start(dir, &start)?;
+        debug!("SessionStart saved to {}", path.display());
+    }
+    Ok((io, Some(start)))
 }
 
 async fn connect_notary_io(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {

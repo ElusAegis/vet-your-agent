@@ -36,7 +36,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// Prove model interaction
-    Prove(ProveArgs),
+    Prove(Box<ProveArgs>),
 
     /// Verify model interaction
     Verify(VerifyArgs),
@@ -114,14 +114,37 @@ pub struct NotaryArgs {
 
     /// GUARD session label <chainId>:<account>:<slot>: ask a notary run with
     /// --session-log to admit this session (first started session counts).
+    /// Needs the account's host key (see --guard-host-key-env) and a remote notary.
     #[arg(long = "guard-session", env = "GUARD_SESSION")]
     pub guard_session: Option<crate::tlsn::session_label::SessionLabel>,
+
+    /// Environment variable holding the host's secp256k1 secret key (hex) that
+    /// signs the GUARD SessionRequest (the account's sessionHost)
+    #[arg(long = "guard-host-key-env", default_value = "GUARD_HOST_KEY")]
+    pub guard_host_key_env: String,
 }
 
 impl TryFrom<NotaryArgs> for NotaryConfig {
     type Error = anyhow::Error;
 
     fn try_from(args: NotaryArgs) -> anyhow::Result<Self> {
+        let guard_session = match args.guard_session {
+            None => None,
+            Some(label) => {
+                if matches!(args.mode, NotaryMode::Ephemeral) {
+                    anyhow::bail!(
+                        "--guard-session needs a remote notary run with --session-log, not the ephemeral one"
+                    );
+                }
+                let host_key =
+                    crate::tlsn::session_label::SessionSigner::from_env(&args.guard_host_key_env)?;
+                Some(crate::config::notary::GuardSession {
+                    label,
+                    host_key: std::sync::Arc::new(host_key),
+                    start_dir: None,
+                })
+            }
+        };
         NotaryConfig::builder()
             .domain(args.domain)
             .mode(args.mode)
@@ -132,7 +155,7 @@ impl TryFrom<NotaryArgs> for NotaryConfig {
             .max_decrypted_online(args.max_recv_bytes)
             .max_total_recv(args.max_recv_bytes)
             .max_total_sent(args.max_sent_bytes)
-            .guard_session(args.guard_session)
+            .guard_session(guard_session)
             .build()
             .map_err(Into::into)
     }

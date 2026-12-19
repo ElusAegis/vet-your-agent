@@ -9,7 +9,7 @@ pub mod utils;
 mod verify;
 
 pub use app::run;
-pub use config::notary::{NotaryConfig, NotaryMode};
+pub use config::notary::{GuardSession, NotaryConfig, NotaryMode};
 pub use config::ProveConfig;
 
 pub use prover::{

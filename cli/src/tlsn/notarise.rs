@@ -1,4 +1,5 @@
 use super::disclosure::{full_disclosure_ranges, Disclosure};
+use super::session_label::{eth_address, hex0x, SessionStart};
 use super::setup::ProverSession;
 use anyhow::{anyhow, Context, Result};
 use futures::{AsyncReadExt, AsyncWriteExt};
@@ -129,20 +130,35 @@ pub async fn notarise_session(
         .validate(&attestation, &CryptoProvider::default())
         .context("attestation does not match the request")?;
     if let Some(start) = &session_start {
-        let expected = start.label.extension(start.started_at);
-        let found: Vec<_> = attestation
-            .body
-            .extensions()
-            .filter(|e| e.id == expected.id)
-            .collect();
-        anyhow::ensure!(
-            found == [&expected],
-            "attestation does not carry the admitted guard.session.v1 label {} (startedAt {})",
-            start.label,
-            start.started_at
-        );
+        check_session_start(&attestation, start)?;
     }
 
     debug!("Notarization complete!");
     Ok((attestation, secrets))
+}
+
+/// The attestation must carry exactly the admitted `guard.session.v1` label,
+/// and the SessionStart must be signed by the attestation's notary key.
+fn check_session_start(attestation: &Attestation, start: &SessionStart) -> Result<()> {
+    let expected = start.started.extension();
+    let found: Vec<_> = attestation
+        .body
+        .extensions()
+        .filter(|e| e.id == expected.id)
+        .collect();
+    anyhow::ensure!(
+        found == [&expected],
+        "attestation does not carry the admitted guard.session.v1 label {}",
+        start.started
+    );
+    let key = eth_address(&attestation.body.verifying_key().data)
+        .context("the attestation's notary key")?;
+    let signer = start.recover_signer()?;
+    anyhow::ensure!(
+        signer == key,
+        "SessionStart signed by {}, not by the attestation's notary key {}",
+        hex0x(&signer),
+        hex0x(&key)
+    );
+    Ok(())
 }

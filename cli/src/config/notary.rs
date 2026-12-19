@@ -1,7 +1,9 @@
 use crate::tlsn::notary::NotarySignature;
-use crate::tlsn::session_label::SessionLabel;
+use crate::tlsn::session_label::{SessionLabel, SessionSigner};
 use derive_builder::Builder;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
 use tlsn::config::tls_commit::mpc::NetworkSetting;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -38,12 +40,24 @@ pub struct NotaryConfig {
     /// Signature algorithm to request for the attestation
     #[builder(default)]
     pub signature: NotarySignature,
-    /// GUARD session label v1: send a GRD1 preamble with this
+    /// GUARD session label v1.1: send a host-signed GRD1 preamble for this
     /// (chainId, account, slot) before the session. Only for remote notaries
-    /// run with `--session-log`; ignored (with a warning) by the ephemeral one.
+    /// run with `--session-log`; an error with the ephemeral one. Runtime only
+    /// (holds the host key), never serialised.
     #[builder(default)]
-    #[serde(default)]
-    pub guard_session: Option<SessionLabel>,
+    #[serde(skip)]
+    pub guard_session: Option<GuardSession>,
+}
+
+/// A GUARD session to request from a `--session-log` notary.
+#[derive(Clone, Debug)]
+pub struct GuardSession {
+    pub label: SessionLabel,
+    /// The account's `sessionHost` key; signs the `SessionRequest`.
+    pub host_key: Arc<SessionSigner>,
+    /// Where the notary's SessionStart is saved (fsync'ed) as soon as the
+    /// session is admitted, before the MPC starts. Defaults to the proofs dir.
+    pub start_dir: Option<PathBuf>,
 }
 
 impl NotaryConfig {

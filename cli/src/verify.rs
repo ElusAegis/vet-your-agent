@@ -1,5 +1,5 @@
 use crate::config::VerifyConfig;
-use crate::tlsn::session_label::{self, SessionLabel};
+use crate::tlsn::session_label::{self, StartedSession};
 use anyhow::{Context, Result};
 use dialoguer::console::style;
 use dialoguer::{theme::ColorfulTheme, Input};
@@ -68,9 +68,10 @@ pub(crate) fn run_verify(app_conf: &VerifyConfig) -> Result<()> {
         "Attestation signature algorithm: {}",
         attestation.signature.alg
     )).dim());
-    for (label, started_at) in guard_sessions(&extensions)? {
+    for s in guard_sessions(&extensions)? {
         info!(target: "plain", "{}", style(format!(
-            "GUARD session label (guard.session.v1): {label} startedAt {started_at}"
+            "GUARD session label (guard.session.v1): {} host {} startedAt {}",
+            s.label, session_label::hex0x(&s.host), s.started_at
         )).dim());
     }
 
@@ -139,16 +140,16 @@ pub struct PresentationSummary {
     pub sent_disclosed: Vec<std::ops::Range<usize>>,
     pub recv_disclosed: Vec<std::ops::Range<usize>>,
     /// Decoded `guard.session.v1` extensions (an attester requiring a label
-    /// wants exactly one) as (label, startedAt).
-    pub guard_sessions: Vec<(SessionLabel, u64)>,
+    /// wants exactly one).
+    pub guard_sessions: Vec<StartedSession>,
 }
 
 /// Decode every `guard.session.v1` extension.
-fn guard_sessions(extensions: &[tlsn::attestation::Extension]) -> Result<Vec<(SessionLabel, u64)>> {
+fn guard_sessions(extensions: &[tlsn::attestation::Extension]) -> Result<Vec<StartedSession>> {
     extensions
         .iter()
         .filter(|e| e.id == session_label::EXTENSION_ID)
-        .map(|e| SessionLabel::abi_decode(&e.value))
+        .map(|e| StartedSession::abi_decode(&e.value))
         .collect()
 }
 
