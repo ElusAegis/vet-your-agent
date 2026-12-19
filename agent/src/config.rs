@@ -157,6 +157,10 @@ pub struct GuardSection {
     pub block_timestamp: Option<u64>,
     /// Output directory for presentations and per-slot manifests
     pub out_dir: Option<PathBuf>,
+    /// Session label v1.1: name of the environment variable holding the
+    /// account's sessionHost secret key (hex) that signs each SessionRequest
+    /// (default `GUARD_HOST_KEY`). The key itself never goes in this file.
+    pub host_key_env: Option<String>,
 }
 
 impl AgentConfig {

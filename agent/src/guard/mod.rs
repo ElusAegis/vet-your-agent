@@ -40,11 +40,11 @@ use crate::guard::request::{presentation_problems, ApiShape};
 use crate::portfolio::PortfolioState;
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
-use ai_passport::session_label::{self, SessionLabel, SessionStart};
+use ai_passport::session_label::{self, SessionLabel, SessionSigner, SessionStart};
 use ai_passport::{
     inspect_presentation, with_input_source, AgentProver, ChannelBudget, ChatMessage, Disclosure,
-    InputSource, NotaryMode, PresentationSummary, ProveConfig, Prover, ProverKind, Provider,
-    TlsSingleShotProver, BYTES_PER_TOKEN,
+    GuardSession, InputSource, NotaryMode, PresentationSummary, ProveConfig, Prover, ProverKind,
+    Provider, TlsSingleShotProver, BYTES_PER_TOKEN,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -99,6 +99,8 @@ impl InputSource for OneShot {
 /// Everything fixed across slots.
 struct Run<'a> {
     s: &'a Settings,
+    /// The sessionHost key (session label on).
+    host_key: Option<Arc<SessionSigner>>,
     aid: Aid,
     aid_path: PathBuf,
     system_prompt: String,
@@ -159,6 +161,18 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
             "the session label needs a remote notary run with --session-log, not the ephemeral one"
         );
     }
+    // Session label v1.1: the host (the account's sessionHost) signs each
+    // SessionRequest; without its key the notary refuses every session.
+    let host_key = match s.notary_session_label {
+        true => {
+            let var = g.host_key_env.as_deref().unwrap_or(DEFAULT_HOST_KEY_ENV);
+            let key = SessionSigner::from_env(var)
+                .context("the session label needs the account's sessionHost key")?;
+            info!("  session host {}", hex0x(&key.address));
+            Some(Arc::new(key))
+        }
+        false => None,
+    };
 
     let model_id = match &s.model_id {
         Some(m) if m != &aid.doc.model.model => {
@@ -206,6 +220,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
 
     let run = Run {
         s,
+        host_key,
         aid_path,
         system_prompt,
         model_id,
@@ -318,7 +333,20 @@ impl Run<'_> {
                     manifest_path.display()
                 );
             }
-            std::fs::remove_dir_all(&slot_dir)?;
+            // Keep everything (the notary's SessionStart in particular: it is
+            // evidence for reportAbort): move the old slot directory aside.
+            let aside = self.out_dir.join(format!(
+                "slot-{slot}.replaced-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            ));
+            std::fs::rename(&slot_dir, &aside)
+                .with_context(|| format!("moving {} aside", slot_dir.display()))?;
+            warn!(
+                "--force: the earlier slot {slot} output was moved to {}",
+                aside.display()
+            );
         }
 
         info!("═══ GUARD slot {slot} ═══");
@@ -418,17 +446,21 @@ impl Run<'_> {
             slot,
         };
         let label = match s.notary_session_label {
-            true => Some(label_override()?.unwrap_or(own_label)),
+            true => Some(label_override(s.insecure_test_notary)?.unwrap_or(own_label)),
             false => None,
         };
-        let prover = match label {
-            Some(label) => {
+        let prover = match (label, &self.host_key) {
+            (Some(label), Some(host_key)) => {
                 info!("  session label {label}");
                 let mut notary = s.notary.clone();
-                notary.guard_session = Some(label);
+                notary.guard_session = Some(GuardSession {
+                    label,
+                    host_key: host_key.clone(),
+                    start_dir: Some(slot_dir.clone()),
+                });
                 AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
             }
-            None => crate::build_prover(s)?,
+            _ => crate::build_prover(s)?,
         };
         let presentations = with_input_source(source, prover.run(&config)).await?;
         let reply = reply
@@ -478,7 +510,8 @@ impl Run<'_> {
         problems.extend(check_session_time(&ctx, summary.time, freshness));
         let session_start = match label {
             Some(label) => {
-                let (start, p) = check_session_start(&slot_dir, &label, &summary)?;
+                let host = self.host_key.as_ref().context("host key")?.address;
+                let (start, p) = check_session_start(&slot_dir, &label, &host, &summary)?;
                 problems.extend(p);
                 if label != own_label {
                     problems.push(format!(
@@ -561,13 +594,14 @@ impl Run<'_> {
             // watcher passes to reportAbort(slot, startedAt, signature) if
             // this outcome never lands on-chain.
             "sessionStart": session_start.as_ref().map(|st| json!({
-                "chainId": st.label.chain_id,
-                "account": hex0x(&st.label.account),
-                "slot": st.label.slot,
-                "startedAt": st.started_at,
+                "chainId": st.started.label.chain_id,
+                "account": hex0x(&st.started.label.account),
+                "slot": st.started.label.slot,
+                "host": hex0x(&st.started.host),
+                "startedAt": st.started.started_at,
                 "signature": st.signature,
                 "notary": st.notary,
-                "file": st.label.session_start_file(),
+                "file": st.label().session_start_file(),
             })),
             "presentations": presentations.iter().map(|p| rel(p)).collect::<Vec<_>>(),
             "guardBlock": block_text,
@@ -606,28 +640,39 @@ impl Run<'_> {
 /// Adversarial testing only: `GUARD_SESSION_LABEL_OVERRIDE=<chainId>:<account>:<slot>`
 /// makes the agent ask the notary for that label instead of its own, i.e. what
 /// a host with a patched binary could do to get a second session for a slot
-/// under a label nobody started yet. The agent still flags the mismatch, and an
-/// attester refuses the presentation (its label must equal the GUARD-CONTEXT's
-/// chainId, account and slot). Used by GUARD's local demo.
-fn label_override() -> Result<Option<SessionLabel>> {
-    match std::env::var("GUARD_SESSION_LABEL_OVERRIDE") {
+/// under a label nobody started yet. Honoured only together with
+/// `--insecure-test-notary` (ignored, with a warning, otherwise). The agent
+/// still flags the mismatch, and an attester refuses the presentation (its
+/// label must equal the GUARD-CONTEXT's chainId, account and slot). Used by
+/// GUARD's local demo.
+fn label_override(insecure_test_notary: bool) -> Result<Option<SessionLabel>> {
+    match std::env::var(LABEL_OVERRIDE_ENV) {
         Ok(v) if !v.is_empty() => {
+            if !insecure_test_notary {
+                warn!("  {LABEL_OVERRIDE_ENV} ignored: it is honoured only with --insecure-test-notary");
+                return Ok(None);
+            }
             let label: SessionLabel = v
                 .parse()
-                .with_context(|| format!("GUARD_SESSION_LABEL_OVERRIDE={v}"))?;
-            warn!("  GUARD_SESSION_LABEL_OVERRIDE: asking the notary for {label}");
+                .with_context(|| format!("{LABEL_OVERRIDE_ENV}={v}"))?;
+            warn!("  {LABEL_OVERRIDE_ENV}: asking the notary for {label}");
             Ok(Some(label))
         }
         _ => Ok(None),
     }
 }
 
+const LABEL_OVERRIDE_ENV: &str = "GUARD_SESSION_LABEL_OVERRIDE";
+/// Default environment variable holding the sessionHost key (`[guard] host_key_env`).
+pub const DEFAULT_HOST_KEY_ENV: &str = "GUARD_HOST_KEY";
+
 /// Read the SessionStart the prover saved and check it against the
-/// presentation: one `guard.session.v1` label equal to ours with the same
-/// startedAt, signed by the attestation's notary key.
+/// presentation: one `guard.session.v1` start equal to ours (label, host,
+/// startedAt), signed by the attestation's notary key.
 fn check_session_start(
     slot_dir: &Path,
     label: &SessionLabel,
+    host: &[u8; 20],
     summary: &PresentationSummary,
 ) -> Result<(SessionStart, Vec<String>)> {
     let path = slot_dir.join(label.session_start_file());
@@ -636,18 +681,26 @@ fn check_session_start(
     )
     .with_context(|| format!("decoding {}", path.display()))?;
     let mut problems = Vec::new();
-    if start.label != *label {
-        problems.push(format!("SessionStart is for {}, not {label}", start.label));
-    }
-    if summary.guard_sessions != [(*label, start.started_at)] {
+    if start.label() != *label {
         problems.push(format!(
-            "presentation labels {:?} are not exactly [{label} startedAt {}]",
-            summary.guard_sessions, start.started_at
+            "SessionStart is for {}, not {label}",
+            start.label()
         ));
     }
-    let sig = hex::decode(start.signature.trim_start_matches("0x"))
-        .context("SessionStart signature hex")?;
-    let signer = session_label::recover_signer(label, start.started_at, &sig)?;
+    if start.started.host != *host {
+        problems.push(format!(
+            "SessionStart is for host {}, not {}",
+            hex0x(&start.started.host),
+            hex0x(host)
+        ));
+    }
+    if summary.guard_sessions != [start.started] {
+        problems.push(format!(
+            "presentation labels {:?} are not exactly [{}]",
+            summary.guard_sessions, start.started
+        ));
+    }
+    let signer = start.recover_signer()?;
     let notary = session_label::eth_address(&summary.notary_key)?;
     if signer != notary {
         problems.push(format!(
@@ -736,42 +789,76 @@ mod tests {
 
     #[test]
     fn session_start_is_checked_against_the_presentation() {
-        use ai_passport::session_label::{save_session_start, SessionSigner};
+        use ai_passport::session_label::{save_session_start, StartedSession};
         let dir = std::env::temp_dir().join(format!("guard-ss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let label: SessionLabel = "31337:0x00000000000000000000000000000000000000a1:100"
             .parse()
             .unwrap();
+        let host = SessionSigner::new(&[0x48; 32]).unwrap().address;
         let signer = SessionSigner::new(&[0x4e; 32]).unwrap();
-        let sig = signer.sign(&label, 1_766_000_000).unwrap();
+        let started = StartedSession {
+            label,
+            host,
+            started_at: 1_766_000_000,
+        };
         save_session_start(
             &dir,
             &SessionStart {
-                label,
-                started_at: 1_766_000_000,
-                signature: hex0x(&sig),
+                started,
+                signature: hex0x(&signer.sign_start(&started).unwrap()),
                 notary: hex0x(&signer.address),
             },
         )
         .unwrap();
         let mut summary = crate::guard::request::tests::summary("", 0..0);
         summary.notary_key = signer.public_key_sec1();
-        summary.guard_sessions = vec![(label, 1_766_000_000)];
-        let (start, problems) = check_session_start(&dir, &label, &summary).unwrap();
+        summary.guard_sessions = vec![started];
+        let (start, problems) = check_session_start(&dir, &label, &host, &summary).unwrap();
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(start.started_at, 1_766_000_000);
-        // Wrong startedAt in the attestation, another notary key, a missing label.
-        summary.guard_sessions = vec![(label, 1_766_000_001)];
+        assert_eq!(start.started.started_at, 1_766_000_000);
+        // Another host than ours.
         assert_eq!(
-            check_session_start(&dir, &label, &summary).unwrap().1.len(),
+            check_session_start(&dir, &label, &[1; 20], &summary)
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+        // Wrong startedAt in the attestation, another notary key, a missing label.
+        summary.guard_sessions = vec![StartedSession {
+            started_at: 1_766_000_001,
+            ..started
+        }];
+        assert_eq!(
+            check_session_start(&dir, &label, &host, &summary)
+                .unwrap()
+                .1
+                .len(),
             1
         );
         summary.guard_sessions = vec![];
         summary.notary_key = SessionSigner::new(&[0x11; 32]).unwrap().public_key_sec1();
         assert_eq!(
-            check_session_start(&dir, &label, &summary).unwrap().1.len(),
+            check_session_start(&dir, &label, &host, &summary)
+                .unwrap()
+                .1
+                .len(),
             2
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn label_override_needs_the_insecure_test_notary_flag() {
+        std::env::set_var(
+            LABEL_OVERRIDE_ENV,
+            "1:0x00000000000000000000000000000000000000a1:2",
+        );
+        assert_eq!(label_override(false).unwrap(), None);
+        assert_eq!(label_override(true).unwrap().map(|l| l.slot), Some(2));
+        std::env::remove_var(LABEL_OVERRIDE_ENV);
+        assert_eq!(label_override(true).unwrap(), None);
     }
 
     #[test]

@@ -26,8 +26,10 @@ port = 7047
 signature = "secp256k1eth"  # secp256k1 | secp256k1eth (ecrecover-compatible; needed by GUARD)
 max_sent_kib = 64
 max_recv_kib = 64
-# GUARD session label v1: the notary (run with --session-log) admits only the first
-# session per (chainId, account, slot) and signs a SessionStart (manifest.sessionStart).
+# GUARD session label v1.1: the notary (run with --session-log --session-rpc) admits only the
+# first session per (chainId, account, slot), for the account's sessionHost and its current
+# slot, and signs a SessionStart (manifest.sessionStart). The host key is read from the
+# environment variable named by [guard] host_key_env (default GUARD_HOST_KEY).
 # session_label = true
 
 [proxy]                 # attestation (TEE) proxy: tools with attestation = "proxy", prover = "proxy"
@@ -63,6 +65,7 @@ price_usd = 3500.0
 aid = "guard/aid.example.json"
 system_prompt = "guard/system-prompt.txt"
 chain_id = 31337
+# host_key_env = "GUARD_HOST_KEY"   # session label: env var with the sessionHost secret key
 account = "0x00000000000000000000000000000000000000a1"
 identity_registry = "0x00000000000000000000000000000000000000b1"
 agent_id = "1"
