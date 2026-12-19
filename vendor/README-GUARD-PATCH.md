@@ -22,7 +22,7 @@ connection began after drand round R was published, without trusting the notary'
 Stock tlsn draws the client random inside `MpcTlsLeader::alloc()` (`Random::new()`), and the follower
 takes whatever the leader sends in `Message::SetClientRandom`. Neither can be set from outside.
 
-## What changed (`guard-patch.diff`, 37 + 76 diff lines)
+## What changed (`guard-patch.diff`: 31 changed lines in tlsn-mpc-tls, 66 in tlsn, src only)
 
 `tlsn-mpc-tls` (src only):
 - `Config` gains `client_random: Option<[u8; 32]>` (builder setter `client_random([u8; 32])`, default None).

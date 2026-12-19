@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
-# Local end-to-end test of GUARD session label v1.1 ("first started session
-# counts"): anvil with a stand-in GuardAccount (sessionPolicy/paused/nextSlot
-# from storage), a notary with --session-log/--session-rpc/--session-feed, two
+# Local end-to-end test of GUARD session label v1.2 ("first started session
+# counts", drand + notary nonce in the TLS client random): a local drand
+# beacon (drand-local, quicknet scheme, test key), anvil with a stand-in
+# GuardAccount (sessionPolicy/paused/nextSlot from storage), a notary with
+# --session-log/--session-rpc/--session-feed/--drand-url/--drand-chain, two
 # provers for the same (chainId, account, slot) -> one admitted and attested,
 # one refused; a stranger (not the sessionHost) and a lookahead slot are
 # refused without touching the log; the feed serves the start; the log
 # survives a restart; the agent's GUARD mode records the SessionStart.
 # The notary runs behind TLS (throw-away CA, trusted via TLSN_EXTRA_ROOT_CA):
 # a --session-log notary refuses plaintext, and so do the prover and agent.
+# v1.2: the start (log, feed, prover's file) carries the drand round, nonce
+# and client random; the presentation's server identity proof carries that
+# client random and a guard.session.v2 extension re-derives it; the agent's
+# manifest records drandRound/clientRandom/finishedAt/roundTime; the feed
+# returns the newest starts by default. The in-process MPC test (wrong client
+# random refused by the notary) runs too (E2E_MPC_TEST=0 skips it).
 # Also times `ai-passport prove` with and without the label (both over TLS).
 #
 #   scripts/e2e-session-label.sh [BIN_DIR]     # default: target/release
@@ -23,6 +31,7 @@ NOTARY_PORT_LOG="${NOTARY_PORT_LOG:-7048}"
 NOTARY_PORT_PLAIN="${NOTARY_PORT_PLAIN:-7049}"
 FEED_PORT="${FEED_PORT:-7050}"
 ANVIL_PORT="${ANVIL_PORT:-8546}"
+DRAND_PORT="${DRAND_PORT:-8081}"
 export PATH="$PATH:$HOME/.foundry/bin"
 command -v anvil > /dev/null && command -v cast > /dev/null || { echo "needs Foundry (anvil, cast)"; exit 1; }
 TIMING_RUNS="${TIMING_RUNS:-5}"
@@ -59,6 +68,16 @@ export NO_PROXY="localhost,127.0.0.1${NO_PROXY:+,$NO_PROXY}" no_proxy="localhost
 MODEL_SERVER_TLS_CERT=fullchain.pem MODEL_SERVER_TLS_KEY=server.key \
   "$BIN_DIR/model-server" > model-server.log 2>&1 & PIDS+=($!)
 
+# drand: a local beacon with drand's quicknet scheme and a TEST key (the real
+# quicknet, api.drand.sh, is not reachable here). The notary and the agent pin
+# its chain info.
+"$BIN_DIR/drand-local" --listen "127.0.0.1:$DRAND_PORT" --period 3 --write-info drand-info.json \
+  > drand.log 2>&1 & PIDS+=($!)
+wait_port "$DRAND_PORT"
+DRAND="http://127.0.0.1:$DRAND_PORT"
+jq -e '.schemeID == "bls-unchained-g1-rfc9380" and (.public_key | length) == 192' drand-info.json > /dev/null \
+  || { echo "bad drand chain info"; cat drand-info.json; exit 1; }
+
 # Chain: anvil, and at ACCOUNT a stand-in GuardAccount whose storage slots
 # 0..6 are sessionNotary, sessionHost, abortGrace, abortPenalty,
 # reporterReward, nextSlot, paused (same code as notary/tests/session_log.rs).
@@ -87,6 +106,7 @@ NOTARY_TLS=(--tls-cert fullchain.pem --tls-key server.key)
 start_log_notary() {
   "$BIN_DIR/notary" --listen 127.0.0.1 --port "$NOTARY_PORT_LOG" --signing-key notary.key "${NOTARY_TLS[@]}" \
     --session-log sessions.jsonl --session-rpc "$RPC" --session-feed "127.0.0.1:$FEED_PORT" \
+    --drand-url "$DRAND" --drand-chain drand-info.json \
     >> notary-log.log 2>&1 & NOTARY_LOG_PID=$!; PIDS+=($NOTARY_LOG_PID)
   wait_port "$NOTARY_PORT_LOG"
 }
@@ -120,15 +140,27 @@ echo "    notary: --session-log without TLS refused; prover: --guard-session ove
 
 echo "=== two provers, same label 31337:$ACCOUNT:7"
 rm -rf proofs
-prove first "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:7" \
+prove first "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:7" --guard-drand-chain drand-info.json \
   || { echo "first prover failed"; tail -30 first.log; tail -20 notary-log.log; exit 1; }
 [ "$(proofs_of | wc -l)" = 1 ] || { echo "expected one proof"; exit 1; }
 SS="proofs/session-start-31337-$ACCOUNT-7.json"
 [ -f "$SS" ] || { echo "missing $SS"; ls proofs; exit 1; }
 "$BIN_DIR/ai-passport" verify "$(proofs_of)" --expect-key "$NOTARY_PUB" > first.verify.log 2>&1 \
   || { echo "verify failed"; cat first.verify.log; exit 1; }
-grep -q "GUARD session label (guard.session.v1): 31337:$ACCOUNT:7 host $(echo "$HOST_ADDR" | tr A-F a-f) startedAt $(jq -r .startedAt "$SS")" first.verify.log \
-  || { echo "label not in the attestation"; cat first.verify.log; exit 1; }
+# v1.2: the start carries drandRound/nonce/clientRandom; the presentation's
+# TLS handshake used exactly that client random (verify checks it against
+# the server identity proof and the guard.session.v2 extension).
+jq -e '(.drandRound > 0) and (.clientRandom | length) == 66 and (.nonce | length) == 66
+       and (.drandSignature | length) == 98' "$SS" > /dev/null || { echo "start without v1.2 entropy"; cat "$SS"; exit 1; }
+CR="$(jq -r .clientRandom "$SS")"; ROUND="$(jq -r .drandRound "$SS")"
+grep -q "GUARD session label (guard.session.v2): 31337:$ACCOUNT:7 host $(echo "$HOST_ADDR" | tr A-F a-f) startedAt $(jq -r .startedAt "$SS") finishedAt [0-9]* drandRound $ROUND clientRandom $CR (matches the TLS handshake)" first.verify.log \
+  || { echo "label/client random not in the attestation"; cat first.verify.log; exit 1; }
+grep -q "\"clientRandom\":\"$CR\"" sessions.jsonl || { echo "client random not in the notary's log"; cat sessions.jsonl; exit 1; }
+# The drand round really is the local beacon's (BLS signature), round time <= startedAt.
+[ "$(curl -sf --noproxy '*' "$DRAND/public/$ROUND" | jq -r .signature)" = "$(jq -r .drandSignature "$SS" | cut -c3-)" ] \
+  || { echo "drand signature differs from the beacon's round $ROUND"; exit 1; }
+ROUND_TIME=$(( $(jq .genesis_time drand-info.json) + (ROUND - 1) * $(jq .period drand-info.json) ))
+[ "$ROUND_TIME" -le "$(jq .startedAt "$SS")" ] || { echo "drand round after startedAt"; exit 1; }
 mv proofs proofs-first
 SS="proofs-first/session-start-31337-$ACCOUNT-7.json"
 if prove second "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:7"; then
@@ -154,9 +186,12 @@ grep -q "is not the account's nextSlot 8" lookahead.log || { echo "expected the 
 FEED="http://127.0.0.1:$FEED_PORT"
 [ "$(curl -sf --noproxy '*' "$FEED/sessions/31337/$ACCOUNT/7" | jq -r .signature)" = "$(jq -r .signature "$SS")" ] \
   || { echo "feed does not serve the start"; exit 1; }
+[ "$(curl -sf --noproxy '*' "$FEED/sessions/31337/$ACCOUNT/7" | jq -r .clientRandom)" = "$CR" ] \
+  || { echo "feed does not serve the client random"; exit 1; }
 [ "$(curl -sf --noproxy '*' "$FEED/sessions?chainId=31337&account=$ACCOUNT" | jq length)" = 1 ] || { echo "feed list"; exit 1; }
 [ "$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' "$FEED/sessions/31337/$ACCOUNT/8")" = 404 ] || { echo "feed 404"; exit 1; }
 echo "    first admitted + attested (startedAt $(jq .startedAt "$SS"), signer $(jq -r .notary "$SS"), host $(jq -r .host "$SS"));"
+echo "    drand round $ROUND (round time $ROUND_TIME), clientRandom $CR in log, feed, start and the TLS handshake;"
 echo "    second refused; unlabelled refused; stranger host refused; lookahead slot refused; log untouched; feed: $(curl -sf --noproxy '*' "$FEED/stats")"
 
 echo "=== restart: the log is reloaded"
@@ -201,6 +236,7 @@ port = $NOTARY_PORT_LOG
 signature = "secp256k1eth"
 session_label = true
 session_feed = "http://127.0.0.1:$FEED_PORT"
+drand_chain = "drand-info.json"
 [tools]
 enabled = ["portfolio"]
 [portfolio]
@@ -240,7 +276,11 @@ timeout 600 "$BIN_DIR/agent" --config agent.toml > guard.log 2>&1 \
 M=guard-out/slot-100/manifest.json
 jq -e '.accepted and .sessionStart.slot == 100 and .sessionStart.chainId == 31337
        and .sessionStart.account == "'"$ACCOUNT"'" and (.sessionStart.signature | length) == 132
-       and (.sessionStart.host | ascii_downcase) == ("'"$HOST_ADDR"'" | ascii_downcase)' "$M" > /dev/null \
+       and (.sessionStart.host | ascii_downcase) == ("'"$HOST_ADDR"'" | ascii_downcase)
+       and .sessionStart.drandRound > 0 and (.sessionStart.clientRandom | length) == 66
+       and (.sessionStart.nonce | length) == 66 and .sessionStart.roundTime <= .sessionStart.startedAt
+       and .sessionStart.startedAt <= .sessionStart.finishedAt
+       and .sessionStart.drandChain == "'"$(jq -r .hash drand-info.json)"'"' "$M" > /dev/null \
   || { echo "manifest without a valid sessionStart"; jq '{accepted, problems, sessionStart}' "$M"; exit 1; }
 # A second agent (another host, fresh out dir) for the same slot is refused.
 write_agent_toml agent2.toml guard-out2
@@ -248,7 +288,7 @@ if timeout 300 "$BIN_DIR/agent" --config agent2.toml > guard2.log 2>&1; then
   echo "second agent for slot 100 admitted"; exit 1
 fi
 grep -q "slot already started" guard2.log || { echo "expected refusal"; tail -20 guard2.log; exit 1; }
-echo "    slot 100 decided with sessionStart (startedAt $(jq .sessionStart.startedAt "$M")); a second agent for slot 100 refused"
+echo "    slot 100 decided with sessionStart (startedAt $(jq .sessionStart.startedAt "$M"), drandRound $(jq .sessionStart.drandRound "$M"), finishedAt $(jq .sessionStart.finishedAt "$M")); a second agent for slot 100 refused"
 
 echo "=== timing: ai-passport prove, $TIMING_RUNS runs each (release, localhost, TLS to the notary)"
 ms() { echo $(( $(date +%s%N) / 1000000 )); }
@@ -260,10 +300,20 @@ for i in $(seq 1 "$TIMING_RUNS"); do
   echo $(( $(ms) - t0 )) >> t-plain
   set_next_slot $((1000 + i))
   rm -rf proofs; t0=$(ms)
-  prove "time-label-$i" "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:$((1000 + i))" \
+  prove "time-label-$i" "$NOTARY_PORT_LOG" --guard-session "31337:$ACCOUNT:$((1000 + i))" --guard-drand-chain drand-info.json \
     || { echo "labelled prove failed"; tail time-label-$i.log; exit 1; }
   echo $(( $(ms) - t0 )) >> t-label
 done
 echo "    without label: $(stats < t-plain)   [$(tr '\n' ' ' < t-plain)]"
 echo "    with label:    $(stats < t-label)   [$(tr '\n' ' ' < t-label)]"
+# The feed without fromSlot returns the NEWEST starts (round-3 L-2).
+NEWEST="$(curl -sf --noproxy '*' "$FEED/sessions?chainId=31337&account=$ACCOUNT&limit=2" | jq -c 'map(.slot)')"
+[ "$NEWEST" = "[$((1000 + TIMING_RUNS - 1)),$((1000 + TIMING_RUNS))]" ] || { echo "feed default is not the newest: $NEWEST"; exit 1; }
+echo "    feed ?limit=2 (no fromSlot): slots $NEWEST (newest)"
+if [ "${E2E_MPC_TEST:-1}" = 1 ]; then
+  echo "=== MPC-TLS with a wrong / the notary's client random (cargo test --release, in process)"
+  (cd "$REPO" && cargo test --release --locked -q -p ai-passport --test client_random_mpc -- --nocapture 2>&1) > mpc-test.log \
+    || { echo "client_random_mpc failed"; tail -30 mpc-test.log; exit 1; }
+  grep -oE "(notary: .*client random mismatch.*|presentation: .*)" mpc-test.log | sed "s/^/    /" | cut -c1-200
+fi
 echo "=== all session-label e2e cases passed"
