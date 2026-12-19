@@ -16,7 +16,7 @@ use futures::{AsyncReadExt, AsyncWriteExt};
 use serde::{Deserialize, Serialize};
 use tlsn::attestation::request::Request as AttestationRequest;
 use tlsn::attestation::signing::SignatureAlgId;
-use tlsn::attestation::{Attestation, AttestationConfig, CryptoProvider};
+use tlsn::attestation::{Attestation, AttestationConfig, CryptoProvider, Extension};
 use tlsn::config::verifier::VerifierConfig;
 use tlsn::connection::{CertBinding, ConnectionInfo, TranscriptLength};
 use tlsn::transcript::ContentType;
@@ -58,7 +58,15 @@ pub struct NotaryPolicy {
 }
 
 /// Serve one notarization over `socket`.
-pub async fn notarize<S: NotaryIo>(socket: S, policy: &NotaryPolicy) -> Result<()> {
+///
+/// `extension` is added to the attestation by the notary itself (e.g. the
+/// GUARD `guard.session.v1` label); extensions requested by the prover are
+/// still rejected by tlsn's default validator.
+pub async fn notarize<S: NotaryIo>(
+    socket: S,
+    policy: &NotaryPolicy,
+    extension: Option<Extension>,
+) -> Result<()> {
     let session = Session::new(socket);
     let (driver, mut handle) = session.split();
     let driver_task = tokio::spawn(driver);
@@ -159,6 +167,9 @@ pub async fn notarize<S: NotaryIo>(socket: S, policy: &NotaryPolicy) -> Result<(
         })
         .server_ephemeral_key(binding.server_ephemeral_key.clone())
         .transcript_commitments(transcript_commitments);
+    if let Some(ext) = extension {
+        builder.extension(ext);
+    }
     let attestation = builder.build(&provider)?;
 
     socket.write_all(&bincode::serialize(&attestation)?).await?;

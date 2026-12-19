@@ -144,7 +144,7 @@ fn setup_ephemeral_notary(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
     };
 
     tokio::spawn(async move {
-        if let Err(e) = notarize(notary_sock.compat(), &policy).await {
+        if let Err(e) = notarize(notary_sock.compat(), &policy, None).await {
             tracing::error!("ephemeral notary failed: {e:#}");
         }
     });

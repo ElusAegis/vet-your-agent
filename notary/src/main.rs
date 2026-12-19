@@ -6,10 +6,11 @@
 //! (or `remote` when `--tls-cert/--tls-key` are given).
 
 use ai_passport::notary::{notarize, root_store, NotaryPolicy, NotarySignature};
+use ai_passport::session_label::{serve_preamble, SessionLog, SessionSigner};
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use k256::{pkcs8::DecodePrivateKey, SecretKey};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::compat::TokioAsyncReadCompatExt;
@@ -72,7 +73,24 @@ struct Args {
     /// TLS private key (PEM)
     #[arg(long, env = "NOTARY_TLS_KEY", requires = "tls_cert")]
     tls_key: Option<PathBuf>,
+
+    /// GUARD session label v1: admit at most one session per
+    /// (chainId, account, slot). Every stream must start with a GRD1 preamble;
+    /// admissions (and refusals) are appended to this JSON-lines log, fsync'ed
+    /// before replying, and reloaded on start.
+    #[arg(long, env = "NOTARY_SESSION_LOG")]
+    session_log: Option<PathBuf>,
 }
+
+/// Session-label state, present with `--session-log`.
+#[derive(Clone)]
+struct Guard {
+    log: Arc<SessionLog>,
+    signer: Arc<SessionSigner>,
+}
+
+/// How long a client may take to send its GRD1 preamble.
+const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -111,6 +129,24 @@ async fn main() -> Result<()> {
         root_store: root_store()?,
     });
 
+    let guard = match &args.session_log {
+        Some(path) => {
+            let log = SessionLog::open(path)?;
+            let signer = SessionSigner::new(&policy.signing_key)?;
+            info!(
+                "session log {} ({} started label(s)), SessionStart signer 0x{}",
+                path.display(),
+                log.len(),
+                to_hex(&signer.address)
+            );
+            Some(Guard {
+                log: Arc::new(log),
+                signer: Arc::new(signer),
+            })
+        }
+        None => None,
+    };
+
     let acceptor = match (&args.tls_cert, &args.tls_key) {
         (Some(cert), Some(key)) => Some(tls_acceptor(cert, key)?),
         _ => None,
@@ -131,14 +167,16 @@ async fn main() -> Result<()> {
         tcp.set_nodelay(true)?;
         let policy = policy.clone();
         let acceptor = acceptor.clone();
+        let guard = guard.clone();
         tokio::spawn(async move {
             info!("notarization started for {peer}");
+            let peer = peer.to_string();
             let res = match acceptor {
                 Some(acceptor) => match acceptor.accept(tcp).await {
-                    Ok(tls) => notarize(tls.compat(), &policy).await,
+                    Ok(tls) => serve(tls.compat(), &policy, guard.as_ref(), &peer).await,
                     Err(e) => Err(e.into()),
                 },
-                None => notarize(tcp.compat(), &policy).await,
+                None => serve(tcp.compat(), &policy, guard.as_ref(), &peer).await,
             };
             match res {
                 Ok(()) => info!("notarization finished for {peer}"),
@@ -146,6 +184,29 @@ async fn main() -> Result<()> {
             }
         });
     }
+}
+
+/// With `--session-log`, admit the GRD1 label first and attest it.
+async fn serve<S: ai_passport::notary::NotaryIo>(
+    mut io: S,
+    policy: &NotaryPolicy,
+    guard: Option<&Guard>,
+    peer: &str,
+) -> Result<()> {
+    let extension = match guard {
+        None => None,
+        Some(g) => {
+            let (label, started_at) = tokio::time::timeout(
+                PREAMBLE_TIMEOUT,
+                serve_preamble(&mut io, &g.log, &g.signer, peer),
+            )
+            .await
+            .context("GRD1 preamble timed out")??;
+            info!("session admitted for {peer}: {label} startedAt={started_at}");
+            Some(label.extension(started_at))
+        }
+    };
+    notarize(io, policy, extension).await
 }
 
 fn tls_acceptor(cert: &PathBuf, key: &PathBuf) -> Result<TlsAcceptor> {

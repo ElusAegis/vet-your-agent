@@ -27,6 +27,7 @@ pub use verify::{inspect_presentation, PresentationSummary};
 pub mod notary {
     pub use crate::tlsn::notary::{notarize, NotaryPolicy, NotarySignature};
     pub use crate::tlsn::roots::{root_store, EXTRA_ROOT_CA_ENV};
+    pub use crate::tlsn::NotaryIo;
 }
 pub use ::tlsn::config::tls_commit::mpc::NetworkSetting;
 pub use ui::io_input::{with_input_source, InputSource, StdinInputSource, VecInputSource};
