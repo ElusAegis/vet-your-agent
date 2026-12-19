@@ -3,6 +3,7 @@ pub mod notarise;
 pub mod notary;
 pub mod roots;
 pub mod save_proof;
+pub mod session_label;
 pub mod setup;
 
 use futures::{AsyncRead, AsyncWrite};

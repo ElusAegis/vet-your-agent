@@ -28,6 +28,7 @@ chrono = { workspace = true }
 
 # --- Crypto ---
 k256 = { workspace = true }
+tiny-keccak = { version = "2", features = ["keccak"] }
 
 # --- Networking (HTTP) ---
 hyper = { workspace = true }
