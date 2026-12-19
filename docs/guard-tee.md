@@ -6,7 +6,7 @@ This page covers the agent side.
 
 In short: k-of-n witnesses admit at most one quoted enclave per `(chainId, account, slot)` and each hands it an
 encrypted entropy share. The enclave mixes the shares with a drand round into a seed, reads balances and oracle
-prices at one block, makes one model call, settles the decision, and escrows its signed outcome encrypted to the
+prices at the last block at or before the drand round's time, makes one model call, settles the decision, and escrows its signed outcome encrypted to the
 witnesses. The host only relays ciphertexts. The platform is simulated (`guard-sim-tee/1`); it is not a security
 boundary.
 

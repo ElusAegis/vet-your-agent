@@ -271,11 +271,25 @@ impl Enclave {
             "RPC chain id {chain_id} != label {}",
             s.label.chain_id
         );
-        let block = provider
+        // The last block at or before the round's time: the inputs are pinned to the round, so the host cannot
+        // pick a market state after picking the round (witnesses check the same rule).
+        let round_time = self.cfg.drand.genesis_time + (s.drand_round - 1) * self.cfg.drand.period;
+        let mut block = provider
             .get_block_by_number(BlockNumberOrTag::Latest)
             .await
             .context("latest block")?
             .context("no latest block")?;
+        while block.header.timestamp > round_time {
+            ensure!(
+                block.header.number > 0,
+                "no block at or before the round time {round_time}"
+            );
+            block = provider
+                .get_block_by_number(BlockNumberOrTag::Number(block.header.number - 1))
+                .await
+                .context("block before the round")?
+                .context("missing block")?;
+        }
         let (bn, bh, bts) = (
             block.header.number,
             block.header.hash,

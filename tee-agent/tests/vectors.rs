@@ -5,7 +5,7 @@ use alloy::primitives::{hex, Address, B256};
 use k256::SecretKey;
 use serde_json::Value;
 use tee_agent::crypto::{self, open, public_sec1};
-use tee_agent::decision::{parse_distribution, pick};
+use tee_agent::decision::{parse_candidates, parse_distribution, pick};
 use tee_agent::wire::{self, Admission, AdmitRequest, Label, Quote, RevealedShare};
 
 fn v() -> Value {
@@ -65,6 +65,17 @@ fn quote_request_admissions() {
         let adm: Admission = serde_json::from_value(a["admission"].clone()).unwrap();
         assert_eq!(adm.digest(), b(&a["digest"]));
         adm.verify().unwrap();
+        // The share the witness revealed matches its commitment.
+        let share = v["shares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["witness"].as_str().unwrap().parse::<Address>().unwrap() == adm.witness)
+            .unwrap();
+        assert_eq!(
+            wire::share_commit(adm.enclave, b(&share["share"])),
+            adm.share_commit
+        );
     }
 }
 
@@ -84,6 +95,11 @@ fn seed_draw_and_pick() {
     let seed = wire::seed(&label, b(&v["drandRandomness"]).0, &shares).unwrap();
     assert_eq!(seed, b(&v["seed"]));
     assert_eq!(wire::draw(seed), v["draw"].as_u64().unwrap());
+
+    let c = &v["candidates"];
+    let parsed: Vec<(String, String)> = parse_candidates(c["text"].as_str().unwrap()).unwrap();
+    let want: Vec<(String, String)> = serde_json::from_value(c["parsed"].clone()).unwrap();
+    assert_eq!(parsed, want);
 
     let d = &v["distribution"];
     let ids: Vec<String> = serde_json::from_value(d["ids"].clone()).unwrap();

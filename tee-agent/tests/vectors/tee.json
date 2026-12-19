@@ -80,6 +80,19 @@
   },
   "admitRequestDigest": "0xd85eca55050b31bce93acc824134b6154a740a2865fe4c7e323363369d9bbcff",
   "aidHash": "0xe137cd1bc69e884b70789e49d07b323d98ac780789cb71f3b03bb43db6ecf404",
+  "candidates": {
+    "parsed": [
+      [
+        "a",
+        "{\"target\":\"0x01\"}"
+      ],
+      [
+        "b",
+        "{\"x\": 1}"
+      ]
+    ],
+    "text": "intro\nCANDIDATE a {\"target\":\"0x01\"}\nnot a candidate\nCANDIDATE b {\"x\": 1}\n"
+  },
   "distribution": {
     "ids": [
       "a",

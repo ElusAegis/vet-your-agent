@@ -324,6 +324,30 @@ impl Host {
 
         let t = Instant::now();
         let mut beacon = self.drand.latest().await.context("drand latest")?;
+        // Inputs are read at the last block at or before the round's time, so an honest host waits for a round
+        // after the chain's latest block (e.g. the previous slot's execution); otherwise it would decide on stale
+        // balances.
+        {
+            let p = ProviderBuilder::new().connect_http(self.rpc.parse()?);
+            let head = p
+                .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
+                .await?
+                .context("no latest block")?
+                .header
+                .timestamp;
+            let info = &self.drand.info;
+            let rt = |r: u64| info.genesis_time + (r - 1) * info.period;
+            for _ in 0..4 {
+                if rt(beacon.round) >= head {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    (head + 1).saturating_sub(rt(beacon.round)).min(info.period) * 1000 + 200,
+                ))
+                .await;
+                beacon = self.drand.latest().await.context("drand latest")?;
+            }
+        }
         if attack == Attack::StaleRound {
             let info = &self.drand.info;
             let back = 3 + 120 / info.period.max(1);
@@ -443,7 +467,7 @@ impl Host {
             for (i, w) in self.witnesses.iter().enumerate() {
                 let b = self
                     .drand
-                    .fetch(Some(beacon.round.saturating_sub(i as u64).max(1)))
+                    .fetch(Some(beacon.round.saturating_sub((i % 2) as u64).max(1)))
                     .await
                     .context("drand round")?;
                 rounds.push(b.round);
@@ -744,7 +768,7 @@ pub async fn report_abort(
     }
     // Witnesses that admitted on different drand rounds hold starts on different times. Each re-signs at any
     // later time it has reached, so ask them all for the latest start before looking for a quorum.
-    if !missed {
+    {
         if let Some(latest) = starts.iter().map(|s| s.started_at).max() {
             if starts.iter().any(|s| s.started_at != latest) {
                 let mut again = Vec::new();
