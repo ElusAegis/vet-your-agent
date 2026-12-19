@@ -566,6 +566,7 @@ impl Run<'_> {
                     &host,
                     &summary,
                     s.drand_chain.as_ref(),
+                    s.max_session_age,
                 )?;
                 problems.extend(checked.problems.iter().cloned());
                 if label != own_label {
@@ -926,7 +927,7 @@ struct SessionCheck {
 
 /// The longest an admitted session may run, from its drand round's time to
 /// the notary's finishedAt (spec v1.2 K: the attester's `--max-session-age`
-/// default).
+/// default); `--max-session-age` / `[notary] max_session_age_secs` override it.
 pub const MAX_SESSION_AGE_SECS: u64 = 60;
 
 /// Read the SessionStart the prover saved and check it against the
@@ -936,13 +937,14 @@ pub const MAX_SESSION_AGE_SECS: u64 = 60;
 /// equal to the derivation, startedAt <= connection time <= finishedAt,
 /// signed by the attestation's notary key; with `drand` also the drand
 /// signature, roundTime(R) <= connection time and finishedAt - roundTime(R)
-/// <= [`MAX_SESSION_AGE_SECS`].
+/// <= `max_age` (default [`MAX_SESSION_AGE_SECS`]).
 fn check_session_start(
     slot_dir: &Path,
     label: &SessionLabel,
     host: &[u8; 20],
     summary: &PresentationSummary,
     drand: Option<&ChainInfo>,
+    max_age: u64,
 ) -> Result<SessionCheck> {
     let path = slot_dir.join(label.session_start_file());
     let start: SessionStart = serde_json::from_str(
@@ -1020,9 +1022,9 @@ fn check_session_start(
                             e.drand_round
                         ));
                     }
-                    if x.finished_at.saturating_sub(rt) > MAX_SESSION_AGE_SECS {
+                    if x.finished_at.saturating_sub(rt) > max_age {
                         problems.push(format!(
-                            "session took {} s from drand round {} to finishedAt (max {MAX_SESSION_AGE_SECS})",
+                            "session took {} s from drand round {} to finishedAt (max {max_age})",
                             x.finished_at.saturating_sub(rt),
                             e.drand_round
                         ));
@@ -1165,9 +1167,12 @@ mod tests {
         summary.time = t0 + 2;
         let chain = Some(&local.info);
         let n = |s: &PresentationSummary, h: &[u8; 20], c: Option<&ChainInfo>| {
-            check_session_start(&dir, &label, h, s, c).unwrap().problems
+            check_session_start(&dir, &label, h, s, c, MAX_SESSION_AGE_SECS)
+                .unwrap()
+                .problems
         };
-        let ok = check_session_start(&dir, &label, &host, &summary, chain).unwrap();
+        let ok = check_session_start(&dir, &label, &host, &summary, chain, MAX_SESSION_AGE_SECS)
+            .unwrap();
         assert!(ok.problems.is_empty(), "{:?}", ok.problems);
         assert_eq!(ok.start.started.started_at, t0);
         assert_eq!(
@@ -1190,6 +1195,13 @@ mod tests {
         s2.guard_sessions = vec![start.extension_at(t0 + MAX_SESSION_AGE_SECS + 1).unwrap()];
         let p = n(&s2, &host, chain);
         assert!(p.len() == 1 && p[0].contains("took"), "{p:?}");
+        // ...accepted under a looser --max-session-age.
+        assert!(
+            check_session_start(&dir, &label, &host, &s2, chain, MAX_SESSION_AGE_SECS + 1)
+                .unwrap()
+                .problems
+                .is_empty()
+        );
         // Without a drand chain, that is not checked.
         assert!(n(&s2, &host, None).is_empty());
         // A drand chain of another key: the round does not verify.

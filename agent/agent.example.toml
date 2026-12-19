@@ -39,6 +39,9 @@ max_recv_kib = 64
 # Pin the drand chain (its /info JSON, e.g. drand-local --write-info): the agent verifies the
 # notary's round and stops if it is not fresh for startedAt (also --drand-chain).
 # drand_chain = "drand-info.json"
+# Longest session from its drand round to the notary's finishedAt (default 60 s, as the
+# attesters' --max-session-age; over a slow link to the notary a session can take longer).
+# max_session_age_secs = 60
 
 [proxy]                 # attestation (TEE) proxy: tools with attestation = "proxy", prover = "proxy"
 host = "localhost"

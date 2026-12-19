@@ -171,6 +171,13 @@ pub struct AgentArgs {
     #[arg(long = "drand-chain", env = "GUARD_DRAND_CHAIN", value_hint = ValueHint::FilePath)]
     pub drand_chain: Option<PathBuf>,
 
+    /// GUARD: the longest an admitted session may run, from its drand round's
+    /// time to the notary's finishedAt, in seconds (default 60, the attester's
+    /// --max-session-age default; set both alike: over a slow link to the
+    /// notary an MPC-TLS session can take longer)
+    #[arg(long = "max-session-age", env = "GUARD_MAX_SESSION_AGE")]
+    pub max_session_age: Option<u64>,
+
     /// GUARD, LOCAL TESTS ONLY: send the session label over a PLAINTEXT
     /// notary connection ([notary] mode = "remote_non_tls"). On-path, anyone
     /// can replay the host-signed SessionRequest first, burn the slot and get
