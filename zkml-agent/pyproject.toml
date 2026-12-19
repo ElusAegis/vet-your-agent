@@ -1,0 +1,24 @@
+[project]
+name = "zkml-agent"
+version = "0.1.0"
+description = "GUARD zkML agent: decisions proven with EZKL and verified on chain (guard: ZkmlVerifier)"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "ezkl==23.0.5",
+    "torch>=2.4",
+    "onnx>=1.16",
+    "numpy",
+    "web3>=7",
+    "py_ecc>=8",
+]
+
+[project.scripts]
+zkml-agent = "zkml_agent.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["zkml_agent"]

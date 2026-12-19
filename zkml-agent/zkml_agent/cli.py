@@ -1,0 +1,153 @@
+"""zkml-agent: a GUARD agent whose every decision is a zkML proof checked on chain.
+
+    python -m zkml_agent.cli build OUT_DIR                      circuit, keys, Halo2Verifier.sol
+    python -m zkml_agent.cli market --rpc .. --deployment ..    stand-in market: pushes a random-walk price feed
+    python -m zkml_agent.cli run --rpc .. --deployment .. --build OUT_DIR --drand URL [--slots N]
+
+`run` needs no special key: begin, beacon submission and execution are permissionless, so the "host" here is any
+party with the public circuit (SUBMITTER_PK pays gas). Per slot it prints one JSON line with its timings.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+from eth_account import Account
+
+from . import chain
+from .bls import g1_uncompressed
+from .model import ACTIONS, WINDOW
+
+
+def _wait_chain_after(w3, t: int, poll: float = 0.25) -> None:
+    while w3.eth.get_block("latest")["timestamp"] <= t:
+        time.sleep(poll)
+
+
+def cmd_run(a) -> None:
+    from .prover import prove
+
+    w3 = chain.connect(a.rpc)
+    dep = json.loads(Path(a.deployment).read_text())
+    c = chain.contracts(w3, dep)
+    me = Account.from_key(os.environ["SUBMITTER_PK"])
+    acct = dep["account"]
+    machine = os.environ.get("ZKML_MACHINE", "unlabelled")
+    for _ in range(a.slots):
+        rec: dict = {"machine": machine}
+        t_start = time.time()
+        slot = c["account"].functions.nextSlot().call()
+        rnd = c["zkml"].functions.anchor(acct, slot).call()
+        if rnd == 0:
+            r = chain.send(w3, me, c["zkml"].functions.begin(acct))
+            rec["begin_gas"] = r["gasUsed"]
+            rnd = c["zkml"].functions.anchor(acct, slot).call()
+        T = c["beacon"].functions.roundTime(rnd).call()
+        rec.update(slot=slot, round=rnd, anchor_time=T)
+        # The decision is unknowable until T: wait for the round.
+        while time.time() < T + 0.2:
+            time.sleep(0.1)
+        t_round = time.time()
+        while True:
+            try:
+                b = chain.drand_round(a.drand, rnd)
+                break
+            except Exception:  # noqa: BLE001  (404 until published)
+                time.sleep(0.2)
+        rec["drand_fetch_s"] = round(time.time() - t_round, 3)
+        if not c["beacon"].functions.hasRound(rnd).call():
+            _wait_chain_after(w3, T - 1)  # gas estimation runs on the latest block: it must be at or after T
+            t0 = time.time()
+            r = chain.send(w3, me, c["beacon"].functions.submit(rnd, g1_uncompressed(b["signature"])))
+            rec["beacon_submit_s"] = round(time.time() - t0, 3)
+            rec["beacon_submit_gas"] = r["gasUsed"]
+        _wait_chain_after(w3, T)
+        _, _, rand, k, prices, bps = c["zkml"].functions.slotInputs(acct, slot).call()
+        p = prove(Path(a.build), list(prices))
+        if p.bps != list(bps):
+            sys.exit(f"slot {slot}: local features {p.bps} differ from the chain's {list(bps)}")
+        rec.update(feed_round=k, witness_s=round(p.witness_s, 3), prove_s=round(p.prove_s, 3),
+                   local_verify_s=round(p.verify_s, 3), logits=p.logits, proof_bytes=len(p.proof_hex) // 2 - 1)
+        action, intent = c["zkml"].functions.expectedIntent(acct, slot, p.logits).call()
+        ev = chain.evidence(p.proof_hex, p.logits)
+        t0 = time.time()
+        if action == 1:
+            r = chain.send(w3, me, c["account"].functions.recordNoAction(slot, intent[5], intent[6], intent[7], ev))
+        else:
+            r = chain.send(w3, me, c["account"].functions.executeAgent(tuple(intent), ev))
+        rec.update(action=ACTIONS[action], submit_s=round(time.time() - t0, 3), outcome_gas=r["gasUsed"],
+                   tx=r["transactionHash"].hex(), after_anchor_s=round(time.time() - T, 3),
+                   slot_total_s=round(time.time() - t_start, 3), randomness=rand.hex())
+        print(json.dumps(rec), flush=True)
+
+
+def cmd_market(a) -> None:
+    """Stand-in market: a random walk with regime switches (trend up, trend down, chop), pushed every PERIOD s to
+    the feed, the dex and the oracle (all owned by MARKET_PK in the demo)."""
+    w3 = chain.connect(a.rpc)
+    dep = json.loads(Path(a.deployment).read_text())
+    c = chain.contracts(w3, dep)
+    me = Account.from_key(os.environ["MARKET_PK"])
+    rng = random.Random(a.seed)
+    price = a.start
+    weth = dep["weth"]
+
+    def push(p: int) -> None:
+        chain.send_all(w3, me, [c["feed"].functions.push(p), c["dex"].functions.setPrice(weth, p * 10**10),
+                                c["oracle"].functions.setPrice(weth, p * 10**10)])
+
+    if c["feed"].functions.count().call() <= WINDOW:
+        chain.send_all(w3, me, [c["feed"].functions.push(price) for _ in range(WINDOW + 1)])
+    print(json.dumps({"seeded": c["feed"].functions.count().call()}), flush=True)
+    regime, left = 0, 0
+    n = 0
+    while a.steps == 0 or n < a.steps:
+        if left == 0:
+            regime, left = rng.choice([60, -60, 0]), rng.randint(6, 14)
+        step_bps = regime + rng.gauss(0, 35)
+        price = max(1, int(price * (10_000 + step_bps) / 10_000))
+        push(price)
+        left -= 1
+        n += 1
+        time.sleep(a.period)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="zkml-agent")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build")
+    b.add_argument("out")
+    b.add_argument("--seed", type=int, default=0)
+    r = sub.add_parser("run")
+    r.add_argument("--rpc", default="http://127.0.0.1:8545")
+    r.add_argument("--deployment", required=True)
+    r.add_argument("--build", required=True)
+    r.add_argument("--drand", required=True)
+    r.add_argument("--slots", type=int, default=3)
+    m = sub.add_parser("market")
+    m.add_argument("--rpc", default="http://127.0.0.1:8545")
+    m.add_argument("--deployment", required=True)
+    m.add_argument("--period", type=float, default=2.0)
+    m.add_argument("--start", type=int, default=2000 * 10**8)
+    m.add_argument("--seed", type=int, default=7)
+    m.add_argument("--steps", type=int, default=0)
+    a = ap.parse_args()
+    if a.cmd == "build":
+        sys.argv = ["build", a.out, "--seed", str(a.seed)]
+        from .build import main as build_main
+
+        build_main()
+    elif a.cmd == "run":
+        cmd_run(a)
+    else:
+        cmd_market(a)
+
+
+if __name__ == "__main__":
+    main()
