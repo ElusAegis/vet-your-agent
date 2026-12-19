@@ -7,8 +7,8 @@
 use ai_passport::session_label::chain::{NEXT_SLOT_SIG, PAUSED_SIG, SESSION_POLICY_SIG};
 use ai_passport::session_label::{
     chain::selector, eth_address, hex0x, request_session_start, AccountState, Admission, ChainView,
-    RpcChainView, SessionLabel, SessionLog, SessionRequest, SessionSigner, SessionStart,
-    ALREADY_STARTED,
+    RpcChainView, SessionLabel, SessionLog, SessionPolicy, SessionRequest, SessionSigner,
+    SessionStart, SlotState, ALREADY_STARTED,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -109,6 +109,7 @@ fn answer(body: &[u8], s: &AccountState) -> String {
     let id = req["id"].clone();
     let result = match req["method"].as_str().unwrap() {
         "eth_chainId" => "0x7a69".to_string(),
+        "eth_blockNumber" => "0x2a".to_string(),
         "eth_call" => {
             let to = req["params"][0]["to"].as_str().unwrap().to_lowercase();
             let data = req["params"][0]["data"].as_str().unwrap();
@@ -177,6 +178,11 @@ fn spawn_notary(log: &Path, out: &Path, rpc: &str) -> (Child, u16, u16) {
         .arg("--insecure-test-key")
         .arg("--session-log")
         .arg(log)
+        // GRD1 over plain TCP here (local test); the binary refuses
+        // --session-log without TLS otherwise.
+        .arg("--allow-plaintext-sessions")
+        // These tests change the chain between requests.
+        .args(["--session-policy-ttl-ms", "0"])
         .args(["--session-rpc", rpc])
         .args(["--session-feed", &format!("127.0.0.1:{feed}")])
         .env("RUST_LOG", "info")
@@ -370,6 +376,19 @@ async fn refusals_do_not_consume_the_slot_and_feed_serves_starts() {
         .await
         .unwrap();
     assert_eq!(missing.status(), 404);
+    let page: Vec<SessionStart> = c
+        .get(format!("{list_url}&fromSlot=6&limit=10"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(page.is_empty(), "fromSlot");
+    for q in ["limit=0", "limit=1001", "fromSlot=x"] {
+        let r = c.get(format!("{list_url}&{q}")).send().await.unwrap();
+        assert_eq!(r.status(), 400, "{q}");
+    }
     let bad = c
         .get(format!("{base}/sessions?chainId=31337&account=0x12"))
         .send()
@@ -442,8 +461,14 @@ impl ChainView for StaticChain {
     async fn chain_id(&self) -> anyhow::Result<u64> {
         Ok(31337)
     }
-    async fn account_state(&self, _: &[u8; 20]) -> anyhow::Result<AccountState> {
-        Ok(*self.0.lock().unwrap())
+    async fn block_number(&self) -> anyhow::Result<u64> {
+        Ok(1)
+    }
+    async fn session_policy(&self, _: &[u8; 20], _: u64) -> anyhow::Result<Option<SessionPolicy>> {
+        Ok(Some(self.0.lock().unwrap().policy()))
+    }
+    async fn slot_state(&self, _: &[u8; 20], _: u64) -> anyhow::Result<SlotState> {
+        Ok(self.0.lock().unwrap().slot_state())
     }
 }
 
@@ -577,8 +602,9 @@ async fn anvil_chain_view_latency() {
         .await
         .unwrap();
     }
-    std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-    let view = RpcChainView::new(&url).unwrap();
+    let view =
+        RpcChainView::with_client(&url, reqwest::Client::builder().no_proxy().build().unwrap())
+            .unwrap();
     let acct = ai_passport::session_label::parse_address(ACCOUNT).unwrap();
     let t0 = Instant::now();
     let st = view.account_state(&acct).await.unwrap();
@@ -591,7 +617,7 @@ async fn anvil_chain_view_latency() {
         v.push(t.elapsed());
     }
     println!(
-        "anvil account_state (3 concurrent eth_calls): first {:.3} ms; x50 {}",
+        "anvil account_state (eth_blockNumber, then 3 eth_calls at that block): first {:.3} ms; x50 {}",
         first.as_secs_f64() * 1e3,
         stats(&mut v)
     );

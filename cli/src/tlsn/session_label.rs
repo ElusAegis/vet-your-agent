@@ -26,8 +26,8 @@ pub mod chain;
 pub mod log;
 
 pub use admission::{Admission, Refusal};
-pub use chain::{AccountState, ChainView, RpcChainView};
-pub use log::{AdmitError, FileStore, LogStore, SessionLog};
+pub use chain::{AccountState, ChainView, RpcChainView, SessionPolicy, SlotState};
+pub use log::{AdmitError, FileStore, LogStore, SessionLog, FEED_MAX_LIMIT};
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};

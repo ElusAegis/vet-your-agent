@@ -3,11 +3,13 @@
 //! tlsn >= v0.1.0-alpha.13 no longer ships `notary-server`; this binary runs the
 //! verifier-as-notary from `ai_passport::notary` behind a TCP (optionally TLS)
 //! listener. Use it with `ai-passport prove --notary-type remote_non_tls`
-//! (or `remote` when `--tls-cert/--tls-key` are given).
+//! (or `remote` when `--tls-cert/--tls-key` are given). With `--session-log`
+//! (GUARD session label) TLS is required.
 
 use ai_passport::notary::{notarize, root_store, NotaryPolicy, NotarySignature};
 use ai_passport::session_label::{
     parse_address, Admission, ChainView, RpcChainView, SessionLabel, SessionLog, SessionSigner,
+    FEED_MAX_LIMIT,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
@@ -92,12 +94,34 @@ struct Args {
     session_rpc: Option<String>,
 
     /// Serve the public feed of session starts over HTTP on this address
-    /// (e.g. 127.0.0.1:7050): GET /sessions?chainId=..&account=0x..,
+    /// (e.g. 127.0.0.1:7050): GET /sessions?chainId=..&account=0x..
+    /// [&fromSlot=..][&limit=..] (at most 1000 per query),
     /// GET /sessions/<chainId>/<account>/<slot>, GET /stats. Watchers need it
     /// to report a withheld start.
     #[arg(long, env = "NOTARY_SESSION_FEED", requires = "session_log")]
     session_feed: Option<String>,
+
+    /// How long an account's sessionPolicy() (or "not a GuardAccount") is
+    /// cached, in ms (0: read it for every admission). A root that changes
+    /// its sessionHost sees the old host admitted for up to this long.
+    #[arg(
+        long,
+        env = "NOTARY_SESSION_POLICY_TTL_MS",
+        default_value_t = 3000,
+        requires = "session_log"
+    )]
+    session_policy_ttl_ms: u64,
+
+    /// LOCAL TESTS ONLY: allow --session-log without --tls-cert/--tls-key.
+    /// Over plaintext an on-path attacker can forward the host's signed
+    /// SessionRequest first, run its own session under the host's label,
+    /// burn the slot and get the host slashed.
+    #[arg(long, requires = "session_log")]
+    allow_plaintext_sessions: bool,
 }
+
+/// Feed requests served at once (more get 503).
+const FEED_CONCURRENCY: usize = 64;
 
 /// How long a feed request may take.
 const FEED_TIMEOUT: Duration = Duration::from_secs(10);
@@ -139,6 +163,22 @@ async fn main() -> Result<()> {
         root_store: root_store()?,
     });
 
+    if args.session_log.is_some() && args.tls_cert.is_none() {
+        if !args.allow_plaintext_sessions {
+            anyhow::bail!(
+                "--session-log needs --tls-cert/--tls-key: over plaintext an on-path attacker can take \
+                 the host's signed SessionRequest, run its own session under the host's label and burn \
+                 the slot (the host gets slashed). --allow-plaintext-sessions is for local tests only."
+            );
+        }
+        for _ in 0..3 {
+            warn!(
+                "!!! --allow-plaintext-sessions: GUARD sessions over PLAINTEXT. An on-path attacker can \
+                 hijack the host's SessionRequest and burn its slots. LOCAL TESTS ONLY !!!"
+            );
+        }
+    }
+
     let guard = match (&args.session_log, &args.session_rpc) {
         (Some(path), Some(rpc)) => {
             let signer = SessionSigner::new(&policy.signing_key)?;
@@ -154,12 +194,10 @@ async fn main() -> Result<()> {
                 log.len(),
                 to_hex(&signer.address)
             );
-            Some(Arc::new(Admission::new(
-                Arc::new(log),
-                Arc::new(signer),
-                Arc::new(chain),
-                chain_id,
-            )))
+            Some(Arc::new(
+                Admission::new(Arc::new(log), Arc::new(signer), Arc::new(chain), chain_id)
+                    .with_policy_ttl(Duration::from_millis(args.session_policy_ttl_ms)),
+            ))
         }
         _ => None,
     };
@@ -244,8 +282,15 @@ mod feed {
     use axum::routing::get;
     use axum::{Json, Router};
     use std::collections::HashMap;
+    use tokio::sync::Semaphore;
 
-    type St = State<Arc<Admission>>;
+    #[derive(Clone)]
+    pub struct Feed {
+        adm: Arc<Admission>,
+        slots: Arc<Semaphore>,
+    }
+
+    type St = State<Feed>;
 
     pub fn router(adm: Arc<Admission>) -> Router {
         Router::new()
@@ -256,7 +301,18 @@ mod feed {
                 StatusCode::REQUEST_TIMEOUT,
                 FEED_TIMEOUT,
             ))
-            .with_state(adm)
+            .with_state(Feed {
+                adm,
+                slots: Arc::new(Semaphore::new(FEED_CONCURRENCY)),
+            })
+    }
+
+    fn busy() -> Response {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "feed busy, retry"})),
+        )
+            .into_response()
     }
 
     fn bad(msg: String) -> Response {
@@ -267,8 +323,13 @@ mod feed {
             .into_response()
     }
 
-    /// GET /sessions?chainId=..&account=0x.. -> every start, newest last.
-    async fn list(State(adm): St, Query(q): Query<HashMap<String, String>>) -> Response {
+    /// GET /sessions?chainId=..&account=0x..[&fromSlot=..][&limit=..] -> the
+    /// starts with slot >= fromSlot (default 0), newest last, at most limit
+    /// (default and cap 1000). Page with fromSlot = last slot + 1.
+    async fn list(State(f): St, Query(q): Query<HashMap<String, String>>) -> Response {
+        let Ok(_permit) = f.slots.try_acquire() else {
+            return busy();
+        };
         let chain_id = match q.get("chainId").map(|c| c.parse::<u64>()) {
             Some(Ok(c)) => c,
             _ => return bad("chainId (u64) is required".into()),
@@ -278,16 +339,31 @@ mod feed {
             Some(Err(e)) => return bad(format!("{e:#}")),
             None => return bad("account is required".into()),
         };
-        Json(adm.log.starts_for(chain_id, &account)).into_response()
+        let from_slot = match q.get("fromSlot").map(|v| v.parse::<u64>()) {
+            None => 0,
+            Some(Ok(v)) => v,
+            Some(Err(_)) => return bad("fromSlot must be a u64".into()),
+        };
+        let limit = match q.get("limit").map(|v| v.parse::<usize>()) {
+            None => FEED_MAX_LIMIT,
+            Some(Ok(v)) if (1..=FEED_MAX_LIMIT).contains(&v) => v,
+            _ => return bad(format!("limit must be 1..={FEED_MAX_LIMIT}")),
+        };
+        // The log's index is behind an RwLock that admissions hold only to
+        // insert (never across their fsync), and the result is capped.
+        Json(f.adm.log.starts_for(chain_id, &account, from_slot, limit)).into_response()
     }
 
     /// GET /sessions/<chainId>/<account>/<slot> -> the start, or 404.
-    async fn one(State(adm): St, Path((c, a, n)): Path<(String, String, String)>) -> Response {
+    async fn one(State(f): St, Path((c, a, n)): Path<(String, String, String)>) -> Response {
+        let Ok(_permit) = f.slots.try_acquire() else {
+            return busy();
+        };
         let label: SessionLabel = match format!("{c}:{a}:{n}").parse() {
             Ok(l) => l,
             Err(e) => return bad(format!("{e:#}")),
         };
-        match adm.log.get(&label) {
+        match f.adm.log.get(&label) {
             Some(s) => Json(s).into_response(),
             None => (
                 StatusCode::NOT_FOUND,
@@ -298,7 +374,8 @@ mod feed {
     }
 
     /// GET /stats -> {"chainId", "notary", "starts", "refused"}.
-    async fn stats(State(adm): St) -> Response {
+    async fn stats(State(f): St) -> Response {
+        let adm = &f.adm;
         Json(serde_json::json!({
             "chainId": adm.chain_id,
             "notary": format!("0x{}", to_hex(&adm.signer.address)),
