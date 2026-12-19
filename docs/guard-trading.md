@@ -283,6 +283,11 @@ extensions stay rejected.
   not understand the preamble). It checks the `SessionStart` against the
   presentation and writes it to `manifest.sessionStart` (`chainId`, `account`,
   `slot`, `startedAt`, `signature`, `notary`) for a watcher's `reportAbort`.
+- Adversarial testing only: `GUARD_SESSION_LABEL_OVERRIDE=<chainId>:<account>:<slot>`
+  makes the agent ask the notary for that label instead of its own (what a
+  host with a patched agent could do). The agent records the mismatch as a
+  problem and exits non-zero; an attester refuses the presentation. GUARD's
+  local demo uses it for its label-shopping attack (i).
 - This does not remove the preview residual above (a direct, un-notarised
   model call is still possible); it stops a host from starting several
   notarised sessions for a slot and keeping the one it likes, and makes an
