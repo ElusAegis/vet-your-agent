@@ -120,7 +120,7 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
             anyhow::bail!(
                 "a GUARD session label needs TLS to the notary (notary mode remote): over plaintext an \
                  on-path attacker can replay the host's signed SessionRequest first, run its own session \
-                 under the host's label and burn the slot (--insecure-test-notary: local tests only)"
+                 under the host's label and burn the slot (--allow-plaintext-notary: local tests only)"
             );
         }
     }
@@ -130,7 +130,7 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
     };
     if matches!(nc.mode, NotaryMode::RemoteNonTLS) {
         tracing::warn!(
-            "GUARD session {} over a PLAINTEXT notary connection (--insecure-test-notary): local tests only",
+            "GUARD session {} over a PLAINTEXT notary connection (--allow-plaintext-notary): local tests only",
             g.label
         );
     }

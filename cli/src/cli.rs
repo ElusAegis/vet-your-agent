@@ -122,8 +122,10 @@ pub struct NotaryArgs {
     /// LOCAL TESTS ONLY: allow --guard-session over a plaintext notary
     /// connection (`--notary-type remote_non_tls`). On-path, anyone can replay
     /// the signed SessionRequest first and burn the slot under the host's name.
-    #[arg(long = "insecure-test-notary")]
-    pub insecure_test_notary: bool,
+    /// Deliberately no environment variable (as the agent's flag of the same
+    /// name).
+    #[arg(long = "allow-plaintext-notary")]
+    pub allow_plaintext_notary: bool,
 
     /// Environment variable holding the host's secp256k1 secret key (hex) that
     /// signs the GUARD SessionRequest (the account's sessionHost)
@@ -149,11 +151,11 @@ impl TryFrom<NotaryArgs> for NotaryConfig {
                         "--guard-session needs a remote notary run with --session-log, not the ephemeral one"
                     );
                 }
-                if matches!(args.mode, NotaryMode::RemoteNonTLS) && !args.insecure_test_notary {
+                if matches!(args.mode, NotaryMode::RemoteNonTLS) && !args.allow_plaintext_notary {
                     anyhow::bail!(
                         "--guard-session needs TLS to the notary (--notary-type remote): over plaintext \
                          an on-path attacker can replay the signed SessionRequest and burn the slot \
-                         (--insecure-test-notary allows it for local tests)"
+                         (--allow-plaintext-notary allows it for local tests)"
                     );
                 }
                 let host_key =
@@ -162,7 +164,7 @@ impl TryFrom<NotaryArgs> for NotaryConfig {
                     label,
                     host_key: std::sync::Arc::new(host_key),
                     start_dir: None,
-                    allow_plaintext: args.insecure_test_notary,
+                    allow_plaintext: args.allow_plaintext_notary,
                     drand_chain: args
                         .guard_drand_chain
                         .as_deref()
@@ -346,4 +348,48 @@ pub(crate) struct VerifyArgs {
     /// must be signed by one of them; no interactive confirmation is asked.
     #[arg(long = "expect-key", env = "EXPECT_NOTARY_KEYS", value_delimiter = ',')]
     pub(crate) expect_keys: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Parser)]
+    struct N {
+        #[command(flatten)]
+        n: NotaryArgs,
+    }
+
+    fn parse(args: &[&str]) -> Result<NotaryArgs, clap::Error> {
+        N::try_parse_from(std::iter::once("x").chain(args.iter().copied())).map(|n| n.n)
+    }
+
+    /// Plaintext to the notary is its own flag; --insecure-test-notary (the
+    /// agent's test-key flag) is not one of the CLI's and never implies it.
+    #[test]
+    fn plaintext_notary_needs_its_own_flag() {
+        let base = [
+            "--notary-type",
+            "remote_non_tls",
+            "--guard-session",
+            "31337:0x00000000000000000000000000000000000a11ce:7",
+            "--guard-host-key-env",
+            "GUARD_TEST_UNSET_HOST_KEY_ENV",
+        ];
+        let e = NotaryConfig::try_from(parse(&base).unwrap()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("--allow-plaintext-notary allows it"),
+            "{e:#}"
+        );
+
+        let mut with_insecure = base.to_vec();
+        with_insecure.push("--insecure-test-notary");
+        assert!(parse(&with_insecure).is_err());
+
+        // With the flag the TLS refusal is gone (it then needs the host key).
+        let mut with_flag = base.to_vec();
+        with_flag.push("--allow-plaintext-notary");
+        let e = NotaryConfig::try_from(parse(&with_flag).unwrap()).unwrap_err();
+        assert!(!format!("{e:#}").contains("needs TLS"), "{e:#}");
+    }
 }

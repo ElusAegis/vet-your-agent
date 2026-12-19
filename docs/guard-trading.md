@@ -273,7 +273,9 @@ session under the host's label, burn the slot and get the host slashed. So
 the notary refuses `--session-log` without `--tls-cert/--tls-key` unless
 `--allow-plaintext-sessions` (local tests only; it logs a loud warning), and
 the prover (`--guard-session`) and the agent (`session_label = true`) refuse
-notary mode `remote_non_tls` unless `--insecure-test-notary`. The prover
+notary mode `remote_non_tls` unless `--allow-plaintext-notary` (each has its
+own flag of that name, deliberately without an environment variable, and
+independent of `--insecure-test-notary`). The prover
 trusts the Mozilla roots plus the CAs in `TLSN_EXTRA_ROOT_CA` for the notary
 connection (a throw-away CA in tests and the GUARD demo).
 
@@ -349,9 +351,9 @@ feed.
   admitted, the slot burnt either way; the start is on the feed). After
   notarisation the CLI checks that the attestation carries exactly that label
   and that the SessionStart signer is the attestation's notary key. Notary
-  mode must be `remote` (TLS); `--insecure-test-notary` allows
-  `remote_non_tls` for local tests (the CLI's flag; the agent has its own,
-  `--allow-plaintext-notary`, below).
+  mode must be `remote` (TLS); `--allow-plaintext-notary` (no environment
+  variable) allows `remote_non_tls` for local tests (the CLI's flag; the
+  agent has its own of the same name, below).
 - The agent's GUARD mode sends its label with `[notary] session_label = true`
   or `--notary-session-label` (opt-in: a notary without `--session-log` does
   not understand the preamble). The host key comes from the environment
