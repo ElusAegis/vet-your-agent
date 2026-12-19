@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
 use time::OffsetDateTime;
 use tracing::debug;
 use uuid::Uuid;
@@ -18,6 +19,15 @@ use uuid::Uuid;
 pub struct AppState {
     pub models: Arc<Vec<Model>>,
     pub guard_policy: GuardPolicy,
+    /// Simulated API response time (`MODEL_SERVER_RESPONSE_DELAY_MS`).
+    pub response_delay: Duration,
+}
+
+/// Wait out the simulated API response time, if any.
+async fn simulate_response_time(state: &AppState) {
+    if !state.response_delay.is_zero() {
+        tokio::time::sleep(state.response_delay).await;
+    }
 }
 
 /// GET /v1/models - List available models.
@@ -50,6 +60,7 @@ fn bad_request(shape: Shape, message: String) -> Response {
 /// A GUARD request (see [`crate::guard`]) must have the v1.1 shape and is
 /// answered with a deterministic ```` ```guard ```` block.
 pub async fn chat_completions(State(state): State<AppState>, Json(raw): Json<Value>) -> Response {
+    simulate_response_time(&state).await;
     let created = OffsetDateTime::now_utc().unix_timestamp();
     let guard_text = if is_guard_request(&raw) {
         match check_request(&raw, Shape::OpenAi) {
@@ -181,6 +192,7 @@ fn anthropic_text(content: &Value) -> String {
 /// ```` ```guard ```` block (see [`crate::guard`]); otherwise the same
 /// word-count / fixed replies as `/v1/chat/completions`.
 pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> Response {
+    simulate_response_time(&state).await;
     let guard_user = if is_guard_request(&req) {
         match check_request(&req, Shape::Anthropic) {
             Ok(user) => Some(user),

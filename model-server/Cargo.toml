@@ -17,7 +17,7 @@ axum = { workspace = true }
 axum-server = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 tower-http = { workspace = true }
 
 # --- Serialization ---

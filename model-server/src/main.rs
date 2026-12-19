@@ -56,12 +56,14 @@ async fn main() -> Result<()> {
         addr = %config.bind_addr,
         api_key = config.api_key.is_some(),
         guard_policy = ?config.guard_policy,
+        response_delay_ms = config.response_delay.as_millis() as u64,
         "starting model server"
     );
 
     let state = AppState {
         models: Arc::new(demo_models()),
         guard_policy: config.guard_policy.clone(),
+        response_delay: config.response_delay,
     };
 
     // CORS for local dev (allows any origin; tighten later if needed)

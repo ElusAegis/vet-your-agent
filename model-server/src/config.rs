@@ -5,6 +5,7 @@ use anyhow::Context;
 use std::env;
 use std::net::SocketAddr;
 use std::ops::Add;
+use std::time::Duration;
 
 /// Server configuration loaded from environment variables.
 #[derive(Clone)]
@@ -14,6 +15,9 @@ pub struct Config {
     pub cert_path: String,
     pub key_path: String,
     pub guard_policy: GuardPolicy,
+    /// Time the server waits before answering a chat request, standing in for
+    /// a real API's response time (time to first token plus generation).
+    pub response_delay: Duration,
 }
 
 impl Config {
@@ -26,6 +30,9 @@ impl Config {
     /// Optional:
     /// - `MODEL_API_PORT`: Port to bind to (default: 3000)
     /// - `MODEL_API_KEY`: API key for authentication (if set, enables auth)
+    /// - `MODEL_SERVER_RESPONSE_DELAY_MS`: wait this long before answering
+    ///   `/v1/messages` and `/v1/chat/completions` (default 0), to model a real
+    ///   API's response time in measurements
     pub fn from_env() -> anyhow::Result<Self> {
         dotenvy::dotenv().ok();
 
@@ -46,8 +53,18 @@ impl Config {
         let guard_policy =
             GuardPolicy::parse(&env::var("MODEL_SERVER_GUARD_POLICY").unwrap_or_default())?;
 
+        let response_delay = match env::var("MODEL_SERVER_RESPONSE_DELAY_MS") {
+            Ok(v) if !v.trim().is_empty() => Duration::from_millis(
+                v.trim()
+                    .parse()
+                    .context("MODEL_SERVER_RESPONSE_DELAY_MS must be a whole number of milliseconds")?,
+            ),
+            _ => Duration::ZERO,
+        };
+
         Ok(Self {
             guard_policy,
+            response_delay,
             bind_addr,
             api_key,
             cert_path,
