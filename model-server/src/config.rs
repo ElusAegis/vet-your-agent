@@ -54,11 +54,9 @@ impl Config {
             GuardPolicy::parse(&env::var("MODEL_SERVER_GUARD_POLICY").unwrap_or_default())?;
 
         let response_delay = match env::var("MODEL_SERVER_RESPONSE_DELAY_MS") {
-            Ok(v) if !v.trim().is_empty() => Duration::from_millis(
-                v.trim()
-                    .parse()
-                    .context("MODEL_SERVER_RESPONSE_DELAY_MS must be a whole number of milliseconds")?,
-            ),
+            Ok(v) if !v.trim().is_empty() => Duration::from_millis(v.trim().parse().context(
+                "MODEL_SERVER_RESPONSE_DELAY_MS must be a whole number of milliseconds",
+            )?),
             _ => Duration::ZERO,
         };
 
