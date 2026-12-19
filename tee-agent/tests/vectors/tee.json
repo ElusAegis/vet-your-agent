@@ -80,6 +80,32 @@
   },
   "admitRequestDigest": "0xd85eca55050b31bce93acc824134b6154a740a2865fe4c7e323363369d9bbcff",
   "aidHash": "0xe137cd1bc69e884b70789e49d07b323d98ac780789cb71f3b03bb43db6ecf404",
+  "bundle": {
+    "bundle": {
+      "enclave": "0x91c57f34a4f6c45127bdd511ff4bec9ee6dea0ce",
+      "entries": [
+        {
+          "ciphertext": "0x010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+          "witness": "0x596019202e14fe7dbc9ae2cfa46dc19c5f53153d"
+        },
+        {
+          "ciphertext": "0x020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202",
+          "witness": "0x43613187d89604fcb262d10ab4d771a046ba7cff"
+        },
+        {
+          "ciphertext": "0x030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303",
+          "witness": "0x11d56b35c97731cdca78cec3f24d6b5e80f30093"
+        }
+      ],
+      "label": {
+        "account": "0x0f1db163a0c98673191c58f4fe33f124e65e87e9",
+        "chainId": 31337,
+        "slot": 7
+      },
+      "signature": "0x3cbf136fde3c4fdaac637b475c0c0391439ed8597a2558cbb8f038e9aaa2cf8921759afc34ab23c4aff15a2361111ed6799ab1d0d1209cd26b520c4b4d5123e91c"
+    },
+    "digest": "0x608f3bb593ce2b5cbdd81912561b31c912c6bb81006250c08e85c9fb25878c3c"
+  },
   "candidates": {
     "parsed": [
       [
@@ -181,6 +207,7 @@
     }
   ],
   "tags": {
+    "bundle": "0x4d2ce3a7ee8eb07944f54c3a0a4523f6014747b5102eec9fe5850a53154e15c5",
     "draw": "0x377b9d4afcae5d681857dba15257f1da692c85cebf82e01a25ff81ce0a9168f2",
     "outcome": "0xdb6120930f1948c2ca9683aff8d70e86e9da3faeeb2cc7540f583dd9f27c9ab0",
     "quote": "0xbc403fa232e94125bfe8aa862e6960743559ab90a06e35f27b34e99e4ef8e013",

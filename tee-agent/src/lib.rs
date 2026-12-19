@@ -55,3 +55,26 @@ alloy::sol! {
         function priceUsd(address token) external view returns (uint256);
     }
 }
+
+/// The number of the last block whose timestamp is at or before `t` (walking back from the head), if any.
+pub async fn block_at_or_before<P: alloy::providers::Provider>(
+    p: &P,
+    t: u64,
+) -> anyhow::Result<Option<u64>> {
+    use alloy::eips::BlockNumberOrTag;
+    use anyhow::Context;
+    let mut b = p
+        .get_block_by_number(BlockNumberOrTag::Latest)
+        .await?
+        .context("no latest block")?;
+    while b.header.timestamp > t {
+        if b.header.number == 0 {
+            return Ok(None);
+        }
+        b = p
+            .get_block_by_number(BlockNumberOrTag::Number(b.header.number - 1))
+            .await?
+            .context("missing block")?;
+    }
+    Ok(Some(b.header.number))
+}

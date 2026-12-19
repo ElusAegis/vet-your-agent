@@ -3,7 +3,7 @@
 //! against `tests/vectors/tee.json`, which guard's `attester/tests/tee_vectors.rs` writes.
 
 use super::crypto::{
-    addr_word, tagged, u64_word, TAG_DRAW, TAG_QUOTE, TAG_REPORT, TAG_SEED, TAG_SHARE,
+    addr_word, tagged, u64_word, TAG_BUNDLE, TAG_DRAW, TAG_QUOTE, TAG_REPORT, TAG_SEED, TAG_SHARE,
 };
 use alloy::primitives::{keccak256, Address, Bytes, Signature, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
@@ -368,13 +368,67 @@ pub struct SealedOutcome {
 /// Escrow plaintexts are padded with spaces to a multiple of this, so the ciphertext length says little.
 pub const ESCROW_PAD: usize = 16 * 1024;
 
-/// Host -> witness: the enclave's outcome encrypted to this witness.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One witness's escrow: the sealed outcome, padded, ECIES-encrypted to its `witnessEncKey`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct EscrowRequest {
-    pub label: Label,
+pub struct EscrowEntry {
     pub witness: Address,
     pub ciphertext: Bytes,
+}
+
+/// Host -> witness, and witness -> witness: every admitting witness's escrow, signed by the enclave. A witness
+/// that receives it from the host first passes it to its peers and only then answers, so by the time the host
+/// can read any attestation every honest recipient already holds its escrow: the host cannot peek at one
+/// witness's answer and then withhold the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EscrowBundle {
+    pub label: Label,
+    pub enclave: Address,
+    pub entries: Vec<EscrowEntry>,
+    /// The enclave's signature over [`EscrowBundle::digest`].
+    pub signature: Bytes,
+}
+
+impl EscrowBundle {
+    /// `tagged("GUARD-TEE-ESCROW-BUNDLE-v1", chainId, account, slot, enclave, w_1, keccak256(ct_1), ...)`, entries
+    /// in the bundle's order.
+    pub fn digest(&self) -> B256 {
+        let mut words = vec![
+            u64_word(self.label.chain_id),
+            addr_word(self.label.account),
+            u64_word(self.label.slot),
+            addr_word(self.enclave),
+        ];
+        for e in &self.entries {
+            words.push(addr_word(e.witness));
+            words.push(keccak256(&e.ciphertext).0);
+        }
+        tagged(TAG_BUNDLE, &words)
+    }
+
+    /// The enclave signed it, and no witness appears twice.
+    pub fn verify(&self) -> Result<()> {
+        let got = recover(self.digest(), &self.signature).context("escrow bundle signature")?;
+        ensure!(
+            got == self.enclave,
+            "escrow bundle signed by {got}, not by enclave {}",
+            self.enclave
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for e in &self.entries {
+            ensure!(
+                seen.insert(e.witness),
+                "escrow bundle lists witness {} twice",
+                e.witness
+            );
+        }
+        Ok(())
+    }
+
+    pub fn entry(&self, witness: Address) -> Option<&EscrowEntry> {
+        self.entries.iter().find(|e| e.witness == witness)
+    }
 }
 
 /// Witness -> anyone: the attestation for the slot (also served on the witness's public feed).

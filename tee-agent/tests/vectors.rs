@@ -6,7 +6,7 @@ use k256::SecretKey;
 use serde_json::Value;
 use tee_agent::crypto::{self, open, public_sec1};
 use tee_agent::decision::{parse_candidates, parse_distribution, pick};
-use tee_agent::wire::{self, Admission, AdmitRequest, Label, Quote, RevealedShare};
+use tee_agent::wire::{self, Admission, AdmitRequest, EscrowBundle, Label, Quote, RevealedShare};
 
 fn v() -> Value {
     serde_json::from_str(include_str!("vectors/tee.json")).unwrap()
@@ -26,6 +26,7 @@ fn tags_and_domain() {
     assert_eq!(crypto::tag(crypto::TAG_SEED), b(&t["seed"]));
     assert_eq!(crypto::tag(crypto::TAG_DRAW), b(&t["draw"]));
     assert_eq!(crypto::tag(crypto::TAG_OUTCOME), b(&t["outcome"]));
+    assert_eq!(crypto::tag(crypto::TAG_BUNDLE), b(&t["bundle"]));
     assert_eq!(v["version"], wire::VERSION);
     let label: Label = serde_json::from_value(v["label"].clone()).unwrap();
     assert_eq!(
@@ -130,4 +131,12 @@ fn outcome_and_ecies() {
         open(&sk, &ct).unwrap(),
         v["ecies"]["plaintext"].as_str().unwrap().as_bytes()
     );
+}
+
+#[test]
+fn escrow_bundle() {
+    let v = v();
+    let bundle: EscrowBundle = serde_json::from_value(v["bundle"]["bundle"].clone()).unwrap();
+    assert_eq!(bundle.digest(), b(&v["bundle"]["digest"]));
+    bundle.verify().unwrap();
 }

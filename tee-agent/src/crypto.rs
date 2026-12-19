@@ -21,6 +21,7 @@ pub const TAG_SHARE: &str = "GUARD-TEE-SHARE-v1";
 pub const TAG_SEED: &str = "GUARD-TEE-SEED-v1";
 pub const TAG_DRAW: &str = "GUARD-TEE-DRAW-v1";
 pub const TAG_OUTCOME: &str = "GUARD-TEE-OUTCOME-v1";
+pub const TAG_BUNDLE: &str = "GUARD-TEE-ESCROW-BUNDLE-v1";
 pub const TAG_WITNESS_SHARE: &str = "GUARD-TEE-WITNESS-SHARE-v1";
 pub const TAG_WITNESS_ENC: &str = "GUARD-TEE-WITNESS-ENC-v1";
 pub const ECIES_SALT: &[u8] = b"GUARD-TEE-ECIES-v1";

@@ -4,7 +4,7 @@
 
 use crate::enclave::{BeginArgs, BeginReply, Enclave, InfoReply, Request, RunArgs, RunReply};
 use crate::wire::{
-    self, AdmitRequest, AdmitResponse, EscrowRequest, EscrowResponse, Label, StartSignature,
+    self, AdmitRequest, AdmitResponse, EscrowBundle, EscrowResponse, Label, StartSignature,
 };
 use crate::ITeeAccount;
 use ai_passport::session_label::{BeaconSource, DrandClient, VerifiedBeacon};
@@ -129,6 +129,8 @@ pub enum Attack {
     /// Ask each witness for admission on a different (fresh) drand round, so their SessionStarts disagree on
     /// `startedAt` and the slot would stall with no k-quorum to abort it.
     SplitRounds,
+    /// Forward the escrow bundle to one witness only, read its answer (the outcome), and withhold the rest.
+    Peek,
 }
 
 impl std::str::FromStr for Attack {
@@ -142,6 +144,7 @@ impl std::str::FromStr for Attack {
             "stale-round" => Self::StaleRound,
             "fake-admissions" => Self::FakeAdmissions,
             "split-rounds" => Self::SplitRounds,
+            "peek" => Self::Peek,
             _ => match s.strip_prefix("parallel:") {
                 Some(n) => Self::Parallel(n.parse().context("parallel:<n>")?),
                 None => bail!("unknown attack {s:?}"),
@@ -191,6 +194,8 @@ pub struct SlotReport {
     pub sessions_with_quorum: usize,
     pub escrows: Vec<WitnessResult>,
     pub escrow_ciphertext_bytes: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peek_public_attestations: Option<usize>,
     pub outcome_hash: Option<B256>,
     pub outcome_kind: Option<String>,
     pub attested_by: Vec<Address>,
@@ -324,29 +329,34 @@ impl Host {
 
         let t = Instant::now();
         let mut beacon = self.drand.latest().await.context("drand latest")?;
-        // Inputs are read at the last block at or before the round's time, so an honest host waits for a round
-        // after the chain's latest block (e.g. the previous slot's execution); otherwise it would decide on stale
-        // balances.
-        {
+        // Inputs are read at the last block at or before the round's time, and witnesses require the account's
+        // nextSlot there to be this slot. An honest host therefore waits for a round after the previous slot's
+        // outcome landed; otherwise it would decide on stale balances and be refused.
+        if !matches!(attack, Attack::StaleRound | Attack::SplitRounds) {
             let p = ProviderBuilder::new().connect_http(self.rpc.parse()?);
-            let head = p
-                .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
-                .await?
-                .context("no latest block")?
-                .header
-                .timestamp;
-            let info = &self.drand.info;
-            let rt = |r: u64| info.genesis_time + (r - 1) * info.period;
-            for _ in 0..4 {
-                if rt(beacon.round) >= head {
-                    break;
+            let info = self.drand.info.clone();
+            let mut ok = false;
+            for _ in 0..6 {
+                let rt = info.genesis_time + (beacon.round - 1) * info.period;
+                if let Some(n) = crate::block_at_or_before(&p, rt).await? {
+                    let at = ITeeAccount::new(self.account, &p)
+                        .nextSlot()
+                        .block(alloy::eips::BlockId::number(n))
+                        .call()
+                        .await
+                        .context("nextSlot() at the round's block")?;
+                    if at == label.slot {
+                        ok = true;
+                        break;
+                    }
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    (head + 1).saturating_sub(rt(beacon.round)).min(info.period) * 1000 + 200,
-                ))
-                .await;
+                tokio::time::sleep(std::time::Duration::from_secs(info.period)).await;
                 beacon = self.drand.latest().await.context("drand latest")?;
             }
+            ensure!(
+                ok,
+                "no fresh drand round after the previous slot's outcome landed (is the chain producing blocks?)"
+            );
         }
         if attack == Attack::StaleRound {
             let info = &self.drand.info;
@@ -547,7 +557,12 @@ impl Host {
         rep.timings_ms.insert("enclaveRun".into(), ms(t));
         rep.timings_ms.insert("enclaveInputs".into(), run.inputs_ms);
         rep.timings_ms.insert("enclaveModel".into(), run.model_ms);
-        rep.escrow_ciphertext_bytes = run.escrows.iter().map(|e| e.ciphertext.len()).collect();
+        rep.escrow_ciphertext_bytes = run
+            .bundle
+            .entries
+            .iter()
+            .map(|e| e.ciphertext.len())
+            .collect();
         if attack == Attack::Drop {
             rep.notes.push(
                 "host dropped the escrowed outcome; it held only ciphertexts of equal length, so the drop was blind"
@@ -556,8 +571,49 @@ impl Host {
             rep.timings_ms.insert("total".into(), ms(t_all));
             return Ok(rep);
         }
+        if attack == Attack::Peek {
+            let urls = self.urls.lock().expect("witness urls").clone();
+            let first = run
+                .bundle
+                .entries
+                .iter()
+                .find_map(|e| urls.get(&e.witness))
+                .context("no witness URL")?
+                .clone();
+            let (_, seen) = post_json::<_, EscrowResponse>(
+                &self.http,
+                format!("{first}/tee/outcome"),
+                &run.bundle,
+            )
+            .await;
+            let seen = seen.context("the peeked witness did not attest")?;
+            // The moment the host can read the outcome, how many attestations are already public?
+            let mut public = Vec::new();
+            for e in &run.bundle.entries {
+                if let Some(u) = urls.get(&e.witness) {
+                    if let Ok(a) = get_json::<EscrowResponse>(
+                        &self.http,
+                        &format!("{u}/tee/outcome?{}", label_query(&label)),
+                    )
+                    .await
+                    {
+                        public.push(a);
+                    }
+                }
+            }
+            rep.notes.push(format!(
+                "peeked at one witness ({}): outcome {}; {} attestations were already public when the host read it, \
+                 so withholding the rest changes nothing",
+                seen.witness,
+                if seen.intent.is_some() { "intent" } else { "noAction" },
+                public.len()
+            ));
+            rep.peek_public_attestations = Some(public.len());
+            rep.timings_ms.insert("total".into(), ms(t_all));
+            return Ok(rep);
+        }
         let t = Instant::now();
-        let res = self.escrow_all(&run.escrows).await;
+        let res = self.escrow_all(&run.bundle).await;
         rep.timings_ms.insert("escrow".into(), ms(t));
         let atts: Vec<EscrowResponse> = res.iter().filter_map(|(_, r)| r.clone()).collect();
         rep.escrows = res.into_iter().map(|x| x.0).collect();
@@ -597,17 +653,18 @@ impl Host {
         Ok(rep)
     }
 
+    /// Send the bundle to every witness it addresses (each passes it to its peers before answering).
     async fn escrow_all(
         &self,
-        escrows: &[EscrowRequest],
+        bundle: &EscrowBundle,
     ) -> Vec<(WitnessResult, Option<EscrowResponse>)> {
         let urls = self.urls.lock().expect("witness urls").clone();
-        join_all(escrows.iter().filter_map(|e| {
+        join_all(bundle.entries.iter().filter_map(|e| {
             let w = urls.get(&e.witness)?;
             Some(post_json::<_, EscrowResponse>(
                 &self.http,
                 format!("{w}/tee/outcome"),
-                e,
+                bundle,
             ))
         }))
         .await
@@ -751,47 +808,64 @@ pub async fn report_abort(
         slot: ITeeAccount::new(account, &rp).nextSlot().call().await?,
     };
     let http = reqwest::Client::builder().no_proxy().build()?;
-    let mut starts: Vec<StartSignature> = Vec::new();
+    // Every witness's start: admitted (GET /tee/start) or, for a scheduled slot, declared missed.
+    let mut starts: Vec<(String, StartSignature)> = Vec::new();
     for w in witnesses {
-        let s = if missed {
-            post_json::<_, StartSignature>(&http, format!("{w}/tee/missed"), &label)
-                .await
-                .1
-        } else {
+        let mut s =
             get_json::<StartSignature>(&http, &format!("{w}/tee/start?{}", label_query(&label)))
                 .await
-                .ok()
-        };
-        if let Some(s) = s {
-            starts.push(s);
+                .ok();
+        if s.is_none() && missed {
+            s = post_json::<_, StartSignature>(&http, format!("{w}/tee/missed"), &label)
+                .await
+                .1;
         }
-    }
-    // Witnesses that admitted on different drand rounds hold starts on different times. Each re-signs at any
-    // later time it has reached, so ask them all for the latest start before looking for a quorum.
-    {
-        if let Some(latest) = starts.iter().map(|s| s.started_at).max() {
-            if starts.iter().any(|s| s.started_at != latest) {
-                let mut again = Vec::new();
-                for w in witnesses {
-                    let url = format!("{w}/tee/start?{}&at={latest}", label_query(&label));
-                    if let Ok(s) = get_json::<StartSignature>(&http, &url).await {
-                        again.push(s);
-                    }
-                }
-                starts = again;
+        if let Some(s) = s {
+            if !starts.iter().any(|(_, x)| x.witness == s.witness) {
+                starts.push((w.clone(), s));
             }
         }
     }
-    let mut by: BTreeMap<(Address, u64), Vec<(Address, Bytes)>> = BTreeMap::new();
-    for s in starts {
-        by.entry((s.host, s.started_at))
-            .or_default()
-            .push((s.witness, s.signature));
+    ensure!(
+        starts.len() >= k,
+        "only {} of {k} needed witnesses hold a start for the slot",
+        starts.len()
+    );
+    // Witnesses may hold different startedAt (split rounds, missed at different rounds, a fast clock). Each
+    // re-signs at any later time it has reached, so take T = the k-th smallest start and ask every witness whose
+    // start is at or before T to sign at T. A start in the future (a bad clock) is never needed.
+    let mut times: Vec<u64> = starts.iter().map(|(_, s)| s.started_at).collect();
+    times.sort_unstable();
+    let t = times[k - 1];
+    let mut sigs: Vec<(Address, Bytes)> = Vec::new();
+    let mut host = None;
+    for (w, s) in &starts {
+        if s.started_at > t {
+            continue;
+        }
+        let s = if s.started_at == t {
+            Some(s.clone())
+        } else {
+            get_json::<StartSignature>(
+                &http,
+                &format!("{w}/tee/start?{}&at={t}", label_query(&label)),
+            )
+            .await
+            .ok()
+        };
+        if let Some(s) = s {
+            if host.is_none_or(|h| h == s.host) && s.started_at == t {
+                host = Some(s.host);
+                sigs.push((s.witness, s.signature));
+            }
+        }
     }
-    let ((_, started_at), sigs) = by
-        .into_iter()
-        .find(|(_, v)| v.len() >= k)
-        .context("no quorum of published starts for the slot")?;
+    ensure!(
+        sigs.len() >= k,
+        "only {} of {k} witnesses signed a start at {t}",
+        sigs.len()
+    );
+    let started_at = t;
     let p = ProviderBuilder::new()
         .wallet(EthereumWallet::from(key.clone()))
         .connect_http(rpc.parse()?);

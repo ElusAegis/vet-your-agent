@@ -11,8 +11,8 @@ use crate::aid::{DecisionMode, TeeSection};
 use crate::decision::{parse_candidates, parse_distribution, pick, SAMPLED_NO_ACTION_REASON};
 use crate::sim::SimPlatform;
 use crate::wire::{
-    self, AdmitResponse, EnclaveHello, EscrowRequest, Inputs, Label, OutcomeBody, RevealedShare,
-    SealedOutcome, ESCROW_PAD, VERSION,
+    self, AdmitResponse, EnclaveHello, EscrowBundle, EscrowEntry, Inputs, Label, OutcomeBody,
+    RevealedShare, SealedOutcome, ESCROW_PAD, VERSION,
 };
 use crate::{crypto, ITeeAccount, ITeeErc20, ITeeOracle};
 use agent::guard::actions::{build_menu, Asset, MenuParams};
@@ -95,7 +95,7 @@ pub struct RunArgs {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunReply {
-    pub escrows: Vec<EscrowRequest>,
+    pub bundle: EscrowBundle,
     pub inputs_ms: f64,
     pub model_ms: f64,
     pub total_ms: f64,
@@ -272,24 +272,35 @@ impl Enclave {
             s.label.chain_id
         );
         // The last block at or before the round's time: the inputs are pinned to the round, so the host cannot
-        // pick a market state after picking the round (witnesses check the same rule).
+        // pick a market state after picking the round (witnesses check the same rule). First wait until the chain
+        // is past the round time, so that block is settled (a later block with the same timestamp would make the
+        // witnesses refuse).
         let round_time = self.cfg.drand.genesis_time + (s.drand_round - 1) * self.cfg.drand.period;
-        let mut block = provider
-            .get_block_by_number(BlockNumberOrTag::Latest)
-            .await
-            .context("latest block")?
-            .context("no latest block")?;
-        while block.header.timestamp > round_time {
-            ensure!(
-                block.header.number > 0,
-                "no block at or before the round time {round_time}"
-            );
-            block = provider
-                .get_block_by_number(BlockNumberOrTag::Number(block.header.number - 1))
+        let give_up =
+            Instant::now() + std::time::Duration::from_secs(s.tee.max_session_age_secs / 2);
+        loop {
+            let head = provider
+                .get_block_by_number(BlockNumberOrTag::Latest)
                 .await
-                .context("block before the round")?
-                .context("missing block")?;
+                .context("latest block")?
+                .context("no latest block")?;
+            if head.header.timestamp > round_time {
+                break;
+            }
+            ensure!(
+                Instant::now() < give_up,
+                "the chain has no block after the round time {round_time} yet"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+        let n = crate::block_at_or_before(&provider, round_time)
+            .await?
+            .with_context(|| format!("no block at or before the round time {round_time}"))?;
+        let block = provider
+            .get_block_by_number(BlockNumberOrTag::Number(n))
+            .await
+            .context("input block")?
+            .context("missing input block")?;
         let (bn, bh, bts) = (
             block.header.number,
             block.header.hash,
@@ -430,17 +441,23 @@ impl Enclave {
         let mut plain = serde_json::to_string(&SealedOutcome { body, signature })?.into_bytes();
         let padded = plain.len().div_ceil(ESCROW_PAD).max(1) * ESCROW_PAD;
         plain.resize(padded, b' ');
-        let mut escrows = Vec::new();
+        let mut entries = Vec::new();
         for (w, (x, _)) in &adm {
-            escrows.push(EscrowRequest {
-                label: s.label,
+            entries.push(EscrowEntry {
                 witness: *w,
                 ciphertext: crypto::seal(&x.witness_enc_key, &plain)?.into(),
             });
         }
+        let mut bundle = EscrowBundle {
+            label: s.label,
+            enclave: s.signer.address(),
+            entries,
+            signature: Default::default(),
+        };
+        bundle.signature = wire::sign(&s.signer, bundle.digest())?;
         let _ = &s.aid_text;
         Ok(RunReply {
-            escrows,
+            bundle,
             inputs_ms,
             model_ms,
             total_ms: ms(t0),

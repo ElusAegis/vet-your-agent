@@ -7,7 +7,7 @@ This page covers the agent side.
 In short: k-of-n witnesses admit at most one quoted enclave per `(chainId, account, slot)` and each hands it an
 encrypted entropy share. The enclave mixes the shares with a drand round into a seed, reads balances and oracle
 prices at the last block at or before the drand round's time, makes one model call, settles the decision, and escrows its signed outcome encrypted to the
-witnesses. The host only relays ciphertexts. The platform is simulated (`guard-sim-tee/1`); it is not a security
+witnesses, as one enclave-signed bundle that witnesses relay to each other before answering the host. The host only relays ciphertexts. The platform is simulated (`guard-sim-tee/1`); it is not a security
 boundary.
 
 ## Crate layout
@@ -57,6 +57,7 @@ Keys also come from `TEE_VENDOR_KEY`, `TEE_HOST_KEY`, `TEE_SUBMIT_KEY`; the RPC 
 | `stale-round` | asks for admission on an old drand round | witnesses refuse |
 | `fake-admissions` | feeds the enclave admissions it signed itself | enclave refuses |
 | `split-rounds` | asks each witness on a different fresh drand round | no enclave can run; witnesses re-sign their starts at the latest time, so the slot still aborts |
+| `peek` | forwards the escrow bundle to one witness, reads its verdict, withholds the rest | that witness relayed the bundle to its peers before answering; k attestations are already public |
 
 guard's `scripts/demo-tee.sh` runs all of them (plus a foreign vendor key) against a local chain.
 
