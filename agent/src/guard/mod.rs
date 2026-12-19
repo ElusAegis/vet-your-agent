@@ -139,6 +139,24 @@ fn check_notary_policy(s: &Settings, aid: &Aid) -> Result<()> {
     Ok(())
 }
 
+/// The session label needs TLS to the notary: over plaintext an on-path
+/// attacker can forward the host's signed SessionRequest first, run its own
+/// session under the host's label and burn the slot (the host gets slashed).
+fn check_session_transport(s: &Settings) -> Result<()> {
+    if s.notary_session_label && matches!(s.notary.mode, NotaryMode::RemoteNonTLS) {
+        if !s.insecure_test_notary {
+            bail!(
+                "the session label needs TLS to the notary ([notary] mode = \"remote\"): over plaintext \
+                 an on-path attacker can replay the host's signed SessionRequest first, run its own session \
+                 under the host's label and burn the slot (the host gets slashed); \
+                 --insecure-test-notary allows it for local tests"
+            );
+        }
+        warn!("--insecure-test-notary: session label over a PLAINTEXT notary connection (local tests only)");
+    }
+    Ok(())
+}
+
 /// Run GUARD mode for `settings.rounds` consecutive slots.
 pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> {
     let g = &s.guard;
@@ -161,6 +179,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
             "the session label needs a remote notary run with --session-log, not the ephemeral one"
         );
     }
+    check_session_transport(s)?;
     // Session label v1.1: the host (the account's sessionHost) signs each
     // SessionRequest; without its key the notary refuses every session.
     let host_key = match s.notary_session_label {
@@ -446,7 +465,13 @@ impl Run<'_> {
             slot,
         };
         let label = match s.notary_session_label {
-            true => Some(label_override(s.insecure_test_notary)?.unwrap_or(own_label)),
+            true => Some(
+                label_override(
+                    std::env::var(LABEL_OVERRIDE_ENV).ok().as_deref(),
+                    s.insecure_test_notary,
+                )?
+                .unwrap_or(own_label),
+            ),
             false => None,
         };
         let prover = match (label, &self.host_key) {
@@ -457,12 +482,22 @@ impl Run<'_> {
                     label,
                     host_key: host_key.clone(),
                     start_dir: Some(slot_dir.clone()),
+                    allow_plaintext: s.insecure_test_notary,
                 });
                 AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
             }
             _ => crate::build_prover(s)?,
         };
-        let presentations = with_input_source(source, prover.run(&config)).await?;
+        let presentations = match with_input_source(source, prover.run(&config)).await {
+            Ok(p) => p,
+            Err(e) => {
+                if let (Some(label), Some(hk)) = (label, &self.host_key) {
+                    self.after_failed_session(&slot_dir, &label, &hk.address, &e)
+                        .await;
+                }
+                return Err(e);
+            }
+        };
         let reply = reply
             .lock()
             .unwrap()
@@ -511,6 +546,13 @@ impl Run<'_> {
         let session_start = match label {
             Some(label) => {
                 let host = self.host_key.as_ref().context("host key")?.address;
+                // The prover saved it on admission; if that failed, the feed has it.
+                if !slot_dir.join(label.session_start_file()).exists() {
+                    warn!("  no saved SessionStart for {label}: asking the notary's feed");
+                    self.fetch_start(&slot_dir, &label, &host)
+                        .await?
+                        .with_context(|| format!("the notary's feed has no start for {label}"))?;
+                }
                 let (start, p) = check_session_start(&slot_dir, &label, &host, &summary)?;
                 problems.extend(p);
                 if label != own_label {
@@ -637,6 +679,120 @@ impl Run<'_> {
     }
 }
 
+impl Run<'_> {
+    /// After a failed run with a session label: say whether the slot was
+    /// started (and so is burnt), and keep its SessionStart. A refusal by the
+    /// notary is definite (nothing started). Anything else (a dropped
+    /// connection or a timeout around the GRD1 reply, a failure after
+    /// admission) may have started the session: the agent asks the notary's
+    /// feed, if configured. An admitted session that fails cannot be retried
+    /// and becomes reportable after abortGrace (the host bond is slashed)
+    /// unless the account's root calls skipSlots.
+    async fn after_failed_session(
+        &self,
+        slot_dir: &Path,
+        label: &SessionLabel,
+        host: &[u8; 20],
+        err: &anyhow::Error,
+    ) {
+        if format!("{err:#}").contains(&format!("notary refused GUARD session {label}")) {
+            return; // definite: not started by this run
+        }
+        let path = slot_dir.join(label.session_start_file());
+        let found = if path.exists() {
+            Some(path)
+        } else {
+            match self.fetch_start(slot_dir, label, host).await {
+                Ok(Some(p)) => Some(p),
+                Ok(None) => {
+                    if self.s.notary_session_feed.is_some() {
+                        info!("  the notary's feed has no start for {label}: the slot was not started");
+                    }
+                    None
+                }
+                Err(e) => {
+                    warn!(
+                        "  could not tell whether {label} was started ({e:#}); check the notary's \
+                         session feed before retrying"
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(p) = found {
+            warn!(
+                "  session {label} was ADMITTED and then failed: the slot is burnt and cannot be retried. \
+                 Keep {} (the notary-signed SessionStart). Once abortGrace has passed anyone can \
+                 reportAbort it and the host bond is slashed, unless the account's root calls skipSlots.",
+                p.display()
+            );
+        }
+    }
+
+    /// Ask the notary's feed (`[notary] session_feed`) for `label`'s start;
+    /// check it (label, host, signed by a key in aid.notaryKeys) and save it
+    /// in `slot_dir`. `Ok(None)`: not started, or no feed configured.
+    async fn fetch_start(
+        &self,
+        slot_dir: &Path,
+        label: &SessionLabel,
+        host: &[u8; 20],
+    ) -> Result<Option<PathBuf>> {
+        let Some(feed) = &self.s.notary_session_feed else {
+            return Ok(None);
+        };
+        let url = format!(
+            "{}/sessions/{}/{}/{}",
+            feed.trim_end_matches('/'),
+            label.chain_id,
+            hex0x(&label.account),
+            label.slot
+        );
+        let resp = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()?
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let start: SessionStart = resp
+            .error_for_status()
+            .with_context(|| format!("GET {url}"))?
+            .json()
+            .await
+            .with_context(|| format!("decoding {url}"))?;
+        if start.label() != *label || start.started.host != *host {
+            bail!(
+                "the feed's start {} is not ours ({label}, host {})",
+                start.started,
+                hex0x(host)
+            );
+        }
+        let signer = start.recover_signer()?;
+        let ours = self.aid.doc.notary_keys.iter().any(|k| {
+            hex::decode(k.trim_start_matches("0x"))
+                .ok()
+                .and_then(|b| session_label::eth_address(&b).ok())
+                == Some(signer)
+        });
+        if !ours {
+            bail!(
+                "the feed's start is signed by {}, not by a key in aid.notaryKeys",
+                hex0x(&signer)
+            );
+        }
+        let path = session_label::save_session_start(slot_dir, &start)?;
+        info!(
+            "  SessionStart for {label} fetched from the notary's feed: {}",
+            path.display()
+        );
+        Ok(Some(path))
+    }
+}
+
 /// Adversarial testing only: `GUARD_SESSION_LABEL_OVERRIDE=<chainId>:<account>:<slot>`
 /// makes the agent ask the notary for that label instead of its own, i.e. what
 /// a host with a patched binary could do to get a second session for a slot
@@ -645,9 +801,9 @@ impl Run<'_> {
 /// still flags the mismatch, and an attester refuses the presentation (its
 /// label must equal the GUARD-CONTEXT's chainId, account and slot). Used by
 /// GUARD's local demo.
-fn label_override(insecure_test_notary: bool) -> Result<Option<SessionLabel>> {
-    match std::env::var(LABEL_OVERRIDE_ENV) {
-        Ok(v) if !v.is_empty() => {
+fn label_override(value: Option<&str>, insecure_test_notary: bool) -> Result<Option<SessionLabel>> {
+    match value {
+        Some(v) if !v.is_empty() => {
             if !insecure_test_notary {
                 warn!("  {LABEL_OVERRIDE_ENV} ignored: it is honoured only with --insecure-test-notary");
                 return Ok(None);
@@ -851,14 +1007,30 @@ mod tests {
 
     #[test]
     fn label_override_needs_the_insecure_test_notary_flag() {
-        std::env::set_var(
-            LABEL_OVERRIDE_ENV,
-            "1:0x00000000000000000000000000000000000000a1:2",
+        let v = Some("1:0x00000000000000000000000000000000000000a1:2");
+        assert_eq!(label_override(v, false).unwrap(), None);
+        assert_eq!(label_override(v, true).unwrap().map(|l| l.slot), Some(2));
+        assert_eq!(label_override(None, true).unwrap(), None);
+        assert_eq!(label_override(Some(""), true).unwrap(), None);
+        assert!(label_override(Some("x"), true).is_err());
+    }
+
+    #[test]
+    fn session_label_over_plaintext_needs_the_insecure_flag() {
+        let toml = "mode = \"guard\"\n[notary]\nmode = \"remote_non_tls\"\nsession_label = true\n\
+                    [prover]\nkind = \"tls-single\"\n";
+        let err = check_session_transport(&settings(AgentArgs::default(), toml)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("needs TLS to the notary"),
+            "{err:#}"
         );
-        assert_eq!(label_override(false).unwrap(), None);
-        assert_eq!(label_override(true).unwrap().map(|l| l.slot), Some(2));
-        std::env::remove_var(LABEL_OVERRIDE_ENV);
-        assert_eq!(label_override(true).unwrap(), None);
+        let insecure = AgentArgs {
+            insecure_test_notary: true,
+            ..Default::default()
+        };
+        assert!(check_session_transport(&settings(insecure, toml)).is_ok());
+        let tls = toml.replace("remote_non_tls", "remote");
+        assert!(check_session_transport(&settings(AgentArgs::default(), &tls)).is_ok());
     }
 
     #[test]

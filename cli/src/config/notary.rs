@@ -58,6 +58,10 @@ pub struct GuardSession {
     /// Where the notary's SessionStart is saved (fsync'ed) as soon as the
     /// session is admitted, before the MPC starts. Defaults to the proofs dir.
     pub start_dir: Option<PathBuf>,
+    /// Allow the label over a plaintext notary connection (`RemoteNonTLS`).
+    /// Local tests only: on-path, anyone can replay the signed request first
+    /// and burn the slot under the host's name.
+    pub allow_plaintext: bool,
 }
 
 impl NotaryConfig {

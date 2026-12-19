@@ -30,7 +30,11 @@ max_recv_kib = 64
 # first session per (chainId, account, slot), for the account's sessionHost and its current
 # slot, and signs a SessionStart (manifest.sessionStart). The host key is read from the
 # environment variable named by [guard] host_key_env (default GUARD_HOST_KEY).
+# Needs mode = "remote" (TLS to the notary; the notary runs with --tls-cert/--tls-key).
 # session_label = true
+# The notary's public session feed: after a run that failed without a clear refusal the
+# agent asks it whether the slot was started and keeps the SessionStart.
+# session_feed = "http://localhost:7050"
 
 [proxy]                 # attestation (TEE) proxy: tools with attestation = "proxy", prover = "proxy"
 host = "localhost"

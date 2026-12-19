@@ -1,5 +1,5 @@
 use super::notary::{notarize, NotaryPolicy, NotarySignature};
-use super::roots::root_store;
+use super::roots::{extra_root_certs, root_store};
 use super::session_label::{
     request_session_start, save_session_start, unix_now, SessionStart, REQUEST_VALIDITY,
 };
@@ -108,10 +108,25 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
             "a GUARD session label needs a remote notary run with --session-log, not the ephemeral one"
         );
     }
+    if let Some(g) = &nc.guard_session {
+        if matches!(nc.mode, NotaryMode::RemoteNonTLS) && !g.allow_plaintext {
+            anyhow::bail!(
+                "a GUARD session label needs TLS to the notary (notary mode remote): over plaintext an \
+                 on-path attacker can replay the host's signed SessionRequest first, run its own session \
+                 under the host's label and burn the slot (--insecure-test-notary: local tests only)"
+            );
+        }
+    }
     let mut io = connect_notary_io(nc).await?;
     let Some(g) = &nc.guard_session else {
         return Ok((io, None));
     };
+    if matches!(nc.mode, NotaryMode::RemoteNonTLS) {
+        tracing::warn!(
+            "GUARD session {} over a PLAINTEXT notary connection (--insecure-test-notary): local tests only",
+            g.label
+        );
+    }
     let request = g
         .host_key
         .sign_request(&g.label, unix_now() + REQUEST_VALIDITY)?;
@@ -121,8 +136,17 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
         g.label, start.notary, start.started.started_at
     );
     if let Some(dir) = &g.start_dir {
-        let path = save_session_start(dir, &start)?;
-        debug!("SessionStart saved to {}", path.display());
+        // The slot is burnt either way: failing here would throw the admitted
+        // session away. Keep going; the start is also on the notary's feed.
+        match save_session_start(dir, &start) {
+            Ok(path) => debug!("SessionStart saved to {}", path.display()),
+            Err(e) => tracing::warn!(
+                "GUARD session {} admitted but its SessionStart could not be saved in {}: {e:#}; \
+                 continuing (fetch it from the notary's session feed)",
+                g.label,
+                dir.display()
+            ),
+        }
     }
     Ok((io, Some(start)))
 }
@@ -140,6 +164,12 @@ async fn connect_notary_io(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
             }
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            // TLSN_EXTRA_ROOT_CA (local tests and demos: a throw-away CA).
+            for der in extra_root_certs()? {
+                roots
+                    .add(rustls::pki_types::CertificateDer::from(der))
+                    .context("adding an extra root CA for the notary connection")?;
+            }
             let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::aws_lc_rs::default_provider(),
             ))

@@ -114,9 +114,16 @@ pub struct NotaryArgs {
 
     /// GUARD session label <chainId>:<account>:<slot>: ask a notary run with
     /// --session-log to admit this session (first started session counts).
-    /// Needs the account's host key (see --guard-host-key-env) and a remote notary.
-    #[arg(long = "guard-session", env = "GUARD_SESSION")]
+    /// Needs the account's host key (see --guard-host-key-env) and a remote
+    /// notary over TLS (`--notary-type remote`).
+    #[arg(long = "guard-session")]
     pub guard_session: Option<crate::tlsn::session_label::SessionLabel>,
+
+    /// LOCAL TESTS ONLY: allow --guard-session over a plaintext notary
+    /// connection (`--notary-type remote_non_tls`). On-path, anyone can replay
+    /// the signed SessionRequest first and burn the slot under the host's name.
+    #[arg(long = "insecure-test-notary")]
+    pub insecure_test_notary: bool,
 
     /// Environment variable holding the host's secp256k1 secret key (hex) that
     /// signs the GUARD SessionRequest (the account's sessionHost)
@@ -136,12 +143,20 @@ impl TryFrom<NotaryArgs> for NotaryConfig {
                         "--guard-session needs a remote notary run with --session-log, not the ephemeral one"
                     );
                 }
+                if matches!(args.mode, NotaryMode::RemoteNonTLS) && !args.insecure_test_notary {
+                    anyhow::bail!(
+                        "--guard-session needs TLS to the notary (--notary-type remote): over plaintext \
+                         an on-path attacker can replay the signed SessionRequest and burn the slot \
+                         (--insecure-test-notary allows it for local tests)"
+                    );
+                }
                 let host_key =
                     crate::tlsn::session_label::SessionSigner::from_env(&args.guard_host_key_env)?;
                 Some(crate::config::notary::GuardSession {
                     label,
                     host_key: std::sync::Arc::new(host_key),
                     start_dir: None,
+                    allow_plaintext: args.insecure_test_notary,
                 })
             }
         };

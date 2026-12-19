@@ -73,6 +73,9 @@ pub struct NotarySection {
     /// GUARD: send the session label (chainId, account, slot) to the notary
     /// (session label v1; the notary must run with --session-log)
     pub session_label: Option<bool>,
+    /// GUARD: base URL of the notary's public session feed (see
+    /// `--notary-session-feed`)
+    pub session_feed: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

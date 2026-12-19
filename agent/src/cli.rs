@@ -156,6 +156,13 @@ pub struct AgentArgs {
     /// notary must run with --session-log)
     #[arg(long = "notary-session-label", env = "GUARD_NOTARY_SESSION_LABEL")]
     pub notary_session_label: bool,
+
+    /// GUARD: base URL of the notary's public session feed (e.g.
+    /// http://notary.example:7050). After a run that failed without a clear
+    /// refusal the agent asks it whether the slot's session was admitted and
+    /// saves the SessionStart (also when the prover could not save it)
+    #[arg(long = "notary-session-feed", env = "GUARD_NOTARY_SESSION_FEED")]
+    pub notary_session_feed: Option<String>,
 }
 
 /// Parse prover kind from string (mirrors CLI crate's parser).

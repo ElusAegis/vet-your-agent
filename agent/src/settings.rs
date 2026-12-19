@@ -50,6 +50,8 @@ pub struct Settings {
     pub insecure_test_notary: bool,
     /// GUARD: send the session label to the notary (session label v1)
     pub notary_session_label: bool,
+    /// GUARD: the notary's public session feed (base URL)
+    pub notary_session_feed: Option<String>,
 }
 
 pub const ALL_TOOLS: &[&str] = &["portfolio", "coingecko", "polymarket"];
@@ -229,6 +231,10 @@ impl Settings {
             insecure_test_notary: args.insecure_test_notary,
             notary_session_label: args.notary_session_label
                 || file.notary.session_label.unwrap_or(false),
+            notary_session_feed: args
+                .notary_session_feed
+                .clone()
+                .or(file.notary.session_feed.clone()),
         })
     }
 
