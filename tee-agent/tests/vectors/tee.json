@@ -1,0 +1,180 @@
+{
+  "admissions": [
+    {
+      "admission": {
+        "admittedAt": 1700000000,
+        "drandRound": 1234,
+        "enclave": "0x91c57f34a4f6c45127bdd511ff4bec9ee6dea0ce",
+        "label": {
+          "account": "0x0f1db163a0c98673191c58f4fe33f124e65e87e9",
+          "chainId": 31337,
+          "slot": 7
+        },
+        "seq": 10,
+        "shareCommit": "0x89b72bfcb36f7a529cd9a29a1a4d945faa3dcc381ed0c1b08e6d57467f9296a0",
+        "signature": "0xd2a97b3b99a57b04d26704c6bb9f690ba20a29a0f0a9796eb46e75b8bdb55fcf3a1249d7ec3c15ec30b174b51163e18f6e6d3d188862b7a6e8579eee7860cf7e1b",
+        "witness": "0x596019202e14fe7dbc9ae2cfa46dc19c5f53153d",
+        "witnessEncKey": "0x0335f737927627c4af1e9a39ae02b086c6b31426d0d64f01e5ce3ee8a445bbd667"
+      },
+      "digest": "0x24d8333f0b2e24019e739580ced37fdc268d3c30a8e3eb16c1c3bcf2727e4589"
+    },
+    {
+      "admission": {
+        "admittedAt": 1700000001,
+        "drandRound": 1234,
+        "enclave": "0x91c57f34a4f6c45127bdd511ff4bec9ee6dea0ce",
+        "label": {
+          "account": "0x0f1db163a0c98673191c58f4fe33f124e65e87e9",
+          "chainId": 31337,
+          "slot": 7
+        },
+        "seq": 11,
+        "shareCommit": "0x94d4f2f7bbccaeb9acabc843438b97c41881f0950238c6d956b4a91380b6e931",
+        "signature": "0xf3d86b43b422dfa98ac44dc1f9eb0d9b12cf7b3000e98117e1c93e7af62544e8646a962b1a1ba15930f4ac7cd90e2045269e7f8d18f96730c087fba79a393ee11b",
+        "witness": "0x43613187d89604fcb262d10ab4d771a046ba7cff",
+        "witnessEncKey": "0x03baf7689c0a3558fb604589036a8d1e4b685d909f6e0e2c6018a14049ae64ec26"
+      },
+      "digest": "0x545debbeee7c83cd20804920cd74471f2a50880c2418d1c7597369d5fd5322aa"
+    },
+    {
+      "admission": {
+        "admittedAt": 1700000002,
+        "drandRound": 1234,
+        "enclave": "0x91c57f34a4f6c45127bdd511ff4bec9ee6dea0ce",
+        "label": {
+          "account": "0x0f1db163a0c98673191c58f4fe33f124e65e87e9",
+          "chainId": 31337,
+          "slot": 7
+        },
+        "seq": 12,
+        "shareCommit": "0xbb627884496bf621c46ce829b68b60b4101328fe90a29af56ab43bc33d605f9e",
+        "signature": "0x505f64d42ba4cabd371c41b2750053545471bd2408ebafb2836c247882c8758711d5a80d5b387da7ef83b6e84918555f4418af417b74ae6bfc19d099579701da1c",
+        "witness": "0x11d56b35c97731cdca78cec3f24d6b5e80f30093",
+        "witnessEncKey": "0x029c1f585aa80762f9f4458f6806978b7befb46c7b68af82d399630793ff1a2b50"
+      },
+      "digest": "0x119031746c5e096e09bf44468d9fd46b36c9c2ad82a548c74db0abcd88a4c1f9"
+    }
+  ],
+  "admitRequest": {
+    "aidHash": "0xe137cd1bc69e884b70789e49d07b323d98ac780789cb71f3b03bb43db6ecf404",
+    "drandRound": 1234,
+    "drandSignature": "0xabababababababababababababababababababababababababababababababababababababababababababababababab",
+    "expiry": 1800000000,
+    "hello": {
+      "encKey": "0x0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c",
+      "enclave": "0x91c57f34a4f6c45127bdd511ff4bec9ee6dea0ce",
+      "quote": {
+        "measurement": "0x844eaee832a0fde4263f4bb52409923d2b4bcda532713b8b700dad31e895586e",
+        "platform": "guard-sim-tee/1",
+        "reportData": "0x8b2c2c010a1ce18d4999cd4e941601e3b88020a6aa9133e7bd96878b79f472d9",
+        "signature": "0x26f9572e24102bfc8796237c5e29355e7d0192e8d9bbefac1b4f86a32a394b93416d868c9ba07a7dd2119eea0a796f2cf33a9d029d1b287a0ecc2df1c0e5e8a01b",
+        "vendor": "0x9a475dbe1c6d2b2431da28abc2e0a0be146d2007"
+      }
+    },
+    "hostSignature": "0x6ef095de4ce4e378b566f954f6e72fe622ac6238dc935875d114ced21c1c03eb2d39ce36a458728aa90719000cdae0455de0e781c982bcd03a84bfaf4d086dba1c",
+    "label": {
+      "account": "0x0f1db163a0c98673191c58f4fe33f124e65e87e9",
+      "chainId": 31337,
+      "slot": 7
+    }
+  },
+  "admitRequestDigest": "0xd85eca55050b31bce93acc824134b6154a740a2865fe4c7e323363369d9bbcff",
+  "aidHash": "0xe137cd1bc69e884b70789e49d07b323d98ac780789cb71f3b03bb43db6ecf404",
+  "distribution": {
+    "ids": [
+      "a",
+      "b",
+      "noAction"
+    ],
+    "picks": [
+      {
+        "draw": 0,
+        "index": 0
+      },
+      {
+        "draw": 3999,
+        "index": 0
+      },
+      {
+        "draw": 4000,
+        "index": 1
+      },
+      {
+        "draw": 7499,
+        "index": 1
+      },
+      {
+        "draw": 7500,
+        "index": 3
+      },
+      {
+        "draw": 9999,
+        "index": 3
+      },
+      {
+        "draw": 1141,
+        "index": 0
+      }
+    ],
+    "text": "```distribution\n{\"a\": 4000, \"b\": 3500, \"noAction\": 2500}\n```",
+    "weights": [
+      4000,
+      3500,
+      0,
+      2500
+    ]
+  },
+  "drandRandomness": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "draw": 1141,
+  "ecies": {
+    "ciphertext": "0x0375aa9ca6a7889c5ee1c973d53efbaf32a53582ed6f7148fada3acab58efe8f691e169c2ed5424bb134f9c5169b67a26b1c3af542145b5e7c80b80907f8b2a599f9b7aa0318d496a2a9",
+    "plaintext": "guard.tee.v1 ecies vector"
+  },
+  "encKey": "0x0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c",
+  "encSecretKey": "0x4242424242424242424242424242424242424242424242424242424242424242",
+  "label": {
+    "account": "0x0f1db163a0c98673191c58f4fe33f124e65e87e9",
+    "chainId": 31337,
+    "slot": 7
+  },
+  "outcome": {
+    "body": "{\"version\":\"guard.tee.v1\",\"example\":true}",
+    "digest": "0xe4a9e50801fbc63c8f43e1d120fa178e0fbce862286df1c23831c5c03085fe6e",
+    "signature": "0x3a6280e67f0aa1fd7c1cff2783a83558e292191b5ad749e9bf36330654dbb7920ef7d8bf9032fd700149d6d146cf323ed8ec43b4c75de43d21d7f14327165ae81b",
+    "signer": "0x91c57f34a4f6c45127bdd511ff4bec9ee6dea0ce"
+  },
+  "quote": {
+    "measurement": "0x844eaee832a0fde4263f4bb52409923d2b4bcda532713b8b700dad31e895586e",
+    "platform": "guard-sim-tee/1",
+    "reportData": "0x8b2c2c010a1ce18d4999cd4e941601e3b88020a6aa9133e7bd96878b79f472d9",
+    "signature": "0x26f9572e24102bfc8796237c5e29355e7d0192e8d9bbefac1b4f86a32a394b93416d868c9ba07a7dd2119eea0a796f2cf33a9d029d1b287a0ecc2df1c0e5e8a01b",
+    "vendor": "0x9a475dbe1c6d2b2431da28abc2e0a0be146d2007"
+  },
+  "quoteDigest": "0x7f433a1b4f1fb954e87ff1cdce8f3b66714a2a38756e980109cff0a03c8592ef",
+  "quoteHash": "0x47fd9a1ab1a7f8f32b162a0754a458f906dc4bfe3418e660b3d168c3f9cd0787",
+  "seed": "0x43fb62fb053d238a969dc5863a3f61a6008774f90c061dc050ca2f3fc36d8952",
+  "shares": [
+    {
+      "share": "0xfb896602c546c55ed949ad3b6cda82963fc8a48467f0788a1dcabb6947ea08d8",
+      "witness": "0x11d56b35c97731cdca78cec3f24d6b5e80f30093"
+    },
+    {
+      "share": "0xd1b8b0bc12fcabff1e2b48943f1db884030b40c1374a8662e1b4baa4ecfa095a",
+      "witness": "0x43613187d89604fcb262d10ab4d771a046ba7cff"
+    },
+    {
+      "share": "0x7d31dbef16690ecf5da970e5a0f6c1c71a67014b3493f805a2fb08e3bc6672d5",
+      "witness": "0x596019202e14fe7dbc9ae2cfa46dc19c5f53153d"
+    }
+  ],
+  "tags": {
+    "draw": "0x377b9d4afcae5d681857dba15257f1da692c85cebf82e01a25ff81ce0a9168f2",
+    "outcome": "0xdb6120930f1948c2ca9683aff8d70e86e9da3faeeb2cc7540f583dd9f27c9ab0",
+    "quote": "0xbc403fa232e94125bfe8aa862e6960743559ab90a06e35f27b34e99e4ef8e013",
+    "report": "0x1bfe5b978f18eea75aa9a2446dab042009540341db431232ac9f8dc4fad56328",
+    "seed": "0x681a90f51050bf997a5dd16befdf9a1270636cc710c7d3c2088d6c4a1e871a51",
+    "share": "0xbb76bb3ff02851019824f438bdb5a32ec638869ffa749f34ef9293477ba6b810"
+  },
+  "version": "guard.tee.v1",
+  "witnessDomainSeparator": "0x727cc8a74f1373b2cee9acdb50cfc35d64c86e1280b9208ebb752b133cd7e37f"
+}

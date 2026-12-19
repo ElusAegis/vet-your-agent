@@ -228,7 +228,10 @@ pub fn distribution_reply(user_text: &str, policy: &GuardPolicy) -> String {
 
 /// Build the assistant text for a GUARD request (deterministic unless `random`).
 pub fn guard_reply(user_text: &str, policy: &GuardPolicy) -> String {
-    if user_text.lines().any(|l| l.trim() == DISTRIBUTION_FORMAT_LINE) {
+    if user_text
+        .lines()
+        .any(|l| l.trim() == DISTRIBUTION_FORMAT_LINE)
+    {
         return distribution_reply(user_text, policy);
     }
     let cands = candidates(user_text);
@@ -332,7 +335,12 @@ mod tests {
         assert_eq!(v["noAction"], 2000);
         for _ in 0..50 {
             let v = dist(&guard_reply(&msg, &GuardPolicy::Random));
-            let sum: u64 = v.as_object().unwrap().values().map(|x| x.as_u64().unwrap()).sum();
+            let sum: u64 = v
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|x| x.as_u64().unwrap())
+                .sum();
             assert_eq!(sum, 10_000);
         }
         let v = dist(&guard_reply(
