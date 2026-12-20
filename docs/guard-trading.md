@@ -564,7 +564,9 @@ Spec: guard `docs/session-witness-spec.md`. For an account whose
   `--rpc`, `--drand-chain`, `--allow-test-beacon`, `--max-round-age-secs`,
   `--peer-rate` (requests/s per peer IP, default 20), `--notary <addr>`
   (repeatable: the notaries it serves; any other key is refused right after
-  the ECDSA recovery, before any RPC; required unless `--any-notary`).
+  the ECDSA recovery, before any RPC; required unless `--any-notary`, which is
+  for testing or an open witness service only: there anyone can sign as a
+  notary, so served accounts can churn the policy cache).
   `POST /v1/witness` with `{request, notary, startedAt, drandRound,
   drandSignature, nonce, notarySignature}` counts the request for its label
   and returns a signed `SessionWitness` ack (`count` = requests counted for

@@ -35,7 +35,9 @@
 //! witness serves; a request signed by any other key is refused right after
 //! the ECDSA recovery, before any RPC. One of `--notary` or an explicit
 //! `--any-notary` (any account's notary: every junk key then costs a policy
-//! read per account per 3 s) is required.
+//! read per account per 3 s) is required. `--any-notary` is for testing or
+//! an open witness service: anyone can then make accounts this witness
+//! serves, so the served-account policy cache can churn.
 //!
 //! Cost of junk. A request from an allowed notary whose notary or host is
 //! not the account's (per a policy cached for 3 s), or whose witness set
@@ -115,8 +117,9 @@ struct Args {
     /// --any-notary.
     #[arg(long = "notary", value_name = "ADDR")]
     notaries: Vec<String>,
-    /// Serve any account's notary (no allowlist): junk keys then cost a
-    /// policy read per account per 3 s.
+    /// Serve any account's notary (no allowlist; testing or an open
+    /// service): junk keys then cost a policy read per account per 3 s, and
+    /// served accounts can churn the policy cache.
     #[arg(long, conflicts_with = "notaries")]
     any_notary: bool,
 }

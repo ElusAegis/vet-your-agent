@@ -943,7 +943,9 @@ impl PolicyCache {
             self.negative.remove(&account);
             if self.positive.len() >= self.max && !self.positive.contains_key(&account) {
                 // Only accounts that list this witness get here: drop the
-                // oldest (rare; O(n)).
+                // oldest (rare; O(n)). With `--any-notary` (testing or an
+                // open service) anyone can deploy such accounts, so served
+                // accounts can churn here; with `--notary` only theirs can.
                 if let Some(k) = self
                     .positive
                     .iter()
@@ -1959,13 +1961,17 @@ pub(crate) mod tests {
     }
 
     /// N1(c): a request waits (up to the slot wait) for a busy policy-read
-    /// slot instead of being refused at once.
+    /// slot instead of being refused at once. Margins are wide so the test
+    /// does not depend on scheduling: with a wait far longer than all the
+    /// reads every request gets a slot; without waiting, reads that hold
+    /// their slot far longer than spawning takes leave exactly the slots'
+    /// worth admitted.
     #[tokio::test]
     async fn busy_policy_reads_wait_for_a_slot() {
         let n = 2 * WITNESS_POLICY_CONCURRENCY;
-        let run = |wait: Duration| async move {
+        let run = |wait: Duration, delay: Duration| async move {
             let (chain, wit, path) = mock_witness(&format!("slots{}", wait.as_millis()));
-            *chain.delay.lock().unwrap() = Duration::from_millis(50);
+            *chain.delay.lock().unwrap() = delay;
             let wit = Arc::new(wit.with_policy_ttl(Duration::ZERO).with_slot_wait(wait));
             let r = request(7, MOCK_NOW, 100, [1; 32]);
             let mut tasks = Vec::new();
@@ -1981,10 +1987,17 @@ pub(crate) mod tests {
             std::fs::remove_file(&path).ok();
             ok
         };
-        // Two rounds of reads (~100 ms each) fit in the default wait.
-        assert_eq!(run(WITNESS_SLOT_WAIT).await, n);
-        // Without waiting, the requests beyond the slots are refused.
-        assert_eq!(run(Duration::ZERO).await, WITNESS_POLICY_CONCURRENCY);
+        // Two rounds of short reads, a wait 100x longer: all admitted.
+        assert_eq!(
+            run(Duration::from_secs(10), Duration::from_millis(50)).await,
+            n
+        );
+        // Without waiting, reads held for 1 s: the requests beyond the slots
+        // are refused.
+        assert_eq!(
+            run(Duration::ZERO, Duration::from_secs(1)).await,
+            WITNESS_POLICY_CONCURRENCY
+        );
     }
 
     #[test]
