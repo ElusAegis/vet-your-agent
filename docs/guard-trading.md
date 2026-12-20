@@ -572,13 +572,23 @@ Spec: guard `docs/session-witness-spec.md`. For an account whose
   `|now - startedAt| <= 15 s`, the drand round, and on chain the account's
   `sessionPolicy()`, `witnessPolicy()`, `paused()` and `nextSlot()`.
   Refusals are not counted; an identical notary-signed request (a retry or
-  a replay) is answered with the same ack; at most 16 counts per label. Acks
-  on the feeds carry the notary's `requestSignature`, so a recount is
-  provably the notary's (`reportWitnessRecount`). Feeds: `GET /v1/witness/<chainId>/<account>/<slot>`,
+  a replay) is answered with the same ack, from the log; at most 16 counts
+  per label. A request whose notary or host is not the account's (per a
+  3 s policy cache) is refused before the drand check, the live reads and
+  the 64 request slots; the per-IP table evicts the least recently seen IP
+  when full. Acks on the feeds carry the notary's `requestSignature` once
+  the request is older than `max(startedAt, witnessedAt) + 15 s` (withheld
+  before, so a failed attempt's request cannot be replayed to witnesses the
+  notary missed), so a recount is provably the notary's
+  (`reportWitnessRecount`). Feeds: `GET /v1/witness/<chainId>/<account>/<slot>`,
   `GET /v1/witness?chainId=..&account=..[&limit=..]`, `GET /v1/stats`.
 - **Notary**: `--witness 0xADDR=URL` (repeatable), `--witness-timeout-ms`
   (3000). It reads `witnessPolicy()` at each admission's block (not from
-  the `sessionPolicy()` cache), signs each witness request,
+  the `sessionPolicy()` cache), takes each attempt's `startedAt` as
+  `max(clock, the label's last attempt + 1)` and logs it (`attempt` line,
+  fsync'ed) before signing the witness request, so its attempts for a slot
+  never go back in time (one process per notary key), signs each witness
+  request,
   reserves the label (a concurrent request is refused `slot already started
   (admission in progress)`), asks all of the set's witnesses in parallel and
   admits only with `k` acks of `count == 1` for this request; otherwise it

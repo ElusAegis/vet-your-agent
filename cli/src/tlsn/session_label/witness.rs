@@ -36,7 +36,7 @@
 //! account accepts ERC-1271 contract signers on chain, these off-chain
 //! checks do not.
 
-use super::chain::ChainView;
+use super::chain::{ChainView, SessionPolicy};
 use super::drand::ChainInfo;
 use super::{
     addr_hex, hex0x, hex_bytes, keccak256, parse_signature, recover, unix_now, SessionEntropy,
@@ -50,7 +50,8 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 pub const SESSION_WITNESS_TYPE: &str = "SessionWitness(uint256 chainId,address account,uint64 slot,address host,address notary,uint64 startedAt,uint64 drandRound,bytes32 nonce,bytes32 share,uint32 count,uint64 witnessedAt)";
 pub const WITNESS_REQUEST_TYPE: &str = "WitnessRequest(uint256 chainId,address account,uint64 slot,address host,address notary,uint64 startedAt,uint64 drandRound,bytes32 nonce)";
@@ -78,6 +79,33 @@ pub const WITNESS_FEED_MAX: usize = 1000;
 pub const MAX_COUNTS_PER_LABEL: u32 = 16;
 /// Reply body cap when the notary reads a witness's answer.
 pub const MAX_REPLY_BYTES: usize = 8 * 1024;
+/// How long a witness trusts its cached `sessionPolicy()` / `witnessPolicy()`
+/// of an account for its pre-filter (the count itself is decided on a live
+/// read at one block).
+pub const WITNESS_POLICY_TTL: Duration = Duration::from_secs(3);
+/// Policy reads a witness makes at once for its pre-filter (anyone can cause
+/// them); beyond, a stale cached policy is used, or the request refused.
+pub const WITNESS_POLICY_CONCURRENCY: usize = 16;
+/// Policy cache entries kept at most.
+const WITNESS_POLICY_CACHE_MAX: usize = 10_000;
+
+/// Whether a counted request is still replayable: until
+/// `max(startedAt, witnessedAt) + WITNESS_MAX_SKEW` a witness (with a synced
+/// clock) may still accept it, so feeds withhold the notary's request
+/// signature until then (a failed attempt's request, replayed by a feed
+/// reader to the witnesses the notary missed, would burn their count 1).
+pub fn replayable(a: &WitnessAck, now: u64) -> bool {
+    now <= a.started_at.max(a.witnessed_at) + WITNESS_MAX_SKEW
+}
+
+/// `a` as a feed shows it at `now`: the request signature withheld while
+/// the request is [`replayable`].
+pub fn for_feed(mut a: WitnessAck, now: u64) -> WitnessAck {
+    if replayable(&a, now) {
+        a.request_signature.clear();
+    }
+    a
+}
 
 fn u64_word(v: u64) -> [u8; 32] {
     let mut w = [0u8; 32];
@@ -709,7 +737,8 @@ impl WitnessLog {
         self.read().count(label)
     }
 
-    /// The acks for `label`, newest first.
+    /// The acks for `label`, newest first (as logged, request signatures
+    /// included).
     pub fn acks_for(&self, label: &SessionLabel) -> Vec<WitnessAck> {
         let g = self.read();
         g.by_label
@@ -718,8 +747,24 @@ impl WitnessLog {
             .unwrap_or_default()
     }
 
-    /// The newest `limit` acks of `(chainId, account)`, newest first.
-    pub fn recent(&self, chain_id: u64, account: &[u8; 20], limit: usize) -> Vec<WitnessAck> {
+    /// The feed of `label` at `now`, newest first: [`Self::acks_for`] with
+    /// the request signature of every still [`replayable`] request withheld.
+    pub fn feed_for(&self, label: &SessionLabel, now: u64) -> Vec<WitnessAck> {
+        self.acks_for(label)
+            .into_iter()
+            .map(|a| for_feed(a, now))
+            .collect()
+    }
+
+    /// The newest `limit` acks of `(chainId, account)` as the feed shows them
+    /// at `now` (see [`Self::feed_for`]), newest first.
+    pub fn recent(
+        &self,
+        chain_id: u64,
+        account: &[u8; 20],
+        limit: usize,
+        now: u64,
+    ) -> Vec<WitnessAck> {
         let g = self.read();
         g.by_account
             .get(&(chain_id, *account))
@@ -727,10 +772,25 @@ impl WitnessLog {
                 ix.iter()
                     .rev()
                     .take(limit.min(WITNESS_FEED_MAX))
-                    .map(|&i| g.acks[i].clone())
+                    .map(|&i| for_feed(g.acks[i].clone(), now))
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The ack of a request identical to `req` (same label and every value
+    /// the notary signed), if it was counted.
+    pub fn counted(&self, req: &WitnessRequest) -> Option<WitnessAck> {
+        let key = (
+            req.request.label().key(),
+            req.request.host,
+            req.notary,
+            req.started_at,
+            req.drand_round,
+            req.nonce,
+        );
+        let g = self.read();
+        g.by_request.get(&key).map(|&i| g.acks[i].clone())
     }
 
     /// Count `req` and sign its ack (or return the ack of an identical
@@ -817,6 +877,23 @@ pub struct Witness {
     /// Refuse a round older than this at startedAt (seconds).
     pub max_round_age: u64,
     clock: fn() -> u64,
+    /// Pre-filter cache: account -> (read at, sessionPolicy, witnessPolicy).
+    policies: Mutex<HashMap<[u8; 20], CachedPolicy>>,
+    policy_ttl: Duration,
+    /// Pre-filter policy reads in flight.
+    policy_slots: Semaphore,
+}
+
+type CachedPolicy = (Instant, Option<SessionPolicy>, Option<WitnessPolicy>);
+
+/// What [`Witness::precheck`] found.
+pub enum Precheck {
+    /// An identical request was counted: its ack (nothing to do).
+    Counted(Box<WitnessAck>),
+    /// Signed by the account's notary and host (cached policy), this witness
+    /// in the set: worth the drand check and the live reads
+    /// ([`Witness::count`]).
+    Candidate,
 }
 
 impl Witness {
@@ -838,7 +915,16 @@ impl Witness {
             drand,
             max_round_age,
             clock: unix_now,
+            policies: Mutex::new(HashMap::new()),
+            policy_ttl: WITNESS_POLICY_TTL,
+            policy_slots: Semaphore::new(WITNESS_POLICY_CONCURRENCY),
         }
+    }
+
+    /// Cache policies for the pre-filter for `ttl` (zero: read every time).
+    pub fn with_policy_ttl(mut self, ttl: Duration) -> Self {
+        self.policy_ttl = ttl;
+        self
     }
 
     pub fn with_max_round_age(mut self, secs: u64) -> Self {
@@ -852,8 +938,26 @@ impl Witness {
     }
 
     /// Check `req`; on success count it and return the signed ack. A refusal
-    /// counts nothing.
+    /// counts nothing. [`Self::precheck`], then [`Self::count`].
     pub async fn handle(&self, req: &WitnessRequest) -> Result<WitnessAck> {
+        match self.precheck(req).await? {
+            Precheck::Counted(a) => Ok(*a),
+            Precheck::Candidate => self.count(req).await,
+        }
+    }
+
+    /// The cheap checks, in order: chain, expiry, the host's and the
+    /// notary's ECDSA signatures, startedAt within [`WITNESS_MAX_SKEW`]; an
+    /// identical request already counted is answered from the log; then the
+    /// account's CACHED policy ([`WITNESS_POLICY_TTL`]) must name this
+    /// notary and host and list this witness. A request signed by any other
+    /// key is refused here, before the drand (BLS) check and the slot reads,
+    /// at the cost of at most one policy read per account per TTL (bounded:
+    /// [`WITNESS_POLICY_CONCURRENCY`] in flight; when all are busy a stale
+    /// cached policy is used, else the request is refused). The cache only
+    /// filters: [`Self::count`] decides on a live read. A root that changes
+    /// its notary, host or witness set is refused here for up to the TTL.
+    pub async fn precheck(&self, req: &WitnessRequest) -> Result<Precheck> {
         let now = (self.clock)();
         let r = &req.request;
         if r.chain_id != self.chain_id {
@@ -882,6 +986,94 @@ impl Witness {
                 req.started_at
             );
         }
+        if let Some(a) = self.log.counted(req) {
+            return Ok(Precheck::Counted(Box::new(a)));
+        }
+        let (policy, wpolicy) = self.cached_policy(&r.account).await?;
+        Self::check_policy(&self.signer.address, req, policy, wpolicy)?;
+        Ok(Precheck::Candidate)
+    }
+
+    fn check_policy(
+        me: &[u8; 20],
+        req: &WitnessRequest,
+        policy: Option<SessionPolicy>,
+        wpolicy: Option<WitnessPolicy>,
+    ) -> Result<()> {
+        let r = &req.request;
+        let policy =
+            policy.with_context(|| format!("{} is not a GuardAccount", hex0x(&r.account)))?;
+        if policy.session_notary != req.notary {
+            bail!(
+                "notary {} is not the account's sessionNotary {}",
+                hex0x(&req.notary),
+                hex0x(&policy.session_notary)
+            );
+        }
+        if policy.session_host != r.host {
+            bail!("host {} is not the account's sessionHost", hex0x(&r.host));
+        }
+        let wpolicy = wpolicy.unwrap_or_default();
+        if !wpolicy.enabled() || !wpolicy.contains(me) {
+            bail!(
+                "this witness {} is not in the account's witness set",
+                hex0x(me)
+            );
+        }
+        Ok(())
+    }
+
+    /// The account's policies for the pre-filter: cached if fresh; else read
+    /// (one block number, two eth_calls) if a read slot is free; else the
+    /// stale cached value; else refused.
+    async fn cached_policy(
+        &self,
+        account: &[u8; 20],
+    ) -> Result<(Option<SessionPolicy>, Option<WitnessPolicy>)> {
+        let now = Instant::now();
+        let cached = self.policies.lock().unwrap().get(account).cloned();
+        if let Some((at, p, w)) = &cached {
+            if now.duration_since(*at) < self.policy_ttl {
+                return Ok((*p, w.clone()));
+            }
+        }
+        let Ok(_permit) = self.policy_slots.try_acquire() else {
+            return match cached {
+                Some((_, p, w)) => Ok((p, w)),
+                None => bail!("witness busy (policy reads), retry"),
+            };
+        };
+        let block = self.chain.block_number().await?;
+        let (p, w) = tokio::try_join!(
+            self.chain.session_policy(account, block),
+            self.chain.witness_policy(account, block),
+        )?;
+        if !self.policy_ttl.is_zero() {
+            let mut c = self.policies.lock().unwrap();
+            if c.len() >= WITNESS_POLICY_CACHE_MAX && !c.contains_key(account) {
+                let ttl = self.policy_ttl;
+                c.retain(|_, (at, _, _)| now.duration_since(*at) < ttl);
+                if c.len() >= WITNESS_POLICY_CACHE_MAX {
+                    c.clear();
+                }
+            }
+            c.insert(*account, (Instant::now(), p, w.clone()));
+        }
+        Ok((p, w))
+    }
+
+    /// The expensive part, for a request that passed [`Self::precheck`]: the
+    /// drand round (BLS) and, at one block, sessionPolicy(), witnessPolicy(),
+    /// paused() and nextSlot(); then count and sign.
+    pub async fn count(&self, req: &WitnessRequest) -> Result<WitnessAck> {
+        let now = (self.clock)();
+        let r = &req.request;
+        if req.started_at.abs_diff(now) > WITNESS_MAX_SKEW {
+            bail!(
+                "startedAt {} is more than {WITNESS_MAX_SKEW} s from the witness's clock {now}",
+                req.started_at
+            );
+        }
         let v = self.drand.verifier()?;
         v.verify(req.drand_round, &req.drand_signature)
             .map_err(|e| anyhow!("drand round {}: {e:#}", req.drand_round))?;
@@ -901,25 +1093,7 @@ impl Witness {
             self.chain.witness_policy(&r.account, block),
             self.chain.slot_state(&r.account, block),
         )?;
-        let policy =
-            policy.with_context(|| format!("{} is not a GuardAccount", hex0x(&r.account)))?;
-        if policy.session_notary != req.notary {
-            bail!(
-                "notary {} is not the account's sessionNotary {}",
-                hex0x(&req.notary),
-                hex0x(&policy.session_notary)
-            );
-        }
-        if policy.session_host != r.host {
-            bail!("host {} is not the account's sessionHost", hex0x(&r.host));
-        }
-        let wpolicy = wpolicy.unwrap_or_default();
-        if !wpolicy.enabled() || !wpolicy.contains(&self.signer.address) {
-            bail!(
-                "this witness {} is not in the account's witness set",
-                hex0x(&self.signer.address)
-            );
-        }
+        Self::check_policy(&self.signer.address, req, policy, wpolicy)?;
         if slot.paused {
             bail!("account is paused");
         }
@@ -1341,7 +1515,7 @@ pub(crate) mod tests {
             log.acks_for(&r1.request.label()),
             vec![a2.clone(), a1.clone()]
         );
-        assert_eq!(log.recent(31337, &r1.request.account, 10).len(), 3);
+        assert_eq!(log.recent(31337, &r1.request.account, 10, 1000).len(), 3);
         // Locked against a second process; reloads after.
         assert!(WitnessLog::open(&path, w.address).is_err());
         drop(log);
@@ -1398,6 +1572,129 @@ pub(crate) mod tests {
                 .count,
             1
         );
+        drop(log);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// L1: a feed withholds the notary's request signature while the request
+    /// could still be counted somewhere (a failed attempt's request replayed
+    /// to the witnesses the notary missed would burn their count 1).
+    #[test]
+    fn feed_withholds_fresh_acks_request_signature() {
+        let path = tmp("feed");
+        let w = &witnesses()[0];
+        let secret = share_secret(&key_of(w));
+        let log = WitnessLog::open(&path, w.address).unwrap();
+        let r = request(7, 100, 5, [1; 32]);
+        let a = log.record(&r, w, &secret, 103).unwrap();
+        assert!(!a.request_signature.is_empty());
+        let label = r.request.label();
+        // Until max(startedAt, witnessedAt) + skew = 118: withheld.
+        for now in [103, 110, 118] {
+            let f = log.feed_for(&label, now);
+            assert_eq!(f.len(), 1);
+            assert!(f[0].request_signature.is_empty(), "{now}");
+            f[0].verify_signature().unwrap();
+            assert!(log.recent(31337, &label.account, 10, now)[0]
+                .request_signature
+                .is_empty());
+        }
+        // After: shown (the request can no longer be counted).
+        assert_eq!(log.feed_for(&label, 119)[0], a);
+        assert_eq!(log.recent(31337, &label.account, 10, 119)[0], a);
+        // A notary clock ahead of the witness: startedAt bounds it.
+        let ahead = request(8, 130, 5, [2; 32]);
+        let b = log.record(&ahead, w, &secret, 120).unwrap();
+        assert!(replayable(&b, 145) && !replayable(&b, 146));
+        drop(log);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// M2: a request signed by any key but the account's notary is refused
+    /// on the cached policy: no drand (BLS) check, no slot reads, and one
+    /// policy read per account per TTL however many arrive; a replay of a
+    /// counted request is answered from the log without RPC.
+    #[tokio::test]
+    async fn junk_key_requests_are_refused_before_rpc_and_bls() {
+        use super::super::admission::tests::MockChain;
+        use super::super::AccountState;
+        const NOW: u64 = 1_766_000_000;
+        let path = tmp("junk");
+        let w = Arc::new(witnesses().swap_remove(0));
+        let notary = SessionSigner::new(&NOTARY_KEY).unwrap();
+        let host = SessionSigner::new(&HOST_KEY).unwrap();
+        let chain = Arc::new(MockChain::default());
+        *chain.state.lock().unwrap() = AccountState {
+            session_notary: notary.address,
+            session_host: host.address,
+            next_slot: 7,
+            ..Default::default()
+        };
+        *chain.witnesses.lock().unwrap() = Some(WitnessPolicy {
+            witnesses: witnesses().iter().map(|s| s.address).collect(),
+            threshold: 2,
+        });
+        let local =
+            super::super::LocalBeacon::new(&super::super::drand::LOCAL_TEST_SECRET, NOW - 300, 3)
+                .unwrap();
+        let log = Arc::new(WitnessLog::open(&path, w.address).unwrap());
+        let wit = Witness::new(
+            log.clone(),
+            w.clone(),
+            share_secret(&key_of(&w)),
+            chain.clone(),
+            31337,
+            local.info.clone(),
+        )
+        .with_clock(|| NOW);
+        // Junk keys (a fresh one each time), garbage drand signature: refused
+        // on the notary, never reaching drand or the slot reads.
+        for i in 0..20u8 {
+            let junk = SessionSigner::new(&[0x30 + i; 32]).unwrap();
+            let r = WitnessRequest::sign(
+                &junk,
+                host.sign_request(&vector_label(), NOW + 120).unwrap(),
+                NOW,
+                100,
+                [0; 48],
+                [i; 32],
+            )
+            .unwrap();
+            let e = wit.handle(&r).await.unwrap_err();
+            assert!(format!("{e:#}").contains("sessionNotary"), "{e:#}");
+        }
+        // One block number and one sessionPolicy() for all 20; no slot state.
+        assert_eq!(chain.calls(), [1, 1, 0]);
+        assert!(log.is_empty());
+        // The notary's request: drand is checked (garbage refused) before the
+        // slot reads.
+        let bad_round = request(7, NOW, 100, [1; 32]);
+        let e = wit.handle(&bad_round).await.unwrap_err();
+        assert!(format!("{e:#}").contains("drand round"), "{e:#}");
+        assert_eq!(chain.calls(), [1, 1, 0]);
+        // A good one is counted (live reads at one block).
+        let b = local
+            .latest_at(NOW)
+            .unwrap()
+            .verify(&local.info.verifier().unwrap())
+            .unwrap();
+        let good = WitnessRequest::sign(
+            &notary,
+            host.sign_request(&vector_label(), NOW + 120).unwrap(),
+            NOW,
+            b.round,
+            b.signature,
+            [2; 32],
+        )
+        .unwrap();
+        let a = wit.handle(&good).await.unwrap();
+        assert_eq!(a.count, 1);
+        let after = chain.calls();
+        assert_eq!(after[2], 1);
+        // Its replay: the same ack, no RPC.
+        assert_eq!(wit.handle(&good).await.unwrap(), a);
+        assert_eq!(chain.calls(), after);
+        drop(wit);
         drop(log);
         std::fs::remove_file(&path).ok();
     }

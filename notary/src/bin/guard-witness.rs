@@ -27,14 +27,29 @@
 //! a witness count, so every count >= 2 is the notary's doing. An on-path
 //! attacker can still drop or delay the notary's requests (liveness), so
 //! production witnesses belong behind TLS. Each peer IP is rate-limited
-//! (`--peer-rate`), and signatures are checked as ECDSA only (EOA notaries).
+//! (`--peer-rate`; the peer table forgets the least recently seen IP when
+//! full, it never refuses a new one), and signatures are checked as ECDSA
+//! only (EOA notaries).
+//!
+//! Cost of junk. A request whose notary or host is not the account's (per a
+//! policy cached for 3 s), or whose witness set lacks this witness, is
+//! refused after the ECDSA checks alone: no drand (BLS) check, no slot
+//! reads, and no request slot. Only requests that pass this pre-filter
+//! (i.e. signed by the account's notary) compete for the 64 request slots
+//! that pay for the drand check and the live reads; a replay of a counted
+//! request is answered from the log.
+//!
+//! Feeds withhold an ack's `requestSignature` (the notary's) until
+//! `max(startedAt, witnessedAt) + 15 s`, when no witness accepts the request
+//! any more: a failed attempt's request read off a feed cannot be replayed
+//! to the witnesses the notary missed (which would burn their count 1).
 
 use ai_passport::session_label::witness::{
-    share_secret, WitnessReply, MAX_REQUEST_BYTES, WITNESS_FEED_MAX,
+    share_secret, Precheck, WitnessReply, MAX_REQUEST_BYTES, WITNESS_FEED_MAX,
 };
 use ai_passport::session_label::{
-    hex0x, parse_address, ChainInfo, ChainView, RpcChainView, SessionLabel, SessionSigner, Witness,
-    WitnessLog, WitnessRequest,
+    hex0x, parse_address, unix_now, ChainInfo, ChainView, RpcChainView, SessionLabel,
+    SessionSigner, Witness, WitnessLog, WitnessRequest,
 };
 use anyhow::{Context, Result};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
@@ -97,15 +112,21 @@ struct RateLimit {
 impl RateLimit {
     const MAX_PEERS: usize = 10_000;
 
+    /// Take a token for `ip`. A full table forgets peers whose bucket has
+    /// refilled, else the least recently seen one: a new IP (the notary's)
+    /// is never refused because many others came first. (A peer forgotten
+    /// this way starts again with a full burst: with more than
+    /// [`Self::MAX_PEERS`] IPs an attacker gets more than `--peer-rate`.)
     fn allow(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
         let burst = 2.0 * self.rate;
         let mut b = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
         if b.len() >= Self::MAX_PEERS && !b.contains_key(&ip) {
-            // Forget peers whose bucket has refilled.
             b.retain(|_, (t, at)| *t + now.duration_since(*at).as_secs_f64() * self.rate < burst);
             if b.len() >= Self::MAX_PEERS {
-                return false;
+                if let Some(lru) = b.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k) {
+                    b.remove(&lru);
+                }
             }
         }
         let (tokens, at) = b.entry(ip).or_insert((burst, now));
@@ -218,14 +239,23 @@ async fn witness(
             "too many requests from this peer".into(),
         );
     }
-    let Ok(_p) = st.slots.try_acquire() else {
-        return bad(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "witness busy, retry".into(),
-        );
-    };
     let label = req.request.label();
-    match st.w.handle(&req).await {
+    // The pre-filter (ECDSA checks, cached policy) takes no request slot:
+    // only the account's notary's requests compete for the slots below.
+    let res = match st.w.precheck(&req).await {
+        Ok(Precheck::Counted(a)) => Ok(*a),
+        Ok(Precheck::Candidate) => {
+            let Ok(_p) = st.slots.try_acquire() else {
+                return bad(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "witness busy, retry".into(),
+                );
+            };
+            st.w.count(&req).await
+        }
+        Err(e) => Err(e),
+    };
+    match res {
         Ok(ack) => {
             info!(
                 "counted {label} for notary {} (startedAt {}, round {}): count {}",
@@ -273,13 +303,14 @@ async fn list(State(st): State<St>, Query(q): Query<HashMap<String, String>>) ->
             )
         }
     };
-    Json(st.w.log.recent(chain_id, &account, limit)).into_response()
+    Json(st.w.log.recent(chain_id, &account, limit, unix_now())).into_response()
 }
 
-/// GET /v1/witness/<chainId>/<account>/<slot>: every ack for the label, newest first.
+/// GET /v1/witness/<chainId>/<account>/<slot>: every ack for the label, newest first (the request signature of a
+/// request younger than its skew window withheld).
 async fn one(State(st): State<St>, Path((c, a, n)): Path<(String, String, String)>) -> Response {
     match format!("{c}:{a}:{n}").parse::<SessionLabel>() {
-        Ok(l) => Json(st.w.log.acks_for(&l)).into_response(),
+        Ok(l) => Json(st.w.log.feed_for(&l, unix_now())).into_response(),
         Err(e) => bad(StatusCode::BAD_REQUEST, format!("{e:#}")),
     }
 }

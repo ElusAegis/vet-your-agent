@@ -26,6 +26,16 @@
 //!   [`super::ADMIT_DEADLINE`] ago is refused under the lock, without
 //!   writing (the prover may have given up waiting).
 //!
+//! - v1.3: before the notary signs a witness request for a label it appends
+//!   (and fsyncs) an `attempt` line with the request's `startedAt`, taken as
+//!   `max(clock, last attempt for the label + 1)` ([`SessionLog::attempt`]).
+//!   So its attempts for a label carry strictly increasing `startedAt`
+//!   across clock steps and restarts, and an earlier attempt can never look
+//!   later than the start (which would be recount evidence against it). This
+//!   holds per process: one notary key must run in ONE process with ONE log
+//!   (two processes on one key, each with its own log, can interleave
+//!   `startedAt` and make an honest failed attempt look like a recount).
+//!
 //! Back it up like a key; never restore an older copy.
 
 use super::{
@@ -44,6 +54,7 @@ use std::time::Instant;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
+#[allow(clippy::large_enum_variant)] // one line at a time
 enum LogLine {
     #[serde(rename = "start", rename_all = "camelCase")]
     Start {
@@ -61,6 +72,16 @@ enum LogLine {
         /// the notary's SessionStartV3 signature.
         #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
         witnessed: Option<WitnessedStart>,
+    },
+    /// v1.3: a witness request is about to be signed for this label with this
+    /// `startedAt` (the label's high-water mark; written before the request
+    /// leaves the notary).
+    #[serde(rename = "attempt", rename_all = "camelCase")]
+    Attempt {
+        chain_id: u64,
+        account: String,
+        slot: u64,
+        started_at: u64,
     },
 }
 
@@ -94,6 +115,10 @@ pub enum AdmitError {
     TooLate,
     /// Logging or signing failed; nothing was admitted.
     Internal(anyhow::Error),
+    /// v1.3: the notary's clock is more than the allowed lead behind the
+    /// label's last attempt (`mark`): the next `startedAt` would be too far
+    /// ahead of the clock for the witnesses. Nothing written; retry later.
+    ClockBehind { mark: u64, now: u64 },
 }
 
 impl AdmitError {
@@ -103,9 +128,14 @@ impl AdmitError {
             AdmitError::AlreadyStarted { .. } => ALREADY_STARTED.into(),
             AdmitError::TooLate => super::admission::TOO_LATE.into(),
             AdmitError::Internal(_) => "notary session log unavailable".into(),
+            AdmitError::ClockBehind { .. } => CLOCK_BEHIND.into(),
         }
     }
 }
+
+/// Refusal text when the notary's clock is behind the label's last attempt.
+pub const CLOCK_BEHIND: &str =
+    "notary clock is behind its last witness request for this slot, retry later";
 
 /// Where the log's bytes go (a file; a fault-injecting store in tests).
 pub trait LogStore: Send {
@@ -149,11 +179,20 @@ struct Index {
     records: Vec<Record>,
     by_label: HashMap<(u64, [u8; 20], u64), usize>,
     by_account: HashMap<(u64, [u8; 20]), Vec<usize>>,
+    /// v1.3: the latest attempt's `startedAt` per label not (yet) started.
+    attempts: HashMap<(u64, [u8; 20], u64), u64>,
 }
 
 impl Index {
+    fn attempt(&mut self, l: &SessionLabel, started_at: u64) {
+        let m = self.attempts.entry(l.key()).or_insert(started_at);
+        *m = (*m).max(started_at);
+    }
+
     fn insert(&mut self, rec: Record) {
         let l = rec.started.label;
+        // A started label is refused before any further attempt.
+        self.attempts.remove(&l.key());
         let i = self.records.len();
         self.by_label.insert(l.key(), i);
         self.by_account
@@ -272,18 +311,41 @@ impl SessionLog {
                 continue;
             }
             let at = || format!("{}:{}", path.display(), i + 1);
-            let LogLine::Start {
-                chain_id,
-                account,
-                slot,
-                host,
-                started_at,
-                signature,
-                entropy,
-                witnessed,
-                ..
-            } = serde_json::from_str(line)
-                .with_context(|| format!("{}: malformed session log line", at()))?;
+            let (chain_id, account, slot, host, started_at, signature, entropy, witnessed) =
+                match serde_json::from_str(line)
+                    .with_context(|| format!("{}: malformed session log line", at()))?
+                {
+                    LogLine::Attempt {
+                        chain_id,
+                        account,
+                        slot,
+                        started_at,
+                    } => {
+                        let label = SessionLabel {
+                            chain_id,
+                            account: parse_address(&account).with_context(at)?,
+                            slot,
+                        };
+                        if index.by_label.contains_key(&label.key()) {
+                            bail!("{}: attempt for {label} after its start", at());
+                        }
+                        index.attempt(&label, started_at);
+                        continue;
+                    }
+                    LogLine::Start {
+                        chain_id,
+                        account,
+                        slot,
+                        host,
+                        started_at,
+                        signature,
+                        entropy,
+                        witnessed,
+                        ..
+                    } => (
+                        chain_id, account, slot, host, started_at, signature, entropy, witnessed,
+                    ),
+                };
             let label = SessionLabel {
                 chain_id,
                 account: parse_address(&account).with_context(at)?,
@@ -370,6 +432,53 @@ impl SessionLog {
             entropy: r.entropy,
             witnessed: r.witnessed.clone(),
         }
+    }
+
+    /// v1.3: the `startedAt` of the latest witness request attempt for
+    /// `label` (not started yet), if any.
+    pub fn last_attempt(&self, label: &SessionLabel) -> Option<u64> {
+        self.read().attempts.get(&label.key()).copied()
+    }
+
+    /// v1.3: fix the `startedAt` of a new witness request attempt for `label`:
+    /// `max(clock(), last attempt + 1)`, appended and fsync'ed as an
+    /// `attempt` line BEFORE the request is signed, so the label's attempts
+    /// carry strictly increasing `startedAt` across clock steps and restarts.
+    /// Refuses (writing nothing) a started label, and a `startedAt` more
+    /// than `max_lead` seconds ahead of the clock (the witnesses would refuse
+    /// it). Blocking (fsync); call off the async runtime.
+    pub fn attempt(
+        &self,
+        label: &SessionLabel,
+        clock: impl FnOnce() -> u64,
+        max_lead: u64,
+    ) -> std::result::Result<u64, AdmitError> {
+        let mut w = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(t) = self.started_at(label) {
+            return Err(AdmitError::AlreadyStarted { started_at: t });
+        }
+        let now = clock();
+        let t = match self.last_attempt(label) {
+            Some(m) => now.max(m.saturating_add(1)),
+            None => now,
+        };
+        if t > now.saturating_add(max_lead) {
+            return Err(AdmitError::ClockBehind { mark: t - 1, now });
+        }
+        let line = LogLine::Attempt {
+            chain_id: label.chain_id,
+            account: hex0x(&label.account),
+            slot: label.slot,
+            started_at: t,
+        };
+        let mut b = serde_json::to_vec(&line).map_err(|e| AdmitError::Internal(e.into()))?;
+        b.push(b'\n');
+        w.append(&b).map_err(AdmitError::Internal)?;
+        self.index
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .attempt(label, t);
+        Ok(t)
     }
 
     /// The signed start of `label` (feed).

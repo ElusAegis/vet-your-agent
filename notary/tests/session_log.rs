@@ -1221,6 +1221,15 @@ async fn witness_quorum_admission() {
     // (the notary gives up as soon as a quorum is impossible, so the request
     // to the live witness may or may not have arrived)
     assert!(witness_feed(&ws[0], 9).await.len() <= 1);
+    // Two starts (slots 7 and 8); one attempt line per witness request
+    // attempt (slots 7, 8 and the failed 9), each logged before signing.
     let lines = std::fs::read_to_string(dir.join("sessions.jsonl")).unwrap();
-    assert_eq!(lines.lines().count(), 2);
+    let kinds: Vec<String> = lines
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["kind"].to_string())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["attempt", "start", "attempt", "start", "attempt"].map(|k| format!("\"{k}\""))
+    );
 }

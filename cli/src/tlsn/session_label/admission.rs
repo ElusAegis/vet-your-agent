@@ -28,6 +28,12 @@
 //! admissions from your address"). One admission reads `eth_blockNumber` once
 //! and makes every `eth_call` at that block.
 //!
+//! v1.3 attempt order: with a witness policy, each attempt's `startedAt` is
+//! `max(clock, the label's last attempt + 1)`, logged before the witness
+//! request is signed ([`SessionLog::attempt`]), so an earlier failed attempt
+//! never looks later than the start on a witness feed (recount evidence)
+//! however the clock steps. One notary key = one process (and one log).
+//!
 //! Stale-cache stranding (by design, bounded by [`POLICY_TTL`], the notary's
 //! `--session-policy-ttl-ms`): a cached policy may be up to that old. A root
 //! that replaces its sessionHost has the OLD host still admitted, and the NEW
@@ -297,7 +303,19 @@ impl Admission {
             None => (None, None, None),
             Some(p) => {
                 let pending = self.reserve(&req.label()).map_err(|r| self.refuse(r))?;
-                let started_at = (self.clock)();
+                // startedAt = max(clock, the label's last attempt + 1),
+                // logged before the request is signed: the label's attempts
+                // stay in order across clock steps and restarts, so an
+                // earlier failed attempt never looks later than the start
+                // (recount evidence) on a witness's feed.
+                let (log, label, clock) = (self.log.clone(), req.label(), self.clock);
+                let started_at = tokio::task::spawn_blocking(move || {
+                    log.attempt(&label, clock, super::witness::WITNESS_MAX_SKEW)
+                })
+                .await
+                .map_err(|e| Refusal::Internal(anyhow!("session log task: {e}")))
+                .and_then(|r| r.map_err(admit_refusal))
+                .map_err(|r| self.refuse(r))?;
                 if max_round_age.is_some_and(|m| started_at.saturating_sub(beacon.round_time) > m) {
                     return Err(self.refuse(Refusal::TooLate));
                 }
@@ -356,13 +374,7 @@ impl Admission {
         })
         .await
         .map_err(|e| Refusal::Internal(anyhow!("session log task: {e}")))
-        .and_then(|r| {
-            r.map_err(|e| match e {
-                AdmitError::AlreadyStarted { started_at } => Refusal::AlreadyStarted(started_at),
-                AdmitError::TooLate => Refusal::TooLate,
-                AdmitError::Internal(e) => Refusal::Internal(e),
-            })
-        });
+        .and_then(|r| r.map_err(admit_refusal));
         res.map_err(|r| self.refuse(r))
     }
 
@@ -583,6 +595,18 @@ async fn permit(s: &Semaphore) -> std::result::Result<tokio::sync::SemaphorePerm
     }
 }
 
+fn admit_refusal(e: AdmitError) -> Refusal {
+    match e {
+        AdmitError::AlreadyStarted { started_at } => Refusal::AlreadyStarted(started_at),
+        AdmitError::TooLate => Refusal::TooLate,
+        AdmitError::Internal(e) => Refusal::Internal(e),
+        AdmitError::ClockBehind { mark, now } => Refusal::Invalid(format!(
+            "{} (last attempt at {mark}, clock {now})",
+            super::log::CLOCK_BEHIND
+        )),
+    }
+}
+
 /// A label reserved while its witness acks are collected.
 struct PendingGuard<'a> {
     adm: &'a Admission,
@@ -661,6 +685,8 @@ pub(crate) mod tests {
         pub calls: [AtomicUsize; 3],
         /// Blocks the slot state was read at.
         pub blocks: Mutex<Vec<u64>>,
+        /// v1.3 witnessPolicy() (None: the account has none).
+        pub witnesses: Mutex<Option<WitnessPolicy>>,
     }
 
     impl MockChain {
@@ -698,6 +724,9 @@ pub(crate) mod tests {
             self.enter(2).await?;
             self.blocks.lock().unwrap().push(block);
             Ok(self.state.lock().unwrap().slot_state())
+        }
+        async fn witness_policy(&self, _: &[u8; 20], _: u64) -> Result<Option<WitnessPolicy>> {
+            Ok(self.witnesses.lock().unwrap().clone())
         }
     }
 
@@ -1052,6 +1081,88 @@ pub(crate) mod tests {
         assert!(matches!(second, Err(Refusal::Busy)), "{second:?}");
         assert!(first.await.unwrap().is_ok());
         assert_eq!(adm.log.len(), 1);
+    }
+
+    /// M1: an honest notary whose clock steps back between a failed attempt
+    /// and its retry. Attempt 1 at T1 (logged, then no quorum) reaches one
+    /// witness; the clock steps back 10 s; the retry takes T1 + 1, not the
+    /// clock, so the failed attempt stays EARLIER than the start and is not
+    /// recount evidence. The mark survives a restart (log reload), and a
+    /// clock far behind the mark is refused before anything is signed.
+    #[tokio::test]
+    async fn clock_step_back_between_attempts_does_not_yield_evidence() {
+        use std::sync::atomic::AtomicU64;
+        static CLOCK: AtomicU64 = AtomicU64::new(NOW + 10);
+        fn clock() -> u64 {
+            CLOCK.load(Ordering::SeqCst)
+        }
+        let (adm, chain, host, store) = setup();
+        *chain.witnesses.lock().unwrap() = Some(WitnessPolicy {
+            witnesses: vec![[0xa1; 20], [0xa2; 20], [0xa3; 20]],
+            threshold: 2,
+        });
+        let req = host.sign_request(&vector_label(), NOW + 60).unwrap();
+        let label = req.label();
+        // Attempt 1 at T1 = NOW + 10: no witness endpoints -> no quorum.
+        let adm = adm.with_clock(clock);
+        let e = adm
+            .admit_at(&req, "p", NOW, Instant::now())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Refusal::NoQuorum(_)), "{e}");
+        assert_eq!(adm.log.last_attempt(&label), Some(NOW + 10));
+        // Restart: the mark is reloaded from the log.
+        let text = String::from_utf8(store.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains(r#""kind":"attempt""#), "{text}");
+        let log = Arc::new(
+            SessionLog::from_parts(
+                std::path::Path::new("mem"),
+                adm.signer.address,
+                Box::new(MemStore(store.0.clone())),
+                &text,
+            )
+            .unwrap(),
+        );
+        assert_eq!(log.last_attempt(&label), Some(NOW + 10));
+        // The clock steps back 10 s; the retry (a notary that skips the
+        // quorum stands in for witnesses that answer) starts at T1 + 1.
+        CLOCK.store(NOW, Ordering::SeqCst);
+        let retry = Admission::new(
+            log.clone(),
+            adm.signer.clone(),
+            chain.clone(),
+            31337,
+            Arc::new(MockBeacon::default()),
+        )
+        .with_policy_ttl(Duration::ZERO)
+        .with_clock(clock)
+        .with_insecure_skip_witness_quorum();
+        let start = retry
+            .admit_at(&req, "p", NOW, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(start.started.started_at, NOW + 11);
+        // Attempt 1 (T1 = NOW + 10) is earlier than the start: not evidence
+        // (reportWitnessRecount needs a later startedAt, or the same one with
+        // another round or nonce).
+        assert!(NOW + 10 < start.started.started_at);
+        // A started label takes no further attempt.
+        assert!(matches!(
+            log.attempt(&label, clock, 15),
+            Err(AdmitError::AlreadyStarted { .. })
+        ));
+        // A clock more than the witnesses' skew behind the mark: refused,
+        // nothing written.
+        let other = SessionLabel { slot: 9, ..label };
+        assert_eq!(log.attempt(&other, || NOW + 100, 15).unwrap(), NOW + 100);
+        let before = store.0.lock().unwrap().len();
+        assert!(matches!(
+            log.attempt(&other, || NOW + 80, 15),
+            Err(AdmitError::ClockBehind { mark, now }) if mark == NOW + 100 && now == NOW + 80
+        ));
+        assert_eq!(store.0.lock().unwrap().len(), before);
+        // Within the lead: the mark + 1.
+        assert_eq!(log.attempt(&other, || NOW + 90, 15).unwrap(), NOW + 101);
     }
 
     #[tokio::test]
