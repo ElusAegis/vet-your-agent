@@ -544,7 +544,8 @@ quicknet round (123, from that crate's test vectors) is pinned in a test.
 - **Deterministic local tools (design note).** Local tools may use only
   `seed = sha256("GUARD-TOOL-SEED-v1" || client_random)` as randomness, so
   their execution is reproducible from the presentation; the AID can require
-  it.
+  it. With a witness quorum (v1.3, below) the seed is v2 and the manifest
+  carries it as `sessionStart.toolSeed`.
 - **Remaining trust.** A notary colluding with the host can admit twice,
   choose its nonce, or lie about `finishedAt`; a notary that withholds is a
   liveness failure, not a safety one. drand bounds the start from below
@@ -552,6 +553,42 @@ quicknet round (123, from that crate's test vectors) is pinned in a test.
 - Shared test vectors (client random derivation, v2 extension, local beacon
   chain and round) are pinned in `cli/src/tlsn/session_label.rs`
   (`v1_2_test_vectors`) and `cli/src/tlsn/session_label/drand.rs`.
+
+## Session label v1.3: witness coalition
+
+Spec: guard `docs/session-witness-spec.md`. For an account whose
+`witnessPolicy()` names witnesses and a threshold `k > 0` (`2k > n`, `n <= 8`):
+
+- **`guard-witness`** (`notary/src/bin/guard-witness.rs`): `--listen`
+  (default `127.0.0.1:7060`), `--key <hex | @file>`, `--log <jsonl>`,
+  `--rpc`, `--drand-chain`, `--allow-test-beacon`, `--max-round-age-secs`.
+  `POST /v1/witness` with `{request, notary, startedAt, drandRound,
+  drandSignature, nonce}` counts the request for its label and returns a
+  signed `SessionWitness` ack (`count` = requests counted for the label;
+  `share` = its per-label entropy) after checking the host's signature,
+  `|now - startedAt| <= 15 s`, the drand round, and on chain the account's
+  `sessionPolicy()`, `witnessPolicy()`, `paused()` and `nextSlot()`.
+  Refusals are not counted; an identical request is answered with the same
+  ack. Feeds: `GET /v1/witness/<chainId>/<account>/<slot>`,
+  `GET /v1/witness?chainId=..&account=..[&limit=..]`, `GET /v1/stats`.
+- **Notary**: `--witness 0xADDR=URL` (repeatable), `--witness-timeout-ms`
+  (3000). It reads `witnessPolicy()` with `sessionPolicy()` (same cache),
+  reserves the label (a concurrent request is refused `slot already started
+  (admission in progress)`), asks all of the set's witnesses in parallel and
+  admits only with `k` acks of `count == 1` for this request; otherwise it
+  refuses `no witness quorum: ...` and writes nothing. It signs a
+  `SessionStartV3` over the acks' digest; log, feed and GRD1 reply carry
+  `witnesses`, `witnessDigest`, `signatureV3` (reply limit 16 KiB).
+  `--insecure-skip-witness-quorum` (hidden; demos only) signs V3 starts
+  without asking anyone, as a misbehaving notary would.
+- **Prover and agent** check the notary's V3 signature, every ack and the
+  digest (`SessionStart::checked_witnesses`), save them in
+  `session-start-*.json` (what the attester takes as `--session-start`) and
+  in `manifest.sessionStart.witnessed`, and derive the tool seed v2:
+  `sha256("GUARD-TOOL-SEED-v2" || drandSignature || nonce || shares)`.
+- Vectors: `cli/src/tlsn/session_label/witness.rs` (`v1_3_test_vectors`),
+  shared with the guard contracts and attester. Integration test with three
+  real witnesses: `notary/tests/session_log.rs` (`witness_quorum_admission`).
 
 ## Running it
 
