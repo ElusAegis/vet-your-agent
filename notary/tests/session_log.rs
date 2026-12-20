@@ -948,8 +948,18 @@ async fn idle_connections_do_not_block_a_later_admission() {
     for t in &mut idle {
         assert!(closed_within(t, Duration::from_secs(5)).await);
     }
-    // ...and the slot is admitted afterwards (the loop survived).
-    let st = start_with(n.port, &request(&host(), 1)).await.unwrap();
+    // ...and the slot is admitted afterwards (the loop survived). The client
+    // sees EOF a moment before the notary's task drops its connection permit,
+    // so give the release up to 3 s.
+    let mut st = start_with(n.port, &request(&host(), 1)).await;
+    for _ in 0..30 {
+        if st.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        st = start_with(n.port, &request(&host(), 1)).await;
+    }
+    let st = st.unwrap();
     assert_eq!(st.label(), label(1));
     let err = std::fs::read_to_string(dir.join("notary.err")).unwrap_or_default()
         + &std::fs::read_to_string(dir.join("notary.out")).unwrap_or_default();
