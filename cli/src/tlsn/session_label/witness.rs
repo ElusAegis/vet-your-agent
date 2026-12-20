@@ -18,12 +18,23 @@
 //! account verifies it on chain (`verifySessionStart`), the attester off chain.
 //! Nothing is injected into the TLSNotary protocol: client_random stays v1.2's.
 //!
-//! A witness never refuses to count a request that passes its checks (host
-//! signature, the account's policy names this notary and host and lists this
-//! witness, not paused, `slot == nextSlot`, a verified drand round, startedAt
-//! within [`WITNESS_MAX_SKEW`] of its clock): the counter is the evidence.
-//! Repeating an identical request (same host, notary, startedAt, round and
-//! nonce) returns the same ack and counts nothing (a notary's network retry).
+//! Only the account's notary can make a witness count: every request carries
+//! the notary's EIP-712 `WitnessRequest` signature over the label, host,
+//! notary, startedAt, drandRound and nonce, checked against the account's
+//! `sessionNotary`. So a counted request, and any recount, is the notary's
+//! (attributable); a replayer or a lone witness cannot produce one. A
+//! witness never refuses to count a request that passes its checks (notary
+//! and host signatures, the account's policy names this notary and host and
+//! lists this witness, not paused, `slot == nextSlot`, a verified drand
+//! round, startedAt within [`WITNESS_MAX_SKEW`] of its clock) until the
+//! label has [`MAX_COUNTS_PER_LABEL`] counts: the counter is the evidence.
+//! Repeating an identical notary-signed request (same host, notary,
+//! startedAt, round and nonce) returns the same ack and counts nothing (a
+//! notary's network retry, or a replay).
+//!
+//! Signatures are checked as ECDSA only (EOA notaries and witnesses): the
+//! account accepts ERC-1271 contract signers on chain, these off-chain
+//! checks do not.
 
 use super::chain::ChainView;
 use super::drand::ChainInfo;
@@ -36,17 +47,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub const SESSION_WITNESS_TYPE: &str = "SessionWitness(uint256 chainId,address account,uint64 slot,address host,address notary,uint64 startedAt,uint64 drandRound,bytes32 nonce,bytes32 share,uint32 count,uint64 witnessedAt)";
+pub const WITNESS_REQUEST_TYPE: &str = "WitnessRequest(uint256 chainId,address account,uint64 slot,address host,address notary,uint64 startedAt,uint64 drandRound,bytes32 nonce)";
 pub const SESSION_START_V3_TYPE: &str = "SessionStartV3(uint256 chainId,address account,uint64 slot,address host,uint64 startedAt,uint64 drandRound,bytes32 nonce,bytes32 witnessDigest)";
 /// A witness refuses (without counting) a request whose startedAt is more
-/// than this many seconds from its clock; the account treats a counted
-/// request witnessed later than `startedAt + WITNESS_MAX_SKEW` as made after
-/// the admission (`reportWitnessRecount`). Same constant on chain.
+/// than this many seconds from its clock. Same constant on chain.
 pub const WITNESS_MAX_SKEW: u64 = 15;
 /// Largest witness set (on chain: `MAX_WITNESSES`).
 pub const MAX_WITNESSES: usize = 8;
@@ -62,6 +72,12 @@ pub const DEFAULT_WITNESS_TIMEOUT: Duration = Duration::from_secs(3);
 pub const MAX_REQUEST_BYTES: usize = 4096;
 /// Most acks one feed query returns.
 pub const WITNESS_FEED_MAX: usize = 1000;
+/// A witness counts at most this many requests per label and refuses
+/// (without counting) beyond: count 2 is already evidence, and the cap
+/// bounds the log and the per-label feed.
+pub const MAX_COUNTS_PER_LABEL: u32 = 16;
+/// Reply body cap when the notary reads a witness's answer.
+pub const MAX_REPLY_BYTES: usize = 8 * 1024;
 
 fn u64_word(v: u64) -> [u8; 32] {
     let mut w = [0u8; 32];
@@ -138,8 +154,31 @@ pub fn decode_witness_policy(b: &[u8]) -> Result<WitnessPolicy> {
     })
 }
 
+/// EIP-712 digest of the notary-signed `WitnessRequest`.
+pub fn witness_request_digest(
+    label: &SessionLabel,
+    host: &[u8; 20],
+    notary: &[u8; 20],
+    started_at: u64,
+    drand_round: u64,
+    nonce: &[u8; 32],
+) -> [u8; 32] {
+    let mut s = Vec::with_capacity(9 * 32);
+    s.extend_from_slice(&keccak256(WITNESS_REQUEST_TYPE.as_bytes()));
+    s.extend_from_slice(&u64_word(label.chain_id));
+    s.extend_from_slice(&addr_word(&label.account));
+    s.extend_from_slice(&u64_word(label.slot));
+    s.extend_from_slice(&addr_word(host));
+    s.extend_from_slice(&addr_word(notary));
+    s.extend_from_slice(&u64_word(started_at));
+    s.extend_from_slice(&u64_word(drand_round));
+    s.extend_from_slice(nonce);
+    eip712(label, &keccak256(&s))
+}
+
 /// What the notary sends a witness (`POST /v1/witness`): the host-signed
-/// request and the values the notary fixed for this admission attempt.
+/// request, the values the notary fixed for this admission attempt, and the
+/// notary's signature over them (`WitnessRequest`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WitnessRequest {
@@ -152,6 +191,57 @@ pub struct WitnessRequest {
     pub drand_signature: [u8; 48],
     #[serde(with = "hex_bytes")]
     pub nonce: [u8; 32],
+    /// `0x` hex `r || s || v` of `notary` over [`Self::digest`].
+    pub notary_signature: String,
+}
+
+impl WitnessRequest {
+    /// Build and sign (the notary's side).
+    pub fn sign(
+        signer: &SessionSigner,
+        request: SessionRequest,
+        started_at: u64,
+        drand_round: u64,
+        drand_signature: [u8; 48],
+        nonce: [u8; 32],
+    ) -> Result<Self> {
+        let mut r = Self {
+            request,
+            notary: signer.address,
+            started_at,
+            drand_round,
+            drand_signature,
+            nonce,
+            notary_signature: String::new(),
+        };
+        r.notary_signature = hex0x(&signer.sign_digest(&r.digest())?);
+        Ok(r)
+    }
+
+    /// EIP-712 digest of the `WitnessRequest` (what the notary signs).
+    pub fn digest(&self) -> [u8; 32] {
+        witness_request_digest(
+            &self.request.label(),
+            &self.request.host,
+            &self.notary,
+            self.started_at,
+            self.drand_round,
+            &self.nonce,
+        )
+    }
+
+    /// Fails unless `notary_signature` recovers to `notary`.
+    pub fn verify_notary_signature(&self) -> Result<()> {
+        let signer = recover(&self.digest(), &parse_signature(&self.notary_signature)?)?;
+        if signer != self.notary {
+            bail!(
+                "witness request signed by {}, not the notary {}",
+                hex0x(&signer),
+                hex0x(&self.notary)
+            );
+        }
+        Ok(())
+    }
 }
 
 /// A witness-signed `SessionWitness`.
@@ -176,6 +266,11 @@ pub struct WitnessAck {
     pub witnessed_at: u64,
     /// `0x` hex `r || s || v`.
     pub signature: String,
+    /// The notary's `WitnessRequest` signature of the request this ack
+    /// answers (not part of the ack's digest): feeds carry it so that a
+    /// recount is provably the notary's (`reportWitnessRecount`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_signature: String,
 }
 
 impl WitnessAck {
@@ -208,6 +303,27 @@ impl WitnessAck {
             );
         }
         Ok(())
+    }
+
+    /// Whether `request_signature` is `notary`'s over the request this ack
+    /// answers (and the ack names that notary).
+    pub fn notary_signed(&self, notary: &[u8; 20]) -> bool {
+        &self.notary == notary
+            && parse_signature(&self.request_signature)
+                .and_then(|sig| {
+                    recover(
+                        &witness_request_digest(
+                            &self.label,
+                            &self.host,
+                            &self.notary,
+                            self.started_at,
+                            self.drand_round,
+                            &self.nonce,
+                        ),
+                        &sig,
+                    )
+                })
+                .is_ok_and(|s| &s == notary)
     }
 
     /// Whether this ack answers `req` (label, host, notary, startedAt, round, nonce).
@@ -283,9 +399,11 @@ pub fn start_v3_digest(
 
 /// `sha256("GUARD-TOOL-SEED-v2" || drandSignature || nonce || share_1 || ... ||
 /// share_m)` (acks in ascending witness order): the randomness the agent's
-/// local deterministic tools may use (v1.3 replaces v1.2 L's seed). Neither
-/// the notary nor the host knows it before the witnesses answered, and they
-/// cannot ask again (the second request counts 2).
+/// local deterministic tools may use (v1.3 replaces v1.2 L's seed). With an
+/// honest notary and one honest quorum witness nobody knows it before the
+/// witnesses answered. It is unpredictable, not unbiasable: a colluding
+/// witness can choose its share (the derivation is not verifiable, not a
+/// VRF) and the notary chooses the ack subset when more than k answer.
 pub fn tool_seed(drand_signature: &[u8; 48], nonce: &[u8; 32], acks: &[WitnessAck]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(TOOL_SEED_TAG);
@@ -307,7 +425,8 @@ pub fn share_secret(secret_key: &[u8; 32]) -> [u8; 32] {
 
 /// The witness's committed entropy for a label:
 /// `keccak256(abi.encode(keccak256("GUARD-WITNESS-SHARE-v1"), secret, chainId, account, slot))`.
-/// Deterministic per label, so asking again cannot change it (no grinding).
+/// An honest witness's share is deterministic per label (asking again gives
+/// the same share); nobody can verify that (not a VRF).
 pub fn share(secret: &[u8; 32], label: &SessionLabel) -> [u8; 32] {
     let mut b = Vec::with_capacity(5 * 32);
     b.extend_from_slice(&keccak256(SHARE_TAG));
@@ -440,17 +559,34 @@ enum WitnessLine {
     Ack(WitnessAck),
 }
 
+/// What makes two requests identical (an identical request gets the same
+/// ack): the label and every value the notary signed.
+type RequestKey = ((u64, [u8; 20], u64), [u8; 20], [u8; 20], u64, u64, [u8; 32]);
+
+fn request_key(a: &WitnessAck) -> RequestKey {
+    (
+        a.label.key(),
+        a.host,
+        a.notary,
+        a.started_at,
+        a.drand_round,
+        a.nonce,
+    )
+}
+
 #[derive(Default)]
 struct WitnessIndex {
     acks: Vec<WitnessAck>,
     by_label: HashMap<(u64, [u8; 20], u64), Vec<usize>>,
     by_account: HashMap<(u64, [u8; 20]), Vec<usize>>,
+    by_request: HashMap<RequestKey, usize>,
 }
 
 impl WitnessIndex {
     fn insert(&mut self, a: WitnessAck) {
         let i = self.acks.len();
         let l = a.label;
+        self.by_request.insert(request_key(&a), i);
         self.by_label.entry(l.key()).or_default().push(i);
         self.by_account
             .entry((l.chain_id, l.account))
@@ -499,20 +635,26 @@ impl WitnessLog {
                 return Err(e).with_context(|| format!("locking {}", path.display()))
             }
         }
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
-        let keep = text.rfind('\n').map_or(0, |i| i + 1);
-        if keep < text.len() {
-            tracing::warn!(
-                "witness log {}: dropping an unterminated last line",
-                path.display()
-            );
-            file.set_len(keep as u64)?;
-            file.sync_data()?;
-        }
-        file.seek(SeekFrom::End(0))?;
+        // Streamed line by line (the log is not held as text in memory).
         let mut index = WitnessIndex::default();
-        for (i, line) in text[..keep].split_terminator('\n').enumerate() {
+        let mut keep = 0u64;
+        let mut reader = BufReader::new(&file);
+        let mut buf = Vec::new();
+        for i in 0usize.. {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if buf.last() != Some(&b'\n') {
+                tracing::warn!(
+                    "witness log {}: dropping an unterminated last line",
+                    path.display()
+                );
+                break;
+            }
+            keep += n as u64;
+            let line = std::str::from_utf8(&buf).context("witness log is not UTF-8")?;
             if line.trim().is_empty() {
                 continue;
             }
@@ -528,12 +670,18 @@ impl WitnessLog {
             }
             index.insert(a);
         }
+        drop(reader);
+        if file.metadata()?.len() > keep {
+            file.set_len(keep)?;
+            file.sync_data()?;
+        }
+        file.seek(SeekFrom::End(0))?;
         Ok(Self {
             path: path.to_path_buf(),
             witness,
             writer: Mutex::new(WitnessWriter {
                 file,
-                len: keep as u64,
+                len: keep,
                 poisoned: false,
             }),
             index: RwLock::new(index),
@@ -586,7 +734,9 @@ impl WitnessLog {
     }
 
     /// Count `req` and sign its ack (or return the ack of an identical
-    /// earlier request, counting nothing). Blocking (fsync).
+    /// earlier request, counting nothing). Refuses (counting nothing) once
+    /// the label has [`MAX_COUNTS_PER_LABEL`] counts. O(1) in the log size
+    /// besides the fsync. The caller has checked `req` (signatures, chain).
     pub fn record(
         &self,
         req: &WitnessRequest,
@@ -599,10 +749,27 @@ impl WitnessLog {
             bail!("witness log disabled after an fsync failure; restart the witness");
         }
         let label = req.request.label();
-        if let Some(a) = self.acks_for(&label).into_iter().find(|a| a.answers(req)) {
-            return Ok(a);
+        let key = (
+            label.key(),
+            req.request.host,
+            req.notary,
+            req.started_at,
+            req.drand_round,
+            req.nonce,
+        );
+        let counted = {
+            let g = self.read();
+            if let Some(&i) = g.by_request.get(&key) {
+                return Ok(g.acks[i].clone());
+            }
+            g.count(&label)
+        };
+        if counted >= MAX_COUNTS_PER_LABEL as usize {
+            bail!(
+                "{label} already has {counted} counted requests (the most a witness counts per label); not counting more"
+            );
         }
-        let count = u32::try_from(self.count(&label) + 1).context("counter overflow")?;
+        let count = counted as u32 + 1;
         let mut ack = WitnessAck {
             witness: self.witness,
             label,
@@ -615,6 +782,7 @@ impl WitnessLog {
             count,
             witnessed_at: now,
             signature: String::new(),
+            request_signature: req.notary_signature.clone(),
         };
         ack.signature = hex0x(&signer.sign_digest(&ack.digest())?);
         let mut line = serde_json::to_vec(&WitnessLine::Ack(ack.clone()))?;
@@ -703,6 +871,11 @@ impl Witness {
         }
         r.verify_signature()
             .map_err(|e| anyhow!("bad SessionRequest signature: {e:#}"))?;
+        // Only the notary can make a witness count (checked against the
+        // account's sessionNotary below): a replayed host request, or one
+        // re-wrapped by anyone else, is refused here.
+        req.verify_notary_signature()
+            .map_err(|e| anyhow!("bad notary signature: {e:#}"))?;
         if req.started_at.abs_diff(now) > WITNESS_MAX_SKEW {
             bail!(
                 "startedAt {} is more than {WITNESS_MAX_SKEW} s from the witness's clock {now}",
@@ -822,14 +995,20 @@ impl WitnessClient {
     }
 
     async fn ask(&self, url: &str, req: &WitnessRequest) -> Result<WitnessAck> {
-        let r: WitnessReply = self
+        let mut resp = self
             .http
             .post(format!("{url}/v1/witness"))
             .json(req)
             .send()
-            .await?
-            .json()
             .await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_REPLY_BYTES {
+                bail!("witness reply larger than {MAX_REPLY_BYTES} bytes");
+            }
+        }
+        let r: WitnessReply = serde_json::from_slice(&body).context("witness reply")?;
         match (r.ok, r.ack) {
             (true, Some(a)) => Ok(a),
             _ => bail!("{}", r.error.unwrap_or_else(|| "refused".into())),
@@ -951,6 +1130,7 @@ pub(crate) mod tests {
                         count: 1,
                         witnessed_at: 1_766_000_001,
                         signature: String::new(),
+                        request_signature: String::new(),
                     },
                 )
             })
@@ -1003,6 +1183,24 @@ pub(crate) mod tests {
             "0x3c74c319f864ab6b6f15006bbd524d80c7fdb5cdbd3c857777a4be6774355e7a"
         );
         assert_eq!(hex0x(&ssig), "0xce13f83ef06e1e1bc64063f95523c10211f53a37f7d3e6dd665ffd0eb396cbce1f9db23b7c0557f10f14f85d49379a590fc2675fa608e34e4341df6ec225daee1c");
+        // The notary-signed WitnessRequest the acks answer.
+        let rq = witness_request_digest(
+            &label,
+            &host.address,
+            &notary.address,
+            1_766_000_000,
+            101,
+            &nonce,
+        );
+        assert_eq!(
+            hex0x(&rq),
+            "0x2be0a76a2fda5cabb952f26f164eaf4e20e7a3eb77837c6b410a73b86ea66759"
+        );
+        assert_eq!(hex0x(&notary.sign_digest(&rq).unwrap()), "0x3a80c88a3d9762f35288d0879255d7bf01d7b5bfa522ba3f364a0641bd0c241d3993abd6b6e7de13c9b24988101037cbc2941d380fca08a29af81774d21adc601c");
+        let mut signed = acks[0].clone();
+        assert!(!signed.notary_signed(&notary.address));
+        signed.request_signature = hex0x(&notary.sign_digest(&rq).unwrap());
+        assert!(signed.notary_signed(&notary.address) && !signed.notary_signed(&host.address));
 
         // The local test beacon's round 101 (v1.2 vectors) gives the tool seed.
         let local = super::super::LocalBeacon::new(
@@ -1104,14 +1302,15 @@ pub(crate) mod tests {
         let host = SessionSigner::new(&HOST_KEY).unwrap();
         let mut label = vector_label();
         label.slot = slot;
-        WitnessRequest {
-            request: host.sign_request(&label, started_at + 120).unwrap(),
-            notary: SessionSigner::new(&NOTARY_KEY).unwrap().address,
+        WitnessRequest::sign(
+            &SessionSigner::new(&NOTARY_KEY).unwrap(),
+            host.sign_request(&label, started_at + 120).unwrap(),
             started_at,
-            drand_round: round,
-            drand_signature: [0; 48],
+            round,
+            [0; 48],
             nonce,
-        }
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1152,10 +1351,80 @@ pub(crate) mod tests {
         drop(log);
         // Another witness's key refuses this log.
         assert!(WitnessLog::open(&path, witnesses()[1].address).is_err());
+        // An unterminated last line (a crash mid-append) is dropped on load.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"{\"kind\":\"ack\"").unwrap();
+        drop(f);
+        let log = WitnessLog::open(&path, w.address).unwrap();
+        assert_eq!(log.len(), 3);
+        drop(log);
         // An edited line (count changed) refuses to load.
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, text.replacen("\"count\":2", "\"count\":1", 1)).unwrap();
         assert!(WitnessLog::open(&path, w.address).is_err());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn log_caps_counts_per_label_and_keeps_the_notary_signature() {
+        let path = tmp("cap");
+        let w = &witnesses()[0];
+        let secret = share_secret(&key_of(w));
+        let notary = SessionSigner::new(&NOTARY_KEY).unwrap();
+        let log = WitnessLog::open(&path, w.address).unwrap();
+        for i in 1..=MAX_COUNTS_PER_LABEL {
+            let r = request(7, 100 + i as u64, 5, [i as u8; 32]);
+            let a = log.record(&r, w, &secret, 101).unwrap();
+            assert_eq!(a.count, i);
+            assert!(a.notary_signed(&notary.address));
+        }
+        let more = request(7, 200, 5, [0xee; 32]);
+        let e = log.record(&more, w, &secret, 201).unwrap_err();
+        assert!(format!("{e:#}").contains("not counting more"), "{e:#}");
+        assert_eq!(
+            log.count(&more.request.label()),
+            MAX_COUNTS_PER_LABEL as usize
+        );
+        // A replay of a counted request still gets its ack; other labels count.
+        assert_eq!(
+            log.record(&request(7, 101, 5, [1; 32]), w, &secret, 300)
+                .unwrap()
+                .count,
+            1
+        );
+        assert_eq!(
+            log.record(&request(8, 101, 5, [1; 32]), w, &secret, 300)
+                .unwrap()
+                .count,
+            1
+        );
+        drop(log);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn request_needs_the_notary_signature() {
+        let r = request(7, 100, 5, [1; 32]);
+        r.verify_notary_signature().unwrap();
+        // The host's request re-wrapped by someone else (a replayer): refused.
+        let other = SessionSigner::new(&[0x77; 32]).unwrap();
+        let mut forged = WitnessRequest::sign(
+            &other,
+            r.request.clone(),
+            r.started_at + 40,
+            r.drand_round,
+            r.drand_signature,
+            [9; 32],
+        )
+        .unwrap();
+        forged.notary = r.notary;
+        assert!(forged.verify_notary_signature().is_err());
+        // Any change to a signed value breaks it.
+        let mut later = r.clone();
+        later.started_at += 40;
+        assert!(later.verify_notary_signature().is_err());
+        let j = serde_json::to_string(&r).unwrap();
+        assert!(j.contains("\"notarySignature\":\"0x"));
+        assert_eq!(serde_json::from_str::<WitnessRequest>(&j).unwrap(), r);
     }
 }

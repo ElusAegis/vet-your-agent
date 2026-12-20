@@ -316,14 +316,17 @@ impl Admission {
                             p.witnesses.len()
                         )))
                     })?;
-                    let wreq = WitnessRequest {
-                        request: req.clone(),
-                        notary: self.signer.address,
+                    // Signed: witnesses count only the account's notary's
+                    // requests, so every count is attributable to it.
+                    let wreq = WitnessRequest::sign(
+                        &self.signer,
+                        req.clone(),
                         started_at,
-                        drand_round: beacon.round,
-                        drand_signature: beacon.signature,
+                        beacon.round,
+                        beacon.signature,
                         nonce,
-                    };
+                    )
+                    .map_err(|e| self.refuse(Refusal::Internal(e)))?;
                     client
                         .collect(&p, &wreq)
                         .await
@@ -455,16 +458,28 @@ impl Admission {
                 hex0x(&policy.session_host)
             ));
         }
-        let st: SlotState = {
+        // The slot state, and the witness policy unless it was just read
+        // (never from the cache: a root that adds or changes witnesses
+        // takes effect at the next admission, not after the policy TTL).
+        let (st, wpolicy): (SlotState, Option<WitnessPolicy>) = {
             let _permit = permit(&self.slot_slots).await?;
-            let b = match block.take() {
-                Some(b) => b,
-                None => self.chain.block_number().await.map_err(Refusal::Chain)?,
-            };
-            self.chain
-                .slot_state(&req.account, b)
-                .await
-                .map_err(Refusal::Chain)?
+            match block.take() {
+                Some(b) => (
+                    self.chain
+                        .slot_state(&req.account, b)
+                        .await
+                        .map_err(Refusal::Chain)?,
+                    wpolicy,
+                ),
+                None => {
+                    let b = self.chain.block_number().await.map_err(Refusal::Chain)?;
+                    tokio::try_join!(
+                        self.chain.slot_state(&req.account, b),
+                        self.chain.witness_policy(&req.account, b),
+                    )
+                    .map_err(Refusal::Chain)?
+                }
+            }
         };
         if st.paused {
             return invalid("account is paused".into());

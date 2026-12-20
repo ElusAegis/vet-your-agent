@@ -24,6 +24,11 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 /// Compressed public key of the notary's `--insecure-test-key`.
 const TEST_KEY_PUB: &str = "037b48f19c139b6888fb5e383a4d72c2335186fd5858e7ae743ab4bf8e071b06e7";
 const HOST_KEY: [u8; 32] = [0x48; 32];
+/// The raw secret of `--insecure-test-key` (notary/notary/notary.key, TLSNotary's PUBLIC fixture).
+const NOTARY_TEST_KEY: [u8; 32] = [
+    0x6c, 0x60, 0xa6, 0x9b, 0xe5, 0x87, 0xc7, 0x09, 0x4a, 0x28, 0xa4, 0x56, 0x75, 0xd7, 0xce, 0xd3,
+    0x64, 0xe6, 0xa4, 0xce, 0xfc, 0xec, 0x12, 0x50, 0xba, 0x85, 0x6b, 0x1d, 0xe0, 0x88, 0xe6, 0xfe,
+];
 const ACCOUNT: &str = "0x00000000000000000000000000000000000A11CE";
 
 fn notary_addr() -> [u8; 20] {
@@ -1097,11 +1102,7 @@ async fn witness_quorum_admission() {
         assert!(acks.len() <= 1 && acks.iter().all(|a| a.count == 1));
     }
 
-    // 3. The host asks witness 0 itself for slot 8 first (count 1 is public);
-    // the notary's attempt then counts 2 there and gets its quorum from the
-    // other two.
-    rpc.state.lock().unwrap().next_slot = 8;
-    let now = ai_passport::session_label::unix_now();
+    // 3. Witnesses count only notary-signed requests.
     let beacon: serde_json::Value = http()
         .get(format!("{}/public/latest", _notary._drand.url))
         .send()
@@ -1110,31 +1111,95 @@ async fn witness_quorum_admission() {
         .json()
         .await
         .unwrap();
-    let pre = WitnessRequest {
-        request: request(&host(), 8),
-        notary: notary_addr(),
-        started_at: now,
-        drand_round: beacon["round"].as_u64().unwrap(),
-        drand_signature: hex::decode(beacon["signature"].as_str().unwrap())
+    let round = beacon["round"].as_u64().unwrap();
+    let drand_signature: [u8; 48] = hex::decode(beacon["signature"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let ask = |wurl: String, body: serde_json::Value| async move {
+        http()
+            .post(format!("{wurl}/v1/witness"))
+            .json(&body)
+            .send()
+            .await
             .unwrap()
-            .try_into()
-            .unwrap(),
-        nonce: [9; 32],
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
     };
-    let r: serde_json::Value = http()
-        .post(format!("{}/v1/witness", ws[0].url))
-        .json(&pre)
+    // 3a. The host (or anyone holding its signed request) asks witness 0 for
+    // slot 8 itself, signing the request with its own key: refused, nothing
+    // counted, and the notary's attempt then gets count 1 from all three.
+    rpc.state.lock().unwrap().next_slot = 8;
+    let now = ai_passport::session_label::unix_now();
+    let mut pre = WitnessRequest::sign(
+        &host(),
+        request(&host(), 8),
+        now,
+        round,
+        drand_signature,
+        [9; 32],
+    )
+    .unwrap();
+    pre.notary = notary_addr();
+    let r = ask(ws[0].url.clone(), serde_json::to_value(&pre).unwrap()).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("notary signature"),
+        "{r}"
+    );
+    assert!(witness_feed(&ws[0], 8).await.is_empty());
+    let start8 = start_with(port, &request(&host(), 8)).await.unwrap();
+    let w8 = start8.witnessed.unwrap();
+    assert!(w8.witnesses.iter().all(|a| a.count == 1));
+    // 3b. After the start, the notary-signed request is replayed to every
+    // witness (rebuilt from a witness's public feed, which carries the
+    // notary's request signature): the same ack again, NOT a new count.
+    let q = &w8.witnesses[0];
+    let replay = serde_json::json!({
+        "request": request(&host(), 8),
+        "notary": hex0x(&q.notary),
+        "startedAt": q.started_at,
+        "drandRound": q.drand_round,
+        "drandSignature": hex0x(&start8.entropy.as_ref().unwrap().drand_signature),
+        "nonce": hex0x(&q.nonce),
+        "notarySignature": q.request_signature,
+    });
+    for wp in &ws {
+        let r = ask(wp.url.clone(), replay.clone()).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["ack"]["count"], 1, "{r}");
+        assert!(witness_feed(wp, 8).await.iter().all(|a| a.count == 1));
+    }
+    // 3c. A misbehaving notary (its key) signs a second request for the
+    // started slot 8: the witness counts it (count 2), and its ack carries
+    // the notary's signature, i.e. reportWitnessRecount evidence.
+    let notary_key = SessionSigner::new(&NOTARY_TEST_KEY).unwrap();
+    assert_eq!(notary_key.address, notary_addr());
+    let beacon: serde_json::Value = http()
+        .get(format!("{}/public/latest", _notary._drand.url))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(r["ack"]["count"], 1, "{r}");
-    let start8 = start_with(port, &request(&host(), 8)).await.unwrap();
-    let w8 = start8.witnessed.unwrap();
-    assert!(w8.witnesses.iter().all(|a| a.witness != ws[0].addr));
-    assert_eq!(witness_feed(&ws[0], 8).await[0].count, 2);
+    let again = WitnessRequest::sign(
+        &notary_key,
+        request(&host(), 8),
+        ai_passport::session_label::unix_now().max(q.started_at + 1),
+        beacon["round"].as_u64().unwrap(),
+        hex::decode(beacon["signature"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        [0x0a; 32],
+    )
+    .unwrap();
+    let r = ask(ws[0].url.clone(), serde_json::to_value(&again).unwrap()).await;
+    assert_eq!(r["ack"]["count"], 2, "{r}");
+    let recount: WitnessAck = serde_json::from_value(r["ack"].clone()).unwrap();
+    assert!(recount.notary_signed(&notary_addr()) && recount.started_at > q.started_at);
 
     // 4. Two witnesses down: no quorum, the slot is NOT started (feed 404),
     // nothing is logged at the notary.

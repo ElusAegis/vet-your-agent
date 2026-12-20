@@ -2,24 +2,32 @@
 //! coalition (guard `docs/session-witness-spec.md`).
 //!
 //! The account's notary sends it each admission attempt before it admits a
-//! session (`POST /v1/witness` with the host-signed SessionRequest and the
-//! notary's startedAt, drand round and nonce). The witness checks the request
-//! like the notary does (host signature and expiry; over RPC: the account's
-//! sessionPolicy() names this notary and host, witnessPolicy() lists this
-//! witness, not paused, slot == nextSlot; the drand round verifies under the
-//! pinned chain and is fresh at startedAt; startedAt within 15 s of its
-//! clock), then COUNTS it: its per-label counter goes up by one, the count is
-//! appended to its log and fsync'ed, and it answers with an EIP-712
-//! `SessionWitness` ack carrying the count and its share. It never refuses to
-//! count a valid request; the public feed of counts is the evidence:
+//! session (`POST /v1/witness` with the host-signed SessionRequest, the
+//! notary's startedAt, drand round and nonce, and the notary's EIP-712
+//! `WitnessRequest` signature over them). The witness checks the request
+//! (host signature and expiry; the notary's signature; over RPC: the
+//! account's sessionPolicy() names this notary and host, witnessPolicy()
+//! lists this witness, not paused, slot == nextSlot; the drand round verifies
+//! under the pinned chain and is fresh at startedAt; startedAt within 15 s of
+//! its clock), then COUNTS it: its per-label counter goes up by one, the
+//! count is appended to its log and fsync'ed, and it answers with an EIP-712
+//! `SessionWitness` ack carrying the count and its share. An identical
+//! notary-signed request gets the same ack again and is not counted. It never
+//! refuses to count a valid request (up to 16 per label); the public feed of
+//! counts, each with the notary's request signature, is the evidence:
 //!
 //!   GET /v1/witness/<chainId>/<account>/<slot>   every ack for the label, newest first
 //!   GET /v1/witness?chainId=..&account=0x..[&limit=..]   newest first (max 1000)
 //!   GET /v1/stats
 //!
-//! Production witnesses belong behind TLS: whoever sees a host's signed
-//! request can ask the witnesses first and make the notary's attempt count 2
-//! (a liveness attack on that slot, nothing more).
+//! What a third party can do without the notary's key: nothing that counts.
+//! A host's request re-sent by anyone (the host included) lacks the notary's
+//! signature and is refused; the notary's own signed request replayed (before
+//! or after the start) gets its original ack back. Only the notary can make
+//! a witness count, so every count >= 2 is the notary's doing. An on-path
+//! attacker can still drop or delay the notary's requests (liveness), so
+//! production witnesses belong behind TLS. Each peer IP is rate-limited
+//! (`--peer-rate`), and signatures are checked as ECDSA only (EOA notaries).
 
 use ai_passport::session_label::witness::{
     share_secret, WitnessReply, MAX_REQUEST_BYTES, WITNESS_FEED_MAX,
@@ -29,17 +37,18 @@ use ai_passport::session_label::{
     WitnessLog, WitnessRequest,
 };
 use anyhow::{Context, Result};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
@@ -73,6 +82,42 @@ struct Args {
     /// Refuse a round older than this at startedAt (default: 2 drand periods)
     #[arg(long)]
     max_round_age_secs: Option<u64>,
+    /// Requests per second one peer IP may send to POST /v1/witness (burst:
+    /// twice that); beyond it the witness answers 429 without checking.
+    #[arg(long, default_value_t = 20)]
+    peer_rate: u32,
+}
+
+/// Per-IP token buckets for POST /v1/witness.
+struct RateLimit {
+    rate: f64,
+    buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
+}
+
+impl RateLimit {
+    const MAX_PEERS: usize = 10_000;
+
+    fn allow(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let burst = 2.0 * self.rate;
+        let mut b = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
+        if b.len() >= Self::MAX_PEERS && !b.contains_key(&ip) {
+            // Forget peers whose bucket has refilled.
+            b.retain(|_, (t, at)| *t + now.duration_since(*at).as_secs_f64() * self.rate < burst);
+            if b.len() >= Self::MAX_PEERS {
+                return false;
+            }
+        }
+        let (tokens, at) = b.entry(ip).or_insert((burst, now));
+        *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * self.rate).min(burst);
+        *at = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -80,6 +125,7 @@ struct St {
     w: Arc<Witness>,
     slots: Arc<Semaphore>,
     refused: Arc<AtomicU64>,
+    limit: Arc<RateLimit>,
 }
 
 #[tokio::main]
@@ -122,6 +168,10 @@ async fn main() -> Result<()> {
         w: Arc::new(w),
         slots: Arc::new(Semaphore::new(64)),
         refused: Arc::new(AtomicU64::new(0)),
+        limit: Arc::new(RateLimit {
+            rate: a.peer_rate.max(1) as f64,
+            buckets: Mutex::new(HashMap::new()),
+        }),
     };
     let app = Router::new()
         .route("/v1/witness", post(witness).get(list))
@@ -144,7 +194,11 @@ async fn main() -> Result<()> {
         a.log.display(),
         log.len()
     );
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -153,7 +207,17 @@ fn bad(code: StatusCode, msg: String) -> Response {
 }
 
 /// POST /v1/witness: count the request and return the signed ack.
-async fn witness(State(st): State<St>, Json(req): Json<WitnessRequest>) -> Response {
+async fn witness(
+    State(st): State<St>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<WitnessRequest>,
+) -> Response {
+    if !st.limit.allow(peer.ip()) {
+        return bad(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many requests from this peer".into(),
+        );
+    }
     let Ok(_p) = st.slots.try_acquire() else {
         return bad(
             StatusCode::SERVICE_UNAVAILABLE,

@@ -352,7 +352,8 @@ async fn main() -> Result<()> {
             if args.insecure_skip_witness_quorum {
                 for _ in 0..3 {
                     warn!(
-                        "!!! --insecure-skip-witness-quorum: this notary admits sessions WITHOUT the                          accounts' witness quorum (a misbehaving notary, for demos) !!!"
+                        "!!! --insecure-skip-witness-quorum: this notary admits sessions WITHOUT the \
+                         accounts' witness quorum (a misbehaving notary, for demos) !!!"
                     );
                 }
                 adm = adm.with_insecure_skip_witness_quorum();

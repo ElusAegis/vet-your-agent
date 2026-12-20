@@ -561,18 +561,24 @@ Spec: guard `docs/session-witness-spec.md`. For an account whose
 
 - **`guard-witness`** (`notary/src/bin/guard-witness.rs`): `--listen`
   (default `127.0.0.1:7060`), `--key <hex | @file>`, `--log <jsonl>`,
-  `--rpc`, `--drand-chain`, `--allow-test-beacon`, `--max-round-age-secs`.
+  `--rpc`, `--drand-chain`, `--allow-test-beacon`, `--max-round-age-secs`,
+  `--peer-rate` (requests/s per peer IP, default 20).
   `POST /v1/witness` with `{request, notary, startedAt, drandRound,
-  drandSignature, nonce}` counts the request for its label and returns a
-  signed `SessionWitness` ack (`count` = requests counted for the label;
-  `share` = its per-label entropy) after checking the host's signature,
+  drandSignature, nonce, notarySignature}` counts the request for its label
+  and returns a signed `SessionWitness` ack (`count` = requests counted for
+  the label; `share` = its per-label entropy) after checking the notary's
+  EIP-712 `WitnessRequest` signature (only the account's notary can make a
+  witness count; ECDSA, i.e. EOA notaries), the host's signature,
   `|now - startedAt| <= 15 s`, the drand round, and on chain the account's
   `sessionPolicy()`, `witnessPolicy()`, `paused()` and `nextSlot()`.
-  Refusals are not counted; an identical request is answered with the same
-  ack. Feeds: `GET /v1/witness/<chainId>/<account>/<slot>`,
+  Refusals are not counted; an identical notary-signed request (a retry or
+  a replay) is answered with the same ack; at most 16 counts per label. Acks
+  on the feeds carry the notary's `requestSignature`, so a recount is
+  provably the notary's (`reportWitnessRecount`). Feeds: `GET /v1/witness/<chainId>/<account>/<slot>`,
   `GET /v1/witness?chainId=..&account=..[&limit=..]`, `GET /v1/stats`.
 - **Notary**: `--witness 0xADDR=URL` (repeatable), `--witness-timeout-ms`
-  (3000). It reads `witnessPolicy()` with `sessionPolicy()` (same cache),
+  (3000). It reads `witnessPolicy()` at each admission's block (not from
+  the `sessionPolicy()` cache), signs each witness request,
   reserves the label (a concurrent request is refused `slot already started
   (admission in progress)`), asks all of the set's witnesses in parallel and
   admits only with `k` acks of `count == 1` for this request; otherwise it
@@ -586,6 +592,11 @@ Spec: guard `docs/session-witness-spec.md`. For an account whose
   `session-start-*.json` (what the attester takes as `--session-start`) and
   in `manifest.sessionStart.witnessed`, and derive the tool seed v2:
   `sha256("GUARD-TOOL-SEED-v2" || drandSignature || nonce || shares)`.
+- Limits: witnesses bound signed starts per slot, not MPC-TLS sessions: a
+  notary colluding with the host can run several sessions under one
+  witnessed start and let the host pick (spec sections 1 and 9). The tool
+  seed is unpredictable but not unbiasable (shares are not a VRF; spec
+  section 7).
 - Vectors: `cli/src/tlsn/session_label/witness.rs` (`v1_3_test_vectors`),
   shared with the guard contracts and attester. Integration test with three
   real witnesses: `notary/tests/session_log.rs` (`witness_quorum_admission`).
