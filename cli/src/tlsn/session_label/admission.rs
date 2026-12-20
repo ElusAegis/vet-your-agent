@@ -40,6 +40,7 @@
 
 use super::chain::{SessionPolicy, SlotState};
 use super::drand::BeaconSource;
+use super::witness::{WitnessClient, WitnessPolicy, WitnessRequest};
 use super::{
     hex0x, read_frame, unix_now, write_frame, AdmitError, AdmitInput, ChainView, Reply, SessionLog,
     SessionRequest, SessionSigner, SessionStart, ADMIT_DEADLINE, ALREADY_STARTED, MAGIC,
@@ -47,7 +48,7 @@ use super::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -68,7 +69,8 @@ pub const PEER_MAX_INFLIGHT: usize = 4;
 /// Refusal text when the admission passed [`ADMIT_DEADLINE`].
 pub const TOO_LATE: &str = "notary admission too slow, retry";
 
-type PolicyEntry = (Instant, Option<SessionPolicy>);
+type PolicyEntry = (Instant, Option<SessionPolicy>, Option<WitnessPolicy>);
+type LabelKey = (u64, [u8; 20], u64);
 
 /// Why a preamble was refused. None of these consume the slot.
 #[derive(Debug)]
@@ -90,6 +92,11 @@ pub enum Refusal {
     TooLate,
     /// The log could not be written (nothing admitted).
     Internal(anyhow::Error),
+    /// v1.3: fewer than `k` witnesses acked with count 1 (nothing admitted;
+    /// the witnesses that answered have counted the request).
+    NoQuorum(String),
+    /// v1.3: an admission for the label is collecting witness acks.
+    InProgress,
 }
 
 impl Refusal {
@@ -104,6 +111,8 @@ impl Refusal {
             Refusal::Beacon(_) => "notary cannot read the drand beacon, retry".into(),
             Refusal::TooLate => TOO_LATE.into(),
             Refusal::Internal(_) => "notary session log unavailable".into(),
+            Refusal::NoQuorum(s) => s.clone(),
+            Refusal::InProgress => format!("{ALREADY_STARTED} (admission in progress)"),
         }
     }
 }
@@ -123,6 +132,8 @@ impl std::fmt::Display for Refusal {
                 ADMIT_DEADLINE.as_secs()
             ),
             Refusal::Internal(e) => write!(f, "session log: {e:#}"),
+            Refusal::NoQuorum(s) => write!(f, "{s}"),
+            Refusal::InProgress => write!(f, "admission in progress for the label"),
         }
     }
 }
@@ -148,8 +159,16 @@ pub struct Admission {
     preamble_timeout: Duration,
     policy_ttl: Duration,
     policies: Mutex<HashMap<[u8; 20], PolicyEntry>>,
-    /// Source of `startedAt` (read under the log's lock).
+    /// Source of `startedAt` (read under the log's lock; v1.3: before the
+    /// witnesses are asked).
     clock: fn() -> u64,
+    /// v1.3: the witnesses this notary can reach (`--witness ADDR=URL`).
+    witnesses: Option<Arc<WitnessClient>>,
+    /// TESTS AND DEMOS ONLY: admit without a witness quorum even when the
+    /// account requires one (a misbehaving notary).
+    skip_witness_quorum: bool,
+    /// v1.3: labels whose admission is collecting witness acks.
+    pending: Mutex<HashSet<LabelKey>>,
 }
 
 impl Admission {
@@ -176,7 +195,23 @@ impl Admission {
             policy_ttl: POLICY_TTL,
             policies: Mutex::new(HashMap::new()),
             clock: unix_now,
+            witnesses: None,
+            skip_witness_quorum: false,
+            pending: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// v1.3: ask these witnesses for accounts with a witness policy.
+    pub fn with_witnesses(mut self, client: Arc<WitnessClient>) -> Self {
+        self.witnesses = Some(client);
+        self
+    }
+
+    /// TESTS AND DEMOS ONLY: sign witnessed starts without asking any
+    /// witness (empty quorum). Attesters and the account refuse them.
+    pub fn with_insecure_skip_witness_quorum(mut self) -> Self {
+        self.skip_witness_quorum = true;
+        self
     }
 
     /// Cache policies for `ttl` (zero: no cache).
@@ -245,7 +280,7 @@ impl Admission {
         now: u64,
         received: Instant,
     ) -> std::result::Result<SessionStart, Refusal> {
-        let _peer = self
+        let (_peer, wpolicy) = self
             .check(req, now, peer)
             .await
             .map_err(|r| self.refuse(r))?;
@@ -254,11 +289,55 @@ impl Admission {
             .latest()
             .await
             .map_err(|e| self.refuse(Refusal::Beacon(e)))?;
+        let nonce: [u8; 32] = rand::random();
+        let max_round_age = self.beacon.max_age().map(|d| d.as_secs());
+        // v1.3: with a witness policy, fix startedAt (and the round and
+        // nonce) first, then collect k count-1 acks for exactly these values.
+        let (fixed_start, witnesses, _pending) = match wpolicy.filter(WitnessPolicy::enabled) {
+            None => (None, None, None),
+            Some(p) => {
+                let pending = self.reserve(&req.label()).map_err(|r| self.refuse(r))?;
+                let started_at = (self.clock)();
+                if max_round_age.is_some_and(|m| started_at.saturating_sub(beacon.round_time) > m) {
+                    return Err(self.refuse(Refusal::TooLate));
+                }
+                let acks = if self.skip_witness_quorum {
+                    tracing::warn!(
+                        "--insecure-skip-witness-quorum: admitting {} WITHOUT witnesses",
+                        req.label()
+                    );
+                    Vec::new()
+                } else {
+                    let client = self.witnesses.as_ref().ok_or_else(|| {
+                        self.refuse(Refusal::NoQuorum(format!(
+                            "{}: the account requires {} of {} witnesses and this notary has no --witness endpoints",
+                            super::witness::NO_QUORUM,
+                            p.threshold,
+                            p.witnesses.len()
+                        )))
+                    })?;
+                    let wreq = WitnessRequest {
+                        request: req.clone(),
+                        notary: self.signer.address,
+                        started_at,
+                        drand_round: beacon.round,
+                        drand_signature: beacon.signature,
+                        nonce,
+                    };
+                    client
+                        .collect(&p, &wreq)
+                        .await
+                        .map_err(|e| self.refuse(Refusal::NoQuorum(e)))?
+                };
+                (Some(started_at), Some(acks), Some(pending))
+            }
+        };
         let input = AdmitInput {
             beacon,
-            nonce: rand::random(),
+            nonce,
             deadline: Some(received + self.admit_deadline),
-            max_round_age: self.beacon.max_age().map(|d| d.as_secs()),
+            max_round_age,
+            witnesses,
         };
         let (log, signer, label, host, peer, clock) = (
             self.log.clone(),
@@ -269,6 +348,7 @@ impl Admission {
             self.clock,
         );
         let res = tokio::task::spawn_blocking(move || {
+            let clock = move || fixed_start.unwrap_or_else(clock);
             log.admit(&label, &host, &peer, &signer, clock, &input)
         })
         .await
@@ -281,6 +361,27 @@ impl Admission {
             })
         });
         res.map_err(|r| self.refuse(r))
+    }
+
+    /// Reserve `label` while its witness acks are collected (released on
+    /// drop): a concurrent admission for it would make the witnesses count
+    /// 2 and leave neither with a quorum.
+    fn reserve(
+        &self,
+        label: &super::SessionLabel,
+    ) -> std::result::Result<PendingGuard<'_>, Refusal> {
+        if self.log.started_at(label).is_some() {
+            return Err(Refusal::AlreadyStarted(
+                self.log.started_at(label).unwrap_or(0),
+            ));
+        }
+        if !self.pending.lock().unwrap().insert(label.key()) {
+            return Err(Refusal::InProgress);
+        }
+        Ok(PendingGuard {
+            adm: self,
+            key: label.key(),
+        })
     }
 
     /// Count an admission in progress for `peer`'s IP (released on drop).
@@ -305,8 +406,9 @@ impl Admission {
         req: &SessionRequest,
         now: u64,
         peer: &str,
-    ) -> std::result::Result<PeerGuard<'_>, Refusal> {
-        let invalid = |s: String| Err::<PeerGuard<'_>, _>(Refusal::Invalid(s));
+    ) -> std::result::Result<(PeerGuard<'_>, Option<WitnessPolicy>), Refusal> {
+        let invalid =
+            |s: String| Err::<(PeerGuard<'_>, Option<WitnessPolicy>), _>(Refusal::Invalid(s));
         if req.chain_id != self.chain_id {
             return invalid(format!(
                 "chainId {} is not the notary's chain {}",
@@ -332,7 +434,7 @@ impl Admission {
         let guard = self.enter_peer(peer)?;
         // The policy first (cached): a wrong host or notary costs no
         // further RPC.
-        let (policy, mut block) = self.policy(&req.account).await?;
+        let (policy, wpolicy, mut block) = self.policy(&req.account).await?;
         let Some(policy) = policy else {
             return invalid(format!(
                 "{} is not a GuardAccount (no sessionPolicy())",
@@ -373,42 +475,44 @@ impl Admission {
                 req.slot, st.next_slot
             ));
         }
-        Ok(guard)
+        Ok((guard, wpolicy))
     }
 
     /// The account's policy: from the cache, or read at the latest block
     /// (returned with it, so that the slot state is read at the same block).
+    #[allow(clippy::type_complexity)]
     async fn policy(
         &self,
         account: &[u8; 20],
-    ) -> std::result::Result<(Option<SessionPolicy>, Option<u64>), Refusal> {
+    ) -> std::result::Result<(Option<SessionPolicy>, Option<WitnessPolicy>, Option<u64>), Refusal>
+    {
         let now = Instant::now();
-        if let Some((at, p)) = self.policies.lock().unwrap().get(account) {
+        if let Some((at, p, w)) = self.policies.lock().unwrap().get(account) {
             if now.duration_since(*at) < self.policy_ttl {
-                return Ok((*p, None));
+                return Ok((*p, w.clone(), None));
             }
         }
         let _permit = permit(&self.policy_slots).await?;
         let block = self.chain.block_number().await.map_err(Refusal::Chain)?;
         // Transport errors are not cached (the next request retries);
         // "not a GuardAccount" is.
-        let p = self
-            .chain
-            .session_policy(account, block)
-            .await
-            .map_err(Refusal::Chain)?;
+        let (p, w) = tokio::try_join!(
+            self.chain.session_policy(account, block),
+            self.chain.witness_policy(account, block),
+        )
+        .map_err(Refusal::Chain)?;
         if !self.policy_ttl.is_zero() {
             let mut c = self.policies.lock().unwrap();
             if c.len() >= POLICY_CACHE_MAX {
                 let ttl = self.policy_ttl;
-                c.retain(|_, (at, _)| now.duration_since(*at) < ttl);
+                c.retain(|_, (at, _, _)| now.duration_since(*at) < ttl);
                 if c.len() >= POLICY_CACHE_MAX {
                     c.clear();
                 }
             }
-            c.insert(*account, (Instant::now(), p));
+            c.insert(*account, (Instant::now(), p, w.clone()));
         }
-        Ok((p, Some(block)))
+        Ok((p, w, Some(block)))
     }
 
     /// Serve one GRD1 preamble on `io`. The read is bounded by
@@ -444,6 +548,7 @@ impl Admission {
                     signature: Some(start.signature.clone()),
                     error: None,
                     entropy: start.entropy,
+                    witnessed: start.witnessed.clone(),
                 };
                 write_frame(io, &serde_json::to_vec(&r)?).await?;
                 Ok(start)
@@ -460,6 +565,18 @@ async fn permit(s: &Semaphore) -> std::result::Result<tokio::sync::SemaphorePerm
     match tokio::time::timeout(RPC_QUEUE_TIMEOUT, s.acquire()).await {
         Ok(Ok(p)) => Ok(p),
         _ => Err(Refusal::Busy),
+    }
+}
+
+/// A label reserved while its witness acks are collected.
+struct PendingGuard<'a> {
+    adm: &'a Admission,
+    key: LabelKey,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.adm.pending.lock().unwrap().remove(&self.key);
     }
 }
 
@@ -499,6 +616,7 @@ async fn reply_err<S: AsyncWrite + Unpin>(io: &mut S, error: &str) -> Result<()>
         signature: None,
         error: Some(error.into()),
         entropy: None,
+        witnessed: None,
     };
     write_frame(io, &serde_json::to_vec(&r)?).await?;
     io.close().await.ok();

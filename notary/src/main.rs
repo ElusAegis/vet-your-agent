@@ -9,7 +9,7 @@
 use ai_passport::notary::{notarize, root_store, NotaryPolicy, NotarySignature};
 use ai_passport::session_label::{
     parse_address, Admission, ChainInfo, ChainView, DrandClient, RpcChainView, SessionLabel,
-    SessionLog, SessionSigner, FEED_MAX_LIMIT,
+    SessionLog, SessionSigner, WitnessClient, FEED_MAX_LIMIT,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
@@ -163,6 +163,27 @@ struct Args {
     #[arg(long, env = "NOTARY_HANDSHAKE_TIMEOUT_MS", default_value_t = 10_000)]
     handshake_timeout_ms: u64,
 
+    /// Session label v1.3: a witness this notary can ask, as
+    /// 0xADDRESS=URL (repeatable; e.g. 0xab..=http://10.0.0.5:7060). For an
+    /// account with a witness policy (witnessPolicy(), threshold k > 0) the
+    /// notary asks every listed witness of the account's set in parallel and
+    /// admits only with k acks whose count is 1; the start is then signed as
+    /// SessionStartV3 over them. Accounts without a policy are admitted as in
+    /// v1.2.
+    #[arg(long = "witness", requires = "session_log")]
+    witnesses: Vec<String>,
+
+    /// How long to wait for the witnesses' acks, in ms (all in parallel)
+    #[arg(long, default_value_t = 3000, requires = "session_log")]
+    witness_timeout_ms: u64,
+
+    /// TESTS AND DEMOS ONLY: a MISBEHAVING notary that admits sessions for
+    /// accounts with a witness policy WITHOUT asking the witnesses (it signs
+    /// a SessionStartV3 over no acks). Attesters and the account refuse such
+    /// starts; it exists to demonstrate that.
+    #[arg(long, hide = true, requires = "session_log")]
+    insecure_skip_witness_quorum: bool,
+
     /// LOCAL TESTS ONLY: allow --session-log without --tls-cert/--tls-key.
     /// Over plaintext an on-path attacker can forward the host's signed
     /// SessionRequest first, run its own session under the host's label,
@@ -306,18 +327,37 @@ async fn main() -> Result<()> {
                 log.len(),
                 to_hex(&signer.address)
             );
-            Some(Arc::new(
-                Admission::new(
-                    Arc::new(log),
-                    Arc::new(signer),
-                    Arc::new(chain),
-                    chain_id,
-                    Arc::new(drand),
-                )
-                .with_policy_ttl(Duration::from_millis(args.session_policy_ttl_ms))
-                .with_preamble_timeout(Duration::from_millis(args.handshake_timeout_ms))
-                .with_peer_inflight(args.session_peer_inflight),
-            ))
+            let mut adm = Admission::new(
+                Arc::new(log),
+                Arc::new(signer),
+                Arc::new(chain),
+                chain_id,
+                Arc::new(drand),
+            )
+            .with_policy_ttl(Duration::from_millis(args.session_policy_ttl_ms))
+            .with_preamble_timeout(Duration::from_millis(args.handshake_timeout_ms))
+            .with_peer_inflight(args.session_peer_inflight);
+            if !args.witnesses.is_empty() {
+                let mut eps = std::collections::HashMap::new();
+                for w in &args.witnesses {
+                    let (a, u) = WitnessClient::parse_endpoint(w)?;
+                    info!("witness 0x{} at {u}", to_hex(&a));
+                    eps.insert(a, u);
+                }
+                adm = adm.with_witnesses(Arc::new(WitnessClient::new(
+                    eps,
+                    Duration::from_millis(args.witness_timeout_ms),
+                )?));
+            }
+            if args.insecure_skip_witness_quorum {
+                for _ in 0..3 {
+                    warn!(
+                        "!!! --insecure-skip-witness-quorum: this notary admits sessions WITHOUT the                          accounts' witness quorum (a misbehaving notary, for demos) !!!"
+                    );
+                }
+                adm = adm.with_insecure_skip_witness_quorum();
+            }
+            Some(Arc::new(adm))
         }
         _ => None,
     };

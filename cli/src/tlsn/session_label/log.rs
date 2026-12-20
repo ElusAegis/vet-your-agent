@@ -32,6 +32,7 @@ use super::{
     hex0x, parse_address, parse_signature, recover, SessionLabel, SessionSigner, SessionStart,
 };
 use super::{SessionEntropy, StartedSession, VerifiedBeacon, ALREADY_STARTED};
+use super::{WitnessAck, WitnessedStart};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -56,12 +57,16 @@ enum LogLine {
         /// v1.2 (absent in v1.1 lines).
         #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
         entropy: Option<SessionEntropy>,
+        /// v1.3, for an account with a witness policy: the quorum acks and
+        /// the notary's SessionStartV3 signature.
+        #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+        witnessed: Option<WitnessedStart>,
     },
 }
 
 /// What an admission brings besides the label: the verified drand round and
 /// the nonce (drawn before the lock), and the deadline for inserting.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct AdmitInput {
     pub beacon: VerifiedBeacon,
     pub nonce: [u8; 32],
@@ -72,6 +77,10 @@ pub struct AdmitInput {
     /// age is checked when the round is fetched and again here, so a slow
     /// admission cannot stretch it by up to the deadline.
     pub max_round_age: Option<u64>,
+    /// v1.3: the witness acks the admission collected (for this nonce,
+    /// round and the startedAt the clock returns); `Some` makes the start a
+    /// witnessed one (SessionStartV3 signed over them).
+    pub witnesses: Option<Vec<WitnessAck>>,
 }
 
 /// Why an admission was not granted.
@@ -131,6 +140,7 @@ struct Record {
     started: StartedSession,
     signature: [u8; 65],
     entropy: Option<SessionEntropy>,
+    witnessed: Option<WitnessedStart>,
 }
 
 /// The in-memory index of admitted starts.
@@ -270,6 +280,7 @@ impl SessionLog {
                 started_at,
                 signature,
                 entropy,
+                witnessed,
                 ..
             } = serde_json::from_str(line)
                 .with_context(|| format!("{}: malformed session log line", at()))?;
@@ -305,10 +316,18 @@ impl SessionLog {
                 e.check(&started)
                     .with_context(|| format!("{}: edited line?", at()))?;
             }
+            if let Some(w) = &witnessed {
+                let e = entropy
+                    .as_ref()
+                    .with_context(|| format!("{}: witnessed start without entropy", at()))?;
+                w.check(&started, e, &notary)
+                    .with_context(|| format!("{}: witnessed start", at()))?;
+            }
             index.insert(Record {
                 started,
                 signature,
                 entropy,
+                witnessed,
             });
         }
         Ok(Self {
@@ -349,6 +368,7 @@ impl SessionLog {
             signature: hex0x(&r.signature),
             notary: hex0x(&self.notary),
             entropy: r.entropy,
+            witnessed: r.witnessed.clone(),
         }
     }
 
@@ -429,6 +449,13 @@ impl SessionLog {
         };
         let signature = signer.sign_start(&started).map_err(AdmitError::Internal)?;
         let entropy = SessionEntropy::new(&input.beacon, input.nonce, &started);
+        let witnessed = match &input.witnesses {
+            None => None,
+            Some(acks) => Some(
+                WitnessedStart::sign(signer, &started, &entropy, acks.clone())
+                    .map_err(AdmitError::Internal)?,
+            ),
+        };
         let line = LogLine::Start {
             chain_id: label.chain_id,
             account: hex0x(&label.account),
@@ -438,6 +465,7 @@ impl SessionLog {
             peer: peer.into(),
             signature: hex0x(&signature),
             entropy: Some(entropy),
+            witnessed: witnessed.clone(),
         };
         let mut b = serde_json::to_vec(&line).map_err(|e| AdmitError::Internal(e.into()))?;
         b.push(b'\n');
@@ -446,6 +474,7 @@ impl SessionLog {
             started,
             signature,
             entropy: Some(entropy),
+            witnessed,
         };
         let start = self.to_start(&rec);
         self.index
@@ -494,6 +523,7 @@ mod tests {
             nonce: [0x6e; 32],
             deadline: None,
             max_round_age: None,
+            witnesses: None,
         }
     }
 

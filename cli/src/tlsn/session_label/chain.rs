@@ -85,6 +85,16 @@ pub trait ChainView: Send + Sync {
         -> Result<Option<SessionPolicy>>;
     /// `paused()` and `nextSlot()` at `block`.
     async fn slot_state(&self, account: &[u8; 20], block: u64) -> Result<SlotState>;
+    /// `witnessPolicy()` at `block` (session label v1.3); `None` when the
+    /// account has no such function (a v1.2 module: no witnesses). Default:
+    /// `None` (views without witnesses).
+    async fn witness_policy(
+        &self,
+        _account: &[u8; 20],
+        _block: u64,
+    ) -> Result<Option<super::witness::WitnessPolicy>> {
+        Ok(None)
+    }
 
     /// Everything at the latest block (tests, tools).
     async fn account_state(&self, account: &[u8; 20]) -> Result<AccountState> {
@@ -108,6 +118,7 @@ pub fn selector(signature: &str) -> [u8; 4] {
 pub const SESSION_POLICY_SIG: &str = "sessionPolicy()";
 pub const NEXT_SLOT_SIG: &str = "nextSlot()";
 pub const PAUSED_SIG: &str = "paused()";
+pub const WITNESS_POLICY_SIG: &str = "witnessPolicy()";
 
 fn word(b: &[u8], i: usize) -> Result<&[u8]> {
     b.get(i * 32..(i + 1) * 32)
@@ -299,6 +310,26 @@ impl ChainView for RpcChainView {
         block: u64,
     ) -> Result<Option<SessionPolicy>> {
         policy_from_call(self.call(account, SESSION_POLICY_SIG, block).await)
+    }
+
+    async fn witness_policy(
+        &self,
+        account: &[u8; 20],
+        block: u64,
+    ) -> Result<Option<super::witness::WitnessPolicy>> {
+        match self.call(account, WITNESS_POLICY_SIG, block).await {
+            Ok(b) if b.is_empty() => Ok(None),
+            Ok(b) => super::witness::decode_witness_policy(&b)
+                .map(Some)
+                .context("witnessPolicy() returned malformed data"),
+            Err(e)
+                if e.downcast_ref::<NodeError>()
+                    .is_some_and(NodeError::is_revert) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn slot_state(&self, account: &[u8; 20], block: u64) -> Result<SlotState> {

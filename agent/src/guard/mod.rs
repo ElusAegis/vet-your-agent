@@ -744,6 +744,15 @@ impl Run<'_> {
                     "finishedAt": c.ext.map(|x| x.finished_at),
                     "roundTime": c.round_time,
                     "drandChain": s.drand_chain.as_ref().map(|i| i.hash.clone()),
+                    // v1.3: the witness quorum (acks, digest, SessionStartV3
+                    // signature) and the tool seed (drand signature, nonce
+                    // and the witnesses' shares; v1.2's without witnesses).
+                    "witnessed": st.witnessed.as_ref().map(|w| json!({
+                        "witnesses": w.witnesses.iter().map(|a| hex0x(&a.witness)).collect::<Vec<_>>(),
+                        "witnessDigest": hex0x(&w.witness_digest),
+                        "signatureV3": w.signature_v3,
+                    })),
+                    "toolSeed": st.tool_seed().ok().map(|x| hex0x(&x)),
                 })
             }),
             "presentations": presentations.iter().map(|p| rel(p)).collect::<Vec<_>>(),
@@ -1047,6 +1056,9 @@ fn check_session_start(
             None
         }
     };
+    if let Err(e) = start.checked_witnesses() {
+        problems.push(format!("witness quorum: {e:#}"));
+    }
     let ext = match summary.guard_sessions.as_slice() {
         [x] => Some(*x),
         v => {
@@ -1239,6 +1251,7 @@ mod tests {
             signature: hex0x(&signer.sign_start(&started).unwrap()),
             notary: hex0x(&signer.address),
             entropy: Some(entropy),
+            witnessed: None,
         };
         save_session_start(&dir, &start).unwrap();
         let ext = start.extension_at(t0 + 20).unwrap();

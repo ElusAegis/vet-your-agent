@@ -4,12 +4,14 @@
 //! process (or anvil, when installed, for the eth_call latency). Full
 //! notarisations with labels are covered by `scripts/e2e-session-label.sh`.
 
-use ai_passport::session_label::chain::{NEXT_SLOT_SIG, PAUSED_SIG, SESSION_POLICY_SIG};
+use ai_passport::session_label::chain::{
+    NEXT_SLOT_SIG, PAUSED_SIG, SESSION_POLICY_SIG, WITNESS_POLICY_SIG,
+};
 use ai_passport::session_label::{
     chain::selector, eth_address, hex0x, request_session_start, AccountState, Admission,
     BeaconSource, ChainInfo, ChainView, DrandClient, LocalBeacon, RpcChainView, SessionLabel,
-    SessionLog, SessionPolicy, SessionRequest, SessionSigner, SessionStart, SlotState,
-    ALREADY_STARTED,
+    SessionLog, SessionPolicy, SessionRequest, SessionSigner, SessionStart, SlotState, WitnessAck,
+    WitnessPolicy, WitnessRequest, ALREADY_STARTED,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -40,17 +42,22 @@ fn host() -> SessionSigner {
 struct MockRpc {
     url: String,
     state: Arc<Mutex<AccountState>>,
+    /// witnessPolicy(): (witnesses, threshold); empty: the call returns no data.
+    witnesses: Arc<Mutex<(Vec<[u8; 20]>, u8)>>,
 }
 
 async fn mock_rpc(state: AccountState) -> MockRpc {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let state = Arc::new(Mutex::new(state));
+    let witnesses = Arc::new(Mutex::new((Vec::new(), 0u8)));
     let st = state.clone();
+    let wt = witnesses.clone();
     tokio::spawn(async move {
         loop {
             let (mut tcp, _) = listener.accept().await.unwrap();
             let st = st.clone();
+            let wt = wt.clone();
             tokio::spawn(async move {
                 // keep-alive: serve requests until the client closes
                 let mut buf = Vec::new();
@@ -58,7 +65,7 @@ async fn mock_rpc(state: AccountState) -> MockRpc {
                     let Some(body) = read_http_body(&mut tcp, &mut buf).await else {
                         return;
                     };
-                    let resp = answer(&body, &st.lock().unwrap());
+                    let resp = answer(&body, &st.lock().unwrap(), &wt.lock().unwrap());
                     let out = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{resp}",
                         resp.len()
@@ -70,7 +77,11 @@ async fn mock_rpc(state: AccountState) -> MockRpc {
             });
         }
     });
-    MockRpc { url, state }
+    MockRpc {
+        url,
+        state,
+        witnesses,
+    }
 }
 
 async fn read_http_body(tcp: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
@@ -105,7 +116,7 @@ fn word_a(a: &[u8; 20]) -> String {
     format!("{:0>64}", hex::encode(a))
 }
 
-fn answer(body: &[u8], s: &AccountState) -> String {
+fn answer(body: &[u8], s: &AccountState, w: &(Vec<[u8; 20]>, u8)) -> String {
     let req: serde_json::Value = serde_json::from_slice(body).unwrap();
     let id = req["id"].clone();
     let result = match req["method"].as_str().unwrap() {
@@ -130,6 +141,17 @@ fn answer(body: &[u8], s: &AccountState) -> String {
                 format!("0x{}", word_u(s.paused as u128))
             } else if data == sel(NEXT_SLOT_SIG) {
                 format!("0x{}", word_u(s.next_slot as u128))
+            } else if data == sel(WITNESS_POLICY_SIG) && w.1 > 0 {
+                let mut out = format!(
+                    "0x{}{}{}",
+                    word_u(64),
+                    word_u(w.1 as u128),
+                    word_u(w.0.len() as u128)
+                );
+                for a in &w.0 {
+                    out.push_str(&word_a(a));
+                }
+                out
             } else {
                 "0x".into()
             }
@@ -929,4 +951,211 @@ async fn idle_connections_do_not_block_a_later_admission() {
     assert!(err.contains("connection limit (3) reached"), "{err}");
     drop(n);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ------------------------------------------------------------- v1.3 witnesses
+
+const WITNESS_KEYS: [[u8; 32]; 3] = [[0x57; 32], [0x58; 32], [0x59; 32]];
+
+struct WitnessProc {
+    child: Child,
+    url: String,
+    addr: [u8; 20],
+}
+
+impl Drop for WitnessProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn spawn_witness(dir: &Path, key: &[u8; 32], rpc: &str, drand: &Drand) -> WitnessProc {
+    let port = free_port();
+    let addr = SessionSigner::new(key).unwrap().address;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_guard-witness"))
+        .args(["--listen", &format!("127.0.0.1:{port}")])
+        .args(["--key", &hex0x(key)])
+        .arg("--log")
+        .arg(dir.join(format!("witness-{}.jsonl", hex::encode(&addr[..4]))))
+        .args(["--rpc", rpc])
+        .arg("--drand-chain")
+        .arg(&drand.info)
+        .arg("--allow-test-beacon")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(format!("witness-{port}.log")))
+                .unwrap(),
+        ))
+        .spawn()
+        .expect("spawning guard-witness");
+    for _ in 0..200 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return WitnessProc {
+                child,
+                url: format!("http://127.0.0.1:{port}"),
+                addr,
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("guard-witness never listened on {port}");
+}
+
+async fn witness_feed(w: &WitnessProc, slot: u64) -> Vec<WitnessAck> {
+    let t = http()
+        .get(format!("{}/v1/witness/31337/{ACCOUNT}/{slot}", w.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    serde_json::from_str(&t).unwrap_or_else(|e| panic!("{e}: {t}"))
+}
+
+/// The real notary and three real witnesses (2-of-3) over a mock chain:
+/// admission collects a quorum, the start carries a SessionStartV3 over the
+/// acks, a second start is refused, a host that pre-asks a witness only burns
+/// that witness's count, and with two witnesses down the slot is not started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn witness_quorum_admission() {
+    let dir = tmp("witness");
+    let rpc = mock_rpc(good_state(7)).await;
+    let drand = spawn_drand(&dir, 3);
+    let mut ws = Vec::new();
+    for k in &WITNESS_KEYS {
+        ws.push(spawn_witness(&dir, k, &rpc.url, &drand).await);
+    }
+    ws.sort_by_key(|a| a.addr);
+    let policy = WitnessPolicy {
+        witnesses: ws.iter().map(|w| w.addr).collect(),
+        threshold: 2,
+    };
+    *rpc.witnesses.lock().unwrap() = (policy.witnesses.clone(), 2);
+    let mut extra: Vec<String> = Vec::new();
+    for w in &ws {
+        extra.push("--witness".into());
+        extra.push(format!("{}={}", hex0x(&w.addr), w.url));
+    }
+    let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let (child, port, feed) = spawn_notary_with(
+        &dir.join("sessions.jsonl"),
+        &dir.join("notary.out"),
+        &rpc.url,
+        &drand,
+        &extra,
+    );
+    let _notary = Notary {
+        child,
+        port,
+        feed,
+        _drand: drand,
+    };
+    for _ in 0..200 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Honest slot 7: a 2-of-3 quorum with count 1, checked like the account does.
+    let start = start_with(port, &request(&host(), 7)).await.unwrap();
+    let w = start.witnessed.clone().expect("a witnessed start");
+    assert!(w.witnesses.len() >= 2);
+    w.check_policy(
+        &start.started,
+        start.entropy.as_ref().unwrap(),
+        &notary_addr(),
+        &policy,
+    )
+    .unwrap();
+    // The feed serves the same witnessed start.
+    let fed: SessionStart = http()
+        .get(format!(
+            "http://127.0.0.1:{feed}/sessions/31337/{ACCOUNT}/7"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fed.witnessed, start.witnessed);
+    // 2. A second start for slot 7 is refused at the notary (before any witness).
+    let e = start_with(port, &request(&host(), 7)).await.unwrap_err();
+    assert!(format!("{e:#}").contains(ALREADY_STARTED), "{e:#}");
+    // Every witness that answered counted exactly one request for slot 7.
+    for wp in &ws {
+        let acks = witness_feed(wp, 7).await;
+        assert!(acks.len() <= 1 && acks.iter().all(|a| a.count == 1));
+    }
+
+    // 3. The host asks witness 0 itself for slot 8 first (count 1 is public);
+    // the notary's attempt then counts 2 there and gets its quorum from the
+    // other two.
+    rpc.state.lock().unwrap().next_slot = 8;
+    let now = ai_passport::session_label::unix_now();
+    let beacon: serde_json::Value = http()
+        .get(format!("{}/public/latest", _notary._drand.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pre = WitnessRequest {
+        request: request(&host(), 8),
+        notary: notary_addr(),
+        started_at: now,
+        drand_round: beacon["round"].as_u64().unwrap(),
+        drand_signature: hex::decode(beacon["signature"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        nonce: [9; 32],
+    };
+    let r: serde_json::Value = http()
+        .post(format!("{}/v1/witness", ws[0].url))
+        .json(&pre)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["ack"]["count"], 1, "{r}");
+    let start8 = start_with(port, &request(&host(), 8)).await.unwrap();
+    let w8 = start8.witnessed.unwrap();
+    assert!(w8.witnesses.iter().all(|a| a.witness != ws[0].addr));
+    assert_eq!(witness_feed(&ws[0], 8).await[0].count, 2);
+
+    // 4. Two witnesses down: no quorum, the slot is NOT started (feed 404),
+    // nothing is logged at the notary.
+    rpc.state.lock().unwrap().next_slot = 9;
+    let w1 = ws.remove(1);
+    let w2 = ws.remove(1);
+    drop((w1, w2));
+    let e = start_with(port, &request(&host(), 9)).await.unwrap_err();
+    assert!(format!("{e:#}").contains("no witness quorum"), "{e:#}");
+    let st = http()
+        .get(format!(
+            "http://127.0.0.1:{feed}/sessions/31337/{ACCOUNT}/9"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(st, reqwest::StatusCode::NOT_FOUND);
+    // (the notary gives up as soon as a quorum is impossible, so the request
+    // to the live witness may or may not have arrived)
+    assert!(witness_feed(&ws[0], 9).await.len() <= 1);
+    let lines = std::fs::read_to_string(dir.join("sessions.jsonl")).unwrap();
+    assert_eq!(lines.lines().count(), 2);
 }

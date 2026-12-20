@@ -36,11 +36,15 @@ pub mod admission;
 pub mod chain;
 pub mod drand;
 pub mod log;
+pub mod witness;
 
 pub use admission::{Admission, Refusal};
 pub use chain::{AccountState, ChainView, RpcChainView, SessionPolicy, SlotState};
 pub use drand::{BeaconSource, ChainInfo, DrandClient, LocalBeacon, VerifiedBeacon};
 pub use log::{AdmitError, AdmitInput, FileStore, LogStore, SessionLog, FEED_MAX_LIMIT};
+pub use witness::{
+    Witness, WitnessAck, WitnessClient, WitnessLog, WitnessPolicy, WitnessRequest, WitnessedStart,
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -139,8 +143,10 @@ impl SessionBudget {
 
 /// Preamble magic.
 pub const MAGIC: &[u8; 4] = b"GRD1";
-/// Maximum preamble / reply JSON length.
+/// Maximum preamble JSON length (and of a reply without witnesses).
 pub const MAX_LEN: usize = 1024;
+/// Maximum reply JSON length (v1.3: up to 8 witness acks of ~800 bytes).
+pub const MAX_REPLY_LEN: usize = 16 * 1024;
 /// Attestation extension id (v1.2; v1.1's was `guard.session.v1`).
 pub const EXTENSION_ID: &[u8] = b"guard.session.v2";
 /// Domain tag of the client random derivation.
@@ -748,6 +754,10 @@ pub struct SessionStart {
     /// attestation's v2 extension).
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
     pub entropy: Option<SessionEntropy>,
+    /// v1.3 (accounts with a witness policy): the witness quorum and the
+    /// notary's `SessionStartV3` signature over it.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub witnessed: Option<WitnessedStart>,
 }
 
 impl SessionStart {
@@ -770,6 +780,35 @@ impl SessionStart {
         })?;
         e.check(&self.started)?;
         Ok(e)
+    }
+
+    /// v1.3: the witnessed part checked against the start (notary's v3
+    /// signature, acks, digest; not the account's policy). `None` for a
+    /// start without witnesses.
+    pub fn checked_witnesses(&self) -> Result<Option<&WitnessedStart>> {
+        let Some(w) = &self.witnessed else {
+            return Ok(None);
+        };
+        let notary = self.recover_signer()?;
+        w.check(&self.started, self.checked_entropy()?, &notary)?;
+        Ok(Some(w))
+    }
+
+    /// The randomness the agent's local tools may use: v1.3
+    /// `sha256("GUARD-TOOL-SEED-v2" || drandSignature || nonce || shares)`
+    /// with witnesses, v1.2 L's `sha256("GUARD-TOOL-SEED-v1" || client_random)`
+    /// without.
+    pub fn tool_seed(&self) -> Result<[u8; 32]> {
+        let e = self.checked_entropy()?;
+        Ok(match &self.witnessed {
+            Some(w) => w.tool_seed(e),
+            None => {
+                let mut h = Sha256::new();
+                h.update(b"GUARD-TOOL-SEED-v1");
+                h.update(e.client_random);
+                h.finalize().into()
+            }
+        })
     }
 
     /// The `guard.session.v2` extension for this start, finished at `finished_at`.
@@ -831,6 +870,8 @@ pub(crate) struct Reply {
     pub error: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
     pub entropy: Option<SessionEntropy>,
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub witnessed: Option<WitnessedStart>,
 }
 
 pub(crate) async fn write_frame<S: AsyncWrite + Unpin>(io: &mut S, json: &[u8]) -> Result<()> {
@@ -843,11 +884,20 @@ pub(crate) async fn write_frame<S: AsyncWrite + Unpin>(io: &mut S, json: &[u8]) 
 }
 
 pub(crate) async fn read_frame<S: AsyncRead + Unpin>(io: &mut S) -> Result<Vec<u8>> {
+    read_frame_max(io, MAX_LEN).await
+}
+
+/// A frame of at most `max` bytes (the notary's reply may carry up to
+/// [`MAX_REPLY_LEN`] with v1.3 witness acks).
+pub(crate) async fn read_frame_max<S: AsyncRead + Unpin>(
+    io: &mut S,
+    max: usize,
+) -> Result<Vec<u8>> {
     let mut len = [0u8; 4];
     io.read_exact(&mut len).await?;
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_LEN {
-        bail!("preamble length {len} exceeds {MAX_LEN}");
+    if len > max {
+        bail!("frame length {len} exceeds {max}");
     }
     let mut buf = vec![0u8; len];
     io.read_exact(&mut buf).await?;
@@ -886,7 +936,7 @@ async fn request_session_start_inner<S: AsyncRead + AsyncWrite + Unpin>(
     io.write_all(&b).await.context("sending GRD1 preamble")?;
     io.flush().await?;
     let reply: Reply = serde_json::from_slice(
-        &read_frame(io)
+        &read_frame_max(io, MAX_REPLY_LEN)
             .await
             .context("reading the notary's GRD1 reply (does it run with --session-log?)")?,
     )
@@ -914,10 +964,14 @@ async fn request_session_start_inner<S: AsyncRead + AsyncWrite + Unpin>(
         signature,
         notary: hex0x(&notary),
         entropy: Some(entropy),
+        witnessed: reply.witnessed,
     };
     start
         .checked_entropy()
         .context("the notary's clientRandom")?;
+    start
+        .checked_witnesses()
+        .context("the notary's witness quorum (session label v1.3)")?;
     Ok(start)
 }
 
@@ -1216,6 +1270,7 @@ pub(crate) mod tests {
                 signature: hex0x(&notary.sign_start(&started).unwrap()),
                 notary: hex0x(&notary.address),
                 entropy: None,
+                witnessed: None,
             }
         };
         let p1 = save_session_start(&dir, &mk(1)).unwrap();
