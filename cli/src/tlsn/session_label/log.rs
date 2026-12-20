@@ -447,6 +447,15 @@ impl SessionLog {
     /// Refuses (writing nothing) a started label, and a `startedAt` more
     /// than `max_lead` seconds ahead of the clock (the witnesses would refuse
     /// it). Blocking (fsync); call off the async runtime.
+    ///
+    /// By design, a forward clock jump followed by a correction blocks the
+    /// label: an attempt made during the jump leaves a high-water mark ahead
+    /// of real time, and every later attempt must start after it, so the
+    /// label is refused ([`AdmitError::ClockBehind`]) until real time
+    /// catches up with `mark - max_lead`. There is no override (lowering the
+    /// mark would let one label carry two attempts with the same
+    /// `startedAt`); a `ClockBehind` refusal means the notary's clock
+    /// stepped and is an operator alert (fix NTP; the label clears itself).
     pub fn attempt(
         &self,
         label: &SessionLabel,

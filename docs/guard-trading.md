@@ -562,7 +562,9 @@ Spec: guard `docs/session-witness-spec.md`. For an account whose
 - **`guard-witness`** (`notary/src/bin/guard-witness.rs`): `--listen`
   (default `127.0.0.1:7060`), `--key <hex | @file>`, `--log <jsonl>`,
   `--rpc`, `--drand-chain`, `--allow-test-beacon`, `--max-round-age-secs`,
-  `--peer-rate` (requests/s per peer IP, default 20).
+  `--peer-rate` (requests/s per peer IP, default 20), `--notary <addr>`
+  (repeatable: the notaries it serves; any other key is refused right after
+  the ECDSA recovery, before any RPC; required unless `--any-notary`).
   `POST /v1/witness` with `{request, notary, startedAt, drandRound,
   drandSignature, nonce, notarySignature}` counts the request for its label
   and returns a signed `SessionWitness` ack (`count` = requests counted for
@@ -575,11 +577,14 @@ Spec: guard `docs/session-witness-spec.md`. For an account whose
   a replay) is answered with the same ack, from the log; at most 16 counts
   per label. A request whose notary or host is not the account's (per a
   3 s policy cache) is refused before the drand check, the live reads and
-  the 64 request slots; the per-IP table evicts the least recently seen IP
-  when full. Acks on the feeds carry the notary's `requestSignature` once
-  the request is older than `max(startedAt, witnessedAt) + 15 s` (withheld
-  before, so a failed attempt's request cannot be replayed to witnesses the
-  notary missed), so a recount is provably the notary's
+  the 64 request slots; accounts that list this witness (or that it has
+  counted for) are cached apart, never evicted by other accounts; busy
+  policy-read and request slots are waited for up to 500 ms; the per-IP
+  table evicts the least recently seen IP when full (O(log n)). Acks on the
+  feeds carry the notary's `requestSignature` once the request is older
+  than `max(startedAt, witnessedAt) + 30 s` (2 x the skew; withheld before,
+  so a failed attempt's request cannot be replayed to witnesses the notary
+  missed, even one whose clock lags by 15 s), so a recount is provably the notary's
   (`reportWitnessRecount`). Feeds: `GET /v1/witness/<chainId>/<account>/<slot>`,
   `GET /v1/witness?chainId=..&account=..[&limit=..]`, `GET /v1/stats`.
 - **Notary**: `--witness 0xADDR=URL` (repeatable), `--witness-timeout-ms`

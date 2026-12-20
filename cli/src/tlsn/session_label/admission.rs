@@ -687,6 +687,8 @@ pub(crate) mod tests {
         pub blocks: Mutex<Vec<u64>>,
         /// v1.3 witnessPolicy() (None: the account has none).
         pub witnesses: Mutex<Option<WitnessPolicy>>,
+        /// If set, only these accounts have `witnesses` (the rest: none).
+        pub witness_accounts: Mutex<Option<Vec<[u8; 20]>>>,
     }
 
     impl MockChain {
@@ -725,7 +727,12 @@ pub(crate) mod tests {
             self.blocks.lock().unwrap().push(block);
             Ok(self.state.lock().unwrap().slot_state())
         }
-        async fn witness_policy(&self, _: &[u8; 20], _: u64) -> Result<Option<WitnessPolicy>> {
+        async fn witness_policy(&self, a: &[u8; 20], _: u64) -> Result<Option<WitnessPolicy>> {
+            if let Some(only) = &*self.witness_accounts.lock().unwrap() {
+                if !only.contains(a) {
+                    return Ok(None);
+                }
+            }
             Ok(self.witnesses.lock().unwrap().clone())
         }
     }

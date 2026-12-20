@@ -28,37 +28,46 @@
 //! attacker can still drop or delay the notary's requests (liveness), so
 //! production witnesses belong behind TLS. Each peer IP is rate-limited
 //! (`--peer-rate`; the peer table forgets the least recently seen IP when
-//! full, it never refuses a new one), and signatures are checked as ECDSA
-//! only (EOA notaries).
+//! full, in O(log n), it never refuses a new one), and signatures are
+//! checked as ECDSA only (EOA notaries).
 //!
-//! Cost of junk. A request whose notary or host is not the account's (per a
-//! policy cached for 3 s), or whose witness set lacks this witness, is
-//! refused after the ECDSA checks alone: no drand (BLS) check, no slot
-//! reads, and no request slot. Only requests that pass this pre-filter
-//! (i.e. signed by the account's notary) compete for the 64 request slots
-//! that pay for the drand check and the live reads; a replay of a counted
-//! request is answered from the log.
+//! Notaries served. `--notary <addr>` (repeatable) lists the notaries this
+//! witness serves; a request signed by any other key is refused right after
+//! the ECDSA recovery, before any RPC. One of `--notary` or an explicit
+//! `--any-notary` (any account's notary: every junk key then costs a policy
+//! read per account per 3 s) is required.
+//!
+//! Cost of junk. A request from an allowed notary whose notary or host is
+//! not the account's (per a policy cached for 3 s), or whose witness set
+//! lacks this witness, is refused after the ECDSA checks and that cached
+//! read: no drand (BLS) check, no slot reads, and no request slot. Accounts
+//! that list this witness (or that it has counted for) are cached apart
+//! from the rest, so a flood of other accounts never evicts them. Policy
+//! reads (16 at once) and the 64 request slots that pay for the drand check
+//! and the live reads are waited for up to 500 ms when busy, then refused
+//! ("busy"); a replay of a counted request is answered from the log.
 //!
 //! Feeds withhold an ack's `requestSignature` (the notary's) until
-//! `max(startedAt, witnessedAt) + 15 s`, when no witness accepts the request
-//! any more: a failed attempt's request read off a feed cannot be replayed
-//! to the witnesses the notary missed (which would burn their count 1).
+//! `max(startedAt, witnessedAt) + 30 s` (twice the skew: a witness whose
+//! clock lags by up to 15 s still accepts the request until then): a failed
+//! attempt's request read off a feed cannot be replayed to the witnesses the
+//! notary missed (which would burn their count 1).
 
 use ai_passport::session_label::witness::{
-    share_secret, Precheck, WitnessReply, MAX_REQUEST_BYTES, WITNESS_FEED_MAX,
+    share_secret, Precheck, WitnessReply, MAX_REQUEST_BYTES, WITNESS_FEED_MAX, WITNESS_SLOT_WAIT,
 };
 use ai_passport::session_label::{
     hex0x, parse_address, unix_now, ChainInfo, ChainView, RpcChainView, SessionLabel,
     SessionSigner, Witness, WitnessLog, WitnessRequest,
 };
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -101,43 +110,78 @@ struct Args {
     /// twice that); beyond it the witness answers 429 without checking.
     #[arg(long, default_value_t = 20)]
     peer_rate: u32,
+    /// A notary this witness serves (0x address; repeatable). Requests
+    /// signed by any other key are refused before any RPC. Required unless
+    /// --any-notary.
+    #[arg(long = "notary", value_name = "ADDR")]
+    notaries: Vec<String>,
+    /// Serve any account's notary (no allowlist): junk keys then cost a
+    /// policy read per account per 3 s.
+    #[arg(long, conflicts_with = "notaries")]
+    any_notary: bool,
 }
 
-/// Per-IP token buckets for POST /v1/witness.
+/// Per-IP token buckets for POST /v1/witness, least recently seen first.
 struct RateLimit {
     rate: f64,
-    buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
+    max_peers: usize,
+    peers: Mutex<Peers>,
+}
+
+/// The peer table: ip -> (tokens, last seen, recency stamp), and stamp ->
+/// ip (LRU order). Every operation is O(log n).
+#[derive(Default)]
+struct Peers {
+    buckets: HashMap<IpAddr, (f64, Instant, u64)>,
+    order: BTreeMap<u64, IpAddr>,
+    next: u64,
 }
 
 impl RateLimit {
     const MAX_PEERS: usize = 10_000;
 
-    /// Take a token for `ip`. A full table forgets peers whose bucket has
-    /// refilled, else the least recently seen one: a new IP (the notary's)
-    /// is never refused because many others came first. (A peer forgotten
-    /// this way starts again with a full burst: with more than
-    /// [`Self::MAX_PEERS`] IPs an attacker gets more than `--peer-rate`.)
+    fn new(rate: f64, max_peers: usize) -> Self {
+        Self {
+            rate,
+            max_peers: max_peers.max(1),
+            peers: Mutex::new(Peers::default()),
+        }
+    }
+
+    /// Take a token for `ip`. A full table forgets the least recently seen
+    /// peer (O(log n)): a new IP (the notary's) is never refused because
+    /// many others came first. (A peer forgotten this way starts again with
+    /// a full burst: with more than [`Self::MAX_PEERS`] IPs an attacker gets
+    /// more than `--peer-rate`.)
     fn allow(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
         let burst = 2.0 * self.rate;
-        let mut b = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
-        if b.len() >= Self::MAX_PEERS && !b.contains_key(&ip) {
-            b.retain(|_, (t, at)| *t + now.duration_since(*at).as_secs_f64() * self.rate < burst);
-            if b.len() >= Self::MAX_PEERS {
-                if let Some(lru) = b.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k) {
-                    b.remove(&lru);
-                }
+        let mut g = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let p = &mut *g;
+        let stamp = p.next;
+        p.next += 1;
+        let (mut tokens, at) = match p.buckets.get(&ip) {
+            Some(&(t, at, old)) => {
+                p.order.remove(&old);
+                (t, at)
             }
+            None => {
+                if p.buckets.len() >= self.max_peers {
+                    if let Some((_, lru)) = p.order.pop_first() {
+                        p.buckets.remove(&lru);
+                    }
+                }
+                (burst, now)
+            }
+        };
+        tokens = (tokens + now.duration_since(at).as_secs_f64() * self.rate).min(burst);
+        let ok = tokens >= 1.0;
+        if ok {
+            tokens -= 1.0;
         }
-        let (tokens, at) = b.entry(ip).or_insert((burst, now));
-        *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * self.rate).min(burst);
-        *at = now;
-        if *tokens >= 1.0 {
-            *tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+        p.buckets.insert(ip, (tokens, now, stamp));
+        p.order.insert(stamp, ip);
+        ok
     }
 }
 
@@ -157,6 +201,16 @@ async fn main() -> Result<()> {
         )
         .init();
     let a = Args::parse();
+    if a.notaries.is_empty() && !a.any_notary {
+        bail!(
+            "give the notaries this witness serves (--notary <addr>, repeatable), or --any-notary"
+        );
+    }
+    let notaries = a
+        .notaries
+        .iter()
+        .map(|n| parse_address(n).with_context(|| format!("--notary {n}")))
+        .collect::<Result<Vec<_>>>()?;
     let key_hex = match a.key.strip_prefix('@') {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("reading {p}"))?,
         None => a.key.clone(),
@@ -185,14 +239,17 @@ async fn main() -> Result<()> {
     if let Some(s) = a.max_round_age_secs {
         w = w.with_max_round_age(s);
     }
+    if !a.any_notary {
+        w = w.with_notaries(notaries.iter().copied());
+    }
     let st = St {
         w: Arc::new(w),
         slots: Arc::new(Semaphore::new(64)),
         refused: Arc::new(AtomicU64::new(0)),
-        limit: Arc::new(RateLimit {
-            rate: a.peer_rate.max(1) as f64,
-            buckets: Mutex::new(HashMap::new()),
-        }),
+        limit: Arc::new(RateLimit::new(
+            a.peer_rate.max(1) as f64,
+            RateLimit::MAX_PEERS,
+        )),
     };
     let app = Router::new()
         .route("/v1/witness", post(witness).get(list))
@@ -207,8 +264,17 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&a.listen)
         .await
         .with_context(|| format!("--listen {}", a.listen))?;
+    let served = if a.any_notary {
+        "any notary".to_string()
+    } else {
+        notaries
+            .iter()
+            .map(|n| hex0x(n))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     info!(
-        "witness {} listening on http://{} (chain {chain_id} via {}, log {} with {} ack(s))",
+        "witness {} listening on http://{} (chain {chain_id} via {}, log {} with {} ack(s); serving {served})",
         hex0x(&signer.address),
         listener.local_addr()?,
         a.rpc,
@@ -245,7 +311,14 @@ async fn witness(
     let res = match st.w.precheck(&req).await {
         Ok(Precheck::Counted(a)) => Ok(*a),
         Ok(Precheck::Candidate) => {
-            let Ok(_p) = st.slots.try_acquire() else {
+            let permit = match st.slots.clone().try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => tokio::time::timeout(WITNESS_SLOT_WAIT, st.slots.clone().acquire_owned())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok()),
+            };
+            let Some(_p) = permit else {
                 return bad(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "witness busy, retry".into(),
@@ -324,4 +397,42 @@ async fn stats(State(st): State<St>) -> Response {
         "maxSkewSecs": ai_passport::session_label::witness::WITNESS_MAX_SKEW,
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(i: u32) -> IpAddr {
+        IpAddr::from(i.to_be_bytes())
+    }
+
+    /// N1(d): a full peer table forgets the least recently seen peer, a new
+    /// IP is never refused, and a recently seen peer keeps its bucket.
+    #[test]
+    fn peer_table_evicts_least_recently_seen() {
+        let rl = RateLimit::new(1.0, 3);
+        // Burst 2: a third immediate request is refused.
+        assert!(rl.allow(ip(1)) && rl.allow(ip(1)) && !rl.allow(ip(1)));
+        assert!(rl.allow(ip(2)) && rl.allow(ip(3)));
+        // ip(1) seen again (refused, but now the most recent).
+        assert!(!rl.allow(ip(1)));
+        // ip(4) is new: the table is full, ip(2) (least recent) goes.
+        assert!(rl.allow(ip(4)));
+        {
+            let p = rl.peers.lock().unwrap();
+            assert_eq!(p.buckets.len(), 3);
+            assert_eq!(p.order.len(), 3);
+            assert!(!p.buckets.contains_key(&ip(2)));
+            assert!(p.buckets.contains_key(&ip(1)));
+        }
+        // ip(1) kept its (empty) bucket.
+        assert!(!rl.allow(ip(1)));
+        // Many new IPs: each admitted, the table stays bounded.
+        for i in 100..10_100 {
+            assert!(rl.allow(ip(i)));
+        }
+        let p = rl.peers.lock().unwrap();
+        assert_eq!((p.buckets.len(), p.order.len()), (3, 3));
+    }
 }

@@ -45,7 +45,7 @@ use super::{
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -83,19 +83,36 @@ pub const MAX_REPLY_BYTES: usize = 8 * 1024;
 /// of an account for its pre-filter (the count itself is decided on a live
 /// read at one block).
 pub const WITNESS_POLICY_TTL: Duration = Duration::from_secs(3);
-/// Policy reads a witness makes at once for its pre-filter (anyone can cause
-/// them); beyond, a stale cached policy is used, or the request refused.
+/// Policy reads a witness makes at once for its pre-filter (only requests
+/// signed by an allowed notary cause them); when all are busy a request
+/// waits up to [`WITNESS_SLOT_WAIT`] for one, then a stale cached policy is
+/// used, or the request refused.
 pub const WITNESS_POLICY_CONCURRENCY: usize = 16;
-/// Policy cache entries kept at most.
-const WITNESS_POLICY_CACHE_MAX: usize = 10_000;
+/// How long a request waits for a busy read (or request) slot before the
+/// witness falls back or answers "busy".
+pub const WITNESS_SLOT_WAIT: Duration = Duration::from_millis(500);
+/// Policy cache entries kept at most, in each of the two maps (positive:
+/// accounts that list this witness or that it has counted for; negative:
+/// the rest). A full negative map is cleared; it never evicts a positive
+/// entry.
+pub const WITNESS_POLICY_CACHE_MAX: usize = 10_000;
+
+/// How long after `max(startedAt, witnessedAt)` feeds withhold the
+/// notary's request signature: `2 * WITNESS_MAX_SKEW`, so a witness whose
+/// clock lags the feed's by up to [`WITNESS_MAX_SKEW`] (and still accepts
+/// startedAt up to [`WITNESS_MAX_SKEW`] behind its own clock) can no longer
+/// count the request when its signature appears.
+pub const FEED_WITHHOLD_SECS: u64 = 2 * WITNESS_MAX_SKEW;
 
 /// Whether a counted request is still replayable: until
-/// `max(startedAt, witnessedAt) + WITNESS_MAX_SKEW` a witness (with a synced
-/// clock) may still accept it, so feeds withhold the notary's request
-/// signature until then (a failed attempt's request, replayed by a feed
-/// reader to the witnesses the notary missed, would burn their count 1).
+/// `max(startedAt, witnessedAt) + 2 * WITNESS_MAX_SKEW`
+/// ([`FEED_WITHHOLD_SECS`]) a witness (with a clock within
+/// [`WITNESS_MAX_SKEW`] of this one) may still accept it, so feeds withhold
+/// the notary's request signature until then (a failed attempt's request,
+/// replayed by a feed reader to the witnesses the notary missed, would burn
+/// their count 1).
 pub fn replayable(a: &WitnessAck, now: u64) -> bool {
-    now <= a.started_at.max(a.witnessed_at) + WITNESS_MAX_SKEW
+    now <= a.started_at.max(a.witnessed_at) + FEED_WITHHOLD_SECS
 }
 
 /// `a` as a feed shows it at `now`: the request signature withheld while
@@ -732,6 +749,11 @@ impl WitnessLog {
         self.len() == 0
     }
 
+    /// Whether any request of `(chainId, account)` was counted.
+    pub fn has_account(&self, chain_id: u64, account: &[u8; 20]) -> bool {
+        self.read().by_account.contains_key(&(chain_id, *account))
+    }
+
     /// Requests counted for `label`.
     pub fn count(&self, label: &SessionLabel) -> usize {
         self.read().count(label)
@@ -877,14 +899,71 @@ pub struct Witness {
     /// Refuse a round older than this at startedAt (seconds).
     pub max_round_age: u64,
     clock: fn() -> u64,
-    /// Pre-filter cache: account -> (read at, sessionPolicy, witnessPolicy).
-    policies: Mutex<HashMap<[u8; 20], CachedPolicy>>,
+    /// The notaries this witness serves (`None`: any). Checked right after
+    /// the ECDSA recovery, before any RPC.
+    notaries: Option<HashSet<[u8; 20]>>,
+    /// Pre-filter cache.
+    policies: Mutex<PolicyCache>,
     policy_ttl: Duration,
     /// Pre-filter policy reads in flight.
     policy_slots: Semaphore,
+    slot_wait: Duration,
 }
 
 type CachedPolicy = (Instant, Option<SessionPolicy>, Option<WitnessPolicy>);
+
+/// The pre-filter's policy cache: account -> (read at, sessionPolicy,
+/// witnessPolicy), in two maps so that junk accounts (negative entries)
+/// never evict the accounts this witness serves (positive entries: the
+/// account's witness set lists this witness, or the log has counts for it).
+struct PolicyCache {
+    positive: HashMap<[u8; 20], CachedPolicy>,
+    negative: HashMap<[u8; 20], CachedPolicy>,
+    max: usize,
+}
+
+impl PolicyCache {
+    fn new(max: usize) -> Self {
+        Self {
+            positive: HashMap::new(),
+            negative: HashMap::new(),
+            max: max.max(1),
+        }
+    }
+
+    fn get(&self, account: &[u8; 20]) -> Option<CachedPolicy> {
+        self.positive
+            .get(account)
+            .or_else(|| self.negative.get(account))
+            .cloned()
+    }
+
+    fn insert(&mut self, account: [u8; 20], positive: bool, v: CachedPolicy) {
+        if positive {
+            self.negative.remove(&account);
+            if self.positive.len() >= self.max && !self.positive.contains_key(&account) {
+                // Only accounts that list this witness get here: drop the
+                // oldest (rare; O(n)).
+                if let Some(k) = self
+                    .positive
+                    .iter()
+                    .min_by_key(|(_, (at, _, _))| *at)
+                    .map(|(k, _)| *k)
+                {
+                    self.positive.remove(&k);
+                }
+            }
+            self.positive.insert(account, v);
+        } else {
+            self.positive.remove(&account);
+            if self.negative.len() >= self.max && !self.negative.contains_key(&account) {
+                // Amortised O(1): one clear per `max` new junk accounts.
+                self.negative.clear();
+            }
+            self.negative.insert(account, v);
+        }
+    }
+}
 
 /// What [`Witness::precheck`] found.
 pub enum Precheck {
@@ -915,10 +994,33 @@ impl Witness {
             drand,
             max_round_age,
             clock: unix_now,
-            policies: Mutex::new(HashMap::new()),
+            notaries: None,
+            policies: Mutex::new(PolicyCache::new(WITNESS_POLICY_CACHE_MAX)),
             policy_ttl: WITNESS_POLICY_TTL,
             policy_slots: Semaphore::new(WITNESS_POLICY_CONCURRENCY),
+            slot_wait: WITNESS_SLOT_WAIT,
         }
+    }
+
+    /// Serve only requests signed by one of `notaries` (guard-witness
+    /// `--notary`); anything else is refused after the ECDSA recovery,
+    /// before any RPC. Without it, any notary (`--any-notary`).
+    pub fn with_notaries(mut self, notaries: impl IntoIterator<Item = [u8; 20]>) -> Self {
+        self.notaries = Some(notaries.into_iter().collect());
+        self
+    }
+
+    /// Keep at most `max` entries in each policy cache map.
+    pub fn with_policy_cache_max(mut self, max: usize) -> Self {
+        self.policies = Mutex::new(PolicyCache::new(max));
+        self
+    }
+
+    /// Wait up to `d` for a busy policy-read slot (default
+    /// [`WITNESS_SLOT_WAIT`]).
+    pub fn with_slot_wait(mut self, d: Duration) -> Self {
+        self.slot_wait = d;
+        self
     }
 
     /// Cache policies for the pre-filter for `ttl` (zero: read every time).
@@ -947,14 +1049,17 @@ impl Witness {
     }
 
     /// The cheap checks, in order: chain, expiry, the host's and the
-    /// notary's ECDSA signatures, startedAt within [`WITNESS_MAX_SKEW`]; an
+    /// notary's ECDSA signatures, the notary on this witness's allowlist
+    /// ([`Self::with_notaries`]), startedAt within [`WITNESS_MAX_SKEW`]; an
     /// identical request already counted is answered from the log; then the
     /// account's CACHED policy ([`WITNESS_POLICY_TTL`]) must name this
     /// notary and host and list this witness. A request signed by any other
     /// key is refused here, before the drand (BLS) check and the slot reads,
     /// at the cost of at most one policy read per account per TTL (bounded:
-    /// [`WITNESS_POLICY_CONCURRENCY`] in flight; when all are busy a stale
-    /// cached policy is used, else the request is refused). The cache only
+    /// [`WITNESS_POLICY_CONCURRENCY`] in flight; when all are busy a request
+    /// waits up to [`WITNESS_SLOT_WAIT`], then a stale cached policy is
+    /// used, else the request is refused). A notary not on the allowlist
+    /// causes no RPC at all. The cache only
     /// filters: [`Self::count`] decides on a live read. A root that changes
     /// its notary, host or witness set is refused here for up to the TTL.
     pub async fn precheck(&self, req: &WitnessRequest) -> Result<Precheck> {
@@ -980,6 +1085,14 @@ impl Witness {
         // re-wrapped by anyone else, is refused here.
         req.verify_notary_signature()
             .map_err(|e| anyhow!("bad notary signature: {e:#}"))?;
+        if let Some(allowed) = &self.notaries {
+            if !allowed.contains(&req.notary) {
+                bail!(
+                    "notary {} is not one this witness serves (--notary)",
+                    hex0x(&req.notary)
+                );
+            }
+        }
         if req.started_at.abs_diff(now) > WITNESS_MAX_SKEW {
             bail!(
                 "startedAt {} is more than {WITNESS_MAX_SKEW} s from the witness's clock {now}",
@@ -989,7 +1102,7 @@ impl Witness {
         if let Some(a) = self.log.counted(req) {
             return Ok(Precheck::Counted(Box::new(a)));
         }
-        let (policy, wpolicy) = self.cached_policy(&r.account).await?;
+        let (policy, wpolicy) = self.cached_policy(r.chain_id, &r.account).await?;
         Self::check_policy(&self.signer.address, req, policy, wpolicy)?;
         Ok(Precheck::Candidate)
     }
@@ -1024,20 +1137,31 @@ impl Witness {
     }
 
     /// The account's policies for the pre-filter: cached if fresh; else read
-    /// (one block number, two eth_calls) if a read slot is free; else the
-    /// stale cached value; else refused.
+    /// (one block number, two eth_calls) once a read slot is free (waiting
+    /// up to the slot wait); else the stale cached value; else refused.
     async fn cached_policy(
         &self,
+        chain_id: u64,
         account: &[u8; 20],
     ) -> Result<(Option<SessionPolicy>, Option<WitnessPolicy>)> {
-        let now = Instant::now();
-        let cached = self.policies.lock().unwrap().get(account).cloned();
+        let cached = self
+            .policies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(account);
         if let Some((at, p, w)) = &cached {
-            if now.duration_since(*at) < self.policy_ttl {
+            if at.elapsed() < self.policy_ttl {
                 return Ok((*p, w.clone()));
             }
         }
-        let Ok(_permit) = self.policy_slots.try_acquire() else {
+        let permit = match self.policy_slots.try_acquire() {
+            Ok(p) => Some(p),
+            Err(_) => tokio::time::timeout(self.slot_wait, self.policy_slots.acquire())
+                .await
+                .ok()
+                .and_then(|r| r.ok()),
+        };
+        let Some(_permit) = permit else {
             return match cached {
                 Some((_, p, w)) => Ok((p, w)),
                 None => bail!("witness busy (policy reads), retry"),
@@ -1049,15 +1173,13 @@ impl Witness {
             self.chain.witness_policy(account, block),
         )?;
         if !self.policy_ttl.is_zero() {
-            let mut c = self.policies.lock().unwrap();
-            if c.len() >= WITNESS_POLICY_CACHE_MAX && !c.contains_key(account) {
-                let ttl = self.policy_ttl;
-                c.retain(|_, (at, _, _)| now.duration_since(*at) < ttl);
-                if c.len() >= WITNESS_POLICY_CACHE_MAX {
-                    c.clear();
-                }
-            }
-            c.insert(*account, (Instant::now(), p, w.clone()));
+            let me = &self.signer.address;
+            let positive = w.as_ref().is_some_and(|w| w.enabled() && w.contains(me))
+                || self.log.has_account(chain_id, account);
+            self.policies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(*account, positive, (Instant::now(), p, w.clone()));
         }
         Ok((p, w))
     }
@@ -1589,8 +1711,9 @@ pub(crate) mod tests {
         let a = log.record(&r, w, &secret, 103).unwrap();
         assert!(!a.request_signature.is_empty());
         let label = r.request.label();
-        // Until max(startedAt, witnessedAt) + skew = 118: withheld.
-        for now in [103, 110, 118] {
+        // Until max(startedAt, witnessedAt) + 2 * skew = 133: withheld (a
+        // witness lagging this clock by up to the skew still accepts it).
+        for now in [103, 110, 118, 133] {
             let f = log.feed_for(&label, now);
             assert_eq!(f.len(), 1);
             assert!(f[0].request_signature.is_empty(), "{now}");
@@ -1600,12 +1723,12 @@ pub(crate) mod tests {
                 .is_empty());
         }
         // After: shown (the request can no longer be counted).
-        assert_eq!(log.feed_for(&label, 119)[0], a);
-        assert_eq!(log.recent(31337, &label.account, 10, 119)[0], a);
+        assert_eq!(log.feed_for(&label, 134)[0], a);
+        assert_eq!(log.recent(31337, &label.account, 10, 134)[0], a);
         // A notary clock ahead of the witness: startedAt bounds it.
         let ahead = request(8, 130, 5, [2; 32]);
         let b = log.record(&ahead, w, &secret, 120).unwrap();
-        assert!(replayable(&b, 145) && !replayable(&b, 146));
+        assert!(replayable(&b, 160) && !replayable(&b, 161));
         drop(log);
         std::fs::remove_file(&path).ok();
     }
@@ -1697,6 +1820,171 @@ pub(crate) mod tests {
         drop(wit);
         drop(log);
         std::fs::remove_file(&path).ok();
+    }
+
+    const MOCK_NOW: u64 = 1_766_000_000;
+
+    /// A witness (the first of [`witnesses`]) over a mock chain whose account
+    /// names the test notary and host and lists the three witnesses.
+    fn mock_witness(
+        name: &str,
+    ) -> (
+        Arc<super::super::admission::tests::MockChain>,
+        Witness,
+        PathBuf,
+    ) {
+        use super::super::admission::tests::MockChain;
+        use super::super::AccountState;
+        let path = tmp(name);
+        let w = Arc::new(witnesses().swap_remove(0));
+        let chain = Arc::new(MockChain::default());
+        *chain.state.lock().unwrap() = AccountState {
+            session_notary: SessionSigner::new(&NOTARY_KEY).unwrap().address,
+            session_host: SessionSigner::new(&HOST_KEY).unwrap().address,
+            next_slot: 7,
+            ..Default::default()
+        };
+        *chain.witnesses.lock().unwrap() = Some(WitnessPolicy {
+            witnesses: witnesses().iter().map(|s| s.address).collect(),
+            threshold: 2,
+        });
+        let local = super::super::LocalBeacon::new(
+            &super::super::drand::LOCAL_TEST_SECRET,
+            MOCK_NOW - 300,
+            3,
+        )
+        .unwrap();
+        let log = Arc::new(WitnessLog::open(&path, w.address).unwrap());
+        let wit = Witness::new(
+            log,
+            w.clone(),
+            share_secret(&key_of(&w)),
+            chain.clone(),
+            31337,
+            local.info.clone(),
+        )
+        .with_clock(|| MOCK_NOW);
+        (chain, wit, path)
+    }
+
+    /// The test notary's request for `account` (slot 7, junk drand).
+    fn request_for(account: [u8; 20], nonce: u8) -> WitnessRequest {
+        let host = SessionSigner::new(&HOST_KEY).unwrap();
+        let mut label = vector_label();
+        label.account = account;
+        WitnessRequest::sign(
+            &SessionSigner::new(&NOTARY_KEY).unwrap(),
+            host.sign_request(&label, MOCK_NOW + 120).unwrap(),
+            MOCK_NOW,
+            100,
+            [0; 48],
+            [nonce; 32],
+        )
+        .unwrap()
+    }
+
+    /// N1(a): with a notary allowlist, a request signed by any other key
+    /// (junk host and notary keys, random accounts) is refused right after
+    /// the ECDSA recovery: no RPC at all, nothing cached.
+    #[tokio::test]
+    async fn notary_allowlist_refuses_before_any_rpc() {
+        let (chain, wit, path) = mock_witness("allowlist");
+        let notary = SessionSigner::new(&NOTARY_KEY).unwrap();
+        let wit = wit.with_notaries([notary.address]);
+        for i in 0..20u8 {
+            let junk = SessionSigner::new(&[0x30 + i; 32]).unwrap();
+            let host = SessionSigner::new(&[0x60 + i; 32]).unwrap();
+            let mut label = vector_label();
+            label.account = [i; 20];
+            let r = WitnessRequest::sign(
+                &junk,
+                host.sign_request(&label, MOCK_NOW + 120).unwrap(),
+                MOCK_NOW,
+                100,
+                [0; 48],
+                [i; 32],
+            )
+            .unwrap();
+            let e = wit.precheck(&r).await.err().unwrap();
+            assert!(format!("{e:#}").contains("--notary"), "{e:#}");
+        }
+        assert_eq!(chain.calls(), [0, 0, 0]);
+        {
+            let c = wit.policies.lock().unwrap();
+            assert!(c.positive.is_empty() && c.negative.is_empty());
+        }
+        // The allowed notary passes the pre-filter (one policy read).
+        assert!(matches!(
+            wit.precheck(&request(7, MOCK_NOW, 100, [1; 32])).await,
+            Ok(Precheck::Candidate)
+        ));
+        assert_eq!(chain.calls(), [1, 1, 0]);
+        drop(wit);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// N1(b): accounts that list this witness are cached apart from the
+    /// rest: a flood of other accounts fills and clears the negative map but
+    /// never evicts them.
+    #[tokio::test]
+    async fn junk_accounts_never_evict_served_accounts() {
+        let (chain, wit, path) = mock_witness("poscache");
+        let honest = vector_label().account;
+        *chain.witness_accounts.lock().unwrap() = Some(vec![honest]);
+        let wit = wit
+            .with_policy_cache_max(4)
+            .with_policy_ttl(Duration::from_secs(3600));
+        assert!(matches!(
+            wit.precheck(&request(7, MOCK_NOW, 100, [1; 32])).await,
+            Ok(Precheck::Candidate)
+        ));
+        for i in 0..20u8 {
+            let e = wit.precheck(&request_for([0x40 + i; 20], i)).await.err();
+            assert!(format!("{:#}", e.unwrap()).contains("witness set"));
+        }
+        {
+            let c = wit.policies.lock().unwrap();
+            assert_eq!(c.positive.len(), 1);
+            assert!(c.negative.len() <= 4);
+        }
+        // The served account is still cached: no new read.
+        let before = chain.calls();
+        assert!(matches!(
+            wit.precheck(&request(7, MOCK_NOW, 100, [2; 32])).await,
+            Ok(Precheck::Candidate)
+        ));
+        assert_eq!(chain.calls(), before);
+        drop(wit);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// N1(c): a request waits (up to the slot wait) for a busy policy-read
+    /// slot instead of being refused at once.
+    #[tokio::test]
+    async fn busy_policy_reads_wait_for_a_slot() {
+        let n = 2 * WITNESS_POLICY_CONCURRENCY;
+        let run = |wait: Duration| async move {
+            let (chain, wit, path) = mock_witness(&format!("slots{}", wait.as_millis()));
+            *chain.delay.lock().unwrap() = Duration::from_millis(50);
+            let wit = Arc::new(wit.with_policy_ttl(Duration::ZERO).with_slot_wait(wait));
+            let r = request(7, MOCK_NOW, 100, [1; 32]);
+            let mut tasks = Vec::new();
+            for _ in 0..n {
+                let (wit, r) = (wit.clone(), r.clone());
+                tasks.push(tokio::spawn(async move { wit.precheck(&r).await.is_ok() }));
+            }
+            let mut ok = 0;
+            for t in tasks {
+                ok += t.await.unwrap() as usize;
+            }
+            drop(wit);
+            std::fs::remove_file(&path).ok();
+            ok
+        };
+        // Two rounds of reads (~100 ms each) fit in the default wait.
+        assert_eq!(run(WITNESS_SLOT_WAIT).await, n);
+        // Without waiting, the requests beyond the slots are refused.
+        assert_eq!(run(Duration::ZERO).await, WITNESS_POLICY_CONCURRENCY);
     }
 
     #[test]

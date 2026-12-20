@@ -987,6 +987,7 @@ async fn spawn_witness(dir: &Path, key: &[u8; 32], rpc: &str, drand: &Drand) -> 
         .arg("--drand-chain")
         .arg(&drand.info)
         .arg("--allow-test-beacon")
+        .args(["--notary", &hex0x(&notary_addr())])
         .env("NO_PROXY", "127.0.0.1,localhost")
         .stdout(Stdio::null())
         .stderr(Stdio::from(
@@ -1023,6 +1024,22 @@ async fn witness_feed(w: &WitnessProc, slot: u64) -> Vec<WitnessAck> {
         .await
         .unwrap();
     serde_json::from_str(&t).unwrap_or_else(|e| panic!("{e}: {t}"))
+}
+
+/// guard-witness refuses to start without a notary allowlist (`--notary`)
+/// unless `--any-notary` is given explicitly.
+#[test]
+fn guard_witness_needs_a_notary_allowlist() {
+    let out = Command::new(env!("CARGO_BIN_EXE_guard-witness"))
+        .args(["--key", &hex0x(&WITNESS_KEYS[0])])
+        .args(["--log", "/nonexistent/witness.jsonl"])
+        .args(["--rpc", "http://127.0.0.1:1"])
+        .args(["--drand-chain", "/nonexistent/info.json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--any-notary"), "{err}");
 }
 
 /// The real notary and three real witnesses (2-of-3) over a mock chain:
