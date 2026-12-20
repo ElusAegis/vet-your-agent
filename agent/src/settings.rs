@@ -29,7 +29,11 @@ pub struct Settings {
     pub api_domain: String,
     pub api_port: u16,
     pub model_id: Option<String>,
-    pub max_request_bytes: u32,
+    /// Request budget for a single-shot session, if configured. GUARD mode
+    /// otherwise sizes the session to its prompt plus 4 KiB: MPC-TLS cost
+    /// (notary memory, prover-to-notary traffic) grows with this capacity,
+    /// about 11 KB of traffic per byte, not with the bytes actually sent.
+    pub max_request_bytes: Option<u32>,
     pub max_response_bytes: u32,
     pub prover: ProverKind,
     pub proofs_dir: Option<PathBuf>,
@@ -221,7 +225,7 @@ impl Settings {
                 .unwrap_or_else(|| DEFAULT_MODEL_DOMAIN.into()),
             api_port: args.api_port.or(file.model.port).unwrap_or(443),
             model_id: args.model_id.clone().or(file.model.model.clone()),
-            max_request_bytes: file.model.max_request_kib.unwrap_or(24) * KIB as u32,
+            max_request_bytes: file.model.max_request_kib.map(|k| k * KIB as u32),
             max_response_bytes: file.model.max_response_kib.unwrap_or(4) * KIB as u32,
             prover,
             proofs_dir: file.prover.proofs_dir.as_ref().map(|d| rel(d)),

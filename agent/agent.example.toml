@@ -12,7 +12,8 @@ provider = "anthropic"  # auto | anthropic | openai | custom | fireworks | mistr
 domain = "api.anthropic.com"
 port = 443
 # model = "claude-sonnet-5-5"   # guard mode defaults to (and requires) aid.model.model
-max_request_kib = 24
+# max_request_kib = 24  # request budget; unset, guard mode sizes the MPC-TLS session to its prompt + 4 KiB
+                        # (notary memory and prover-to-notary traffic grow with this budget, ~11 KB per byte)
 max_response_kib = 4
 
 [prover]

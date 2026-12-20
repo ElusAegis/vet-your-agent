@@ -521,6 +521,7 @@ impl Run<'_> {
             .disclosure(Disclosure::AllButAuthHeader)
             .max_request_bytes(
                 s.max_request_bytes
+                    .unwrap_or(0)
                     .max((user.len() + self.system_prompt.len()) as u32 + 4096),
             )
             .max_response_bytes(
