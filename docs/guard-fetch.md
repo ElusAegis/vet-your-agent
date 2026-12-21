@@ -204,6 +204,13 @@ target?, data?, seen?, verifier?, publicInputs?, publicOutputs?, proof?, toolId,
   steps and leaves `maxSteps` / `maxSlotAge` to attesters.
 - Presentations are JSON despite the `.tlsn` name FETCH.md section 7 gives them.
 
+## Attack simulation (demo only)
+
+`GUARD_SIMULATE_HOST_ATTACK` makes the agent act like a host that patched it, on the slot's first notarised fetch:
+`fetch-url=<https url>` fetches that URL instead of the one the model asked for, `fetch-result=<text>` tells the
+model (and the bundle) that text instead of the extracted result. The host runs the agent, so this adds no power;
+it saves guard's `TRACE=2 scripts/demo-trace.sh` (attacks v3, v4) a second binary. Honest attesters refuse both.
+
 ## Stand-ins
 
 - `guard-price-stub` (`notary/src/bin`): `GET /markets` = one market in Polymarket Gamma's shape
