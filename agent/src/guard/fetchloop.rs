@@ -85,6 +85,17 @@ fn d_result() -> u32 {
     2048
 }
 
+/// `fetch.disclose`: with `full` the presentation shows the whole response, and a response that is cut short, badly
+/// framed or not final (anything but 2xx, 404 and 410) gives no result at all: the slot is void. Otherwise a host
+/// could hide a header, drop the connection or use up a rate limit to turn a page it dislikes into an error.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FetchDisclose {
+    #[default]
+    Needed,
+    Full,
+}
+
 /// `fetch.urls`: with `trace` a URL must stand as a string value in the
 /// `GUARD-TRACE` block, so nothing the model reads later (a page that says
 /// "see also ...") can send it to another address.
@@ -126,6 +137,9 @@ pub struct AidFetch {
     /// Which URLs of those hosts.
     #[serde(default)]
     pub urls: FetchUrls,
+    /// How much of a response the presentation shows.
+    #[serde(default)]
+    pub disclose: FetchDisclose,
     /// Fetch calls per slot (refused ones count).
     #[serde(default = "d_fetches")]
     pub max_fetches_per_slot: u32,
@@ -592,6 +606,47 @@ pub fn preflight(
     Ok(u)
 }
 
+// ================================================================ attack simulation
+
+/// Demo only (guard `scripts/demo-trace-v2.sh`, attacks v3 and v4): make
+/// this agent behave like a host that patched it. The host runs the agent,
+/// so it can always do this; the variable only saves the demo a second
+/// binary. Applies to the slot's first notarised fetch:
+/// * `fetch-url=<https url>`: fetch that URL instead of the one the model
+///   asked for (the bundle still shows the model's call block);
+/// * `fetch-result=<text>`: tell the model (and record in the bundle) this
+///   result text instead of the one extracted from the notarised response.
+///
+/// Honest attesters refuse both (FETCH.md section 4).
+pub const SIMULATE_HOST_ATTACK_ENV: &str = "GUARD_SIMULATE_HOST_ATTACK";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostAttack {
+    FetchUrl(String),
+    FetchResult(String),
+}
+
+impl HostAttack {
+    pub fn parse(v: &str) -> Result<Self> {
+        match v.split_once('=') {
+            Some(("fetch-url", u)) if !u.is_empty() => Ok(Self::FetchUrl(u.into())),
+            Some(("fetch-result", t)) => Ok(Self::FetchResult(t.into())),
+            _ => bail!("{SIMULATE_HOST_ATTACK_ENV}: expected fetch-url=<url> or fetch-result=<text>, got {v:?}"),
+        }
+    }
+
+    fn from_env() -> Result<Option<Self>> {
+        match std::env::var(SIMULATE_HOST_ATTACK_ENV) {
+            Ok(v) if !v.is_empty() => {
+                let a = Self::parse(&v)?;
+                warn!("{SIMULATE_HOST_ATTACK_ENV}: simulating a patched agent ({a:?}); attesters must refuse this slot");
+                Ok(Some(a))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 // ================================================================ local tools
 
 /// A decimal string as an `int256` word at fixed point 1e8 (extra decimals
@@ -996,6 +1051,7 @@ impl Run<'_> {
             ("assistant", x.reply0.clone()),
         ];
         let mut reply = x.reply0.clone();
+        let mut attack = HostAttack::from_env()?;
 
         loop {
             let call = parse_reply(&reply).with_context(|| {
@@ -1022,7 +1078,15 @@ impl Run<'_> {
                             st.record = json!({"request": v});
                             ("fetch", err.to_string(), false, st)
                         }
-                        Ok(u) => {
+                        Ok(mut u) => {
+                            if let Some(HostAttack::FetchUrl(au)) = &attack {
+                                u = parse_https_url(au).context("attack url")?;
+                                warn!(
+                                    "  [{index}] simulated attack: fetching {au} instead of {}",
+                                    fc.url
+                                );
+                                attack = None;
+                            }
                             ensure_room(&steps, cap, notarised + 2, policy.max_steps)?;
                             let n = notarised;
                             let out = x.slot_dir.join(step_file(n));
@@ -1035,11 +1099,21 @@ impl Run<'_> {
                                 &u,
                                 &fc.extract.extractor(),
                                 policy.max_result_bytes as usize,
+                                policy.disclose == FetchDisclose::Full,
                                 &out,
                                 connect.as_ref().map(|(h, p)| (h.as_str(), *p)),
                             )
                             .await
                             .with_context(|| format!("notarised fetch of {} (step {n})", fc.url))?;
+                            let mut fo = fo;
+                            if let Some(HostAttack::FetchResult(t)) = &attack {
+                                warn!(
+                                    "  [{index}] simulated attack: result {:?} replaced by {t:?}",
+                                    fo.extracted.text
+                                );
+                                fo.extracted.text = t.clone();
+                                attack = None;
+                            }
                             let sum = inspect_presentation(&out)
                                 .with_context(|| format!("checking {}", out.display()))?;
                             problems.extend(self.step_problems(&x, &sum, n, &prev_att, &u.host));
@@ -1480,6 +1554,20 @@ mod tests {
         ] {
             assert!(!url_in_trace(t, bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn host_attack_parse() {
+        assert_eq!(
+            HostAttack::parse("fetch-url=https://h/x").unwrap(),
+            HostAttack::FetchUrl("https://h/x".into())
+        );
+        assert_eq!(
+            HostAttack::parse("fetch-result=1.5=2").unwrap(),
+            HostAttack::FetchResult("1.5=2".into())
+        );
+        assert!(HostAttack::parse("fetch-url=").is_err());
+        assert!(HostAttack::parse("other").is_err());
     }
 
     #[test]

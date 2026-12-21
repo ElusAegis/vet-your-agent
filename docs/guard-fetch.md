@@ -81,6 +81,9 @@ In process, debug build (`cli/tests/guard_steps_mpc.rs`): step 0 6.3 s, step 1 7
 
 - `fetch` present = the slot runs the loop; it needs the `trace` section (and the attester needs at least one
   prefix step). `allow`: exact lower-case hosts, `host:port` for a port other than 443, or `"*"`.
+  `"urls": "trace"` limits fetches to URLs that are a string value of the GUARD-TRACE block. `"disclose": "full"`
+  shows the whole response and accepts only final, complete answers (2xx with a proven length, 404, 410); anything
+  else ends the run without an outcome.
   `maxSteps` (1..16) bounds the notarised steps (model calls and fetches); `maxFetchesPerSlot` counts refused
   fetches too. Unknown keys are refused (as the attester does).
 - Tools with a `kind` are loop tools (entries without one are v1's descriptive list). `compute`: `target`,
@@ -203,6 +206,13 @@ target?, data?, seen?, verifier?, publicInputs?, publicOutputs?, proof?, toolId,
 - The notary does not read the chain for steps `s >= 1` (step 0's admission already did); it caps a slot at 64
   steps and leaves `maxSteps` / `maxSlotAge` to attesters.
 - Presentations are JSON despite the `.tlsn` name FETCH.md section 7 gives them.
+
+## Attack simulation (demo only)
+
+`GUARD_SIMULATE_HOST_ATTACK` makes the agent act like a host that patched it, on the slot's first notarised fetch:
+`fetch-url=<https url>` fetches that URL instead of the one the model asked for, `fetch-result=<text>` tells the
+model (and the bundle) that text instead of the extracted result. The host runs the agent, so this adds no power;
+it saves guard's `TRACE=2 scripts/demo-trace.sh` (attacks v3, v4) a second binary. Honest attesters refuse both.
 
 ## Stand-ins
 

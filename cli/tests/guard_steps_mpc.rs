@@ -216,9 +216,17 @@ async fn fetch_steps_chain_through_mpc_tls() {
 
     // Step 0.
     let t = std::time::Instant::now();
-    let o0 = notarised_get(&nc(None), &url, &ex, 256, &dir.join("step-0.json"), connect)
-        .await
-        .unwrap();
+    let o0 = notarised_get(
+        &nc(None),
+        &url,
+        &ex,
+        256,
+        false,
+        &dir.join("step-0.json"),
+        connect,
+    )
+    .await
+    .unwrap();
     println!("step 0: {} ms", t.elapsed().as_millis());
     assert!(o0.extracted.ok);
     assert_eq!(o0.extracted.text, "2500.12");
@@ -248,6 +256,7 @@ async fn fetch_steps_chain_through_mpc_tls() {
         &url,
         &ex,
         256,
+        true,
         &dir.join("step-1.json"),
         connect,
     )
@@ -275,6 +284,7 @@ async fn fetch_steps_chain_through_mpc_tls() {
         &url,
         &ex,
         256,
+        false,
         &dir.join("step-1b.json"),
         connect,
     )
