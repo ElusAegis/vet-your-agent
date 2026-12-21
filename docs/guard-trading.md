@@ -653,6 +653,26 @@ The AID must list the notary's compressed public key (printed at startup) in
 `notaryKeys`; `agent/guard/aid.example.json` is a template with the
 `systemPromptSha256` of `agent/guard/system-prompt.txt`.
 
+### On-chain verification (no attester)
+
+In GUARD mode the prover now commits the attestation body with keccak-256 and
+the transcript with SHA-256, so the presentation can be checked by guard's
+`TlsnVerifier` inside the slot's transaction (guard `docs/ONCHAIN-TLSN.md`).
+The encoder turns a presentation into that contract's calldata:
+
+```bash
+target/release/ai-passport encode-onchain \
+  --presentation guard-out/slot-0/tls_*.json \
+  --session-start guard-out/slot-0/session-start-*.json \
+  --block-header $(cast block 25 --raw) --out evidence.json
+# evidence.json: {evidence, evidenceBytes, profile{notary, serverKeyX/Y, requestTemplate}, drandRound, ...}
+target/release/ai-passport beacon-args --drand-info drand-info.json   # DrandBeacon constructor args
+```
+
+`profile` is what the account's root pins with `TlsnVerifier.setProfile` (the
+notary, the model server's P-256 key, the request template around the API key
+and the user text).
+
 ### Network latency between prover and notary
 
 Everything above runs the prover and the notary on one machine, which gives
