@@ -230,7 +230,10 @@ async fn fetch_steps_chain_through_mpc_tls() {
     let recv = String::from_utf8_lossy(&s0.recv).to_string();
     assert!(recv.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(recv.ends_with(BODY));
-    assert!(!recv.contains("SECRET") && !recv.contains("application/json"));
+    // The whole head is disclosed (a hidden header could be a framing header).
+    assert!(recv.contains(
+        "set-cookie: session=SECRET\r\ncontent-type: application/json\r\ncontent-length: "
+    ));
     assert_eq!(s0.sent, request_bytes(&url));
     let start: SessionStart =
         serde_json::from_slice(&std::fs::read(dir.join(label.session_start_file())).unwrap())
