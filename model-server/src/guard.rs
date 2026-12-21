@@ -17,6 +17,15 @@
 //! - `no-action`: always `{"noAction": true, ...}`
 //! - `candidate:<id>`: the candidate with that id, else no action
 //!
+//! Trace v1 (guard `docs/TRACE.md`): when the message carries a
+//! `GUARD-TRACE-BEGIN v1` block, the mock reads it. Its price is the first
+//! value of the first step whose name contains `price` or `usd`; its memory
+//! line holds what it wrote last slot (`slot <n>: saw price <p>, did <x>`).
+//! Under `first-candidate` it buys the dip: the first candidate when there is
+//! no earlier price or the price did not rise, else no action. In every policy
+//! it adds `"memory": "slot <n>: saw price <p>, did <id|nothing>"` to its guard
+//! block, so a demo exercises memory read and write.
+//!
 //! A GUARD request (any message carrying a `GUARD-CONTEXT` line) must have
 //! the v1.1 shape, on both `/v1/messages` and `/v1/chat/completions`, or the
 //! mock answers 400 (see [`check_request`]): top-level keys only `model`,
@@ -162,8 +171,81 @@ fn candidates(text: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
+/// What the mock reads from a `GUARD-TRACE` block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceView {
+    pub memory: String,
+    /// `(name, rendered values)` per step line.
+    pub steps: Vec<(String, Vec<String>)>,
+}
+
+impl TraceView {
+    /// The first value of the first step named like a price (`price`, `usd`).
+    pub fn price(&self) -> Option<&str> {
+        self.steps
+            .iter()
+            .find(|(n, _)| {
+                let n = n.to_ascii_lowercase();
+                n.contains("price") || n.contains("usd")
+            })
+            .and_then(|(_, v)| v.first())
+            .map(String::as_str)
+    }
+
+    /// The price the mock noted in its memory (`... price <p> ...`).
+    pub fn previous_price(&self) -> Option<f64> {
+        let i = self.memory.rfind("price ")?;
+        self.memory[i + 6..]
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .next()?
+            .parse()
+            .ok()
+    }
+}
+
+/// Parse the `GUARD-TRACE-BEGIN v1` .. `GUARD-TRACE-END` block, if any.
+pub fn parse_trace(text: &str) -> Option<TraceView> {
+    let mut lines = text
+        .lines()
+        .skip_while(|l| l.trim() != "GUARD-TRACE-BEGIN v1");
+    lines.next()?;
+    let mut view = TraceView {
+        memory: String::new(),
+        steps: Vec::new(),
+    };
+    for l in lines {
+        if l.trim() == "GUARD-TRACE-END" {
+            return Some(view);
+        }
+        if let Some(m) = l.strip_prefix("memory: ") {
+            view.memory = serde_json::from_str(m).ok()?;
+        } else if let Some(rest) = l.strip_prefix("step ") {
+            let (head, vals) = rest.split_once(" = ")?;
+            let (_, name) = head.split_once(' ')?;
+            view.steps.push((
+                name.to_string(),
+                vals.split(',').map(str::to_string).collect(),
+            ));
+        }
+    }
+    None
+}
+
+/// `slot=<n>` from the GUARD-CONTEXT line.
+fn context_slot(text: &str) -> Option<u64> {
+    text.lines()
+        .find(|l| l.trim_start().starts_with("GUARD-CONTEXT "))?
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix("slot="))?
+        .parse()
+        .ok()
+}
+
 /// Build the deterministic assistant text for a GUARD request.
 pub fn guard_reply(user_text: &str, policy: &GuardPolicy) -> String {
+    if let Some(trace) = parse_trace(user_text) {
+        return traced_reply(user_text, &trace, policy);
+    }
     let cands = candidates(user_text);
     let chosen = match policy {
         GuardPolicy::NoAction => None,
@@ -186,6 +268,49 @@ pub fn guard_reply(user_text: &str, policy: &GuardPolicy) -> String {
             )
         }
     }
+}
+
+/// Trace v1: decide from the rendered values and write a memory note.
+fn traced_reply(user_text: &str, trace: &TraceView, policy: &GuardPolicy) -> String {
+    let cands = candidates(user_text);
+    let price = trace.price();
+    let now: Option<f64> = price.and_then(|p| p.parse().ok());
+    let prev = trace.previous_price();
+    let (chosen, reason) = match policy {
+        GuardPolicy::NoAction => (None, "mock policy chose no action".to_string()),
+        GuardPolicy::Candidate(want) => (
+            cands.iter().copied().find(|(id, _)| id == want),
+            format!("candidate {want} not offered"),
+        ),
+        GuardPolicy::FirstCandidate => match (now, prev) {
+            (Some(n), Some(p)) if n > p => (
+                None,
+                format!("price rose from {p} to {n}: waiting for a dip"),
+            ),
+            _ => (
+                cands.first().copied(),
+                "no candidate actions offered".to_string(),
+            ),
+        },
+    };
+    let slot = context_slot(user_text).map_or("?".to_string(), |n| n.to_string());
+    let did = chosen.map_or("nothing", |(id, _)| id);
+    let memory = match price {
+        Some(p) => format!("slot {slot}: saw price {p}, did {did}"),
+        None => format!("slot {slot}: did {did}"),
+    };
+    let (head, block) = match chosen {
+        Some((id, json)) => {
+            let mut v: Value = serde_json::from_str(json).expect("checked in candidates()");
+            v["memory"] = Value::String(memory);
+            (format!("Mock decision: executing candidate {id}."), v)
+        }
+        None => (
+            "Mock decision: no action.".to_string(),
+            serde_json::json!({"noAction": true, "reason": reason, "memory": memory}),
+        ),
+    };
+    format!("{head}\n\n```guard\n{block}\n```\n")
 }
 
 #[cfg(test)]
@@ -264,6 +389,54 @@ mod tests {
         assert_eq!(block(&guard_reply(MSG, &p))["intent"]["target"], "0x02");
         let p = GuardPolicy::parse("candidate:zz").unwrap();
         assert_eq!(block(&guard_reply(MSG, &p))["noAction"], true);
+    }
+
+    const TRACED: &str = "GUARD-CONTEXT chainId=1 slot=5 blockNumber=9\n\nGUARD-TRACE-BEGIN v1\nmemory: \"slot 4: saw price 2500.000000, did a1\"\nstep 1 weth_usd_onchain = 2400.000000\nstep 2 usdc_balance = 2500.000000\nGUARD-TRACE-END\n\nCANDIDATE a1 {\"intent\":{\"target\":\"0x01\",\"value\":\"0\",\"data\":\"0x\",\"gasLimit\":1}}\n";
+
+    #[test]
+    fn reads_the_trace_block() {
+        let t = parse_trace(TRACED).unwrap();
+        assert_eq!(t.memory, "slot 4: saw price 2500.000000, did a1");
+        assert_eq!(t.price(), Some("2400.000000"));
+        assert_eq!(t.previous_price(), Some(2500.0));
+        assert_eq!(
+            t.steps[1],
+            ("usdc_balance".to_string(), vec!["2500.000000".to_string()])
+        );
+        assert!(parse_trace(MSG).is_none());
+        assert!(parse_trace("GUARD-TRACE-BEGIN v1\nmemory: \"x\"\n").is_none());
+    }
+
+    #[test]
+    fn traced_dip_buys_and_remembers() {
+        // The price fell (2500 -> 2400): first candidate, memory noted.
+        let v = block(&guard_reply(TRACED, &GuardPolicy::FirstCandidate));
+        assert_eq!(v["intent"]["target"], "0x01");
+        assert_eq!(v["memory"], "slot 5: saw price 2400.000000, did a1");
+        // It rose: no action, still remembered.
+        let up = TRACED.replace("= 2400.000000", "= 2600.000000");
+        let v = block(&guard_reply(&up, &GuardPolicy::FirstCandidate));
+        assert_eq!(v["noAction"], true);
+        assert_eq!(v["memory"], "slot 5: saw price 2600.000000, did nothing");
+        // First slot (empty memory): acts.
+        let first = TRACED.replace(
+            "memory: \"slot 4: saw price 2500.000000, did a1\"",
+            "memory: \"\"",
+        );
+        assert_eq!(
+            block(&guard_reply(&first, &GuardPolicy::FirstCandidate))["intent"]["target"],
+            "0x01"
+        );
+        // Other policies still write memory.
+        let v = block(&guard_reply(TRACED, &GuardPolicy::NoAction));
+        assert_eq!(
+            (v["noAction"].as_bool(), v["memory"].as_str().is_some()),
+            (Some(true), true)
+        );
+        // Untraced replies never carry memory.
+        assert!(block(&guard_reply(MSG, &GuardPolicy::FirstCandidate))
+            .get("memory")
+            .is_none());
     }
 
     #[test]
