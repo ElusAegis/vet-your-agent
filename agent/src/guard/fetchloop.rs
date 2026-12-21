@@ -85,6 +85,42 @@ fn d_result() -> u32 {
     2048
 }
 
+/// `fetch.disclose`: with `full` the presentation shows the whole response, and a response that is cut short, badly
+/// framed or not final (anything but 200, 404 and 410) gives no result at all: the slot is void. Otherwise a host
+/// could drop the connection or use up a rate limit to turn a page it dislikes into an error.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FetchDisclose {
+    #[default]
+    Needed,
+    Full,
+}
+
+/// `fetch.urls`: with `trace` a URL must stand as a string value in the
+/// `GUARD-TRACE` block, so nothing the model reads later (a page that says
+/// "see also ...") can send it to another address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FetchUrls {
+    #[default]
+    Any,
+    Trace,
+}
+
+/// True if `url` is a JSON string value of a step line in `user0`'s block.
+pub fn url_in_trace(user0: &str, url: &str) -> bool {
+    user0
+        .lines()
+        .skip_while(|l| *l != "GUARD-TRACE-BEGIN v1")
+        .take_while(|l| *l != "GUARD-TRACE-END")
+        .filter(|l| l.starts_with("step "))
+        .filter_map(|l| l.split_once(" = "))
+        .any(|(_, vals)| {
+            serde_json::from_str::<Vec<Value>>(&format!("[{vals}]"))
+                .is_ok_and(|v| v.iter().any(|v| v.as_str() == Some(url)))
+        })
+}
+
 /// The AID `fetch` section (FETCH.md section 3).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -98,6 +134,12 @@ pub struct AidFetch {
     /// Response capacity of one fetch session (head and body).
     #[serde(default = "d_resp")]
     pub max_response_bytes: u32,
+    /// Which URLs of those hosts.
+    #[serde(default)]
+    pub urls: FetchUrls,
+    /// How much of a response the presentation shows.
+    #[serde(default)]
+    pub disclose: FetchDisclose,
     /// Fetch calls per slot (refused ones count).
     #[serde(default = "d_fetches")]
     pub max_fetches_per_slot: u32,
@@ -535,6 +577,7 @@ pub mod refusals {
     pub const EXTRACTOR: &str = "extractor not allowed";
     pub const FETCH_LIMIT: &str = "fetch limit reached";
     pub const REQUEST_SIZE: &str = "request too large";
+    pub const URL: &str = "url not in trace";
 }
 
 /// The pre-network decision on a fetch: the URL to fetch, or the parsed URL
@@ -1028,7 +1071,13 @@ impl Run<'_> {
                 Reply::Final => break,
                 Reply::Fetch(fc, v) => {
                     fetches += 1;
-                    match preflight(policy, &fc, fetches) {
+                    let allowed = preflight(policy, &fc, fetches).and_then(|u| {
+                        match policy.urls == FetchUrls::Any || url_in_trace(x.user0, &fc.url) {
+                            true => Ok(u),
+                            false => Err((Some(u), refusals::URL)),
+                        }
+                    });
+                    match allowed {
                         Err((u, err)) => {
                             info!("  [{index}] fetch {} refused: {err}", fc.url);
                             let mut st = refused_fetch(index, u.as_ref(), &fc.url, err);
@@ -1056,6 +1105,7 @@ impl Run<'_> {
                                 &u,
                                 &fc.extract.extractor(),
                                 policy.max_result_bytes as usize,
+                                policy.disclose == FetchDisclose::Full,
                                 &out,
                                 &x.slot_dir.join(full_step_file(n)),
                                 connect.as_ref().map(|(h, p)| (h.as_str(), *p)),
@@ -1495,6 +1545,22 @@ mod tests {
             "{\"a\": {\"b\": 1}, \"b\": [{\"a\": 2}]}"
         ));
         assert!(has_duplicate_keys("[{\"a\": 1, \"a\": 2}]"));
+    }
+
+    #[test]
+    fn url_must_be_a_whole_string_value_of_the_trace() {
+        let t = "GUARD-CONTEXT x\n\nGUARD-TRACE-BEGIN v1\nmemory: \"https://m/\"\nstep 1 docket = 7,\"see https://t/\",\"https://a/x,1\",\"https://b/y\"\nGUARD-TRACE-END\nstep 9 x = \"https://h/\"";
+        assert!(url_in_trace(t, "https://a/x,1") && url_in_trace(t, "https://b/y"));
+        for bad in [
+            "https://a/",
+            "https://a/x",
+            "https://t/",
+            "https://m/",
+            "https://h/",
+            "",
+        ] {
+            assert!(!url_in_trace(t, bad), "{bad}");
+        }
     }
 
     #[test]

@@ -433,18 +433,61 @@ pub struct FetchOutcome {
     pub session_ms: u64,
 }
 
+/// With full disclosure only a complete answer counts: 404 and 410, or a 200 whose body length is proven by
+/// `Content-Length` or chunking. Anything else (a cut connection, a rate limit, a server error) voids the fetch.
+pub fn check_complete(recv: &[u8]) -> Result<()> {
+    let head_end = find(recv, b"\r\n\r\n", 0).context("the response has no complete head")?;
+    let head = String::from_utf8_lossy(&recv[..head_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let code = lines
+        .next()
+        .and_then(|l| l.split(' ').nth(1))
+        .unwrap_or_default();
+    if matches!(code, "404" | "410") {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        code == "200",
+        "the server answered HTTP {code}, which is not a final answer about the page"
+    );
+    let header = |name: &str| {
+        head.split("\r\n")
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_string())
+            .last()
+    };
+    let complete = match header("transfer-encoding") {
+        Some(t) if t.eq_ignore_ascii_case("chunked") => dechunk(recv, head_end + 4).is_some(),
+        _ => {
+            header("content-length").and_then(|c| c.parse::<usize>().ok())
+                == Some(recv.len() - head_end - 4)
+        }
+    };
+    anyhow::ensure!(
+        complete,
+        "the response is cut short or does not show its length"
+    );
+    Ok(())
+}
+
 /// Run one notarised GET of `url` under `nc` (with a GUARD step label in
 /// `nc.guard_session`, if any): the request capacity is the request's size,
 /// the response capacity `nc.max_total_recv` (a larger response fails the
 /// session). The commitments partition the request and the whole response.
 /// Writes the presentation to `out`, and the private one that opens every
-/// commitment to `full_out` (see [`save_full`]). `connect` overrides the TCP
-/// address (tests, local stand-ins); TLS always checks `url.host`.
+/// commitment to `full_out` whatever `full` says (see [`save_full`]).
+/// `connect` overrides the TCP address (tests, local stand-ins); TLS always
+/// checks `url.host`. `full`: disclose the whole response in `out` too, and
+/// refuse one that is not complete ([`check_complete`]).
+#[allow(clippy::too_many_arguments)]
 pub async fn notarised_get(
     nc: &NotaryConfig,
     url: &FetchUrl,
     ex: &Extractor,
     max_result_bytes: usize,
+    full: bool,
     out: &Path,
     full_out: &Path,
     connect: Option<(&str, u16)>,
@@ -483,7 +526,12 @@ pub async fn notarised_get(
     let response = tokio::time::timeout(RESPONSE_TIMEOUT, io)
         .await
         .context("the server did not answer in time")??;
-    let extracted = extract(&response, ex, max_result_bytes);
+    let mut extracted = extract(&response, ex, max_result_bytes);
+    if full {
+        check_complete(&response)
+            .with_context(|| format!("GET https://{}{}", url.authority, url.target))?;
+        extracted.recv_ranges = std::iter::once(0..response.len()).collect();
+    }
     let sent: Vec<Range<usize>> = std::iter::once(0..request.len()).collect();
     let committed = partition(&extracted.recv_ranges, response.len());
     let (attestation, secrets) = notarise_session_ranges(session, sent.clone(), committed)
@@ -511,6 +559,30 @@ pub async fn notarised_get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_final_answers_count() {
+        let ok = |s: &str| check_complete(s.as_bytes()).is_ok();
+        for good in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\n{}",
+        ] {
+            assert!(ok(good), "{good}");
+        }
+        for bad in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{\"state\":\"fail",
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\n{}\r\n",
+            "HTTP/1.1 200 OK\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n",
+            "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 503 Unavailable\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn urls() {

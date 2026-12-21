@@ -59,9 +59,8 @@ pub fn save_ranges(
 }
 
 /// Write the private presentation that opens every commitment to `path`
-/// (JSON, mode 0600). It holds the full request and the full page, hidden
-/// headers included: never publish it. Every transcript byte must be
-/// committed.
+/// (JSON, mode 0600). It holds the full request and the full page: never
+/// publish it. Every transcript byte must be committed.
 pub fn save_full(path: &Path, attestation: &Attestation, secrets: &Secrets) -> Result<()> {
     let t = secrets.transcript();
     let sent = partition(&[], t.sent().len());

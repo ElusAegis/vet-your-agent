@@ -33,13 +33,13 @@ use crate::guard::actions::{
 };
 use crate::guard::aid::{sha256_hex, Aid};
 use crate::guard::context::{
-    check_chain_id, check_session_time, fetch_latest_block, fetch_next_slot, plan_window, Block,
-    GuardContext,
+    check_chain_id, check_session_time, fetch_block, fetch_latest_block, fetch_next_slot,
+    plan_window, Block, GuardContext,
 };
 use crate::guard::envelope::Envelope;
 use crate::guard::eth::{hex0x, selector, Address};
 use crate::guard::request::{presentation_problems, ApiShape};
-use crate::guard::trace::{MemoryStore, TraceInputs, TraceOutcome, TracePlan};
+use crate::guard::trace::{HostText, MemoryStore, TraceInputs, TraceOutcome, TracePlan};
 use crate::portfolio::PortfolioState;
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
@@ -121,6 +121,9 @@ struct Run<'a> {
     repoll_after: std::time::Duration,
     /// Trace v1 (the AID has a `trace` section).
     trace: Option<TraceSetup>,
+    /// `aid.trace.hostText = "none"`: the user message is the context line and
+    /// the trace block, nothing else.
+    fixed_prompt: bool,
 }
 
 /// Trace v1 settings fixed across slots (guard docs/TRACE.md).
@@ -397,8 +400,15 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         );
     }
 
+    // With `trace.hostText = "none"` the permitted actions are listed in the
+    // pinned system prompt: no menu, no portfolio, no assets.
+    let fixed_prompt = aid
+        .doc
+        .trace
+        .as_ref()
+        .is_some_and(|t| t.host_text == HostText::None);
     let target = Address::parse(required(&g.target, "target")?)?;
-    if !aid.allows_call(&target, selector(SWAP_SIGNATURE)) {
+    if !fixed_prompt && !aid.allows_call(&target, selector(SWAP_SIGNATURE)) {
         bail!(
             "aid.actions does not permit {SWAP_SIGNATURE} (selector {}) on target {}",
             hex0x(&selector(SWAP_SIGNATURE)),
@@ -420,7 +430,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    if assets.len() < 2 {
+    if !fixed_prompt && assets.len() < 2 {
         bail!("GUARD mode needs at least two [[portfolio.assets]] with addresses");
     }
 
@@ -444,12 +454,16 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
             .clone()
             .unwrap_or_else(|| PathBuf::from("guard-out")),
         trace: None,
+        fixed_prompt,
         aid,
     };
     run.trace = trace_setup(s, &run.aid, &run.out_dir, run.host_key.clone())?;
 
-    check_menu_params(&run.menu, &run.assets).context("checking the [guard] trade menu")?;
+    if !fixed_prompt {
+        check_menu_params(&run.menu, &run.assets).context("checking the [guard] trade menu")?;
+    }
     match &run.aid.swap_policy {
+        _ if fixed_prompt => info!("  no host text: the actions are in the pinned system prompt"),
         Some(p) => info!(
             "  swap policy: {} token(s), maxFractionBps {}, maxSlippageBps {}",
             p.tokens.len(),
@@ -655,9 +669,27 @@ impl Run<'_> {
         if self.aid.doc.fetch.is_some() && s.client_acks.is_some() {
             bail!("trace v2 (aid.fetch) does not run with v1.4 client acks: its steps are admitted by the v1.5 notary");
         }
-        let block = self.block().await?;
-        let (not_before, deadline) =
-            plan_window(block.timestamp, now(), freshness, g.validity_secs)?;
+        let pinned = match &self.trace {
+            Some(t) => t.plan.pinned_context(&t.rpc_url).await?.map(|p| (t, p)),
+            None => None,
+        };
+        let (block, not_before, deadline) = match pinned {
+            Some((t, (number, time))) => {
+                let deadline = time + freshness.max_decision_age_secs;
+                if now() + MIN_PINNED_SECS_LEFT > deadline {
+                    bail!(
+                        "slot {slot}: too late to decide (deadline {deadline}), no session opened"
+                    );
+                }
+                (fetch_block(&t.rpc_url, number).await?, time, deadline)
+            }
+            None => {
+                let block = self.block().await?;
+                let (not_before, deadline) =
+                    plan_window(block.timestamp, now(), freshness, g.validity_secs)?;
+                (block, not_before, deadline)
+            }
+        };
         let mut ctx = GuardContext::new(
             *required(&g.chain_id, "chain_id")?,
             required(&g.account, "account")?,
@@ -673,7 +705,7 @@ impl Run<'_> {
         // Portfolio + tools
         let mut portfolio = s.portfolio.load(&s.assets).await?;
         let mut outputs = Vec::new();
-        for tool in tools {
+        for tool in tools.iter().filter(|_| !self.fixed_prompt) {
             info!("  Fetching {}...", tool.name());
             let out = tool
                 .fetch(&s.tool_mode, &portfolio)
@@ -687,10 +719,13 @@ impl Run<'_> {
             portfolio.ensure_asset(&a.symbol, price);
         }
         let before = portfolio.clone();
-        let candidates: Vec<Candidate> = build_menu(&portfolio, &self.assets, &self.menu)?
-            .into_iter()
-            .filter(|c| self.aid.allows_intent(&c.intent.target, &c.intent.data))
-            .collect();
+        let candidates: Vec<Candidate> = match self.fixed_prompt {
+            true => Vec::new(),
+            false => build_menu(&portfolio, &self.assets, &self.menu)?
+                .into_iter()
+                .filter(|c| self.aid.allows_intent(&c.intent.target, &c.intent.data))
+                .collect(),
+        };
         // Trace v1: memory, reads at the pinned block, witness observations;
         // traceHead in the context line, the rendered block in the message.
         let prepared = match &self.trace {
@@ -729,6 +764,13 @@ impl Run<'_> {
             None => None,
         };
         let user = match &prepared {
+            Some(p) if self.fixed_prompt => {
+                let extra = host_text_override(
+                    std::env::var(HOST_TEXT_OVERRIDE_ENV).ok().as_deref(),
+                    s.insecure_test_notary,
+                );
+                format!("{}\n\n{}{extra}", ctx.line(), p.rendered)
+            }
             Some(p) => {
                 build_traced_user_message(&ctx, &p.rendered, p.max_memory_bytes, &candidates)
             }
@@ -736,12 +778,12 @@ impl Run<'_> {
         };
         // Trace v2: how to call fetches and tools.
         let user = match &self.aid.doc.fetch {
-            Some(f) => format!(
+            Some(f) if !self.fixed_prompt => format!(
                 "{}\n\n{}",
                 user.trim_end(),
                 fetchloop::loop_instructions(f, &fetchloop::loop_tools(&self.aid.doc.tools)?)
             ),
-            None => user,
+            _ => user,
         };
         info!(
             "  {} candidate actions, request message {} bytes",
@@ -980,7 +1022,7 @@ impl Run<'_> {
                     &intent.data[..intent.data.len().min(10)]
                 ));
             }
-            if chosen.is_none() {
+            if chosen.is_none() && !self.fixed_prompt {
                 problems.push("intent is not one of the offered candidates".to_string());
             }
             if chosen.is_some_and(|c| c.min_out == "0") {
@@ -1495,6 +1537,25 @@ where
     fetch().await
 }
 
+/// Adversarial testing only: `GUARD_HOST_TEXT_OVERRIDE=<text>` appends `<text>`
+/// to the request although the AID says `trace.hostText = "none"`, i.e. what a
+/// host with a patched binary could do to steer the model. Honoured only
+/// together with `--insecure-test-notary`; an attester refuses the
+/// presentation. Used by GUARD's arbitrator demo.
+fn host_text_override(value: Option<&str>, insecure_test_notary: bool) -> String {
+    match value {
+        Some(t) if !t.is_empty() && insecure_test_notary => {
+            warn!("  {HOST_TEXT_OVERRIDE_ENV}: adding host text to the request");
+            format!("\n\n{t}")
+        }
+        Some(t) if !t.is_empty() => {
+            warn!("  {HOST_TEXT_OVERRIDE_ENV} ignored: it is honoured only with --insecure-test-notary");
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
 /// Adversarial testing only: `GUARD_SESSION_LABEL_OVERRIDE=<chainId>:<account>:<slot>`
 /// makes the agent ask the notary for that label instead of its own, i.e. what
 /// a host with a patched binary could do to get a second session for a slot
@@ -1521,6 +1582,10 @@ fn label_override(value: Option<&str>, insecure_test_notary: bool) -> Result<Opt
 }
 
 const LABEL_OVERRIDE_ENV: &str = "GUARD_SESSION_LABEL_OVERRIDE";
+/// With `trace.context` the deadline is fixed by the chain: do not open a
+/// session with less than this left to prove, attest and submit.
+const MIN_PINNED_SECS_LEFT: u64 = 300;
+const HOST_TEXT_OVERRIDE_ENV: &str = "GUARD_HOST_TEXT_OVERRIDE";
 /// Default environment variable holding the sessionHost key (`[guard] host_key_env`).
 pub const DEFAULT_HOST_KEY_ENV: &str = "GUARD_HOST_KEY";
 
@@ -2162,6 +2227,13 @@ mod tests {
         assert!(check_session_transport(&settings(plaintext, toml)).is_ok());
         let tls = toml.replace("remote_non_tls", "remote");
         assert!(check_session_transport(&settings(AgentArgs::default(), &tls)).is_ok());
+    }
+
+    #[test]
+    fn host_text_override_needs_the_test_flag() {
+        assert_eq!(host_text_override(Some("x"), true), "\n\nx");
+        assert_eq!(host_text_override(Some("x"), false), "");
+        assert_eq!(host_text_override(None, true), "");
     }
 
     #[test]

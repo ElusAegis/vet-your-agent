@@ -81,6 +81,9 @@ In process, debug build (`cli/tests/guard_steps_mpc.rs`): step 0 6.3 s, step 1 7
 
 - `fetch` present = the slot runs the loop; it needs the `trace` section (and the attester needs at least one
   prefix step). `allow`: exact lower-case hosts, `host:port` for a port other than 443, or `"*"`.
+  `"urls": "trace"` limits fetches to URLs that are a string value of the GUARD-TRACE block. `"disclose": "full"`
+  shows the whole response and accepts only final, complete answers (200 with a proven length, 404, 410); anything
+  else ends the run without an outcome.
   `maxSteps` (1..16) bounds the notarised steps (model calls and fetches); `maxFetchesPerSlot` counts refused
   fetches too. Unknown keys are refused (as the attester does).
 - Tools with a `kind` are loop tools (entries without one are v1's descriptive list). `compute`: `target`,
@@ -160,7 +163,7 @@ because a hidden header could be a framing header (`transfer-encoding`, `content
 
 The commitments partition the request and the whole response: one per disclosed range, one per hidden range
 between them. `step-<s>.full.presentation.tlsn` (mode 0600) opens all of them and is the private witness of the
-ZK slot proof. It holds the full page: never publish it. Model steps have no such file, because their presentation
+ZK slot proof. Every fetch step has it; with `"disclose": "full"` it opens the same bytes as the public presentation. It holds the full page: never publish it. Model steps have no such file, because their presentation
 already opens every byte except the auth header value.
 
 Result texts: the extracted value (`json`: the raw value with whitespace outside strings removed; `text`: the

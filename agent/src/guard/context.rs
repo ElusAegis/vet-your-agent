@@ -63,9 +63,11 @@ impl GuardContext {
         deadline: u64,
         block: Block,
     ) -> Result<Self> {
-        if not_before < block.timestamp {
+        // `notBefore` is the block's own time (`plan_window`), or a little earlier when the AID pins both to a docket
+        // whose seed block comes after the dispute (`trace.context`).
+        if deadline <= block.timestamp {
             bail!(
-                "notBefore {not_before} is before the freshness block's timestamp {}",
+                "deadline {deadline} is not after the freshness block's timestamp {}",
                 block.timestamp
             );
         }
@@ -146,9 +148,10 @@ pub fn plan_window(
 pub fn check_session_time(ctx: &GuardContext, t: u64, f: &AidFreshness) -> Vec<String> {
     let ts = ctx.block.timestamp;
     let mut v = Vec::new();
-    if ts > ctx.not_before || ctx.not_before - ts > f.max_staleness_secs {
+    // Either way round: see the note in `GuardContext::new`.
+    if ts.abs_diff(ctx.not_before) > f.max_staleness_secs {
         v.push(format!(
-            "notBefore {} outside [ts, ts + maxStalenessSecs] for ts {ts}",
+            "notBefore {} is more than maxStalenessSecs away from the block time {ts}",
             ctx.not_before
         ));
     }
@@ -197,6 +200,20 @@ fn hex_u64(v: &Value, field: &str) -> Result<u64> {
 /// Latest block via `eth_getBlockByNumber("latest", false)`.
 pub async fn fetch_latest_block(url: &str) -> Result<Block> {
     let b = rpc(url, "eth_getBlockByNumber", json!(["latest", false])).await?;
+    Block::new(
+        hex_u64(&b, "number")?,
+        b["hash"].as_str().context("block.hash missing")?,
+        hex_u64(&b, "timestamp")?,
+    )
+}
+
+pub async fn fetch_block(url: &str, number: u64) -> Result<Block> {
+    let b = rpc(
+        url,
+        "eth_getBlockByNumber",
+        json!([format!("{number:#x}"), false]),
+    )
+    .await?;
     Block::new(
         hex_u64(&b, "number")?,
         b["hash"].as_str().context("block.hash missing")?,
@@ -301,7 +318,8 @@ mod tests {
                 block(),
             )
         };
-        assert!(mk(1_699_999_999, 1_800_000_000).is_err());
+        assert!(mk(1_699_999_999, 1_800_000_000).is_ok());
+        assert!(mk(1_699_999_000, 1_700_000_000).is_err());
         assert!(mk(1_700_000_000, 1_700_000_000).is_err());
     }
 
@@ -345,6 +363,7 @@ mod tests {
         let ts = 1_700_000_000;
         let ctx = mk(ts, ts + 600);
         assert!(check_session_time(&ctx, ts + 5, &f).is_empty());
+        assert!(check_session_time(&mk(ts - 24, ts + 576), ts + 5, &f).is_empty());
         assert!(!check_session_time(&ctx, ts + 121, &f).is_empty()); // stale at t
         assert!(!check_session_time(&ctx, ts - 31, &f).is_empty()); // block from the future
         assert!(!check_session_time(&mk(ts, ts + 700), ts + 50, &f).is_empty()); // deadline too far

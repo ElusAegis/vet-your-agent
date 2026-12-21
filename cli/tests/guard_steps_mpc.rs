@@ -8,8 +8,9 @@
 //!   `guard.step.v1`); its hash is in the notary's log;
 //! - step 1 (GRD5, `prevAttestation` = step 0's hash): `guard.step.v1`
 //!   `{1, h0, admittedAt}`, client random `sha256(.. cr0 || 1 || h0)`;
-//! - the presentation discloses the exact request, the status line, the
-//!   framing header and the body, never the cookie;
+//! - the presentation discloses the exact request, the response head and the
+//!   extractor's part of the body (step 1, full disclosure: the whole body);
+//! - the private presentation opens the whole response in every step;
 //! - re-admitting step 1 is refused.
 
 use ai_passport::disclosure::partition;
@@ -74,7 +75,7 @@ fn recv_commitments(path: &Path) -> Vec<Range<usize>> {
     out
 }
 
-/// The public presentation reveals only the extractor's ranges; the private
+/// The public presentation reveals only `extracted.recv_ranges`; the private
 /// one opens the whole response, which the commitments partition.
 fn check_full(o: &FetchOutcome) {
     let public = inspect_presentation(&o.presentation).unwrap();
@@ -85,8 +86,6 @@ fn check_full(o: &FetchOutcome) {
             partition(&o.extracted.recv_ranges, o.response_len)
         );
     }
-    let text = std::fs::read_to_string(&o.presentation).unwrap();
-    assert!(!text.contains("SECRET"));
 
     let full = inspect_presentation(&o.full_presentation).unwrap();
     assert_eq!(full.attestation_hash, o.attestation_hash);
@@ -272,6 +271,7 @@ async fn fetch_steps_chain_through_mpc_tls() {
         &url,
         &ex,
         256,
+        false,
         &dir.join("step-0.json"),
         &dir.join("step-0.full.json"),
         connect,
@@ -305,13 +305,15 @@ async fn fetch_steps_chain_through_mpc_tls() {
         prev_attestation: o0.attestation_hash,
         start: start.clone(),
     };
+    // `2500.12`, a part of the body.
+    let part = Extractor::Text { from: 21, to: 28 };
     let t = std::time::Instant::now();
     let o1 = notarised_get(
         &nc(Some(step1.clone())),
         &url,
-        // `2500.12`: the rest of the body stays hidden.
-        &Extractor::Text { from: 21, to: 28 },
+        &part,
         256,
+        true,
         &dir.join("step-1.json"),
         &dir.join("step-1.full.json"),
         connect,
@@ -322,6 +324,8 @@ async fn fetch_steps_chain_through_mpc_tls() {
     assert_eq!(o1.extracted.text, "2500.12");
     check_full(&o1);
     let s1 = inspect_presentation(&o1.presentation).unwrap();
+    assert_eq!(s1.recv_disclosed.len(), 1);
+    assert_eq!(s1.recv_disclosed[0], 0..o1.response_len);
     assert_eq!(s1.guard_steps.len(), 1);
     assert_eq!(s1.guard_steps[0].step, 1);
     assert_eq!(s1.guard_steps[0].prev_attestation, o0.attestation_hash);
@@ -336,12 +340,38 @@ async fn fetch_steps_chain_through_mpc_tls() {
     assert_eq!(s1.guard_sessions[0].started, start.started);
     assert_eq!(log.attestation(&label, 1), Some(o1.attestation_hash));
 
+    // Step 2, the same part without full disclosure: the rest of the body stays hidden.
+    let o2 = notarised_get(
+        &nc(Some(GuardStep {
+            step: 2,
+            prev_attestation: o1.attestation_hash,
+            start: start.clone(),
+        })),
+        &url,
+        &part,
+        256,
+        false,
+        &dir.join("step-2.json"),
+        &dir.join("step-2.full.json"),
+        connect,
+    )
+    .await
+    .unwrap();
+    assert_eq!(o2.extracted.text, "2500.12");
+    check_full(&o2);
+    let body_at = o2.response_len - BODY.len();
+    assert_eq!(
+        o2.extracted.recv_ranges,
+        [0..body_at, body_at + 21..body_at + 28]
+    );
+
     // Step 1 again: refused before any MPC.
     let e = notarised_get(
         &nc(Some(step1)),
         &url,
         &ex,
         256,
+        false,
         &dir.join("step-1b.json"),
         &dir.join("step-1b.full.json"),
         connect,
