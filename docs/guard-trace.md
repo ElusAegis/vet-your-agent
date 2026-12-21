@@ -165,6 +165,12 @@ The mock model (`model-server`) reads the block: under `first-candidate` it
 takes the first candidate unless the price rose since the price in its memory,
 and always writes `"memory": "slot <n>: saw price <p>, did <id|nothing>"`.
 
+## Trace v2
+
+An AID with a `fetch` section runs trace v2 after this prefix: notarised model calls, proven HTTPS fetches
+and local `compute` / `zk` tools in a loop, each notarised step admitted per step by the notary (session label
+v1.5). See `guard-fetch.md`.
+
 ## Open points
 
 - The memory text is rendered inside the block as a JSON string, which does not

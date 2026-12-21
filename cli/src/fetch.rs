@@ -449,6 +449,7 @@ pub async fn notarised_get(
     let request = request_bytes(url);
     let mut nc = nc.clone();
     nc.max_total_sent = request.len();
+    nc.max_decrypted_online = nc.max_decrypted_online.min(nc.max_total_recv);
     let (session, mut conn) = setup_tls_via(
         &nc,
         &url.host,

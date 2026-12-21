@@ -664,19 +664,20 @@ impl Admission {
             io.read_exact(&mut magic)
                 .await
                 .context("reading GUARD preamble")?;
-            // Before the length: anything else (a TLS hello, say) has no frame.
+            // The magic first: a stream that is not GUARD (a bare TLS
+            // ClientHello) gets this, not a frame-length error.
             if &magic != MAGIC && &magic != STEP_MAGIC {
-                bail!("expected a GRD1 or GRD5 preamble");
+                bail!("expected a GRD1 (session) or GRD5 (step) preamble");
             }
             let frame = read_frame(io).await?;
-            match &magic {
-                m if m == MAGIC => Ok(Pre::Session(
+            if &magic == MAGIC {
+                Ok(Pre::Session(
                     serde_json::from_slice(&frame).context("decoding preamble JSON")?,
-                )),
-                m if m == STEP_MAGIC => Ok(Pre::Step(
+                ))
+            } else {
+                Ok(Pre::Step(
                     serde_json::from_slice(&frame).context("decoding GRD5 preamble JSON")?,
-                )),
-                _ => unreachable!("checked above"),
+                ))
             }
         };
         let pre = match tokio::time::timeout(self.preamble_timeout, read).await {
