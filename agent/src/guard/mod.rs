@@ -42,6 +42,7 @@ use crate::guard::trace::{MemoryStore, TraceInputs, TraceOutcome, TracePlan};
 use crate::portfolio::PortfolioState;
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
+use ai_passport::session_label::client_acks::ClientAckBundle;
 use ai_passport::session_label::drand::QUICKNET_PERIOD;
 use ai_passport::session_label::{
     self, ChainInfo, SessionBudget, SessionExtension, SessionLabel, SessionSigner, SessionStart,
@@ -533,11 +534,32 @@ impl Run<'_> {
         let freshness = &self.aid.doc.freshness;
         let slot_dir = self.out_dir.join(format!("slot-{slot}"));
         let manifest_path = slot_dir.join("manifest.json");
+        if s.abandon_slot {
+            // Decided or not: the outcome was not submitted and cannot be.
+            return self.abandon(&slot_dir, &self.own_label(slot)?, true).await;
+        }
+        if let Some(p) = self.v4_preflight(&slot_dir, slot).await? {
+            return Ok(p);
+        }
         if manifest_path.exists() {
             if !s.force {
                 bail!(
                     "{} exists: slot {slot} was already decided (submit it so nextSlot() advances; the attester accepts one outcome per slot; --force to overwrite)",
                     manifest_path.display()
+                );
+            }
+            // v1.4: the slot's one signed request lives in the slot directory;
+            // moving it aside would let this run sign a second (slashable).
+            if s.client_acks.is_some()
+                && slot_dir
+                    .join(ai_passport::session_label::client_acks::request_file_name(
+                        &self.own_label(slot)?,
+                    ))
+                    .exists()
+            {
+                bail!(
+                    "--force: slot {slot} holds a signed v1.4 request; a second attempt for the slot is \
+                     slashable (reportHostRecount). Submit the decided outcome, or abandon the slot"
                 );
             }
             // Keep everything (the notary's SessionStart in particular: it is
@@ -717,6 +739,7 @@ impl Run<'_> {
                     drand_chain: s.drand_chain.clone(),
                     allow_test_beacon: s.allow_test_beacon,
                     budget: session_budget(s),
+                    client_acks: s.client_acks.clone(),
                 });
                 AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
             }
@@ -726,9 +749,15 @@ impl Run<'_> {
         let presentations = match with_input_source(source, prover.run(&config)).await {
             Ok(p) => p,
             Err(e) => {
-                if let (Some(label), Some(hk)) = (label, &self.host_key) {
-                    self.after_failed_session(&slot_dir, &label, &hk.address, &e)
-                        .await;
+                match (label, &self.host_key, &s.client_acks) {
+                    (Some(label), Some(hk), None) => {
+                        self.after_failed_session(&slot_dir, &label, &hk.address, &e)
+                            .await
+                    }
+                    (Some(label), Some(_), Some(c)) if c.reuse.is_none() => {
+                        self.after_failed_client_acks(&slot_dir, &label, &e).await
+                    }
+                    _ => {}
                 }
                 return Err(e);
             }
@@ -779,7 +808,30 @@ impl Run<'_> {
             &user,
         ));
         problems.extend(check_session_time(&ctx, summary.time, freshness));
-        let session_start = match label {
+        // v1.4: the host's ack bundle instead of a notary SessionStart.
+        let client_acks = match (label, &s.client_acks) {
+            (Some(label), Some(_)) => {
+                let host = self.host_key.as_ref().context("host key")?.address;
+                let c = check_client_acks(
+                    &slot_dir,
+                    &label,
+                    &host,
+                    &summary,
+                    s.drand_chain.as_ref(),
+                    s.allow_test_beacon,
+                    s.max_session_age,
+                )?;
+                problems.extend(c.problems.iter().cloned());
+                if label != own_label {
+                    problems.push(format!(
+                        "session label {label} is not this slot's ({own_label}): an attester refuses it"
+                    ));
+                }
+                Some(c)
+            }
+            _ => None,
+        };
+        let session_start = match label.filter(|_| s.client_acks.is_none()) {
             Some(label) => {
                 let host = self.host_key.as_ref().context("host key")?.address;
                 // The prover saved it on admission; if that failed, the feed has it.
@@ -925,6 +977,18 @@ impl Run<'_> {
                     "toolSeed": st.tool_seed().ok().map(|x| hex0x(&x)),
                 })
             }),
+            // v1.4: the host's ack bundle (what the attesters check, and the
+            // evidence for reportClientAckAbort if this outcome never lands).
+            "clientAcks": client_acks.as_ref().map(|c| json!({
+                "file": ClientAckBundle::file_name(&c.bundle.request.label()),
+                "attemptNonce": hex0x(&c.bundle.request.attempt_nonce),
+                "targets": c.bundle.request.targets.iter().map(|t| hex0x(t)).collect::<Vec<_>>(),
+                "drandRound": c.bundle.request.drand_round,
+                "issuedAt": c.bundle.request.issued_at,
+                "ackDigest": hex0x(&c.bundle.ack_digest),
+                "clientRandom": hex0x(&c.bundle.client_random),
+                "roundTime": c.round_time,
+            })),
             "presentations": presentations.iter().map(|p| rel(p)).collect::<Vec<_>>(),
             "guardBlock": block_text,
             "envelope": envelope,
@@ -962,6 +1026,20 @@ impl Run<'_> {
         }
         std::fs::create_dir_all(&slot_dir)?;
         std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+        if !accepted && client_acks.is_some() && label == Some(own_label) {
+            // v1.4: a rejected outcome cannot be recorded; left open, the
+            // complete attempt is reportable after abortGrace. Abandon it so
+            // that nextSlot advances (the notary's receipt of this session
+            // makes it slashable either way: reportAbandonedUse).
+            if s.auto_abandon {
+                warn!("  {own_label}: the outcome is rejected; abandoning the slot");
+                if let Err(e) = self.abandon(&slot_dir, &own_label, true).await {
+                    warn!("  {own_label}: abandoning failed: {e:#}");
+                }
+            } else {
+                warn!("  {own_label}: rejected outcome NOT abandoned (--no-abandon)");
+            }
+        }
         if !accepted {
             bail!(
                 "slot {slot} rejected ({}): {}",
@@ -1044,6 +1122,135 @@ impl Run<'_> {
                  configured / not ours): check the notary's session feed"
             ),
             None => {}
+        }
+    }
+
+    /// This slot's own label (no test override).
+    fn own_label(&self, slot: u64) -> Result<SessionLabel> {
+        let g = &self.s.guard;
+        Ok(SessionLabel {
+            chain_id: *required(&g.chain_id, "chain_id")?,
+            account: Address::parse(required(&g.account, "account")?)?.0,
+            slot,
+        })
+    }
+
+    /// v1.4: abandon `label` (`client_acks::abandon_attempt`); returns the
+    /// abandon file.
+    async fn abandon(
+        &self,
+        slot_dir: &Path,
+        label: &SessionLabel,
+        held_complete: bool,
+    ) -> Result<PathBuf> {
+        use ai_passport::session_label::client_acks::{
+            abandon_attempt, abandon_file_name, ClientAckClient,
+        };
+        let c = self
+            .s
+            .client_acks
+            .as_ref()
+            .context("abandoning a slot needs [notary] ack_mode = \"client\"")?;
+        let hk = self.host_key.as_ref().context("the host key")?;
+        let client = ClientAckClient::new(c.witnesses.clone(), c.timeout)?;
+        let rpc = session_label::RpcChainView::new(&c.rpc_url)?;
+        let rec = abandon_attempt(slot_dir, label, hk, &client, Some(&rpc), held_complete).await?;
+        let p = slot_dir.join(abandon_file_name(label));
+        warn!(
+            "  {label} ABANDONED (abandonSlot {}): {} target(s) counted the attempt; record {}",
+            rec.tx.as_deref().unwrap_or("not sent"),
+            rec.counted_by.len(),
+            p.display()
+        );
+        Ok(p)
+    }
+
+    /// v1.4, before running a slot: a slot this host already abandoned is
+    /// not run; its saved `abandonSlot` is RESENT while `nextSlot == slot`
+    /// (a lost, stuck or underfunded transaction would strand the slot). A
+    /// saved complete bundle too old for the attesters' `--max-session-age`
+    /// is abandoned instead of run (no outcome of it can be accepted).
+    /// `Some(abandon file)` when the slot is not to be run.
+    async fn v4_preflight(&self, slot_dir: &Path, slot: u64) -> Result<Option<PathBuf>> {
+        use ai_passport::session_label::client_acks::{abandon_file_name, ClientAckBundle};
+        let s = self.s;
+        if s.client_acks.as_ref().is_none_or(|c| c.reuse.is_some()) || !s.notary_session_label {
+            return Ok(None);
+        }
+        let label = self.own_label(slot)?;
+        if slot_dir.join(abandon_file_name(&label)).exists() {
+            return self.abandon(slot_dir, &label, true).await.map(Some);
+        }
+        if let Some(b) = ClientAckBundle::load(slot_dir, &label)? {
+            let age = now().saturating_sub(b.request.issued_at);
+            if age >= s.max_session_age {
+                warn!(
+                    "  {label}: the saved complete attempt is {age} s old (issuedAt {}), past the attesters' \
+                     max session age ({} s): no outcome of it can be accepted",
+                    b.request.issued_at, s.max_session_age
+                );
+                if !s.auto_abandon {
+                    bail!("{label}: stale complete attempt NOT abandoned (--no-abandon)");
+                }
+                self.abandon(slot_dir, &label, true).await?;
+                bail!("{label}: stale complete attempt abandoned");
+            }
+        }
+        Ok(None)
+    }
+
+    /// v1.4, after a failed run: an incomplete attempt (the signed request
+    /// saved, no complete bundle) is abandoned at once (never retried). A
+    /// complete one whose client random the notary refused (already used,
+    /// or no valid HostUse) is abandoned too: it can never run again. Any
+    /// other failure of a complete attempt may be retried with the same
+    /// bundle (a notary that already accepted its client random refuses the
+    /// retry, which then abandons).
+    async fn after_failed_client_acks(
+        &self,
+        slot_dir: &Path,
+        label: &SessionLabel,
+        err: &anyhow::Error,
+    ) {
+        use ai_passport::session_label::client_acks::{
+            abandon_file_name, request_file_name, ClientAckBundle,
+        };
+        if slot_dir.join(ClientAckBundle::file_name(label)).exists() {
+            let text = format!("{err:#}");
+            let refused = text.contains("notary refused the client random")
+                || text.contains(ai_passport::replay::REPLAYED);
+            if !refused {
+                warn!(
+                    "  {label}: the attempt is complete and saved ({}); rerun to retry the notary session with \
+                     the same acks (a notary that already accepted its client random refuses the retry: the \
+                     agent then abandons the slot)",
+                    ClientAckBundle::file_name(label)
+                );
+                return;
+            }
+            if !self.s.auto_abandon {
+                warn!(
+                    "  {label}: client random refused by the notary; NOT abandoned (--no-abandon)"
+                );
+                return;
+            }
+            warn!("  {label}: the notary refused the attempt's client random; abandoning the slot");
+            if let Err(e) = self.abandon(slot_dir, label, true).await {
+                warn!("  {label}: abandoning failed: {e:#}");
+            }
+            return;
+        }
+        if !slot_dir.join(request_file_name(label)).exists()
+            || slot_dir.join(abandon_file_name(label)).exists()
+        {
+            return;
+        }
+        if !self.s.auto_abandon {
+            warn!("  {label}: incomplete attempt NOT abandoned (--no-abandon)");
+            return;
+        }
+        if let Err(e) = self.abandon(slot_dir, label, false).await {
+            warn!("  {label}: abandoning the incomplete attempt failed: {e:#}");
         }
     }
 
@@ -1348,6 +1555,85 @@ fn check_session_start(
     Ok(SessionCheck {
         start,
         ext,
+        round_time,
+        problems,
+    })
+}
+
+/// What [`check_client_acks`] found.
+struct ClientAckCheck {
+    bundle: ClientAckBundle,
+    round_time: Option<u64>,
+    problems: Vec<String>,
+}
+
+/// Session label v1.4: read the ack bundle the prover saved and check it
+/// against the presentation as an attester would: label and host, every
+/// target's count-1 ack with one attempt nonce, the client random recomputed
+/// and equal to the TLS handshake's, no `guard.session` extension (a plain
+/// notary adds none), and with `drand` the round's signature and
+/// roundTime(R) <= connection time <= roundTime(R) + `max_age`.
+fn check_client_acks(
+    slot_dir: &Path,
+    label: &SessionLabel,
+    host: &[u8; 20],
+    summary: &PresentationSummary,
+    drand: Option<&ChainInfo>,
+    allow_test_beacon: bool,
+    max_age: u64,
+) -> Result<ClientAckCheck> {
+    let path = slot_dir.join(ClientAckBundle::file_name(label));
+    let bundle: ClientAckBundle = serde_json::from_str(
+        &std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?,
+    )
+    .with_context(|| format!("decoding {}", path.display()))?;
+    let mut problems = Vec::new();
+    if bundle.request.label() != *label || bundle.request.host != *host {
+        problems.push(format!(
+            "ack bundle is for {} host {}, not {label} host {}",
+            bundle.request.label(),
+            hex0x(&bundle.request.host),
+            hex0x(host)
+        ));
+    }
+    if let Err(e) = bundle.check_self() {
+        problems.push(format!("ack bundle: {e:#}"));
+    }
+    if !summary.guard_sessions.is_empty() {
+        problems.push("a v1.4 session carries a guard.session extension".into());
+    }
+    match summary.client_random {
+        Some(cr) if cr == bundle.client_random => {}
+        Some(cr) => problems.push(format!(
+            "the TLS handshake's client random {} is not the acks' {}",
+            hex0x(&cr),
+            hex0x(&bundle.client_random)
+        )),
+        None => problems.push("presentation has no server identity proof (client random)".into()),
+    }
+    let mut round_time = None;
+    if let Some(chain) = drand {
+        if chain.is_local_test_beacon() && !allow_test_beacon {
+            problems.push(format!(
+                "drand chain {} is the public local test beacon (--allow-test-beacon: tests only)",
+                chain.hash
+            ));
+        }
+        match bundle.verify_drand(chain) {
+            Ok(rt) => {
+                round_time = Some(rt);
+                let t = summary.time;
+                if rt > t || t - rt > max_age {
+                    problems.push(format!(
+                        "connection time {t} is not within drand round time {rt} .. +{max_age} s"
+                    ));
+                }
+            }
+            Err(e) => problems.push(format!("drand round {}: {e:#}", bundle.request.drand_round)),
+        }
+    }
+    Ok(ClientAckCheck {
+        bundle,
         round_time,
         problems,
     })

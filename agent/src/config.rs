@@ -84,6 +84,16 @@ pub struct NotarySection {
     pub max_session_age_secs: Option<u64>,
     /// GUARD: see `--expected-session-secs`
     pub expected_session_secs: Option<u64>,
+    /// GUARD session label: "notary" (v1.2/v1.3: the notary admits, default)
+    /// or "client" (v1.4: the host collects the witness acks itself and
+    /// binds them into the TLS client random; the notary is plain TLSNotary)
+    pub ack_mode: Option<String>,
+    /// GUARD v1.4: the witnesses, "0xADDRESS=URL"
+    pub witnesses: Option<Vec<String>>,
+    /// GUARD v1.4: the drand HTTP API the host takes its round from
+    pub drand_url: Option<String>,
+    /// GUARD v1.4: how long to wait for the targets' acks (ms, default 3000)
+    pub witness_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

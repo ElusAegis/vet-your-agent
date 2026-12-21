@@ -22,7 +22,7 @@ connection began after drand round R was published, without trusting the notary'
 Stock tlsn draws the client random inside `MpcTlsLeader::alloc()` (`Random::new()`), and the follower
 takes whatever the leader sends in `Message::SetClientRandom`. Neither can be set from outside.
 
-## What changed (`guard-patch.diff`: 31 changed lines in tlsn-mpc-tls, 76 in tlsn, src only)
+## What changed (`guard-patch.diff`, src only; regenerate with `diff -ru upstream/crates/{mpc-tls,tlsn}/src vendor/...`)
 
 `tlsn-mpc-tls` (src only):
 - `Config` gains `client_random: Option<[u8; 32]>` (builder setter `client_random([u8; 32])`, default None).
@@ -38,6 +38,38 @@ takes whatever the leader sends in `Message::SetClientRandom`. Neither can be se
 - Proxy-TLS cannot fix or check the client random, so `commit_with_client_random` fails (config error) before
   sending anything when the protocol config is proxy-TLS, and `accept_with_client_random` rejects such a
   session (`reject(..)`, then a config error) instead of silently running it without the check.
+
+Session label v1.4 (client-bound witness acks, guard `docs/session-witness-v4.md`) adds an optional check:
+- `tlsn-mpc-tls`: `Config` gains `client_random_check: Option<ClientRandomCheck>` (a
+  `Fn(&[u8; 32]) -> Result<(), String>`, re-exported as `tlsn_mpc_tls::ClientRandomCheck`). The follower runs it on
+  `SetClientRandom`, before the leader's ClientHello reaches the server, and fails the handshake with
+  `"client random refused: <reason>"` if it errs. The notary uses it as a replay cache (refuse a client random
+  it has seen before, and record it); its receipt is signed later, in the server data hook (below).
+- `tlsn`: `Verifier<CommitStart<_>>::accept_with_client_random_policy(Option<[u8; 32]>, Option<ClientRandomCheck>)`;
+  `accept_with_client_random(cr)` is that with no check. Proxy-TLS is rejected when either is set.
+
+Session label v1.4 round 3 adds a follower-side hook for the notary's receipt (guard `docs/session-witness-v4.md`
+section 6): the receipt must exist as soon as the prover can see any of the server's reply, and not before (a session
+that fails before the reply must not be receipted).
+- `tlsn-mpc-tls`: `Config` gains `server_data_hook: Option<ServerDataHook>` (a `Fn() -> Result<(), String>`,
+  re-exported as `tlsn_mpc_tls::ServerDataHook`). The follower runs it once, BEFORE the first moment the leader can
+  learn server data after the handshake:
+  - on `Message::Flush`, before the record layer decrypts (online, in MPC) a received record that is server data;
+  - at `Message::CloseConnection`, before `RecordLayer::commit` reveals the server write key to the leader (the
+    deferred-decryption path: the key lets the leader decrypt every record it holds, also records it never sent to
+    the follower).
+  "Server data" (`record_layer::ServerDataFilter`) is every received record except the server's Finished (the first
+  record after the server's ChangeCipherSpec, `seq == 0`, type handshake, 16-byte ciphertext) and one 2-byte alert
+  (a server that closes or fails before replying). With the hook set, a close when no server data was ever pushed
+  fails with `"no server data after the handshake: the follower does not reveal the server write key"`, so a session
+  that failed before the reply never runs the hook; an `Err` from the hook fails the session before anything is
+  decrypted. Residual: the content type and ciphertext of a pushed record are the leader's word until its tag is
+  checked (in the same flush), so a modified leader can label the start of a reply record, cut to 16 (2) bytes, as the
+  Finished (the alert) and learn those at most 18 bytes in public mode before the tag check fails the session.
+  tlsn beta.1 has no "first application data" event on the follower; these two points are where the follower's
+  participation first lets the leader learn server plaintext, so they are the closest sound hook.
+- `tlsn`: `Verifier<CommitStart<_>>::accept_with_follower_hooks(client_random, check, server_data)`;
+  `accept_with_client_random_policy(cr, check)` is that with no hook. Proxy-TLS is rejected when any is set.
 
 Without the new calls behaviour is byte-for-byte that of upstream (same wire protocol, same `VERSION`).
 

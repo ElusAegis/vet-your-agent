@@ -370,6 +370,24 @@ impl RecordLayer {
         Ok(())
     }
 
+    /// GUARD patch: whether `flush(.., is_decrypting)` will decrypt server
+    /// data (see [`ServerDataFilter`]); records the exemptions it uses.
+    pub(crate) fn flush_decrypts_server_data(
+        &self,
+        is_decrypting: bool,
+        filter: &mut ServerDataFilter,
+    ) -> bool {
+        self.decrypt_buffer
+            .iter()
+            .take_while(|op| is_decrypting || op.typ != ContentType::ApplicationData)
+            .any(|op| filter.is_server_data(op))
+    }
+
+    /// GUARD patch: whether a buffered (deferred) decrypt is server data.
+    pub(crate) fn has_buffered_server_data(&self, filter: &mut ServerDataFilter) -> bool {
+        self.decrypt_buffer.iter().any(|op| filter.is_server_data(op))
+    }
+
     /// Returns the next encrypted record.
     pub(crate) fn next_encrypted(&mut self) -> Option<EncryptedRecord> {
         let typ = self.encrypted_buffer.front().map(|r| r.typ)?;
@@ -649,4 +667,33 @@ impl RecordLayer {
 pub(crate) struct TagData {
     pub(crate) explicit_nonce: Vec<u8>,
     pub(crate) aad: Vec<u8>,
+}
+
+/// GUARD patch: which received records count as server data (for the
+/// follower's `ServerDataHook`): every record except the server's Finished
+/// and one alert. The Finished: the first record after the server's
+/// ChangeCipherSpec (`seq == 0`), of type handshake, with the 16-byte
+/// ciphertext of a TLS 1.2 Finished message (4-byte header + 12-byte verify
+/// data). The alert: the first record of type alert with a 2-byte ciphertext
+/// (a server that closes or fails before its reply). Both are decrypted in
+/// public mode. Their content type and ciphertext are the leader's word
+/// until the tag is checked, so a leader that sends the start of a reply
+/// record cut to 16 (2) bytes and labelled as the Finished (an alert) learns
+/// at most those 16 + 2 bytes before the tag check fails the session.
+#[derive(Debug, Default)]
+pub(crate) struct ServerDataFilter {
+    alert_seen: bool,
+}
+
+impl ServerDataFilter {
+    fn is_server_data(&mut self, op: &DecryptOp) -> bool {
+        if op.seq == 0 && op.typ == ContentType::Handshake && op.ciphertext.len() == 16 {
+            return false;
+        }
+        if op.typ == ContentType::Alert && op.ciphertext.len() == 2 && !self.alert_seen {
+            self.alert_seen = true;
+            return false;
+        }
+        true
+    }
 }

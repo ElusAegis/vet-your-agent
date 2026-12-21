@@ -66,6 +66,13 @@ pub struct Settings {
     pub expected_session_secs: u64,
     /// GUARD: session label over plaintext (flag only, local tests)
     pub allow_plaintext_notary: bool,
+    /// GUARD session label v1.4 ([notary] ack_mode = "client"): the host
+    /// collects the witness acks and binds them into the TLS client random
+    pub client_acks: Option<ai_passport::ClientAcks>,
+    /// GUARD v1.4: `--abandon-slot`
+    pub abandon_slot: bool,
+    /// GUARD v1.4: abandon after an incomplete attempt (not `--no-abandon`)
+    pub auto_abandon: bool,
 }
 
 pub const ALL_TOOLS: &[&str] = &["portfolio", "coingecko", "polymarket"];
@@ -188,6 +195,7 @@ impl Settings {
         if !args.observe_witness.is_empty() {
             guard.observe_witnesses = Some(args.observe_witness.clone());
         }
+        let guard_rpc = guard.rpc_url.clone();
         if args.block_number.is_some() {
             guard.block_number = args.block_number;
             guard.block_hash = args.block_hash.clone();
@@ -270,6 +278,30 @@ impl Settings {
                 .or(file.notary.expected_session_secs)
                 .unwrap_or(ai_passport::session_label::DEFAULT_EXPECTED_SESSION_SECS),
             allow_plaintext_notary: args.allow_plaintext_notary,
+            abandon_slot: args.abandon_slot,
+            auto_abandon: !args.no_abandon,
+            client_acks: match file.notary.ack_mode.as_deref().unwrap_or("notary") {
+                "notary" => None,
+                "client" => {
+                    let rpc_url = guard_rpc
+                        .clone()
+                        .context("[notary] ack_mode = \"client\" needs [guard] rpc_url")?;
+                    Some(ai_passport::ClientAcks {
+                        witnesses: ai_passport::session_label::client_acks::ClientAckClient::parse_endpoints(
+                            file.notary.witnesses.as_deref().unwrap_or_default(),
+                        )?,
+                        rpc_url,
+                        drand_url: file
+                            .notary
+                            .drand_url
+                            .clone()
+                            .context("[notary] ack_mode = \"client\" needs drand_url")?,
+                        timeout: Duration::from_millis(file.notary.witness_timeout_ms.unwrap_or(3000)),
+                        reuse: args.reuse_client_acks.clone(),
+                    })
+                }
+                o => bail!("[notary] ack_mode = {o:?}: expected \"notary\" or \"client\""),
+            },
         })
     }
 

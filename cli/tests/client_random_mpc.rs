@@ -12,7 +12,11 @@
 
 use ai_passport::notary::{notarize, NotaryPolicy, NotarySignature};
 use ai_passport::presentation_client_random;
+use ai_passport::session_label::client_acks::{
+    host_use_digest, receipt_file_name, ClientRandomReceipt, HostUse,
+};
 use ai_passport::session_label::drand::LOCAL_TEST_SECRET;
+use ai_passport::session_label::hex0x;
 use ai_passport::session_label::{
     request_session_start, unix_now, AccountState, Admission, BeaconSource, ChainView, LocalBeacon,
     SessionExtension, SessionLabel, SessionLog, SessionPolicy, SessionSigner, SessionStart,
@@ -50,6 +54,12 @@ fn roots() -> RootCertStore {
 
 /// One TLS 1.2 HTTP exchange: read a request, answer BODY, close.
 async fn tls_server(sock: tokio::io::DuplexStream) -> Result<()> {
+    tls_server_with(sock, true).await
+}
+
+/// `reply == false`: read the request and close (close_notify) without
+/// answering: the session fails after the handshake, before any reply.
+async fn tls_server_with(sock: tokio::io::DuplexStream, reply: bool) -> Result<()> {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -71,6 +81,10 @@ async fn tls_server(sock: tokio::io::DuplexStream) -> Result<()> {
         let n = tls.read(&mut buf).await?;
         anyhow::ensure!(n > 0, "client closed early");
         req.extend_from_slice(&buf[..n]);
+    }
+    if !reply {
+        tls.shutdown().await?;
+        return Ok(());
     }
     let resp = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{BODY}",
@@ -146,6 +160,7 @@ fn policy() -> NotaryPolicy {
         signing_key: NOTARY_KEY,
         signatures: vec![NotarySignature::Secp256k1Eth],
         root_store: roots(),
+        replay_cache: None,
     }
 }
 
@@ -172,7 +187,7 @@ async fn run(
     let notary = tokio::spawn(async move {
         let mut io = notary_io.compat();
         let start = adm.serve(&mut io, "127.0.0.1:1").await?;
-        notarize(io, &policy(), Some(&start)).await
+        notarize(io, &policy(), Some(&start), None).await
     });
 
     // Prover: GRD1, then MPC-TLS with the notary's client random.
@@ -227,6 +242,9 @@ async fn run(
                 server_name: SERVER_DOMAIN.into(),
                 signature: NotarySignature::Secp256k1Eth,
                 session_start: Some(start.clone()),
+                client_acks: None,
+                expect_receipt: false,
+                receipt_dir: None,
             },
             Disclosure::Selective,
             &[],
@@ -320,4 +338,251 @@ async fn notary_client_random_ends_up_in_the_presentation() {
         ext.finished_at,
         t0.elapsed()
     );
+}
+
+/// Session label v1.4: a PLAIN notary (no admission, no GUARD extension)
+/// with the client random replay cache; the prover sets the client random.
+/// Returns the prover's and the notary's results.
+async fn run_plain(
+    cr: [u8; 32],
+    cache: Option<Arc<ai_passport::replay::ReplayCache>>,
+    host_use: Option<HostUse>,
+    receipt_dir: Option<std::path::PathBuf>,
+) -> (
+    Result<(tlsn::attestation::Attestation, tlsn::attestation::Secrets)>,
+    Result<()>,
+) {
+    run_plain_with(cr, cache, host_use, receipt_dir, true).await
+}
+
+/// [`run_plain`]; `reply == false`: the server closes after the request
+/// without answering.
+async fn run_plain_with(
+    cr: [u8; 32],
+    cache: Option<Arc<ai_passport::replay::ReplayCache>>,
+    host_use: Option<HostUse>,
+    receipt_dir: Option<std::path::PathBuf>,
+    reply: bool,
+) -> (
+    Result<(tlsn::attestation::Attestation, tlsn::attestation::Secrets)>,
+    Result<()>,
+) {
+    let (prover_io, notary_io) = tokio::io::duplex(1 << 23);
+    let notary = tokio::spawn(async move {
+        let mut p = policy();
+        p.replay_cache = cache;
+        // As the notary binary serves it: the optional GRD4 preamble first.
+        let me = SessionSigner::new(&p.signing_key)?.address;
+        let (io, hu) = ai_passport::replay::accept_host_use(
+            notary_io.compat(),
+            p.replay_cache.as_deref(),
+            &me,
+        )
+        .await?;
+        notarize(io, &p, None, hu).await
+    });
+    let prover = async {
+        let mut io = prover_io.compat();
+        if let Some(u) = &host_use {
+            ai_passport::replay::send_host_use(&mut io, u).await?;
+        }
+        let (driver, mut handle) =
+            Session::new(Box::new(io) as Box<dyn ai_passport::notary::NotaryIo>).split();
+        let driver_task = tokio::spawn(driver);
+        let mpc = MpcTlsConfig::builder()
+            .max_sent_data(4096)
+            .max_recv_data(16384)
+            .max_recv_data_online(16384)
+            .build()?;
+        let prover = handle
+            .new_prover(ProverConfig::builder().build()?)?
+            .commit_with_client_random(mpc, cr)
+            .await?;
+        let (server_io, server_sock) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(tls_server_with(server_sock, reply));
+        let tls = TlsClientConfig::builder()
+            .server_name(ServerName::Dns(SERVER_DOMAIN.try_into()?))
+            .root_store(roots())
+            .build()?;
+        let (conn, prover) = prover.connect(tls, server_io.compat())?;
+        let prover_task = tokio::spawn(prover.into_future());
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(conn.compat())).await?;
+        tokio::spawn(connection);
+        let resp = sender
+            .send_request(
+                hyper::Request::get("/guard")
+                    .header("host", SERVER_DOMAIN)
+                    .header("connection", "close")
+                    .body(String::new())?,
+            )
+            .await?;
+        let body = resp.into_body().collect().await?.to_bytes();
+        assert_eq!(body, BODY.as_bytes());
+        server.await??;
+        ai_passport::notarise::notarise_session(
+            ProverSession {
+                prover_task,
+                handle,
+                driver_task,
+                server_name: SERVER_DOMAIN.into(),
+                signature: NotarySignature::Secp256k1Eth,
+                session_start: None,
+                client_acks: None,
+                expect_receipt: host_use.is_some(),
+                receipt_dir: receipt_dir.clone(),
+            },
+            Disclosure::Selective,
+            &[],
+        )
+        .await
+    };
+    let p = tokio::time::timeout(std::time::Duration::from_secs(600), prover)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("prover timed out")));
+    let n = tokio::time::timeout(std::time::Duration::from_secs(60), notary)
+        .await
+        .map(|j| j.unwrap())
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("notary timed out")));
+    (p, n)
+}
+
+/// A host's `HostUse` for a v1.4 client random preimage (the notary does not
+/// need valid acks: it never sees them, only their digest).
+fn host_use(slot: u64, signer: &SessionSigner, host: [u8; 20]) -> HostUse {
+    let notary = SessionSigner::new(&NOTARY_KEY).unwrap().address;
+    let mut u = HostUse {
+        chain_id: 31337,
+        account: [0xa1; 20],
+        slot,
+        host,
+        drand_round: 101,
+        drand_signature: [0x95; 48],
+        ack_digest: [0x22; 32],
+        notary,
+        signature: String::new(),
+    };
+    let d = host_use_digest(31337, &u.client_random(), &notary);
+    u.signature = hex0x(&signer.sign_digest(&d).unwrap());
+    u
+}
+
+/// v1.4: the prover's (ack-bound) client random reaches the presentation
+/// through a plain notary that needs the host's HostUse (GRD4 preamble) and
+/// receipts the client random once its replay cache accepted it; the same
+/// client random a second time is refused (the preamble already, and inside
+/// MPC-TLS before the ClientHello reaches the server); a front-runner without
+/// the host key and a session without the preamble are refused; without the
+/// cache the plain notary attests it again (the residual the spec names), no
+/// receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_notary_replay_cache_refuses_a_repeated_client_random() {
+    let dir = std::env::temp_dir().join(format!("guard-v4-replay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = Arc::new(ai_passport::replay::ReplayCache::open(&dir.join("cr.txt")).unwrap());
+    let host = SessionSigner::new(&HOST_KEY).unwrap();
+    let u = host_use(7, &host, host.address);
+    let cr = u.client_random();
+    let (p, n) = run_plain(cr, Some(cache.clone()), Some(u.clone()), Some(dir.clone())).await;
+    let (attestation, secrets) = p.unwrap();
+    n.unwrap();
+    assert_eq!(
+        attestation.body.extensions().count(),
+        0,
+        "a plain notary adds no extension"
+    );
+    let provider = CryptoProvider::default();
+    let mut pb = attestation.presentation_builder(&provider);
+    pb.identity_proof(secrets.identity_proof());
+    let presentation: Presentation = pb.build().unwrap();
+    assert_eq!(presentation_client_random(&presentation).unwrap(), Some(cr));
+    // The receipt: given to the prover (saved) and in the cache (feed).
+    let saved: ClientRandomReceipt =
+        serde_json::from_slice(&std::fs::read(dir.join(receipt_file_name(&u.label()))).unwrap())
+            .unwrap();
+    saved.verify().unwrap();
+    assert_eq!(saved.client_random, cr);
+    assert_eq!(saved.host, host.address);
+    assert_eq!(
+        saved.notary,
+        SessionSigner::new(&NOTARY_KEY).unwrap().address
+    );
+    assert_eq!(cache.receipt(&cr), Some(saved));
+
+    let (p, n) = run_plain(cr, Some(cache.clone()), Some(u.clone()), None).await;
+    let n = format!("{:#}", n.unwrap_err());
+    let pe = format!("{:#}", p.as_ref().err().unwrap());
+    println!("second session: notary {n}; prover {pe}");
+    assert!(n.contains(ai_passport::replay::REPLAYED), "{n}");
+    assert!(pe.contains("notary refused the client random"), "{pe}");
+    assert_eq!(cache.len(), 1);
+
+    // A front-runner holding the preimage (released acks) but not the host
+    // key: its own HostUse signature is refused, nothing recorded.
+    let thief = SessionSigner::new(&[0x66; 32]).unwrap();
+    let f = host_use(8, &thief, host.address);
+    let (p, n) = run_plain(f.client_random(), Some(cache.clone()), Some(f), None).await;
+    let n = format!("{:#}", n.unwrap_err());
+    assert!(n.contains(ai_passport::replay::HOST_USE_REFUSED), "{n}");
+    assert!(p.is_err());
+    // No preamble at all: refused by a notary with a cache.
+    let (p, n) = run_plain([0x33; 32], Some(cache.clone()), None, None).await;
+    let n = format!("{:#}", n.unwrap_err());
+    assert!(n.contains(ai_passport::replay::HOST_USE_REFUSED), "{n}");
+    assert!(p.is_err());
+    assert_eq!(cache.len(), 1);
+
+    // Without the cache: upstream behaviour, notarised again (no receipt).
+    let (p, n) = run_plain(cr, None, Some(u), None).await;
+    p.unwrap();
+    n.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Round 3 #3: the receipt comes with the first server data, not with the
+/// client random. A session whose server closes after the request without
+/// answering (after the handshake, before any reply) leaves the client
+/// random in the cache (no retry) but NO receipt: the notary refuses to reveal
+/// the server write key at the close. With a reply, the receipt exists and
+/// was signed no earlier than the handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receipt_only_once_the_reply_is_decryptable() {
+    let dir = std::env::temp_dir().join(format!("guard-v4-noreply-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = Arc::new(ai_passport::replay::ReplayCache::open(&dir.join("cr.txt")).unwrap());
+    let host = SessionSigner::new(&HOST_KEY).unwrap();
+
+    let u = host_use(9, &host, host.address);
+    let cr = u.client_random();
+    let (p, n) = run_plain_with(cr, Some(cache.clone()), Some(u), Some(dir.clone()), false).await;
+    let ne = format!("{:#}", n.unwrap_err());
+    println!(
+        "no reply: notary {ne}; prover {:#}",
+        p.as_ref().err().unwrap()
+    );
+    assert!(cache.contains(&cr), "the client random is burnt (no retry)");
+    assert_eq!(cache.receipt(&cr), None, "no receipt before any reply");
+    assert!(!dir
+        .join(receipt_file_name(&host_use(9, &host, host.address).label()))
+        .exists());
+
+    let t0 = unix_now();
+    let u = host_use(10, &host, host.address);
+    let cr = u.client_random();
+    let (p, n) = run_plain_with(cr, Some(cache.clone()), Some(u), Some(dir.clone()), true).await;
+    p.unwrap();
+    n.unwrap();
+    let r = cache
+        .receipt(&cr)
+        .expect("receipt once the reply was decryptable");
+    r.verify().unwrap();
+    assert!(r.used_at >= t0, "signed after the session started");
+    // A reloaded cache has both: the burnt one without, the used one with a receipt.
+    drop(cache);
+    let c = ai_passport::replay::ReplayCache::open(&dir.join("cr.txt")).unwrap();
+    assert_eq!(c.len(), 2);
+    assert!(c.receipt(&cr).is_some());
+    std::fs::remove_dir_all(&dir).ok();
 }

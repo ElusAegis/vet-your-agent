@@ -14,7 +14,7 @@ mod msg;
 mod record_layer;
 pub(crate) mod utils;
 
-pub use config::{Config, ConfigBuilder, ConfigBuilderError};
+pub use config::{ClientRandomCheck, Config, ConfigBuilder, ConfigBuilderError, ServerDataHook};
 pub use error::MpcTlsError;
 pub use follower::MpcTlsFollower;
 pub use leader::MpcTlsLeader;

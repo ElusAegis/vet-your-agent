@@ -689,6 +689,8 @@ pub(crate) mod tests {
         pub witnesses: Mutex<Option<WitnessPolicy>>,
         /// If set, only these accounts have `witnesses` (the rest: none).
         pub witness_accounts: Mutex<Option<Vec<[u8; 20]>>>,
+        /// v1.4 ackMode().
+        pub ack_mode: Mutex<u8>,
     }
 
     impl MockChain {
@@ -734,6 +736,9 @@ pub(crate) mod tests {
                 }
             }
             Ok(self.witnesses.lock().unwrap().clone())
+        }
+        async fn ack_mode(&self, _: &[u8; 20], _: u64) -> Result<u8> {
+            Ok(*self.ack_mode.lock().unwrap())
         }
     }
 

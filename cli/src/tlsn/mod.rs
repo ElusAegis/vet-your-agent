@@ -2,6 +2,7 @@ pub mod disclosure;
 pub mod notarise;
 pub mod notary;
 pub mod onchain;
+pub mod replay;
 pub mod roots;
 pub mod save_proof;
 pub mod session_label;

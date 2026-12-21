@@ -67,6 +67,50 @@ pub struct Config {
     /// session if the leader's client random differs.
     #[builder(setter(strip_option))]
     pub(crate) client_random: Option<[u8; 32]>,
+    /// GUARD patch: a follower-side policy on the leader's client random
+    /// (e.g. "never the same client random twice"), run when the leader
+    /// sends it, before the ClientHello reaches the server.
+    #[builder(setter(strip_option))]
+    pub(crate) client_random_check: Option<ClientRandomCheck>,
+    /// GUARD patch: a follower-side hook run once, before the follower
+    /// first helps the leader learn any server data after the handshake
+    /// (see [`ServerDataHook`]).
+    #[builder(setter(strip_option))]
+    pub(crate) server_data_hook: Option<ServerDataHook>,
+}
+
+/// GUARD patch: run by the follower exactly once, BEFORE the first moment
+/// the leader can learn any server data after the handshake: before it
+/// helps decrypt a received record other than the server's Finished and one
+/// 2-byte alert (online), and at the latest before it reveals the server
+/// write key at the close. With the hook set, the follower refuses to close
+/// (reveal the key) if the leader never sent such a record, so a session
+/// that fails before the reply (the server closes or errs first, the
+/// connection drops) never runs the hook. An `Err` aborts the session
+/// before anything is decrypted. See `record_layer::ServerDataFilter` for
+/// the bytes a dishonest leader can still learn first (at most 18).
+#[derive(Clone)]
+#[allow(clippy::type_complexity)]
+pub struct ServerDataHook(pub std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>);
+
+impl std::fmt::Debug for ServerDataHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ServerDataHook")
+    }
+}
+
+/// GUARD patch: a follower-side policy on the leader's client random; an
+/// `Err` fails the handshake with that message.
+#[derive(Clone)]
+#[allow(clippy::type_complexity)]
+pub struct ClientRandomCheck(
+    pub std::sync::Arc<dyn Fn(&[u8; 32]) -> Result<(), String> + Send + Sync>,
+);
+
+impl std::fmt::Debug for ClientRandomCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClientRandomCheck")
+    }
 }
 
 impl Config {
@@ -116,9 +160,13 @@ impl ConfigBuilder {
         let prf = self.prf.unwrap_or(NetworkMode::Normal);
 
         let client_random = self.client_random.flatten();
+        let client_random_check = self.client_random_check.clone().flatten();
+        let server_data_hook = self.server_data_hook.clone().flatten();
 
         Ok(Config {
             client_random,
+            client_random_check,
+            server_data_hook,
             defer_decryption,
             max_sent_records,
             max_sent,

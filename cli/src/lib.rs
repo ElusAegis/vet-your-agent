@@ -9,7 +9,7 @@ pub mod utils;
 mod verify;
 
 pub use app::run;
-pub use config::notary::{GuardSession, NotaryConfig, NotaryMode};
+pub use config::notary::{ClientAcks, GuardSession, NotaryConfig, NotaryMode};
 pub use config::ProveConfig;
 
 pub use prover::{
@@ -20,7 +20,7 @@ pub use providers::{
     budget::ChannelBudget, budget::BYTES_PER_TOKEN, message::ChatMessage, ApiProvider, Provider,
 };
 pub use tlsn::disclosure::Disclosure;
-pub use tlsn::{disclosure, notarise, save_proof, session_label, setup};
+pub use tlsn::{disclosure, notarise, replay, save_proof, session_label, setup};
 pub use verify::{inspect_presentation, presentation_client_random, PresentationSummary};
 /// Verifier-as-notary implementation shared by the ephemeral notary and the
 /// standalone `notary` binary.

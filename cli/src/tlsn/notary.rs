@@ -9,6 +9,10 @@
 //! 1. a `tlsn::Session` (MPC-TLS) until both sides close it;
 //! 2. prover -> notary: bincode `attestation::request::Request`, then EOF;
 //! 3. notary -> prover: bincode `attestation::Attestation`, then EOF.
+//!
+//! Session label v1.4 (`super::replay`): a `GRD4` host-use preamble before
+//! step 1 (read by the caller), and the receipt trailer before the
+//! attestation in step 3.
 
 use super::session_label::{unix_now, SessionStart};
 use super::NotaryIo;
@@ -56,6 +60,10 @@ pub struct NotaryPolicy {
     /// attestation request. The same key is used for all of them.
     pub signatures: Vec<NotarySignature>,
     pub root_store: RootCertStore,
+    /// Session label v1.4 (optional): refuse any client random this notary
+    /// has taken part in before (checked inside MPC-TLS, before the
+    /// ClientHello reaches the server). `None`: upstream behaviour.
+    pub replay_cache: Option<std::sync::Arc<super::replay::ReplayCache>>,
 }
 
 /// The notary's attestation config. It keeps tlsn's default extension
@@ -81,17 +89,52 @@ pub fn attestation_config(policy: &NotaryPolicy) -> Result<AttestationConfig> {
 /// `guard.session.v2` extension (with `finishedAt` = its clock after the
 /// session closed) to the attestation itself; extensions requested by the
 /// prover are still rejected by tlsn's default validator.
+///
+/// With `host_use` (a verified v1.4 `GRD4` preamble) the follower refuses any
+/// client random but the host's; with the replay cache the client random is
+/// recorded when MPC-TLS receives it, and a notary-signed receipt is added
+/// right before the prover can first learn server data after the handshake
+/// (none if the session fails before); it is sent to the prover before the
+/// attestation.
 pub async fn notarize<S: NotaryIo>(
     socket: S,
     policy: &NotaryPolicy,
     guard: Option<&SessionStart>,
+    host_use: Option<std::sync::Arc<super::replay::HostUseSession>>,
 ) -> Result<()> {
-    let client_random = guard
-        .map(|s| s.checked_entropy().map(|e| e.client_random))
-        .transpose()?;
+    anyhow::ensure!(
+        policy.replay_cache.is_none() || host_use.is_some() || guard.is_some(),
+        "{}: this notary keeps a replay cache and needs the host's HostUse (GRD4 preamble) for every session",
+        super::replay::HOST_USE_REFUSED
+    );
+    let client_random = match (guard, &host_use) {
+        (Some(s), _) => Some(s.checked_entropy()?.client_random),
+        (None, Some(u)) => Some(u.client_random),
+        (None, None) => None,
+    };
+    let receipt: std::sync::Arc<
+        std::sync::Mutex<Option<super::session_label::client_acks::ClientRandomReceipt>>,
+    > = Default::default();
+    let receipt_signer = match &host_use {
+        Some(_) => Some(std::sync::Arc::new(
+            super::session_label::SessionSigner::new(&policy.signing_key)?,
+        )),
+        None => None,
+    };
     let session = Session::new(socket);
     let (driver, mut handle) = session.split();
     let driver_task = tokio::spawn(driver);
+    // On any early return (a refused session: wrong or replayed client
+    // random, verifier error) the driver task would keep the connection open
+    // and the prover would wait for it until its own timeout: abort it, which
+    // drops the socket. A no-op once the driver has finished.
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _driver_guard = AbortOnDrop(driver_task.abort_handle());
 
     let verifier_config = VerifierConfig::builder()
         .root_store(policy.root_store.clone())
@@ -113,11 +156,47 @@ pub async fn notarize<S: NotaryIo>(
                 verifier.reject(Some(&msg)).await?;
                 bail!(msg);
             }
-            match client_random {
-                // Vendored tlsn patch: the follower fails the handshake with
-                // "client random mismatch" on any other client random.
-                Some(cr) => verifier.accept_with_client_random(cr).await?.run().await?,
-                None => verifier.accept().await?.run().await?,
+            // Vendored tlsn patch: with a v1.2/v1.3 start the follower fails
+            // the handshake with "client random mismatch" on any other client
+            // random; with the v1.4 replay cache it refuses a client random
+            // seen before and records it (before the ClientHello reaches the
+            // server). Without either this is upstream `accept()`.
+            // v1.4 with a host-use preamble: the follower already refuses any
+            // other client random (exact match). The receipt is NOT signed
+            // when the cache records the client random but in the server data
+            // hook, right before the follower first helps the prover learn
+            // server data after the handshake (and with the hook a session
+            // that reached no server data is refused at the close): a session
+            // that fails before the reply has no receipt.
+            let check = policy.replay_cache.clone().map(|c| {
+                tlsn::verifier::ClientRandomCheck(std::sync::Arc::new(move |cr: &[u8; 32]| {
+                    c.check_in_async(cr)
+                }))
+            });
+            let server_data = match (&policy.replay_cache, &host_use, &receipt_signer) {
+                (Some(c), Some(u), Some(k)) => {
+                    let (c, u, k, slot) = (c.clone(), u.clone(), k.clone(), receipt.clone());
+                    Some(tlsn::verifier::ServerDataHook(std::sync::Arc::new(
+                        move || {
+                            let r = super::replay::ReplayCache::blocking(|| {
+                                c.add_receipt(&u.client_random, |t| u.sign_receipt(&k, t))
+                            })?;
+                            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+                            Ok(())
+                        },
+                    )))
+                }
+                _ => None,
+            };
+            match (client_random, check, server_data) {
+                (None, None, None) => verifier.accept().await?.run().await?,
+                (cr, check, server_data) => {
+                    verifier
+                        .accept_with_follower_hooks(cr, check, server_data)
+                        .await?
+                        .run()
+                        .await?
+                }
             }
         }
         VerifierCommitStart::Proxy(verifier) => {
@@ -199,6 +278,12 @@ pub async fn notarize<S: NotaryIo>(
     }
     let attestation = builder.build(&provider)?;
 
+    if host_use.is_some() {
+        let r = receipt.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        socket
+            .write_all(&super::replay::receipt_trailer(r.as_ref())?)
+            .await?;
+    }
     socket.write_all(&bincode::serialize(&attestation)?).await?;
     socket.close().await?;
     debug!("attestation issued");
@@ -219,6 +304,7 @@ mod tests {
             signing_key: [0x4e; 32],
             signatures: vec![NotarySignature::Secp256k1Eth],
             root_store: RootCertStore::empty(),
+            replay_cache: None,
         };
         let config = attestation_config(&policy).unwrap();
         let request = |extensions: serde_json::Value| -> AttestationRequest {

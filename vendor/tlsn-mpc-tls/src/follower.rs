@@ -1,7 +1,7 @@
 use crate::{
     Config, MpcTlsError, Role, SessionKeys, Vm,
     msg::{Message, ServerHello},
-    record_layer::{RecordLayer, aead::MpcAesGcm},
+    record_layer::{RecordLayer, ServerDataFilter, aead::MpcAesGcm},
     utils::{alloc_session, flush_prf, verify_transcript},
 };
 use hmac_sha256::{MSMode, Prf, PrfConfig};
@@ -217,6 +217,10 @@ impl MpcTlsFollower {
         let mut time = None;
         let mut expected_cf_vd = None;
         let mut expected_sf_vd = None;
+        // GUARD patch: whether the server data hook ran, and the records it
+        // exempts (the server's Finished, one alert).
+        let mut server_data_hooked = false;
+        let mut server_data_filter = ServerDataFilter::default();
         loop {
             let msg: Message = self.ctx.io_mut().expect_next().await?;
             match msg {
@@ -235,6 +239,14 @@ impl MpcTlsFollower {
                             hex32(&random),
                             hex32(&expected)
                         )));
+                    }
+
+                    // GUARD patch: the follower's own policy (e.g. a replay
+                    // cache), before the ClientHello reaches the server.
+                    if let Some(check) = &self.config.client_random_check {
+                        (check.0)(&random).map_err(|e| {
+                            MpcTlsError::hs(format!("client random refused: {e}"))
+                        })?;
                     }
 
                     prf.set_client_random(random);
@@ -336,6 +348,18 @@ impl MpcTlsFollower {
                     record_layer.start_traffic();
                 }
                 Message::Flush { is_decrypting } => {
+                    // GUARD patch: the hook runs before the follower helps
+                    // decrypt the first record after the server's Finished.
+                    if let Some(hook) = &self.config.server_data_hook
+                        && !server_data_hooked
+                        && record_layer
+                            .flush_decrypts_server_data(is_decrypting, &mut server_data_filter)
+                    {
+                        (hook.0)().map_err(|e| {
+                            MpcTlsError::other(format!("server data hook refused: {e}"))
+                        })?;
+                        server_data_hooked = true;
+                    }
                     record_layer
                         .flush(&mut self.ctx, vm.clone(), is_decrypting)
                         .await?;
@@ -345,6 +369,23 @@ impl MpcTlsFollower {
                     break;
                 }
             }
+        }
+
+        // GUARD patch: the commit reveals the server write key to the leader,
+        // which then decrypts every record it holds, also records it never
+        // sent here. So the hook runs before it, and with the hook set a
+        // session in which the leader sent no server data after the Finished
+        // is refused instead (no key reveal): such a session has failed
+        // before any reply, and must not run the hook.
+        if let Some(hook) = &self.config.server_data_hook
+            && !server_data_hooked
+        {
+            if !record_layer.has_buffered_server_data(&mut server_data_filter) {
+                return Err(MpcTlsError::other(
+                    "no server data after the handshake: the follower does not reveal the server write key",
+                ));
+            }
+            (hook.0)().map_err(|e| MpcTlsError::other(format!("server data hook refused: {e}")))?;
         }
 
         debug!("committing");

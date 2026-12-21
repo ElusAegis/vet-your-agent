@@ -34,6 +34,7 @@
 
 pub mod admission;
 pub mod chain;
+pub mod client_acks;
 pub mod drand;
 pub mod log;
 pub mod observe;

@@ -96,6 +96,12 @@ pub trait ChainView: Send + Sync {
         Ok(None)
     }
 
+    /// `ackMode()` at `block` (session label v1.4: 1 = client-bound acks);
+    /// 0 when the account has no such function. Default: 0.
+    async fn ack_mode(&self, _account: &[u8; 20], _block: u64) -> Result<u8> {
+        Ok(0)
+    }
+
     /// Everything at the latest block (tests, tools).
     async fn account_state(&self, account: &[u8; 20]) -> Result<AccountState> {
         let block = self.block_number().await?;
@@ -119,6 +125,7 @@ pub const SESSION_POLICY_SIG: &str = "sessionPolicy()";
 pub const NEXT_SLOT_SIG: &str = "nextSlot()";
 pub const PAUSED_SIG: &str = "paused()";
 pub const WITNESS_POLICY_SIG: &str = "witnessPolicy()";
+pub const ACK_MODE_SIG: &str = "ackMode()";
 
 fn word(b: &[u8], i: usize) -> Result<&[u8]> {
     b.get(i * 32..(i + 1) * 32)
@@ -251,6 +258,223 @@ impl RpcChainView {
     }
 }
 
+/// Minimal RLP (byte strings and lists) for a legacy EIP-155 transaction.
+fn rlp_bytes(b: &[u8], out: &mut Vec<u8>) {
+    if b.len() == 1 && b[0] < 0x80 {
+        out.push(b[0]);
+    } else {
+        rlp_len(b.len(), 0x80, out);
+        out.extend_from_slice(b);
+    }
+}
+
+fn rlp_len(n: usize, base: u8, out: &mut Vec<u8>) {
+    if n < 56 {
+        out.push(base + n as u8);
+    } else {
+        let be = n.to_be_bytes();
+        let be = &be[be.iter().position(|&x| x != 0).unwrap_or(be.len() - 1)..];
+        out.push(base + 55 + be.len() as u8);
+        out.extend_from_slice(be);
+    }
+}
+
+/// A big-endian integer without leading zeros (zero is the empty string).
+fn rlp_uint(be: &[u8], out: &mut Vec<u8>) {
+    let i = be.iter().position(|&x| x != 0).unwrap_or(be.len());
+    rlp_bytes(&be[i..], out);
+}
+
+fn rlp_list(items: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(items.len() + 9);
+    rlp_len(items.len(), 0xc0, &mut out);
+    out.extend_from_slice(items);
+    out
+}
+
+/// A signed legacy (EIP-155) transaction calling `to` with `value` and `data`.
+#[allow(clippy::too_many_arguments)]
+pub fn signed_legacy_tx(
+    signer: &super::SessionSigner,
+    chain_id: u64,
+    nonce: u64,
+    gas_price: u128,
+    gas: u64,
+    to: &[u8; 20],
+    value: u128,
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    let head = |out: &mut Vec<u8>| {
+        rlp_uint(&nonce.to_be_bytes(), out);
+        rlp_uint(&gas_price.to_be_bytes(), out);
+        rlp_uint(&gas.to_be_bytes(), out);
+        rlp_bytes(to, out);
+        rlp_uint(&value.to_be_bytes(), out);
+        rlp_bytes(data, out);
+    };
+    let mut unsigned = Vec::new();
+    head(&mut unsigned);
+    rlp_uint(&chain_id.to_be_bytes(), &mut unsigned);
+    rlp_uint(&[], &mut unsigned);
+    rlp_uint(&[], &mut unsigned);
+    let sig = signer.sign_digest(&keccak256(&rlp_list(&unsigned)))?;
+    let v = chain_id
+        .checked_mul(2)
+        .and_then(|x| x.checked_add(35 + (sig[64] - 27) as u64))
+        .context("chain id too large")?;
+    let mut signed = Vec::new();
+    head(&mut signed);
+    rlp_uint(&v.to_be_bytes(), &mut signed);
+    rlp_uint(&sig[..32], &mut signed);
+    rlp_uint(&sig[32..64], &mut signed);
+    Ok(rlp_list(&signed))
+}
+
+/// A sent transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentTx {
+    pub hash: String,
+    pub nonce: u64,
+    pub gas_price: u128,
+}
+
+/// A signed transaction not yet broadcast.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedTx {
+    pub sent: SentTx,
+    pub raw: Vec<u8>,
+}
+
+impl RpcChainView {
+    /// Send a transaction from `signer` (its own key pays the gas) calling
+    /// `to` with `data`, and wait up to `wait` for its receipt. Returns the
+    /// transaction hash; fails if it reverted (`eth_estimateGas` reverting
+    /// fails first, nothing is sent).
+    pub async fn send_call(
+        &self,
+        signer: &super::SessionSigner,
+        to: &[u8; 20],
+        data: &[u8],
+        wait: Duration,
+    ) -> Result<String> {
+        let tx = self.send_raw_call(signer, to, data, None, 0).await?;
+        self.wait_receipt(&tx.hash, wait).await?;
+        Ok(tx.hash)
+    }
+
+    /// `eth_gasPrice`.
+    pub async fn gas_price(&self) -> Result<u128> {
+        let gp = self.rpc("eth_gasPrice", json!([])).await?;
+        u128::from_str_radix(
+            gp.as_str()
+                .context("eth_gasPrice: not a string")?
+                .trim_start_matches("0x"),
+            16,
+        )
+        .context("eth_gasPrice")
+    }
+
+    /// `eth_getTransactionCount(address, tag)` (`latest` or `pending`).
+    pub async fn transaction_count(&self, a: &[u8; 20], tag: &str) -> Result<u64> {
+        hex_u64(
+            &self
+                .rpc("eth_getTransactionCount", json!([hex0x(a), tag]))
+                .await?,
+            "eth_getTransactionCount",
+        )
+    }
+
+    /// Sign and send (no wait). `nonce`: `None` = the pending count; a lower
+    /// one REPLACES a pending transaction (it needs a higher gas price).
+    /// The gas price is `max(eth_gasPrice, min_gas_price)`.
+    pub async fn send_raw_call(
+        &self,
+        signer: &super::SessionSigner,
+        to: &[u8; 20],
+        data: &[u8],
+        nonce: Option<u64>,
+        min_gas_price: u128,
+    ) -> Result<SentTx> {
+        let tx = self
+            .prepare_raw_call(signer, to, data, nonce, min_gas_price)
+            .await?;
+        self.send_prepared(&tx).await?;
+        Ok(tx.sent)
+    }
+
+    /// Broadcast a [`PreparedTx`]; its hash is known before (persist it
+    /// first: a crash after the broadcast then still knows the nonce).
+    pub async fn send_prepared(&self, tx: &PreparedTx) -> Result<()> {
+        let hash = self
+            .rpc("eth_sendRawTransaction", json!([hex0x(&tx.raw)]))
+            .await?;
+        let hash = hash.as_str().context("eth_sendRawTransaction: no hash")?;
+        if !hash.eq_ignore_ascii_case(&tx.sent.hash) {
+            bail!(
+                "eth_sendRawTransaction returned {hash}, the signed transaction is {}",
+                tx.sent.hash
+            );
+        }
+        Ok(())
+    }
+
+    /// [`Self::send_raw_call`] without the broadcast: the signed transaction,
+    /// its hash, nonce and gas price.
+    pub async fn prepare_raw_call(
+        &self,
+        signer: &super::SessionSigner,
+        to: &[u8; 20],
+        data: &[u8],
+        nonce: Option<u64>,
+        min_gas_price: u128,
+    ) -> Result<PreparedTx> {
+        let from = hex0x(&signer.address);
+        let chain_id = hex_u64(&self.rpc("eth_chainId", json!([])).await?, "eth_chainId")?;
+        let nonce = match nonce {
+            Some(n) => n,
+            None => self.transaction_count(&signer.address, "pending").await?,
+        };
+        let gas_price = self.gas_price().await?.max(min_gas_price);
+        let est = hex_u64(
+            &self
+                .rpc(
+                    "eth_estimateGas",
+                    json!([{"from": from, "to": hex0x(to), "data": hex0x(data)}]),
+                )
+                .await?,
+            "eth_estimateGas",
+        )?;
+        let gas = est + est / 4 + 10_000;
+        let raw = signed_legacy_tx(signer, chain_id, nonce, gas_price, gas, to, 0, data)?;
+        Ok(PreparedTx {
+            sent: SentTx {
+                hash: hex0x(&keccak256(&raw)),
+                nonce,
+                gas_price,
+            },
+            raw,
+        })
+    }
+
+    /// Wait up to `wait` for `hash`'s receipt; fails if it reverted.
+    pub async fn wait_receipt(&self, hash: &str, wait: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let r = self.rpc("eth_getTransactionReceipt", json!([hash])).await?;
+            if !r.is_null() {
+                if r["status"].as_str() != Some("0x1") {
+                    bail!("transaction {hash} reverted");
+                }
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!("transaction {hash} not mined within {} s", wait.as_secs());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
 fn hex_u64(v: &Value, what: &str) -> Result<u64> {
     let s = v
         .as_str()
@@ -332,6 +556,20 @@ impl ChainView for RpcChainView {
         }
     }
 
+    async fn ack_mode(&self, account: &[u8; 20], block: u64) -> Result<u8> {
+        match self.call(account, ACK_MODE_SIG, block).await {
+            Ok(b) if b.is_empty() => Ok(0),
+            Ok(b) => Ok(decode_u64(&b).context("ackMode()")?.min(255) as u8),
+            Err(e)
+                if e.downcast_ref::<NodeError>()
+                    .is_some_and(NodeError::is_revert) =>
+            {
+                Ok(0)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     async fn slot_state(&self, account: &[u8; 20], block: u64) -> Result<SlotState> {
         let (paused, next) = tokio::try_join!(
             self.call(account, PAUSED_SIG, block),
@@ -346,6 +584,30 @@ impl ChainView for RpcChainView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn eip155_example_transaction() {
+        // The EIP-155 specification's example.
+        let k = super::super::SessionSigner::new(&[0x46; 32]).unwrap();
+        let raw = signed_legacy_tx(
+            &k,
+            1,
+            9,
+            20_000_000_000,
+            21_000,
+            &[0x35; 20],
+            1_000_000_000_000_000_000,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            hex0x(&raw),
+            "0xf86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a76400008025a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83"
+        );
+        let mut long = Vec::new();
+        rlp_bytes(&[7u8; 60], &mut long);
+        assert_eq!(&long[..2], &[0xb8, 60]);
+    }
+
     use super::*;
 
     #[test]

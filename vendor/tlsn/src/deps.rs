@@ -43,9 +43,17 @@ pub(crate) enum VerifierDeps {
 }
 
 impl VerifierDeps {
-    pub(crate) fn new(config: &TlsCommitConfig, ctx: Context, client_random: Option<[u8; 32]>) -> Self {
+    pub(crate) fn new(
+        config: &TlsCommitConfig,
+        ctx: Context,
+        client_random: Option<[u8; 32]>,
+        check: Option<mpc_tls::ClientRandomCheck>,
+        server_data: Option<mpc_tls::ServerDataHook>,
+    ) -> Self {
         match config {
-            TlsCommitConfig::Mpc(config) => Self::Mpc(VerifierMpcDeps::new(config, ctx, client_random)),
+            TlsCommitConfig::Mpc(config) => {
+                Self::Mpc(VerifierMpcDeps::new(config, ctx, client_random, check, server_data))
+            }
             TlsCommitConfig::Proxy(config) => Self::Proxy(VerifierProxyDeps::new(config, ctx)),
             _ => unreachable!("unknown TLS commit config variant"),
         }
@@ -59,8 +67,23 @@ impl VerifierDeps {
     }
 }
 
-fn build_mpc_tls_config(config: &MpcTlsConfig, client_random: Option<[u8; 32]>) -> mpc_tls::Config {
+fn build_mpc_tls_config(
+    config: &MpcTlsConfig,
+    client_random: Option<[u8; 32]>,
+    check: Option<mpc_tls::ClientRandomCheck>,
+    server_data: Option<mpc_tls::ServerDataHook>,
+) -> mpc_tls::Config {
     let mut builder = mpc_tls::Config::builder();
+
+    // GUARD patch: follower only: run before it first helps reveal server data.
+    if let Some(hook) = server_data {
+        builder.server_data_hook(hook);
+    }
+
+    // GUARD patch: follower only: its own policy on the leader's random.
+    if let Some(check) = check {
+        builder.client_random_check(check);
+    }
 
     // GUARD patch: leader: the ClientHello random; follower: the expected one.
     if let Some(client_random) = client_random {

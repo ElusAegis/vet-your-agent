@@ -177,6 +177,27 @@ pub struct AgentArgs {
     #[arg(long = "allow-test-beacon")]
     pub allow_test_beacon: bool,
 
+    /// GUARD v1.4, ATTACK DEMOS AND TESTS ONLY: skip the witness round and
+    /// reuse this saved client ack bundle (client-acks-*.json) for the slot,
+    /// i.e. run a second TLS session under the same client random (what a
+    /// notary replay cache refuses; docs/session-witness-v4.md, residual)
+    #[arg(long = "reuse-client-acks", value_hint = ValueHint::FilePath)]
+    pub reuse_client_acks: Option<PathBuf>,
+
+    /// GUARD v1.4: abandon the slot instead of running it (sign AbandonSlot,
+    /// send abandonSlot from the host key; the calldata is saved for anyone
+    /// to relay). For a slot whose saved complete bundle cannot run any more
+    /// (its client random was burnt at the notary: front-run or a failed TLS
+    /// connection after the notary recorded it): a report of that bundle then
+    /// pauses the account (dispute), it never slashes
+    #[arg(long = "abandon-slot")]
+    pub abandon_slot: bool,
+
+    /// GUARD v1.4, ATTACK DEMOS AND TESTS ONLY: after an incomplete attempt,
+    /// do not abandon the slot (the honest agent abandons it by itself)
+    #[arg(long = "no-abandon")]
+    pub no_abandon: bool,
+
     /// GUARD: the longest an admitted session may run, from its drand round's
     /// time to the notary's finishedAt, in seconds (default 60, the attester's
     /// --max-session-age default; set both alike: over a slow link to the
