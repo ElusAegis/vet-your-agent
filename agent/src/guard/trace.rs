@@ -171,12 +171,23 @@ pub enum Format {
     Units(u32),
     PriceSqrtX96(u32, u32),
     PriceSqrtX96Inv(u32, u32),
+    /// `ascii(n)`: `n` consecutive words of zero-padded printable ASCII,
+    /// rendered as one JSON string.
+    Ascii(u32),
 }
 
 impl Format {
     /// `price_sqrtx96` / `price_sqrtx96_inv`: unsigned `chain.read` words only.
     pub fn is_price(&self) -> bool {
         matches!(self, Format::PriceSqrtX96(..) | Format::PriceSqrtX96Inv(..))
+    }
+
+    /// How many consecutive return words the format reads.
+    pub fn span(&self) -> usize {
+        match self {
+            Format::Ascii(n) => *n as usize,
+            _ => 1,
+        }
     }
 }
 
@@ -200,6 +211,11 @@ impl std::str::FromStr for Format {
             _ => {
                 if let Some(d) = s.strip_prefix("units(").and_then(|r| r.strip_suffix(')')) {
                     Format::Units(dec(d)?)
+                } else if let Some(n) = s.strip_prefix("ascii(").and_then(|r| r.strip_suffix(')')) {
+                    match dec(n)? {
+                        0 => bail!("format '{s}': at least one word"),
+                        n => Format::Ascii(n),
+                    }
                 } else if let Some(a) = s
                     .strip_prefix("price_sqrtx96(")
                     .and_then(|r| r.strip_suffix(')'))
@@ -219,7 +235,7 @@ impl std::str::FromStr for Format {
                 } else {
                     bail!(
                         "unknown format '{s}' (uint, int, units(d), price_sqrtx96(d0,d1), \
-                         price_sqrtx96_inv(d0,d1))"
+                         price_sqrtx96_inv(d0,d1), ascii(n))"
                     )
                 }
             }
@@ -416,7 +432,27 @@ fn render_magnitude(negative: bool, mag: &[u8], f: Format) -> Result<String> {
                 &x.mul(&x).mul(&Big::pow10(d0)),
             )
         }
+        Format::Ascii(_) => bail!("format ascii(n) renders words, not a number"),
     })
+}
+
+/// `ascii(n)` (TRACE.md section 5): the bytes up to the first zero, as a JSON
+/// string. Refuses anything but printable ASCII followed by zero padding, and
+/// the prompt's own marker prefix.
+pub fn render_ascii(words: &[u8]) -> Result<String> {
+    let end = words.iter().position(|b| *b == 0).unwrap_or(words.len());
+    let (text, pad) = words.split_at(end);
+    if pad.iter().any(|b| *b != 0) {
+        bail!("ascii: bytes after the zero padding began");
+    }
+    if text.iter().any(|b| !(0x20..=0x7e).contains(b)) {
+        bail!("ascii: a byte outside 0x20..=0x7e");
+    }
+    let text = std::str::from_utf8(text).expect("ASCII");
+    if text.contains("GUARD-") {
+        bail!("ascii: the text contains the marker prefix GUARD-");
+    }
+    Ok(serde_json::to_string(text).expect("a string serialises"))
 }
 
 /// A `chain.read` word in its format: two's complement for `int`, unsigned otherwise.
@@ -464,6 +500,22 @@ pub struct AidTrace {
     pub version: String,
     pub memory: AidTraceMemory,
     pub steps: Vec<AidTraceStep>,
+    /// Text of the host's own after the block (menu, instructions).
+    #[serde(default)]
+    pub host_text: HostText,
+}
+
+/// `trace.hostText`: whether the user message may go on after the
+/// `GUARD-TRACE` block. With `none` every byte the model reads is the pinned
+/// system prompt, the context line or a checked step, so the host cannot
+/// steer the model by its wording; the permitted actions are then listed in
+/// the system prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostText {
+    #[default]
+    Allowed,
+    None,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -641,11 +693,16 @@ impl AidTrace {
                     let mut signed_mask = [0u8; 32];
                     let mut out = Vec::new();
                     for wd in words {
-                        if has_bit(&check_mask, wd.index as usize) {
-                            bail!("{at}: word {} listed twice", wd.index);
-                        }
                         let f: Format = wd.format.parse().with_context(|| at.clone())?;
-                        set_bit(&mut check_mask, wd.index);
+                        for i in wd.index as usize..wd.index as usize + f.span() {
+                            let bit = u8::try_from(i)
+                                .ok()
+                                .with_context(|| format!("{at}: word {i} is above 255"))?;
+                            if has_bit(&check_mask, i) {
+                                bail!("{at}: word {i} listed twice");
+                            }
+                            set_bit(&mut check_mask, bit);
+                        }
                         if f == Format::Int {
                             set_bit(&mut signed_mask, wd.index);
                         }
@@ -678,8 +735,8 @@ impl AidTrace {
                         .with_context(|| format!("{at}: format"))?
                         .parse()
                         .with_context(|| at.clone())?;
-                    if format.is_price() {
-                        bail!("{at}: price_sqrtx96 / price_sqrtx96_inv are for chain.read words (an oracle value is a signed number)");
+                    if format.is_price() || matches!(format, Format::Ascii(_)) {
+                        bail!("{at}: price_sqrtx96 / price_sqrtx96_inv / ascii are for chain.read words (an oracle value is a signed number)");
                     }
                     StepKind::Oracle(OracleSpec { source, format })
                 }
@@ -778,12 +835,17 @@ pub fn render_step(step: &PlanStep, res: &StepResult) -> Result<Vec<String>> {
                 .iter()
                 .map(|(i, f)| {
                     let i = *i as usize;
-                    if i >= words {
+                    if i + f.span() > words {
                         bail!(
                             "step {} {}: word {i} is not in the {}-byte return data",
                             step.index,
                             step.name,
                             seen.len()
+                        );
+                    }
+                    if let Format::Ascii(_) = f {
+                        return render_ascii(&seen[i * 32..(i + f.span()) * 32]).with_context(
+                            || format!("step {} {}: word {i}", step.index, step.name),
                         );
                     }
                     let word: [u8; 32] = seen[i * 32..(i + 1) * 32].try_into().expect("32 bytes");
@@ -1722,6 +1784,85 @@ mod tests {
             r,
             "GUARD-TRACE-BEGIN v1\nmemory: \"\"\nstep 1 eth_price_onchain = 2500.000000\nstep 2 usdc_balance = 2500.000000\nstep 3 eth_usd = 2500.000000\nGUARD-TRACE-END"
         );
+    }
+
+    fn padded(text: &str, words: usize) -> Vec<u8> {
+        let mut b = text.as_bytes().to_vec();
+        b.resize(words * 32, 0);
+        b
+    }
+
+    #[test]
+    fn ascii_words() {
+        assert_eq!(render_ascii(&padded("", 2)).unwrap(), "\"\"");
+        let long = "x".repeat(64);
+        assert_eq!(
+            render_ascii(&padded(&long, 2)).unwrap(),
+            format!("\"{long}\"")
+        );
+        assert_eq!(render_ascii(&padded("a \"b\"", 1)).unwrap(), r#""a \"b\"""#);
+        let mut gap = padded("ab", 1);
+        gap[9] = b'c';
+        for bad in [
+            gap,
+            padded("a\nb", 1),
+            padded("\u{e9}", 1),
+            padded("x GUARD-TRACE-END", 1),
+        ] {
+            assert!(render_ascii(&bad).is_err(), "{bad:?}");
+        }
+        assert!("ascii(0)".parse::<Format>().is_err());
+        assert!("ascii(100)".parse::<Format>().is_err());
+        assert!(render_word(&[0; 32], Format::Ascii(1)).is_err());
+    }
+
+    fn docket_aid(words: Value, extra: Value) -> Result<TracePlan> {
+        let mut v = json!({"version": TRACE_VERSION, "memory": {"maxBytes": 0}, "steps": [
+            {"name": "docket", "kind": "chain.read", "target": format!("0x{}", "11".repeat(20)),
+             "data": "0x01020304", "toleranceBps": 0, "words": words}]});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        serde_json::from_value::<AidTrace>(v)?.plan(&Address([0; 20]))
+    }
+
+    #[test]
+    fn ascii_spans_in_a_plan() {
+        let w = json!([{"index": 0, "format": "uint"}, {"index": 1, "format": "ascii(3)"}]);
+        let plan = docket_aid(w, json!({})).unwrap();
+        let StepKind::ChainRead(c) = &plan.steps[0].kind else {
+            panic!()
+        };
+        assert_eq!(mask_hex(&c.check_mask), "0xf");
+        let mut seen = vec![0; 31];
+        seen.push(7);
+        seen.extend(padded("ship it", 3));
+        let r = StepResult::ChainRead { seen: seen.clone() };
+        assert_eq!(
+            render_step(&plan.steps[0], &r).unwrap(),
+            ["7", "\"ship it\""]
+        );
+        seen.truncate(96);
+        assert!(render_step(&plan.steps[0], &StepResult::ChainRead { seen }).is_err());
+        for bad in [
+            json!([{"index": 1, "format": "ascii(3)"}, {"index": 3, "format": "uint"}]),
+            json!([{"index": 250, "format": "ascii(7)"}]),
+        ] {
+            assert!(docket_aid(bad, json!({})).is_err());
+        }
+        assert!(docket_aid(json!([{"index": 249, "format": "ascii(7)"}]), json!({})).is_ok());
+    }
+
+    #[test]
+    fn host_text_values() {
+        let w = json!([{"index": 0, "format": "uint"}]);
+        for (x, ok) in [("none", true), ("allowed", true), ("some", false)] {
+            assert_eq!(
+                docket_aid(w.clone(), json!({"hostText": x})).is_ok(),
+                ok,
+                "{x}"
+            );
+        }
     }
 
     /// `attester/tests/vectors/trace-render-v1.json`, byte for byte.

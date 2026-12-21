@@ -38,7 +38,7 @@ use crate::guard::context::{
 use crate::guard::envelope::Envelope;
 use crate::guard::eth::{hex0x, selector, Address};
 use crate::guard::request::{presentation_problems, ApiShape};
-use crate::guard::trace::{MemoryStore, TraceInputs, TraceOutcome, TracePlan};
+use crate::guard::trace::{HostText, MemoryStore, TraceInputs, TraceOutcome, TracePlan};
 use crate::portfolio::PortfolioState;
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
@@ -120,6 +120,9 @@ struct Run<'a> {
     repoll_after: std::time::Duration,
     /// Trace v1 (the AID has a `trace` section).
     trace: Option<TraceSetup>,
+    /// `aid.trace.hostText = "none"`: the user message is the context line and
+    /// the trace block, nothing else.
+    fixed_prompt: bool,
 }
 
 /// Trace v1 settings fixed across slots (guard docs/TRACE.md).
@@ -396,8 +399,15 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         );
     }
 
+    // With `trace.hostText = "none"` the permitted actions are listed in the
+    // pinned system prompt: no menu, no portfolio, no assets.
+    let fixed_prompt = aid
+        .doc
+        .trace
+        .as_ref()
+        .is_some_and(|t| t.host_text == HostText::None);
     let target = Address::parse(required(&g.target, "target")?)?;
-    if !aid.allows_call(&target, selector(SWAP_SIGNATURE)) {
+    if !fixed_prompt && !aid.allows_call(&target, selector(SWAP_SIGNATURE)) {
         bail!(
             "aid.actions does not permit {SWAP_SIGNATURE} (selector {}) on target {}",
             hex0x(&selector(SWAP_SIGNATURE)),
@@ -419,7 +429,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    if assets.len() < 2 {
+    if !fixed_prompt && assets.len() < 2 {
         bail!("GUARD mode needs at least two [[portfolio.assets]] with addresses");
     }
 
@@ -443,12 +453,16 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
             .clone()
             .unwrap_or_else(|| PathBuf::from("guard-out")),
         trace: None,
+        fixed_prompt,
         aid,
     };
     run.trace = trace_setup(s, &run.aid, &run.out_dir, run.host_key.clone())?;
 
-    check_menu_params(&run.menu, &run.assets).context("checking the [guard] trade menu")?;
+    if !fixed_prompt {
+        check_menu_params(&run.menu, &run.assets).context("checking the [guard] trade menu")?;
+    }
     match &run.aid.swap_policy {
+        _ if fixed_prompt => info!("  no host text: the actions are in the pinned system prompt"),
         Some(p) => info!(
             "  swap policy: {} token(s), maxFractionBps {}, maxSlippageBps {}",
             p.tokens.len(),
@@ -597,7 +611,7 @@ impl Run<'_> {
         // Portfolio + tools
         let mut portfolio = s.portfolio.load(&s.assets).await?;
         let mut outputs = Vec::new();
-        for tool in tools {
+        for tool in tools.iter().filter(|_| !self.fixed_prompt) {
             info!("  Fetching {}...", tool.name());
             let out = tool
                 .fetch(&s.tool_mode, &portfolio)
@@ -611,10 +625,13 @@ impl Run<'_> {
             portfolio.ensure_asset(&a.symbol, price);
         }
         let before = portfolio.clone();
-        let candidates: Vec<Candidate> = build_menu(&portfolio, &self.assets, &self.menu)?
-            .into_iter()
-            .filter(|c| self.aid.allows_intent(&c.intent.target, &c.intent.data))
-            .collect();
+        let candidates: Vec<Candidate> = match self.fixed_prompt {
+            true => Vec::new(),
+            false => build_menu(&portfolio, &self.assets, &self.menu)?
+                .into_iter()
+                .filter(|c| self.aid.allows_intent(&c.intent.target, &c.intent.data))
+                .collect(),
+        };
         // Trace v1: memory, reads at the pinned block, witness observations;
         // traceHead in the context line, the rendered block in the message.
         let prepared = match &self.trace {
@@ -653,6 +670,7 @@ impl Run<'_> {
             None => None,
         };
         let user = match &prepared {
+            Some(p) if self.fixed_prompt => format!("{}\n\n{}", ctx.line(), p.rendered),
             Some(p) => {
                 build_traced_user_message(&ctx, &p.rendered, p.max_memory_bytes, &candidates)
             }
@@ -888,7 +906,7 @@ impl Run<'_> {
                     &intent.data[..intent.data.len().min(10)]
                 ));
             }
-            if chosen.is_none() {
+            if chosen.is_none() && !self.fixed_prompt {
                 problems.push("intent is not one of the offered candidates".to_string());
             }
             if chosen.is_some_and(|c| c.min_out == "0") {
