@@ -172,6 +172,14 @@ pub struct GuardSection {
     /// account's sessionHost secret key (hex) that signs each SessionRequest
     /// (default `GUARD_HOST_KEY`). The key itself never goes in this file.
     pub host_key_env: Option<String>,
+    /// Trace v1: the TraceVerifier contract (required when the AID has a
+    /// `trace` section)
+    pub trace_verifier: Option<String>,
+    /// Trace v1: base URLs of the oracle witnesses (`POST <url>/observe`)
+    pub observe_witnesses: Option<Vec<String>>,
+    /// Trace v1: first block searched for `MemoryWritten` logs when the
+    /// local memory store lacks the account's current memory (default 0)
+    pub trace_logs_from_block: Option<u64>,
 }
 
 impl AgentConfig {

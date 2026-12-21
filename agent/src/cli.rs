@@ -199,6 +199,25 @@ pub struct AgentArgs {
     /// key; independent of --insecure-test-notary.
     #[arg(long = "allow-plaintext-notary")]
     pub allow_plaintext_notary: bool,
+
+    /// GUARD trace v1: the TraceVerifier contract (needed when the AID has a
+    /// `trace` section)
+    #[arg(long = "trace-verifier", env = "GUARD_TRACE_VERIFIER")]
+    pub trace_verifier: Option<String>,
+
+    /// GUARD trace v1: base URL of an oracle witness (`POST <url>/observe`);
+    /// repeatable (or comma separated in the environment variable)
+    #[arg(
+        long = "observe-witness",
+        env = "GUARD_OBSERVE_WITNESSES",
+        value_delimiter = ','
+    )]
+    pub observe_witness: Vec<String>,
+
+    /// GUARD trace v1: print the AID's trace plan for [guard] account (plan
+    /// hash for TraceVerifier.configure, toolIds) as JSON and exit
+    #[arg(long = "print-plan")]
+    pub print_plan: bool,
 }
 
 /// Parse prover kind from string (mirrors CLI crate's parser).

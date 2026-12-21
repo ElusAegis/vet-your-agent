@@ -37,6 +37,9 @@ pub struct AidDoc {
     pub notary_keys: Vec<String>,
     pub freshness: AidFreshness,
     pub actions: AidActions,
+    /// Trace v1 (guard docs/TRACE.md section 4): the tool plan and memory.
+    #[serde(default)]
+    pub trace: Option<super::trace::AidTrace>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,6 +127,9 @@ impl Aid {
         let f = &doc.freshness;
         if f.max_staleness_secs == 0 || f.max_decision_age_secs == 0 {
             bail!("aid.freshness bounds must be positive");
+        }
+        if let Some(t) = &doc.trace {
+            t.validate().context("aid.trace")?;
         }
         let swap_policy = doc
             .actions
@@ -360,6 +366,31 @@ mod tests {
         assert!(Aid::parse(no_fresh).is_err());
         let no_temp = aid_text("0x00", r#"{"targets":[]}"#).replace(r#""temperature":0,"#, "");
         assert!(Aid::parse(&no_temp).is_err());
+    }
+
+    #[test]
+    fn trace_section_is_parsed_checked_and_hashed() {
+        let plain = Aid::parse(&aid_text("0x00", r#"{"targets":[]}"#)).unwrap();
+        assert!(plain.doc.trace.is_none());
+        let trace = r#","trace":{"version":"guard.trace.v1","memory":{"maxBytes":1024},"steps":[
+            {"name":"usdc_balance","kind":"chain.read","target":"0x00000000000000000000000000000000000000c1",
+             "data":"0x70a08231<account>","toleranceBps":0,"words":[{"index":0,"format":"units(6)"}]}]}}"#;
+        let text = aid_text("0x00", r#"{"targets":[]}"#);
+        let with = format!("{}{trace}", &text[..text.len() - 1]);
+        let a = Aid::parse(&with).unwrap();
+        assert_eq!(a.doc.trace.as_ref().unwrap().steps.len(), 1);
+        assert_ne!(a.hash, plain.hash);
+        assert!(Aid::parse(&with.replace("units(6)", "units(x)")).is_err());
+        let ex = Aid::parse(include_str!("../../guard/aid.trace.example.json")).unwrap();
+        let plan = ex
+            .doc
+            .trace
+            .as_ref()
+            .unwrap()
+            .plan(&Address::parse("0x00000000000000000000000000000000000000aa").unwrap())
+            .unwrap();
+        assert_eq!(plan.steps.len(), 3);
+        assert_eq!(plan.max_memory_bytes, 1024);
     }
 
     #[test]

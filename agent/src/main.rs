@@ -102,6 +102,9 @@ async fn main() -> anyhow::Result<()> {
 
     let (file, file_path) = AgentConfig::load(args.config.as_deref())?;
     let s = Settings::resolve(&args, &file, file_path.as_deref())?;
+    if args.print_plan {
+        return guard::print_plan(&s);
+    }
 
     info!("═══════════════════════════════════════════════════════════════");
     info!(

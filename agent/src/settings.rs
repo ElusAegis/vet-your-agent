@@ -180,6 +180,10 @@ impl Settings {
         guard.out_dir = args.out_dir.clone().or(guard.out_dir.map(|p| rel(&p)));
         guard.slot = args.slot.or(guard.slot);
         guard.rpc_url = args.rpc_url.clone().or(guard.rpc_url);
+        guard.trace_verifier = args.trace_verifier.clone().or(guard.trace_verifier);
+        if !args.observe_witness.is_empty() {
+            guard.observe_witnesses = Some(args.observe_witness.clone());
+        }
         if args.block_number.is_some() {
             guard.block_number = args.block_number;
             guard.block_hash = args.block_hash.clone();
@@ -334,6 +338,32 @@ mod tests {
             }
             _ => panic!("expected proxy tool mode"),
         }
+    }
+
+    #[test]
+    fn trace_settings_from_file_or_flags() {
+        let file = AgentConfig::parse(
+            "[guard]\ntrace_verifier = \"0x00000000000000000000000000000000000000aa\"\n\
+             observe_witnesses = [\"http://w1\"]\ntrace_logs_from_block = 7\n",
+        )
+        .unwrap();
+        let s = Settings::resolve(&AgentArgs::default(), &file, None).unwrap();
+        assert_eq!(
+            s.guard.observe_witnesses.as_deref(),
+            Some(&["http://w1".to_string()][..])
+        );
+        assert_eq!(s.guard.trace_logs_from_block, Some(7));
+        let args = AgentArgs {
+            trace_verifier: Some("0x00000000000000000000000000000000000000bb".into()),
+            observe_witness: vec!["http://w2".into(), "http://w3".into()],
+            ..Default::default()
+        };
+        let s = Settings::resolve(&args, &file, None).unwrap();
+        assert_eq!(
+            s.guard.trace_verifier.as_deref(),
+            Some("0x00000000000000000000000000000000000000bb")
+        );
+        assert_eq!(s.guard.observe_witnesses.unwrap().len(), 2);
     }
 
     #[test]

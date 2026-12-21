@@ -36,6 +36,8 @@ struct Raw {
     intent: Option<Intent>,
     no_action: Option<bool>,
     reason: Option<String>,
+    /// Trace v1 only (guard docs/TRACE.md section 6).
+    memory: Option<String>,
 }
 
 const FENCE: &str = "```guard";
@@ -57,10 +59,24 @@ pub fn extract_block(text: &str) -> Result<&str> {
 }
 
 impl Envelope {
-    /// Parse and validate the guard block in a model reply.
+    /// Parse and validate the guard block in a model reply (no `memory`).
     pub fn from_reply(text: &str) -> Result<(Self, String)> {
+        let (env, body, _) = Self::from_reply_with_memory(text, false)?;
+        Ok((env, body))
+    }
+
+    /// As [`Envelope::from_reply`]; with `allow_memory` (trace v1) the block
+    /// may also carry `"memory": "<text>"`, returned as the third value
+    /// (`None`: absent, memory unchanged; `Some("")` clears it).
+    pub fn from_reply_with_memory(
+        text: &str,
+        allow_memory: bool,
+    ) -> Result<(Self, String, Option<String>)> {
         let body = extract_block(text)?;
         let raw: Raw = serde_json::from_str(body).context("guard block is not valid JSON")?;
+        if raw.memory.is_some() && !allow_memory {
+            bail!("guard block carries \"memory\", which only a traced AID (aid.trace) allows");
+        }
         let env = match (raw.intent, raw.no_action) {
             (Some(intent), None) if raw.reason.is_none() => {
                 Address::parse(&intent.target).context("intent.target")?;
@@ -76,7 +92,7 @@ impl Envelope {
             },
             _ => bail!("guard block must be either {{\"intent\": ...}} or {{\"noAction\": true, \"reason\": ...}}"),
         };
-        Ok((env, body.to_string()))
+        Ok((env, body.to_string(), raw.memory))
     }
 
     pub fn intent(&self) -> Option<&Intent> {
@@ -129,5 +145,29 @@ mod tests {
             &INTENT[10..INTENT.len() - 1]
         );
         assert!(Envelope::from_reply(&both).is_err());
+    }
+
+    #[test]
+    fn memory_only_in_trace_mode() {
+        let with = format!(
+            "```guard\n{{\"intent\":{},\"memory\":\"saw 2500\"}}\n```",
+            &INTENT[10..INTENT.len() - 1]
+        );
+        assert!(Envelope::from_reply(&with).is_err());
+        let (env, _, mem) = Envelope::from_reply_with_memory(&with, true).unwrap();
+        assert_eq!(env.intent().unwrap().gas_limit, 200000);
+        assert_eq!(mem.as_deref(), Some("saw 2500"));
+        let na = "```guard\n{\"noAction\": true, \"reason\": \"flat\", \"memory\": \"\"}\n```";
+        let (env, _, mem) = Envelope::from_reply_with_memory(na, true).unwrap();
+        assert!(env.intent().is_none());
+        assert_eq!(mem.as_deref(), Some(""));
+        let (_, _, mem) =
+            Envelope::from_reply_with_memory(&format!("```guard\n{INTENT}\n```"), true).unwrap();
+        assert_eq!(mem, None);
+        assert!(Envelope::from_reply_with_memory(
+            "```guard\n{\"noAction\": true, \"memory\": 3}\n```",
+            true
+        )
+        .is_err());
     }
 }

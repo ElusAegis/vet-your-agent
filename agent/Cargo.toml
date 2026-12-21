@@ -39,3 +39,4 @@ tiny-keccak = { version = "2", features = ["keccak"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
+axum = { workspace = true }

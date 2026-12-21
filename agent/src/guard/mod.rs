@@ -25,6 +25,7 @@ pub mod context;
 pub mod envelope;
 pub mod eth;
 pub mod request;
+pub mod trace;
 
 use crate::guard::actions::{
     build_menu, check_menu_params, Asset, Candidate, MenuParams, SWAP_SIGNATURE,
@@ -37,6 +38,7 @@ use crate::guard::context::{
 use crate::guard::envelope::Envelope;
 use crate::guard::eth::{hex0x, selector, Address};
 use crate::guard::request::{presentation_problems, ApiShape};
+use crate::guard::trace::{MemoryStore, TraceInputs, TraceOutcome, TracePlan};
 use crate::portfolio::PortfolioState;
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
@@ -115,11 +117,91 @@ struct Run<'a> {
     /// After a failed run, how long to wait before re-polling the feed
     /// ([`REPLY_TIMEOUT`]; shorter in tests).
     repoll_after: std::time::Duration,
+    /// Trace v1 (the AID has a `trace` section).
+    trace: Option<TraceSetup>,
+}
+
+/// Trace v1 settings fixed across slots (guard docs/TRACE.md).
+struct TraceSetup {
+    plan: TracePlan,
+    verifier: Address,
+    rpc_url: String,
+    witnesses: Vec<String>,
+    logs_from_block: u64,
+    store: MemoryStore,
 }
 
 fn required<'a, T>(v: &'a Option<T>, name: &str) -> Result<&'a T> {
     v.as_ref()
         .with_context(|| format!("GUARD mode needs `{name}` (agent.toml [guard] or flag)"))
+}
+
+/// Trace v1 setup: with an AID `trace` section, the TraceVerifier, an RPC
+/// endpoint and the plan for the account are required.
+fn trace_setup(s: &Settings, aid: &Aid, out_dir: &Path) -> Result<Option<TraceSetup>> {
+    let g = &s.guard;
+    let Some(t) = &aid.doc.trace else {
+        if g.trace_verifier.is_some() {
+            warn!("trace_verifier is set but the AID has no trace section: running untraced");
+        }
+        return Ok(None);
+    };
+    let verifier = Address::parse(g.trace_verifier.as_deref().context(
+        "the AID has a trace section: give the TraceVerifier (--trace-verifier or [guard] trace_verifier)",
+    )?)
+    .context("trace_verifier")?;
+    let rpc_url = g
+        .rpc_url
+        .clone()
+        .context("trace mode reads the chain: give --rpc-url")?;
+    if g.block_number.is_some() {
+        bail!(
+            "trace mode pins the latest block over RPC; drop the offline block (block_number, ...)"
+        );
+    }
+    let account = Address::parse(required(&g.account, "account")?)?;
+    let plan = t.plan(&account).context("aid.trace")?;
+    let witnesses = g.observe_witnesses.clone().unwrap_or_default();
+    let oracles = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s.kind, trace::StepKind::Oracle(_)))
+        .count();
+    if oracles > 0 && witnesses.is_empty() {
+        bail!("aid.trace has {oracles} oracle step(s): give the witnesses' URLs (--observe-witness, repeatable)");
+    }
+    info!(
+        "  trace v1: verifier {}, planHash {}, {} step(s), memory up to {} bytes, {} witness URL(s)",
+        verifier.to_hex(),
+        hex0x(&plan.hash),
+        plan.steps.len(),
+        plan.max_memory_bytes,
+        witnesses.len()
+    );
+    Ok(Some(TraceSetup {
+        plan,
+        verifier,
+        rpc_url,
+        witnesses,
+        logs_from_block: g.trace_logs_from_block.unwrap_or(0),
+        store: MemoryStore::new(out_dir.join("memory")),
+    }))
+}
+
+/// `--print-plan`: the AID trace plan for `[guard] account` as JSON (plan
+/// hash for `TraceVerifier.configure`, toolIds, step inputs).
+pub fn print_plan(s: &Settings) -> Result<()> {
+    let aid = Aid::load(required(&s.guard.aid, "aid")?)?;
+    let t = aid
+        .doc
+        .trace
+        .as_ref()
+        .context("the AID has no trace section")?;
+    let account = Address::parse(required(&s.guard.account, "account")?)?;
+    let mut d = t.plan(&account).context("aid.trace")?.describe(&account);
+    d["aidHash"] = json!(aid.hash_hex());
+    println!("{}", serde_json::to_string_pretty(&d)?);
+    Ok(())
 }
 
 /// Refuse the public test notary unless explicitly allowed (spec v1.1 rule 9).
@@ -312,7 +394,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         bail!("GUARD mode needs at least two [[portfolio.assets]] with addresses");
     }
 
-    let run = Run {
+    let mut run = Run {
         s,
         host_key,
         repoll_after: REPLY_TIMEOUT,
@@ -331,8 +413,10 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
             .out_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from("guard-out")),
+        trace: None,
         aid,
     };
+    run.trace = trace_setup(s, &run.aid, &run.out_dir)?;
 
     check_menu_params(&run.menu, &run.assets).context("checking the [guard] trade menu")?;
     match &run.aid.swap_policy {
@@ -448,7 +532,7 @@ impl Run<'_> {
         let block = self.block().await?;
         let (not_before, deadline) =
             plan_window(block.timestamp, now(), freshness, g.validity_secs)?;
-        let ctx = GuardContext::new(
+        let mut ctx = GuardContext::new(
             *required(&g.chain_id, "chain_id")?,
             required(&g.account, "account")?,
             required(&g.identity_registry, "identity_registry")?,
@@ -481,7 +565,48 @@ impl Run<'_> {
             .into_iter()
             .filter(|c| self.aid.allows_intent(&c.intent.target, &c.intent.data))
             .collect();
-        let user = build_user_message(&ctx, &outputs, &candidates);
+        // Trace v1: memory, reads at the pinned block, witness observations;
+        // traceHead in the context line, the rendered block in the message.
+        let prepared = match &self.trace {
+            Some(t) => {
+                let account = Address::parse(&ctx.account)?;
+                let x = TraceInputs {
+                    rpc_url: &t.rpc_url,
+                    verifier: t.verifier,
+                    chain_id: ctx.chain_id,
+                    account,
+                    slot,
+                    aid_hash: self.aid.hash,
+                    block: ctx.block.number,
+                    not_before: ctx.not_before,
+                    deadline: ctx.deadline,
+                    store: &t.store,
+                    witnesses: &t.witnesses,
+                    logs_from_block: t.logs_from_block,
+                    http: reqwest::Client::new(),
+                };
+                let p = trace::prepare(&t.plan, &x)
+                    .await
+                    .with_context(|| format!("trace for slot {slot}"))?;
+                ctx.input_commitment = hex0x(&p.trace_head);
+                let bundle = p.bundle(ctx.chain_id, &account, slot, &self.aid.hash, &t.verifier);
+                let path = p.write_bundle(&slot_dir, &bundle)?;
+                info!(
+                    "  trace head {} ({} steps), bundle {}",
+                    ctx.input_commitment,
+                    p.plan.steps.len(),
+                    path.display()
+                );
+                Some(p)
+            }
+            None => None,
+        };
+        let user = match &prepared {
+            Some(p) => {
+                build_traced_user_message(&ctx, &p.rendered, p.max_memory_bytes, &candidates)
+            }
+            None => build_user_message(&ctx, &outputs, &candidates),
+        };
         info!(
             "  {} candidate actions, request message {} bytes",
             candidates.len(),
@@ -653,8 +778,21 @@ impl Run<'_> {
         };
 
         // Decode and check the envelope
-        let (envelope, block_text) = Envelope::from_reply(&reply)
-            .with_context(|| format!("model reply for slot {slot}:\n{reply}"))?;
+        let (envelope, block_text, reply_memory) =
+            Envelope::from_reply_with_memory(&reply, prepared.is_some())
+                .with_context(|| format!("model reply for slot {slot}:\n{reply}"))?;
+        // Trace v1: memory written by the reply and the outcome's commitment.
+        let traced = prepared.as_ref().map(|p| {
+            TraceOutcome::from_reply(
+                &p.trace_head,
+                &p.mem_root_prev,
+                reply_memory.as_deref(),
+                p.max_memory_bytes,
+            )
+        });
+        if let Some(o) = &traced {
+            problems.extend(o.problems.iter().cloned());
+        }
         let chosen: Option<&Candidate> = envelope
             .intent()
             .and_then(|i| candidates.iter().find(|c| &c.intent == i));
@@ -765,6 +903,23 @@ impl Run<'_> {
             "modelReply": reply,
             "createdAt": now(),
         });
+        let mut manifest = manifest;
+        if let (Some(p), Some(o), Some(t)) = (&prepared, &traced, &self.trace) {
+            manifest["trace"] = json!({
+                "version": trace::TRACE_VERSION,
+                "traceVerifier": t.verifier.to_hex(),
+                "planHash": hex0x(&p.plan.hash),
+                "blockNumber": p.block,
+                "traceHead": hex0x(&p.trace_head),
+                "memRootPrev": hex0x(&p.mem_root_prev),
+                "memoryWritten": o.memory_written,
+                "newMemory": o.new_memory,
+                "memRootNew": hex0x(&o.mem_root_new),
+                "inputCommitment": hex0x(&o.input_commitment),
+                "maxMemoryBytes": p.max_memory_bytes,
+                "bundle": trace::BUNDLE_FILE,
+            });
+        }
         std::fs::create_dir_all(&slot_dir)?;
         std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
         if !accepted {
@@ -773,6 +928,19 @@ impl Run<'_> {
                 manifest_path.display(),
                 problems.join("; ")
             );
+        }
+        // Trace v1: keep the new memory text (content-addressed: it is used
+        // only once the outcome lands and memoryRoot(account) points at it).
+        if let (Some(o), Some(t)) = (&traced, &self.trace) {
+            if let Some(m) = &o.new_memory {
+                if let Some(p) = t.store.save(&Address::parse(&ctx.account)?, m)? {
+                    info!(
+                        "  memory for the next slot: {} (root {})",
+                        p.display(),
+                        hex0x(&o.mem_root_new)
+                    );
+                }
+            }
         }
         info!(
             "  slot {slot}: {} -> {}",
@@ -1163,9 +1331,34 @@ pub fn build_user_message(
     outputs: &[ToolOutput],
     menu: &[Candidate],
 ) -> String {
+    build_message(ctx, None, outputs, menu)
+}
+
+/// Trace v1: the user message with the rendered `GUARD-TRACE` block right
+/// after the context line (one blank line before and after it), no host
+/// tool data (the trace is the data), and the memory instructions.
+pub fn build_traced_user_message(
+    ctx: &GuardContext,
+    rendered: &str,
+    memory_max_bytes: u32,
+    menu: &[Candidate],
+) -> String {
+    build_message(ctx, Some((rendered, memory_max_bytes)), &[], menu)
+}
+
+fn build_message(
+    ctx: &GuardContext,
+    trace: Option<(&str, u32)>,
+    outputs: &[ToolOutput],
+    menu: &[Candidate],
+) -> String {
     let mut m = String::new();
     m.push_str(&ctx.line());
     m.push_str("\n\n");
+    if let Some((block, _)) = trace {
+        m.push_str(block);
+        m.push_str("\n\n");
+    }
     m.push_str(&format!(
         "Decide the action for slot {} (valid from {} until {}).\n\n",
         ctx.slot, ctx.not_before, ctx.deadline
@@ -1185,6 +1378,14 @@ pub fn build_user_message(
 To do nothing, answer with a ```guard block containing {\"noAction\": true, \"reason\": \"<short reason>\"}. \
 Write at most a few sentences of reasoning before the block and nothing after it.\n\n",
     );
+    if let Some((_, max)) = trace {
+        m.push_str(&format!(
+            "Memory: the memory: line of the GUARD-TRACE block is the note you left in the previous slot. \
+To leave a note for the next slot, add a \"memory\" string of at most {max} bytes (UTF-8) to the JSON in the guard block, \
+next to \"intent\" or \"noAction\" (for example {{\"intent\": {{...}}, \"memory\": \"...\"}}); \
+without it your memory stays as it is, and \"\" clears it.\n\n"
+        ));
+    }
     for c in menu {
         m.push_str(&format!("CANDIDATE {} {}\n", c.id, c.envelope_json()));
     }
@@ -1372,6 +1573,51 @@ mod tests {
         // Never there: None after the second poll.
         let never = || async { Ok(None) };
         assert_eq!(poll_start(never, true, REPLY_TIMEOUT).await.unwrap(), None);
+    }
+
+    #[test]
+    fn traced_message_has_the_block_after_the_context_line() {
+        use crate::guard::context::Block;
+        let block = Block::new(
+            7,
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+            1_700_000_000,
+        )
+        .unwrap();
+        let mut ctx = GuardContext::new(
+            31337,
+            "0x00000000000000000000000000000000000000aa",
+            "0x00000000000000000000000000000000000000bb",
+            "1",
+            [0x22; 32],
+            4,
+            1_700_000_000,
+            1_700_000_600,
+            block,
+        )
+        .unwrap();
+        let out = ToolOutput {
+            name: "coingecko".into(),
+            data: "{}".into(),
+            fetch_time_ms: 0,
+        };
+        let plain = build_user_message(&ctx, std::slice::from_ref(&out), &[]);
+        assert!(plain.contains("## coingecko data"));
+        assert!(!plain.contains("GUARD-TRACE") && !plain.contains("\"memory\""));
+        ctx.input_commitment = hex0x(&[0x33; 32]);
+        let rendered = "GUARD-TRACE-BEGIN v1\nmemory: \"\"\nstep 1 p = 1.000000\nGUARD-TRACE-END";
+        let m = build_traced_user_message(&ctx, rendered, 1024, &[]);
+        assert!(m.starts_with(&format!(
+            "{}\n\n{rendered}\n\nDecide the action for slot 4",
+            ctx.line()
+        )));
+        assert!(ctx.line().ends_with(&format!(
+            "blockNumber=7 inputCommitment={}",
+            hex0x(&[0x33; 32])
+        )));
+        assert_eq!(m.matches("GUARD-TRACE-BEGIN v1").count(), 1);
+        assert!(!m.contains("## coingecko data"));
+        assert!(m.contains("\"memory\" string of at most 1024 bytes"));
     }
 
     #[test]

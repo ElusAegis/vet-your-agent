@@ -99,3 +99,7 @@ rpc_url = "http://127.0.0.1:8545"
 # block_hash = "0x..."
 # block_timestamp = 1700000000
 out_dir = "guard-out"
+# Trace v1 (an AID with a "trace" section, see docs/guard-trace.md):
+# trace_verifier = "0x..."                     # TraceVerifier (also --trace-verifier)
+# observe_witnesses = ["http://127.0.0.1:7061", "http://127.0.0.1:7062"]   # POST <url>/observe
+# trace_logs_from_block = 0                    # where to search MemoryWritten logs
