@@ -223,6 +223,7 @@ missing `temperature`/`max_tokens`, more than one user message, a
 | `guardBlock`, `envelope` | the block's text as the model wrote it, and its decoding |
 | `chosenCandidate`, `candidates` | menu bookkeeping (only permitted candidates are listed) |
 | `portfolioBefore`, `portfolioAfter`, `modelReply`, `createdAt` | inputs and effect |
+| `trace` | trace v1 only: `planHash`, `blockNumber`, `traceHead`, `memRootPrev`, `memoryWritten`, `newMemory`, `memRootNew`, the outcome's `inputCommitment`, and the bundle file (`trace-bundle.json`) |
 
 The attester should rely only on the presentation (and the AID); the manifest
 is a convenience index.
@@ -617,6 +618,19 @@ Spec: guard `docs/session-witness-spec.md`. For an account whose
 - Vectors: `cli/src/tlsn/session_label/witness.rs` (`v1_3_test_vectors`),
   shared with the guard contracts and attester. Integration test with three
   real witnesses: `notary/tests/session_log.rs` (`witness_quorum_admission`).
+
+## Trace v1: tool proofs, trace chaining and memory
+
+With a `trace` section in the AID (guard `docs/TRACE.md`) each slot runs a
+fixed tool plan instead of host-supplied data: `chain.read` steps are
+`eth_call`s at the pinned block (re-checked by the `TraceVerifier` at
+execution), `oracle` steps are k-of-n witness-signed values (`guard-witness`
+`POST /observe`, median), and the agent's memory is read from its on-chain
+root and written by the model's guard block (`"memory": "..."`). The
+GUARD-CONTEXT `inputCommitment=` then carries the trace head, the user message
+carries a rendered `GUARD-TRACE` block, and `slot-<n>/trace-bundle.json` holds
+what attesters cannot derive. Flags: `--trace-verifier`, `--observe-witness`
+(repeatable), `--print-plan`. See [guard-trace.md](guard-trace.md).
 
 ## Running it
 
