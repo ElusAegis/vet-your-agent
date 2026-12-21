@@ -134,7 +134,7 @@ pub async fn notarize<S: NotaryIo>(
             // seen before. Without either this is upstream `accept()`.
             let check = policy.replay_cache.clone().map(|c| {
                 tlsn::verifier::ClientRandomCheck(std::sync::Arc::new(move |cr: &[u8; 32]| {
-                    c.check_and_insert(cr)
+                    c.check_in_async(cr)
                 }))
             });
             match (client_random, check) {

@@ -65,6 +65,10 @@ pub struct Settings {
     /// GUARD session label v1.4 ([notary] ack_mode = "client"): the host
     /// collects the witness acks and binds them into the TLS client random
     pub client_acks: Option<ai_passport::ClientAcks>,
+    /// GUARD v1.4: `--abandon-slot`
+    pub abandon_slot: bool,
+    /// GUARD v1.4: abandon after an incomplete attempt (not `--no-abandon`)
+    pub auto_abandon: bool,
 }
 
 pub const ALL_TOOLS: &[&str] = &["portfolio", "coingecko", "polymarket"];
@@ -266,6 +270,8 @@ impl Settings {
                 .or(file.notary.expected_session_secs)
                 .unwrap_or(ai_passport::session_label::DEFAULT_EXPECTED_SESSION_SECS),
             allow_plaintext_notary: args.allow_plaintext_notary,
+            abandon_slot: args.abandon_slot,
+            auto_abandon: !args.no_abandon,
             client_acks: match file.notary.ack_mode.as_deref().unwrap_or("notary") {
                 "notary" => None,
                 "client" => {

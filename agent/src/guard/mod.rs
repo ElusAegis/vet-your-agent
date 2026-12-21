@@ -422,11 +422,29 @@ impl Run<'_> {
         let freshness = &self.aid.doc.freshness;
         let slot_dir = self.out_dir.join(format!("slot-{slot}"));
         let manifest_path = slot_dir.join("manifest.json");
+        if s.abandon_slot {
+            // Decided or not: the outcome was not submitted and cannot be.
+            return self.abandon(&slot_dir, &self.own_label(slot)?, true).await;
+        }
         if manifest_path.exists() {
             if !s.force {
                 bail!(
                     "{} exists: slot {slot} was already decided (submit it so nextSlot() advances; the attester accepts one outcome per slot; --force to overwrite)",
                     manifest_path.display()
+                );
+            }
+            // v1.4: the slot's one signed request lives in the slot directory;
+            // moving it aside would let this run sign a second (slashable).
+            if s.client_acks.is_some()
+                && slot_dir
+                    .join(ai_passport::session_label::client_acks::request_file_name(
+                        &self.own_label(slot)?,
+                    ))
+                    .exists()
+            {
+                bail!(
+                    "--force: slot {slot} holds a signed v1.4 request; a second attempt for the slot is \
+                     slashable (reportHostRecount). Submit the decided outcome, or abandon the slot"
                 );
             }
             // Keep everything (the notary's SessionStart in particular: it is
@@ -572,9 +590,15 @@ impl Run<'_> {
         let presentations = match with_input_source(source, prover.run(&config)).await {
             Ok(p) => p,
             Err(e) => {
-                if let (Some(label), Some(hk), None) = (label, &self.host_key, &s.client_acks) {
-                    self.after_failed_session(&slot_dir, &label, &hk.address, &e)
-                        .await;
+                match (label, &self.host_key, &s.client_acks) {
+                    (Some(label), Some(hk), None) => {
+                        self.after_failed_session(&slot_dir, &label, &hk.address, &e)
+                            .await
+                    }
+                    (Some(label), Some(_), Some(c)) if c.reuse.is_none() => {
+                        self.after_failed_client_acks(&slot_dir, &label).await
+                    }
+                    _ => {}
                 }
                 return Err(e);
             }
@@ -873,6 +897,76 @@ impl Run<'_> {
                  configured / not ours): check the notary's session feed"
             ),
             None => {}
+        }
+    }
+
+    /// This slot's own label (no test override).
+    fn own_label(&self, slot: u64) -> Result<SessionLabel> {
+        let g = &self.s.guard;
+        Ok(SessionLabel {
+            chain_id: *required(&g.chain_id, "chain_id")?,
+            account: Address::parse(required(&g.account, "account")?)?.0,
+            slot,
+        })
+    }
+
+    /// v1.4: abandon `label` (`client_acks::abandon_attempt`); returns the
+    /// abandon file.
+    async fn abandon(
+        &self,
+        slot_dir: &Path,
+        label: &SessionLabel,
+        held_complete: bool,
+    ) -> Result<PathBuf> {
+        use ai_passport::session_label::client_acks::{
+            abandon_attempt, abandon_file_name, ClientAckClient,
+        };
+        let c = self
+            .s
+            .client_acks
+            .as_ref()
+            .context("abandoning a slot needs [notary] ack_mode = \"client\"")?;
+        let hk = self.host_key.as_ref().context("the host key")?;
+        let client = ClientAckClient::new(c.witnesses.clone(), c.timeout)?;
+        let rpc = session_label::RpcChainView::new(&c.rpc_url)?;
+        let rec = abandon_attempt(slot_dir, label, hk, &client, Some(&rpc), held_complete).await?;
+        let p = slot_dir.join(abandon_file_name(label));
+        warn!(
+            "  {label} ABANDONED (abandonSlot {}): {} target(s) counted the attempt; record {}",
+            rec.tx.as_deref().unwrap_or("not sent"),
+            rec.counted_by.len(),
+            p.display()
+        );
+        Ok(p)
+    }
+
+    /// v1.4, after a failed run: an incomplete attempt (the signed request
+    /// saved, no complete bundle) is abandoned at once (never retried); a
+    /// complete one may be retried with the same bundle.
+    async fn after_failed_client_acks(&self, slot_dir: &Path, label: &SessionLabel) {
+        use ai_passport::session_label::client_acks::{
+            abandon_file_name, request_file_name, ClientAckBundle,
+        };
+        if slot_dir.join(ClientAckBundle::file_name(label)).exists() {
+            warn!(
+                "  {label}: the attempt is complete and saved ({}); rerun to retry the notary session with \
+                 the same acks. If the notary refuses its client random as already used (front-run, or a \
+                 connection that failed after the notary recorded it), run --abandon-slot",
+                ClientAckBundle::file_name(label)
+            );
+            return;
+        }
+        if !slot_dir.join(request_file_name(label)).exists()
+            || slot_dir.join(abandon_file_name(label)).exists()
+        {
+            return;
+        }
+        if !self.s.auto_abandon {
+            warn!("  {label}: incomplete attempt NOT abandoned (--no-abandon)");
+            return;
+        }
+        if let Err(e) = self.abandon(slot_dir, label, false).await {
+            warn!("  {label}: abandoning the incomplete attempt failed: {e:#}");
         }
     }
 

@@ -42,15 +42,22 @@ use std::time::Duration;
 
 pub const WITNESS_REQUEST_V4_TYPE: &str = "WitnessRequestV4(uint256 chainId,address account,uint64 slot,address host,uint64 drandRound,bytes32 attemptNonce,address[] targets,uint64 issuedAt)";
 pub const SESSION_WITNESS_V4_TYPE: &str = "SessionWitnessV4(uint256 chainId,address account,uint64 slot,address host,uint64 drandRound,bytes32 attemptNonce,bytes32 targets,uint64 issuedAt,bytes32 share,uint32 count,uint64 witnessedAt)";
+/// What a feed shows of an ack while its request is still replayable (the
+/// share, the ack's signature and the host's signature withheld): enough for
+/// an attester to wait, not enough to compute the client random.
+pub const SESSION_WITNESS_NOTICE_V4_TYPE: &str = "SessionWitnessNoticeV4(uint256 chainId,address account,uint64 slot,address host,bytes32 request,uint32 count,uint64 issuedAt,uint64 witnessedAt)";
 pub const ABANDON_SLOT_TYPE: &str =
     "AbandonSlot(uint256 chainId,address account,uint64 slot,address host)";
 /// Domain tag of the v1.4 client random.
 pub const CLIENT_RANDOM_V4_DOMAIN: &[u8] = b"GUARD-TLS-CR-v4";
 /// Refusal prefix when the host did not get an ack from every target.
 pub const NO_ACK_QUORUM: &str = "no client ack quorum";
-/// Feeds withhold the host's request signature this long after
-/// `max(issuedAt, witnessedAt)` (as v1.3: no witness within the skew still
-/// accepts the request when it appears).
+/// Feeds withhold an ack (its share and signature) and the host's request
+/// signature this long after `max(issuedAt, witnessedAt)`, showing only a
+/// signed [`ClientAckNotice`]: no witness within the skew still accepts the
+/// request when it appears, and nobody but the host and the targets can
+/// compute the client random before the host has used it (front-running a
+/// notary's replay cache).
 pub const FEED_WITHHOLD_SECS: u64 = 2 * WITNESS_MAX_SKEW;
 /// How long the host waits for its targets.
 pub const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -325,12 +332,73 @@ impl ClientAck {
         now <= self.issued_at.max(self.witnessed_at) + FEED_WITHHOLD_SECS
     }
 
-    /// As a feed shows it at `now`.
-    pub fn for_feed(mut self, now: u64) -> Self {
-        if self.replayable(now) {
-            self.host_signature.clear();
+    /// The notice a feed shows instead of this ack while it is withheld.
+    pub fn notice(&self, signer: &SessionSigner) -> Result<ClientAckNotice> {
+        let mut n = ClientAckNotice {
+            witness: self.witness,
+            label: self.label,
+            host: self.host,
+            request: self.request_digest(),
+            count: self.count,
+            issued_at: self.issued_at,
+            witnessed_at: self.witnessed_at,
+            signature: String::new(),
+        };
+        n.signature = hex0x(&signer.sign_digest(&n.digest())?);
+        Ok(n)
+    }
+}
+
+/// A witness-signed `SessionWitnessNoticeV4`: "I counted request `request`
+/// for this label as `count`", published while the ack itself is withheld.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientAckNotice {
+    #[serde(with = "addr_hex")]
+    pub witness: [u8; 20],
+    #[serde(flatten)]
+    pub label: SessionLabel,
+    #[serde(with = "addr_hex")]
+    pub host: [u8; 20],
+    /// The EIP-712 digest of the counted `WitnessRequestV4`.
+    #[serde(with = "hex_bytes")]
+    pub request: [u8; 32],
+    pub count: u32,
+    pub issued_at: u64,
+    pub witnessed_at: u64,
+    pub signature: String,
+}
+
+impl ClientAckNotice {
+    pub fn digest(&self) -> [u8; 32] {
+        let mut s = Vec::with_capacity(9 * 32);
+        s.extend_from_slice(&keccak256(SESSION_WITNESS_NOTICE_V4_TYPE.as_bytes()));
+        s.extend_from_slice(&u64_word(self.label.chain_id));
+        s.extend_from_slice(&addr_word(&self.label.account));
+        s.extend_from_slice(&u64_word(self.label.slot));
+        s.extend_from_slice(&addr_word(&self.host));
+        s.extend_from_slice(&self.request);
+        s.extend_from_slice(&u64_word(self.count as u64));
+        s.extend_from_slice(&u64_word(self.issued_at));
+        s.extend_from_slice(&u64_word(self.witnessed_at));
+        eip712(&self.label, &keccak256(&s))
+    }
+
+    pub fn verify_signature(&self) -> Result<()> {
+        let signer = recover(&self.digest(), &parse_signature(&self.signature)?)?;
+        if signer != self.witness {
+            bail!(
+                "v4 notice signed by {}, not witness {}",
+                hex0x(&signer),
+                hex0x(&self.witness)
+            );
         }
-        self
+        Ok(())
+    }
+
+    /// When the witness publishes the ack itself.
+    pub fn release(&self) -> u64 {
+        self.issued_at.max(self.witnessed_at) + FEED_WITHHOLD_SECS
     }
 }
 
@@ -532,6 +600,263 @@ impl ClientAckBundle {
     }
 }
 
+// ================================================================ host side: persistence and abandon
+
+/// The host's signed request for `label`, saved fsync'ed BEFORE it is sent
+/// to any witness (`client-acks-<chainId>-<account>-<slot>-request.json`).
+/// While it exists the host never signs another request for the label: a
+/// rerun re-sends this one (a witness answers a request it already counted
+/// with its original ack), so a crash between the first POST and the bundle
+/// cannot turn into two host-signed attempts (`reportHostRecount`).
+pub fn request_file_name(label: &SessionLabel) -> String {
+    format!(
+        "{BUNDLE_PREFIX}-{}-{}-{}-request.json",
+        label.chain_id,
+        hex0x(&label.account),
+        label.slot
+    )
+}
+
+/// The host's signed `AbandonSlot` for `label` and what its feeds showed
+/// (`client-acks-<chainId>-<account>-<slot>-abandon.json`).
+pub fn abandon_file_name(label: &SessionLabel) -> String {
+    format!(
+        "{BUNDLE_PREFIX}-{}-{}-{}-abandon.json",
+        label.chain_id,
+        hex0x(&label.account),
+        label.slot
+    )
+}
+
+/// Create `path` (never overwriting), write `bytes`, fsync it and its
+/// directory.
+pub fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("file without a directory")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(bytes)
+        .and_then(|_| f.sync_all())
+        .with_context(|| format!("writing {}", path.display()))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))?;
+    Ok(())
+}
+
+impl ClientAckRequest {
+    /// Persist (fsync'ed) as this label's one request in `dir`; fails if
+    /// the label already has one.
+    pub fn save_new(&self, dir: &Path) -> Result<PathBuf> {
+        let path = dir.join(request_file_name(&self.label()));
+        write_new_synced(&path, &serde_json::to_vec_pretty(self)?)?;
+        Ok(path)
+    }
+
+    /// The label's saved request in `dir`, if any (signature checked).
+    pub fn load(dir: &Path, label: &SessionLabel) -> Result<Option<Self>> {
+        let path = dir.join(request_file_name(label));
+        let b = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let r: Self =
+            serde_json::from_slice(&b).with_context(|| format!("parsing {}", path.display()))?;
+        r.verify()
+            .with_context(|| format!("{}: bad signature", path.display()))?;
+        if r.label() != *label {
+            bail!("{} is for {}, not {label}", path.display(), r.label());
+        }
+        Ok(Some(r))
+    }
+}
+
+impl ClientAckBundle {
+    /// The label's saved complete bundle in `dir`, if any (self-checked).
+    pub fn load(dir: &Path, label: &SessionLabel) -> Result<Option<Self>> {
+        let path = dir.join(Self::file_name(label));
+        let b = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let b: Self =
+            serde_json::from_slice(&b).with_context(|| format!("parsing {}", path.display()))?;
+        b.check_self()
+            .with_context(|| format!("{}", path.display()))?;
+        if b.request.label() != *label {
+            bail!(
+                "{} is for {}, not {label}",
+                path.display(),
+                b.request.label()
+            );
+        }
+        Ok(Some(b))
+    }
+}
+
+/// ABI calldata of `abandonSlot(uint64 slot, bytes hostSignature)`.
+pub fn abandon_calldata(slot: u64, sig: &[u8; 65]) -> Vec<u8> {
+    let mut d = Vec::with_capacity(4 + 6 * 32);
+    d.extend_from_slice(&super::chain::selector("abandonSlot(uint64,bytes)"));
+    d.extend_from_slice(&u64_word(slot));
+    d.extend_from_slice(&u64_word(64));
+    d.extend_from_slice(&u64_word(65));
+    d.extend_from_slice(sig);
+    d.extend_from_slice(&[0u8; 31]);
+    d
+}
+
+/// What [`abandon_attempt`] did (also saved as the abandon file).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AbandonRecord {
+    #[serde(flatten)]
+    pub label: SessionLabel,
+    #[serde(with = "addr_hex")]
+    pub host: [u8; 20],
+    #[serde(with = "hex_bytes")]
+    pub request: [u8; 32],
+    /// Targets whose feed shows the request counted (ack or notice).
+    #[serde(with = "addr_vec")]
+    pub counted_by: Vec<[u8; 20]>,
+    /// Targets whose feed could not be read.
+    #[serde(with = "addr_vec")]
+    pub unreadable: Vec<[u8; 20]>,
+    /// Whether the host held a complete bundle (`--abandon-slot` after a
+    /// burnt client random).
+    pub held_complete_bundle: bool,
+    /// `0x` hex of the host's `AbandonSlot` signature.
+    pub signature: String,
+    /// `0x` hex calldata of `abandonSlot(slot, signature)` (anyone may relay).
+    pub calldata: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx: Option<String>,
+}
+
+/// The honest host's way out of a slot it cannot complete (guard
+/// `docs/session-witness-v4.md` section 4): never retry. Wait until
+/// `issuedAt + FEED_WITHHOLD_SECS + 1` (no witness accepts the request any
+/// more and the feeds publish every ack), read the targets' feeds (logged:
+/// a complete attempt the host never held means a target withheld or
+/// forwarded; a report then only pauses the account), sign `AbandonSlot`,
+/// save the abandon file (fsync'ed) and, with `rpc`, send `abandonSlot` from
+/// the host key. With a saved complete bundle it refuses unless
+/// `held_complete` (a bundle whose client random was burnt at the notary:
+/// abandoning it is a dispute that pauses the account, never a slash).
+pub async fn abandon_attempt(
+    dir: &Path,
+    label: &SessionLabel,
+    host: &SessionSigner,
+    client: &ClientAckClient,
+    rpc: Option<&super::chain::RpcChainView>,
+    held_complete: bool,
+) -> Result<AbandonRecord> {
+    use super::chain::ChainView;
+    let path = dir.join(abandon_file_name(label));
+    if path.exists() {
+        bail!("{label} was already abandoned ({})", path.display());
+    }
+    let req = ClientAckRequest::load(dir, label)?;
+    let bundle = ClientAckBundle::load(dir, label)?;
+    if bundle.is_some() && !held_complete {
+        bail!(
+            "{label}: this host holds a complete ack bundle; retry the notary session with it instead \
+             (abandoning it pauses the account if anyone reports the bundle)"
+        );
+    }
+    let mut counted_by = Vec::new();
+    let mut unreadable = Vec::new();
+    if let Some(r) = &req {
+        if r.host != host.address {
+            bail!(
+                "{label}: the saved request is by {}, not this host",
+                hex0x(&r.host)
+            );
+        }
+        let at = r.issued_at + FEED_WITHHOLD_SECS + 1;
+        let now = super::unix_now();
+        if at > now {
+            tracing::info!(
+                "GUARD v1.4 {label}: waiting {} s (issuedAt + {FEED_WITHHOLD_SECS} s) before abandoning",
+                at - now
+            );
+            tokio::time::sleep(Duration::from_secs(at - now)).await;
+        }
+        let d = r.digest();
+        for t in &r.targets {
+            match client.feed(t, label).await {
+                Ok(f) if f.counted(t, &d) => counted_by.push(*t),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!("GUARD v1.4 {label}: feed of {} unreadable: {e:#}", hex0x(t));
+                    unreadable.push(*t);
+                }
+            }
+        }
+        if counted_by.len() == r.targets.len() && bundle.is_none() {
+            tracing::warn!(
+                "GUARD v1.4 {label}: every target's feed shows the attempt counted, but this host never got \
+                 every ack: a target withheld its ack (or forwarded the request). Abandoning anyway; a report \
+                 of the complete attempt pauses the account (dispute), it cannot slash the bond"
+            );
+        } else {
+            tracing::info!(
+                "GUARD v1.4 {label}: {} of {} targets counted the attempt; abandoning",
+                counted_by.len(),
+                r.targets.len()
+            );
+        }
+    }
+    let sig = host.sign_digest(&abandon_digest(label, &host.address))?;
+    let mut rec = AbandonRecord {
+        label: *label,
+        host: host.address,
+        request: req.as_ref().map_or([0; 32], ClientAckRequest::digest),
+        counted_by,
+        unreadable,
+        held_complete_bundle: bundle.is_some(),
+        signature: hex0x(&sig),
+        calldata: hex0x(&abandon_calldata(label.slot, &sig)),
+        tx: None,
+    };
+    write_new_synced(&path, &serde_json::to_vec_pretty(&rec)?)?;
+    if let Some(rpc) = rpc {
+        let next = rpc
+            .slot_state(&label.account, rpc.block_number().await?)
+            .await?
+            .next_slot;
+        if next != label.slot {
+            bail!(
+                "{label}: the account's nextSlot is {next}; not sending abandonSlot (saved in {})",
+                path.display()
+            );
+        }
+        let tx = rpc
+            .send_call(
+                host,
+                &label.account,
+                &abandon_calldata(label.slot, &sig),
+                Duration::from_secs(60),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "sending abandonSlot({}) (anyone may relay the calldata in {})",
+                    label.slot,
+                    path.display()
+                )
+            })?;
+        tracing::info!("GUARD v1.4 {label}: abandonSlot sent ({tx})");
+        rec.tx = Some(tx);
+    }
+    Ok(rec)
+}
+
 // ================================================================ witness log (v4)
 
 #[derive(Serialize, Deserialize)]
@@ -659,18 +984,33 @@ impl ClientAckLog {
         g.by_request.get(&req.digest()).map(|&i| g.acks[i].clone())
     }
 
-    /// The feed of `label` at `now`, newest first.
-    pub fn feed_for(&self, label: &SessionLabel, now: u64) -> Vec<ClientAck> {
+    /// The feed of `label` at `now`, newest first: released acks (with the
+    /// host's signature) and, for acks still replayable, only a notice signed
+    /// by `signer` (this witness): no share, no ack signature, no host
+    /// signature.
+    pub fn feed_for(
+        &self,
+        label: &SessionLabel,
+        now: u64,
+        signer: &SessionSigner,
+    ) -> Result<ClientAckFeed> {
+        if signer.address != self.witness {
+            bail!(
+                "feed signer {} is not this log's witness",
+                hex0x(&signer.address)
+            );
+        }
+        let mut f = ClientAckFeed::default();
         let g = self.read();
-        g.by_label
-            .get(&label.key())
-            .map(|ix| {
-                ix.iter()
-                    .rev()
-                    .map(|&i| g.acks[i].clone().for_feed(now))
-                    .collect()
-            })
-            .unwrap_or_default()
+        for &i in g.by_label.get(&label.key()).into_iter().flatten().rev() {
+            let a = &g.acks[i];
+            if a.replayable(now) {
+                f.notices.push(a.notice(signer)?);
+            } else {
+                f.acks.push(a.clone());
+            }
+        }
+        Ok(f)
     }
 
     /// Count `req` and sign its ack, or return the ack of an identical
@@ -742,11 +1082,27 @@ pub struct ClientAckReply {
     pub error: Option<String>,
 }
 
-/// `GET /v1/witness/v4/<chainId>/<account>/<slot>` answer.
-#[derive(Serialize, Deserialize)]
+/// `GET /v1/witness/v4/<chainId>/<account>/<slot>` answer: released acks and
+/// notices of withheld ones ([`FEED_WITHHOLD_SECS`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientAckFeed {
     pub acks: Vec<ClientAck>,
+    #[serde(default)]
+    pub notices: Vec<ClientAckNotice>,
+}
+
+impl ClientAckFeed {
+    /// Whether `witness` counted the request with digest `request` (a
+    /// released ack or a notice, signatures checked).
+    pub fn counted(&self, witness: &[u8; 20], request: &[u8; 32]) -> bool {
+        self.acks.iter().any(|a| {
+            &a.witness == witness && &a.request_digest() == request && a.verify_signature().is_ok()
+        }) || self
+            .notices
+            .iter()
+            .any(|n| &n.witness == witness && &n.request == request && n.verify_signature().is_ok())
+    }
 }
 
 /// The host's connections to the witnesses (`0xADDR=URL`).
@@ -877,7 +1233,7 @@ impl ClientAckClient {
     }
 
     /// A target's feed for `label` (what an attester and the host read).
-    pub async fn feed(&self, witness: &[u8; 20], label: &SessionLabel) -> Result<Vec<ClientAck>> {
+    pub async fn feed(&self, witness: &[u8; 20], label: &SessionLabel) -> Result<ClientAckFeed> {
         let url = self
             .endpoints
             .get(witness)
@@ -895,7 +1251,7 @@ impl ClientAckClient {
             .error_for_status()?
             .json()
             .await?;
-        Ok(f.acks)
+        Ok(f)
     }
 }
 
@@ -1006,6 +1362,83 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn one_request_per_slot_and_abandon() {
+        let dir = std::env::temp_dir().join(format!("v4host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = vector_bundle();
+        let label = b.request.label();
+        assert!(ClientAckRequest::load(&dir, &label).unwrap().is_none());
+        b.request.save_new(&dir).unwrap();
+        // Never a second request file for the label (a rerun re-sends this one).
+        assert!(b.request.save_new(&dir).is_err());
+        assert_eq!(
+            ClientAckRequest::load(&dir, &label).unwrap().as_ref(),
+            Some(&b.request)
+        );
+        let other = SessionLabel { slot: 8, ..label };
+        std::fs::copy(
+            dir.join(request_file_name(&label)),
+            dir.join(request_file_name(&other)),
+        )
+        .unwrap();
+        assert!(ClientAckRequest::load(&dir, &other).is_err());
+        let host = SessionSigner::new(&HOST_KEY).unwrap();
+        let client = ClientAckClient::new(HashMap::new(), Duration::from_millis(100)).unwrap();
+        // A complete bundle is retried, not abandoned, unless the host says it
+        // is burnt (--abandon-slot).
+        b.save(&dir).unwrap();
+        assert!(abandon_attempt(&dir, &label, &host, &client, None, false)
+            .await
+            .is_err());
+        let rec = abandon_attempt(&dir, &label, &host, &client, None, true)
+            .await
+            .unwrap();
+        assert!(rec.held_complete_bundle);
+        assert_eq!(rec.request, b.request.digest());
+        assert_eq!(rec.unreadable.len(), 2);
+        let sig = parse_signature(&rec.signature).unwrap();
+        assert_eq!(
+            recover(&abandon_digest(&label, &host.address), &sig).unwrap(),
+            host.address
+        );
+        let cd = hex::decode(rec.calldata.trim_start_matches("0x")).unwrap();
+        assert_eq!(cd.len(), 4 + 6 * 32);
+        assert_eq!(
+            &cd[..4],
+            &super::super::chain::selector("abandonSlot(uint64,bytes)")
+        );
+        assert_eq!(cd[4 + 31], 7);
+        assert_eq!(&cd[4 + 96..4 + 96 + 65], &sig[..]);
+        // Once.
+        assert!(abandon_attempt(&dir, &label, &host, &client, None, true)
+            .await
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notice_vector() {
+        let b = vector_bundle();
+        let (_, s) = &signers()[0];
+        let n = b.acks[0].notice(s).unwrap();
+        assert_eq!(
+            hex0x(&keccak256(SESSION_WITNESS_NOTICE_V4_TYPE.as_bytes())),
+            VECTOR_NOTICE_TYPEHASH
+        );
+        assert_eq!(hex0x(&n.digest()), VECTOR_NOTICE_DIGEST);
+        assert_eq!(n.signature, VECTOR_NOTICE_SIGNATURE);
+        assert_eq!(hex0x(&n.request), VECTOR_REQUEST_DIGEST);
+        n.verify_signature().unwrap();
+        assert_eq!(n.release(), 1_766_000_001 + FEED_WITHHOLD_SECS);
+    }
+
+    pub(crate) const VECTOR_NOTICE_TYPEHASH: &str =
+        "0x6b7c93a89b566beb8c3f835ecbf06838332b30ee2ef14799113fa60511cd5baf";
+    pub(crate) const VECTOR_NOTICE_DIGEST: &str =
+        "0xebbc5dbcbca97cc8984311b279550ff1a69cab34a3773c19ba99dc02fd7bf35a";
+    pub(crate) const VECTOR_NOTICE_SIGNATURE: &str = "0x60bdf8fe2fa4c56d28ced1493a73249502494692f98b2f5e1f70a53b3435f5e22f13cba751f53a9fd1d823858a61538774d73564f8120e33d09a6308ae5527761b";
+
     pub(crate) const VECTOR_CLIENT_RANDOM: &str =
         "0x22641069934a80cca9f010a265547de6a96e139fa31f896a58a4bafb04416712";
     pub(crate) const VECTOR_ACK_DIGEST: &str =
@@ -1067,10 +1500,23 @@ pub(crate) mod tests {
             )
             .unwrap();
             assert_eq!(log.record(&r2, s, &secret, 1_766_000_003).unwrap().count, 2);
-            let feed = log.feed_for(&b.request.label(), 1_766_000_010);
-            assert!(feed.iter().all(|a| a.host_signature.is_empty()));
-            let feed = log.feed_for(&b.request.label(), 1_766_000_100);
-            assert!(feed.iter().all(|a| a.host_signed(&host.address)));
+            // Within the window: notices only (no share, no signatures to
+            // build the client random from), newest first.
+            let feed = log.feed_for(&b.request.label(), 1_766_000_010, s).unwrap();
+            assert!(feed.acks.is_empty());
+            assert_eq!(feed.notices.len(), 2);
+            assert_eq!(feed.notices[0].count, 2);
+            assert_eq!(feed.notices[1].request, b.request.digest());
+            assert!(feed.notices.iter().all(|n| n.verify_signature().is_ok()));
+            assert!(feed.counted(&s.address, &b.request.digest()));
+            let json = serde_json::to_string(&feed).unwrap();
+            assert!(!json.contains(&hex0x(&b.acks[0].share)[2..]), "{json}");
+            assert!(log
+                .feed_for(&b.request.label(), 1_766_000_010, &host)
+                .is_err());
+            let feed = log.feed_for(&b.request.label(), 1_766_000_100, s).unwrap();
+            assert!(feed.notices.is_empty());
+            assert!(feed.acks.iter().all(|a| a.host_signed(&host.address)));
         }
         let log = ClientAckLog::open(&path, s.address).unwrap();
         assert_eq!(log.count(&b.request.label()), 2);

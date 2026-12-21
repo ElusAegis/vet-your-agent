@@ -435,17 +435,18 @@ async fn witness_v4(
     }
 }
 
-/// GET /v1/witness/v4/<chainId>/<account>/<slot>: every v4 ack for the label, newest first (the host's request
-/// signature withheld while the request is replayable).
+/// GET /v1/witness/v4/<chainId>/<account>/<slot>: every v4 ack for the label, newest first; while a request is
+/// replayable only a signed notice of its count (no share, no ack or host signature: nobody can compute the client
+/// random before the host has used it).
 async fn one_v4(State(st): State<St>, Path((c, a, n)): Path<(String, String, String)>) -> Response {
     let Some(log) = &st.w.log_v4 else {
         return bad(StatusCode::NOT_FOUND, "no v4 log".into());
     };
     match format!("{c}:{a}:{n}").parse::<SessionLabel>() {
-        Ok(l) => Json(ClientAckFeed {
-            acks: log.feed_for(&l, unix_now()),
-        })
-        .into_response(),
+        Ok(l) => match log.feed_for(&l, unix_now(), &st.w.signer) {
+            Ok(f) => Json::<ClientAckFeed>(f).into_response(),
+            Err(e) => bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        },
         Err(e) => bad(StatusCode::BAD_REQUEST, format!("{e:#}")),
     }
 }

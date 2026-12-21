@@ -16,6 +16,13 @@
 //! The cache narrows the trust in the notary to "never notarise the same
 //! client random twice"; it cannot be used to choose which acks a session
 //! uses (the notary never sees the acks, only their hash inside the random).
+//!
+//! Growth: 65 bytes per session, all kept in memory and on disk (about 6.5 MB
+//! per 100,000 sessions). An entry older than the attesters'
+//! `--max-session-age` plus a margin (an hour, say) can no longer yield an
+//! accepted outcome, so the file may be pruned OFFLINE (notary stopped) by
+//! dropping its oldest lines; online pruning is not implemented (it would
+//! need timestamps per line and a rewrite under the lock).
 
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
@@ -110,6 +117,20 @@ impl ReplayCache {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// [`Self::check_and_insert`] from async code (the MPC-TLS follower's
+    /// synchronous callback): on a multi-threaded tokio runtime the blocking
+    /// lock + fsync runs under `block_in_place`, so the worker's other tasks
+    /// (other sessions' MPC traffic) move to another thread meanwhile.
+    pub fn check_in_async(&self, cr: &[u8; 32]) -> std::result::Result<(), String> {
+        use tokio::runtime::{Handle, RuntimeFlavor};
+        match Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.check_and_insert(cr))
+            }
+            _ => self.check_and_insert(cr),
+        }
     }
 
     /// Refuse a client random seen before; otherwise record it (fsync'ed)

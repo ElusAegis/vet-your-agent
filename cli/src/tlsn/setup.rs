@@ -224,18 +224,27 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
     Ok((io, Some(start)))
 }
 
-/// Session label v1.4 (guard `docs/session-witness-v4.md`): take the latest
-/// drand round, choose the targets (the `k` lowest-address witnesses of the
-/// account that answer), sign a `WitnessRequestV4` with a fresh attempt
-/// nonce, collect EVERY target's count-1 ack, derive the client random and
-/// save the bundle (fsync'ed) before anything is sent to the notary. Without
-/// every target's ack the attempt is incomplete: the slot must not be
-/// retried (a second host-signed attempt is slashable); the host abandons it
-/// (`abandonSlot`) once the feeds show the attempt never completed. The
-/// failed request is saved next to the bundle (`client-acks-...-failed`).
+/// Session label v1.4 (guard `docs/session-witness-v4.md`): one attempt per
+/// slot, persisted so that no rerun can make a second one.
+///
+/// * A saved complete bundle for the slot (`client-acks-...json`) is used
+///   again: retrying the notary session with the same attempt is allowed (a
+///   notary with a replay cache refuses it if it already ran).
+/// * Else a saved signed request (`client-acks-...-request.json`) is sent
+///   again, identical: a witness that counted it returns its original ack.
+/// * Else: take the latest drand round, choose the targets (the `k`
+///   lowest-address witnesses of the account that answer), sign a
+///   `WitnessRequestV4` with a fresh attempt nonce and SAVE IT (fsync'ed)
+///   before the first POST; then collect EVERY target's count-1 ack.
+///
+/// With every ack, the bundle is saved (fsync'ed) before the notary is
+/// contacted. Without, the attempt is incomplete: the caller abandons the
+/// slot (`client_acks::abandon_attempt`) and never signs a second request.
 async fn collect_client_acks(g: &GuardSession) -> Result<ClientAckBundle> {
     use super::session_label::chain::{ChainView, RpcChainView};
-    use super::session_label::client_acks::{ClientAckClient, ClientAckRequest, ACK_MODE_CLIENT};
+    use super::session_label::client_acks::{
+        abandon_file_name, ClientAckClient, ClientAckRequest, ACK_MODE_CLIENT,
+    };
     use super::session_label::DrandClient;
     let c = g.client_acks.as_ref().expect("checked by the caller");
     if let Some(p) = &c.reuse {
@@ -262,67 +271,94 @@ async fn collect_client_acks(g: &GuardSession) -> Result<ClientAckBundle> {
         }
         return Ok(b);
     }
+    let dir = g.start_dir.as_ref().context(
+        "GUARD v1.4 needs a directory to persist the signed request before it is sent (start_dir)",
+    )?;
+    anyhow::ensure!(
+        !dir.join(abandon_file_name(&g.label)).exists(),
+        "GUARD v1.4 {}: this host abandoned the slot ({}); nothing to run",
+        g.label,
+        abandon_file_name(&g.label)
+    );
+    if let Some(b) = ClientAckBundle::load(dir, &g.label)? {
+        anyhow::ensure!(
+            b.request.host == g.host_key.address,
+            "the saved bundle is by another host"
+        );
+        tracing::warn!(
+            "GUARD v1.4 {}: using this slot's saved complete bundle again (attempt {}, client random {}): \
+             a retry of the same attempt",
+            g.label,
+            hex0x(&b.request.attempt_nonce),
+            hex0x(&b.client_random)
+        );
+        return Ok(b);
+    }
     if let Some(chain) = &g.drand_chain {
         chain.check_test_beacon(
             g.allow_test_beacon,
             "--guard-allow-test-beacon (agent: --allow-test-beacon)",
         )?;
     }
-    let period = g.drand_chain.as_ref().map_or(QUICKNET_PERIOD, |c| c.period);
-    g.budget.check(period)?;
-    let chain = RpcChainView::new(&c.rpc_url)?;
-    let block = chain.block_number().await?;
-    let (wp, mode) = tokio::try_join!(
-        chain.witness_policy(&g.label.account, block),
-        chain.ack_mode(&g.label.account, block)
-    )?;
-    let wp = wp.unwrap_or_default();
-    anyhow::ensure!(
-        wp.enabled() && mode == ACK_MODE_CLIENT,
-        "account {} has no client-bound witness policy (threshold {}, ackMode {mode})",
-        hex0x(&g.label.account),
-        wp.threshold
-    );
-    let drand = DrandClient::connect(&c.drand_url, g.drand_chain.clone()).await?;
-    let beacon = drand.fetch(None).await.context("latest drand round")?;
     let client = ClientAckClient::new(c.witnesses.clone(), c.timeout)?;
-    let targets = client.choose_targets(&wp).await?;
-    let nonce: [u8; 32] = rand::random();
-    let req = ClientAckRequest::sign(
-        &g.host_key,
-        &g.label,
-        beacon.round,
-        beacon.signature,
-        nonce,
-        targets,
-        unix_now(),
-    )?;
-    let t0 = std::time::Instant::now();
-    let acks = match client.collect(&req).await {
-        Ok(a) => a,
-        Err(e) => {
-            if let Some(dir) = &g.start_dir {
-                let p = dir.join(format!(
-                    "client-acks-{}-{}-{}-failed.json",
-                    g.label.chain_id,
-                    hex0x(&g.label.account),
-                    g.label.slot
-                ));
-                std::fs::create_dir_all(dir).ok();
-                std::fs::write(
-                    &p,
-                    serde_json::to_vec_pretty(
-                        &serde_json::json!({"request": req, "error": format!("{e:#}")}),
-                    )?,
-                )
-                .ok();
-            }
-            return Err(e.context(format!(
-                "GUARD v1.4 slot {}: the attempt is incomplete; do not retry this slot (a second attempt is                  slashable): abandon it (abandonSlot) once the targets' feeds show it never completed",
-                g.label
-            )));
+    let req = match ClientAckRequest::load(dir, &g.label)? {
+        Some(r) => {
+            anyhow::ensure!(
+                r.host == g.host_key.address,
+                "the saved request is by another host"
+            );
+            tracing::warn!(
+                "GUARD v1.4 {}: re-sending this slot's saved request (attempt {}, issuedAt {}); a new one is \
+                 never signed",
+                g.label,
+                hex0x(&r.attempt_nonce),
+                r.issued_at
+            );
+            r
+        }
+        None => {
+            let period = g.drand_chain.as_ref().map_or(QUICKNET_PERIOD, |c| c.period);
+            g.budget.check(period)?;
+            let chain = RpcChainView::new(&c.rpc_url)?;
+            let block = chain.block_number().await?;
+            let (wp, mode) = tokio::try_join!(
+                chain.witness_policy(&g.label.account, block),
+                chain.ack_mode(&g.label.account, block)
+            )?;
+            let wp = wp.unwrap_or_default();
+            anyhow::ensure!(
+                wp.enabled() && mode == ACK_MODE_CLIENT,
+                "account {} has no client-bound witness policy (threshold {}, ackMode {mode})",
+                hex0x(&g.label.account),
+                wp.threshold
+            );
+            let drand = DrandClient::connect(&c.drand_url, g.drand_chain.clone()).await?;
+            let beacon = drand.fetch(None).await.context("latest drand round")?;
+            let targets = client.choose_targets(&wp).await?;
+            let nonce: [u8; 32] = rand::random();
+            let req = ClientAckRequest::sign(
+                &g.host_key,
+                &g.label,
+                beacon.round,
+                beacon.signature,
+                nonce,
+                targets,
+                unix_now(),
+            )?;
+            // Persisted before any witness sees it: the one request of the slot.
+            let p = req.save_new(dir)?;
+            debug!("signed request saved to {}", p.display());
+            req
         }
     };
+    let t0 = std::time::Instant::now();
+    let acks = client.collect(&req).await.map_err(|e| {
+        e.context(format!(
+            "GUARD v1.4 slot {}: the attempt is incomplete; it is never retried with a new request (a second \
+             attempt is slashable): the host abandons the slot (abandonSlot)",
+            g.label
+        ))
+    })?;
     let bundle = ClientAckBundle::new(req, acks)?;
     info!(
         "GUARD v1.4 {}: {} acks in {} ms (drand round {}, attempt {}), clientRandom {}",
@@ -333,10 +369,8 @@ async fn collect_client_acks(g: &GuardSession) -> Result<ClientAckBundle> {
         hex0x(&bundle.request.attempt_nonce),
         hex0x(&bundle.client_random)
     );
-    if let Some(dir) = &g.start_dir {
-        let p = bundle.save(dir)?;
-        debug!("client ack bundle saved to {}", p.display());
-    }
+    let p = bundle.save(dir)?;
+    debug!("client ack bundle saved to {}", p.display());
     Ok(bundle)
 }
 

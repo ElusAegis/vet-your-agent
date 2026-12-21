@@ -258,6 +258,140 @@ impl RpcChainView {
     }
 }
 
+/// Minimal RLP (byte strings and lists) for a legacy EIP-155 transaction.
+fn rlp_bytes(b: &[u8], out: &mut Vec<u8>) {
+    if b.len() == 1 && b[0] < 0x80 {
+        out.push(b[0]);
+    } else {
+        rlp_len(b.len(), 0x80, out);
+        out.extend_from_slice(b);
+    }
+}
+
+fn rlp_len(n: usize, base: u8, out: &mut Vec<u8>) {
+    if n < 56 {
+        out.push(base + n as u8);
+    } else {
+        let be = n.to_be_bytes();
+        let be = &be[be.iter().position(|&x| x != 0).unwrap_or(be.len() - 1)..];
+        out.push(base + 55 + be.len() as u8);
+        out.extend_from_slice(be);
+    }
+}
+
+/// A big-endian integer without leading zeros (zero is the empty string).
+fn rlp_uint(be: &[u8], out: &mut Vec<u8>) {
+    let i = be.iter().position(|&x| x != 0).unwrap_or(be.len());
+    rlp_bytes(&be[i..], out);
+}
+
+fn rlp_list(items: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(items.len() + 9);
+    rlp_len(items.len(), 0xc0, &mut out);
+    out.extend_from_slice(items);
+    out
+}
+
+/// A signed legacy (EIP-155) transaction calling `to` with `value` and `data`.
+#[allow(clippy::too_many_arguments)]
+pub fn signed_legacy_tx(
+    signer: &super::SessionSigner,
+    chain_id: u64,
+    nonce: u64,
+    gas_price: u128,
+    gas: u64,
+    to: &[u8; 20],
+    value: u128,
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    let head = |out: &mut Vec<u8>| {
+        rlp_uint(&nonce.to_be_bytes(), out);
+        rlp_uint(&gas_price.to_be_bytes(), out);
+        rlp_uint(&gas.to_be_bytes(), out);
+        rlp_bytes(to, out);
+        rlp_uint(&value.to_be_bytes(), out);
+        rlp_bytes(data, out);
+    };
+    let mut unsigned = Vec::new();
+    head(&mut unsigned);
+    rlp_uint(&chain_id.to_be_bytes(), &mut unsigned);
+    rlp_uint(&[], &mut unsigned);
+    rlp_uint(&[], &mut unsigned);
+    let sig = signer.sign_digest(&keccak256(&rlp_list(&unsigned)))?;
+    let v = chain_id
+        .checked_mul(2)
+        .and_then(|x| x.checked_add(35 + (sig[64] - 27) as u64))
+        .context("chain id too large")?;
+    let mut signed = Vec::new();
+    head(&mut signed);
+    rlp_uint(&v.to_be_bytes(), &mut signed);
+    rlp_uint(&sig[..32], &mut signed);
+    rlp_uint(&sig[32..64], &mut signed);
+    Ok(rlp_list(&signed))
+}
+
+impl RpcChainView {
+    /// Send a transaction from `signer` (its own key pays the gas) calling
+    /// `to` with `data`, and wait up to `wait` for its receipt. Returns the
+    /// transaction hash; fails if it reverted (`eth_estimateGas` reverting
+    /// fails first, nothing is sent).
+    pub async fn send_call(
+        &self,
+        signer: &super::SessionSigner,
+        to: &[u8; 20],
+        data: &[u8],
+        wait: Duration,
+    ) -> Result<String> {
+        let from = hex0x(&signer.address);
+        let chain_id = hex_u64(&self.rpc("eth_chainId", json!([])).await?, "eth_chainId")?;
+        let nonce = hex_u64(
+            &self
+                .rpc("eth_getTransactionCount", json!([from, "pending"]))
+                .await?,
+            "eth_getTransactionCount",
+        )?;
+        let gp = self.rpc("eth_gasPrice", json!([])).await?;
+        let gas_price = u128::from_str_radix(
+            gp.as_str()
+                .context("eth_gasPrice: not a string")?
+                .trim_start_matches("0x"),
+            16,
+        )
+        .context("eth_gasPrice")?;
+        let est = hex_u64(
+            &self
+                .rpc(
+                    "eth_estimateGas",
+                    json!([{"from": from, "to": hex0x(to), "data": hex0x(data)}]),
+                )
+                .await?,
+            "eth_estimateGas",
+        )?;
+        let gas = est + est / 4 + 10_000;
+        let raw = signed_legacy_tx(signer, chain_id, nonce, gas_price, gas, to, 0, data)?;
+        let hash = self
+            .rpc("eth_sendRawTransaction", json!([hex0x(&raw)]))
+            .await?
+            .as_str()
+            .context("eth_sendRawTransaction: no hash")?
+            .to_string();
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let r = self.rpc("eth_getTransactionReceipt", json!([hash])).await?;
+            if !r.is_null() {
+                if r["status"].as_str() != Some("0x1") {
+                    bail!("transaction {hash} reverted");
+                }
+                return Ok(hash);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!("transaction {hash} not mined within {} s", wait.as_secs());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
 fn hex_u64(v: &Value, what: &str) -> Result<u64> {
     let s = v
         .as_str()
@@ -367,6 +501,30 @@ impl ChainView for RpcChainView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn eip155_example_transaction() {
+        // The EIP-155 specification's example.
+        let k = super::super::SessionSigner::new(&[0x46; 32]).unwrap();
+        let raw = signed_legacy_tx(
+            &k,
+            1,
+            9,
+            20_000_000_000,
+            21_000,
+            &[0x35; 20],
+            1_000_000_000_000_000_000,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            hex0x(&raw),
+            "0xf86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a76400008025a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83"
+        );
+        let mut long = Vec::new();
+        rlp_bytes(&[7u8; 60], &mut long);
+        assert_eq!(&long[..2], &[0xb8, 60]);
+    }
+
     use super::*;
 
     #[test]

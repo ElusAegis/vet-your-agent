@@ -1254,8 +1254,8 @@ impl Witness {
     /// Session label v1.4 (guard `docs/session-witness-v4.md`): check a
     /// host-signed `WitnessRequestV4`, count it per label and sign the ack.
     /// Cheap checks first (chain, the host's ECDSA signature, this witness
-    /// among the targets, issuedAt within [`WITNESS_MAX_SKEW`]); an identical
-    /// request already counted is answered from the log; then the CACHED
+    /// among the targets); an identical request already counted is answered
+    /// from the log (at any time); issuedAt within [`WITNESS_MAX_SKEW`]; then the CACHED
     /// policy (sessionHost, witness set) pre-filters; then the drand round
     /// (BLS, fresh at issuedAt) and, at one block, sessionPolicy(),
     /// witnessPolicy(), ackMode() == 1, paused() and nextSlot() decide.
@@ -1285,14 +1285,18 @@ impl Witness {
                 hex0x(&me)
             );
         }
+        // An identical request already counted gets its original ack at any
+        // time (it counts nothing): a host that crashed after sending can
+        // recover its acks. Only the host and the targets know the request
+        // before the feeds publish it.
+        if let Some(a) = log.counted(req) {
+            return Ok(a);
+        }
         if req.issued_at.abs_diff(now) > WITNESS_MAX_SKEW {
             bail!(
                 "issuedAt {} is more than {WITNESS_MAX_SKEW} s from the witness's clock {now}",
                 req.issued_at
             );
-        }
-        if let Some(a) = log.counted(req) {
-            return Ok(a);
         }
         let check = |p: Option<SessionPolicy>, w: Option<WitnessPolicy>| -> Result<()> {
             let p = p.with_context(|| format!("{} is not a GuardAccount", hex0x(&req.account)))?;
@@ -1989,6 +1993,68 @@ pub(crate) mod tests {
         )
         .with_clock(|| MOCK_NOW);
         (chain, wit, path)
+    }
+
+    /// v1.4: a counted request is answered with its original ack at any
+    /// time (a host that crashed can recover its acks), a new one only
+    /// within the skew; the feed shows a signed notice, not the ack, while
+    /// the request is replayable.
+    #[tokio::test]
+    async fn v4_replay_returns_the_original_ack_after_the_skew() {
+        use super::super::client_acks::{ClientAckLog, ClientAckRequest};
+        fn later() -> u64 {
+            MOCK_NOW + 100
+        }
+        let (chain, wit, path) = mock_witness("v4replay");
+        *chain.ack_mode.lock().unwrap() = 1;
+        let me = wit.signer.clone();
+        let v4path = path.with_extension("v4.jsonl");
+        std::fs::remove_file(&v4path).ok();
+        let log = Arc::new(ClientAckLog::open(&v4path, me.address).unwrap());
+        let wit = wit.with_log_v4(log.clone());
+        let local = super::super::LocalBeacon::new(
+            &super::super::drand::LOCAL_TEST_SECRET,
+            MOCK_NOW - 300,
+            3,
+        )
+        .unwrap();
+        let b = local
+            .latest_at(MOCK_NOW)
+            .unwrap()
+            .verify(&local.info.verifier().unwrap())
+            .unwrap();
+        let mut targets: Vec<[u8; 20]> = witnesses().iter().map(|s| s.address).collect();
+        targets.sort();
+        let host = SessionSigner::new(&HOST_KEY).unwrap();
+        let sign = |nonce: u8, at: u64| {
+            ClientAckRequest::sign(
+                &host,
+                &vector_label(),
+                b.round,
+                b.signature,
+                [nonce; 32],
+                targets.clone(),
+                at,
+            )
+            .unwrap()
+        };
+        let r = sign(1, MOCK_NOW);
+        let a = wit.handle_v4(&r).await.unwrap();
+        assert_eq!(a.count, 1);
+        let f = log.feed_for(&vector_label(), MOCK_NOW + 1, &me).unwrap();
+        assert!(f.acks.is_empty() && f.notices.len() == 1);
+        // Later (past the skew), over the same log.
+        let (chain2, wit2, path2) = mock_witness("v4replay2");
+        *chain2.ack_mode.lock().unwrap() = 1;
+        let wit2 = wit2.with_log_v4(log.clone()).with_clock(later);
+        assert_eq!(wit2.handle_v4(&r).await.unwrap(), a);
+        let e = wit2.handle_v4(&sign(2, MOCK_NOW)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("issuedAt"), "{e:#}");
+        assert_eq!(log.count(&vector_label()), 1);
+        drop((wit, wit2, log));
+        for p in [path, path2, v4path] {
+            std::fs::remove_file(p).ok();
+        }
     }
 
     /// The test notary's request for `account` (slot 7, junk drand).
