@@ -1,3 +1,4 @@
+pub mod connection;
 pub mod disclosure;
 pub mod notarise;
 pub mod notary;

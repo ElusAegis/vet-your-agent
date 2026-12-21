@@ -1,4 +1,7 @@
-use super::notary::{notarize, NotaryPolicy, NotarySignature};
+pub use super::connection::PeerConnection;
+use super::notary::{
+    notarize, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
+};
 use super::roots::{extra_root_certs, root_store};
 use super::session_label::drand::QUICKNET_PERIOD;
 use super::session_label::{
@@ -27,7 +30,7 @@ use tracing::{debug, info};
 pub struct ProverSession {
     pub prover_task: JoinHandle<tlsn::Result<Prover<state::Committed>>>,
     pub handle: SessionHandle,
-    pub driver_task: JoinHandle<tlsn::Result<BoxedNotaryIo>>,
+    pub connection: PeerConnection<BoxedNotaryIo>,
     pub server_name: String,
     pub signature: NotarySignature,
     /// The notary's signed SessionStart, when a GUARD label was admitted.
@@ -52,20 +55,25 @@ pub async fn setup(
     let (notary_io, session_start) = connect_notary(nc).await?;
     let session = Session::new(notary_io);
     let (driver, mut handle) = session.split();
-    let driver_task = tokio::spawn(driver);
+    let mut connection = PeerConnection::new("notary", tokio::spawn(driver));
 
     let new_prover = handle.new_prover(ProverConfig::builder().build()?)?;
-    let prover = match &session_start {
-        // v1.2: the ClientHello random is the notary's (vendored tlsn patch);
-        // the notary refuses any other.
-        Some(start) => {
-            new_prover
-                .commit_with_client_random(mpc_config, start.checked_entropy()?.client_random)
-                .await
-        }
-        None => new_prover.commit(mpc_config).await,
-    }
-    .map_err(|e| notary_setup_error(nc, e.into()))?;
+    let client_random = session_start
+        .as_ref()
+        .map(|start| start.checked_entropy().map(|e| e.client_random))
+        .transpose()?;
+    let commit = async {
+        Ok(match client_random {
+            // v1.2: the ClientHello random is the notary's (vendored tlsn
+            // patch); the notary refuses any other.
+            Some(cr) => new_prover.commit_with_client_random(mpc_config, cr).await?,
+            None => new_prover.commit(mpc_config).await?,
+        })
+    };
+    let prover = connection
+        .run(commit)
+        .await
+        .map_err(|e| notary_setup_error(nc, e))?;
     debug!("Prover setup complete!");
 
     // Open a socket to the application server.
@@ -88,16 +96,16 @@ pub async fn setup(
 
     let prover_task = tokio::spawn(prover.into_future());
 
-    let (request_sender, connection) = hyper::client::conn::http1::handshake(tls_connection)
+    let (request_sender, http) = hyper::client::conn::http1::handshake(tls_connection)
         .await
         .context("Error establishing HTTP connection")?;
-    tokio::spawn(connection);
+    tokio::spawn(http);
 
     Ok((
         ProverSession {
             prover_task,
             handle,
-            driver_task,
+            connection,
             server_name: domain.to_string(),
             signature: nc.signature,
             session_start,
@@ -257,6 +265,8 @@ fn setup_ephemeral_notary(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
         signing_key,
         signatures: vec![NotarySignature::Secp256k1, NotarySignature::Secp256k1Eth],
         root_store: root_store()?,
+        max_streams: DEFAULT_MAX_STREAMS,
+        session_timeout: DEFAULT_SESSION_TIMEOUT,
     };
 
     tokio::spawn(async move {

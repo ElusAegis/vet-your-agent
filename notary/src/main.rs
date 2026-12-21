@@ -6,7 +6,10 @@
 //! (or `remote` when `--tls-cert/--tls-key` are given). With `--session-log`
 //! (GUARD session label) TLS is required.
 
-use ai_passport::notary::{notarize, root_store, NotaryPolicy, NotarySignature};
+use ai_passport::notary::{
+    notarize, root_store, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS,
+    DEFAULT_SESSION_TIMEOUT, MAX_STREAMS_LIMIT,
+};
 use ai_passport::session_label::{
     parse_address, Admission, ChainInfo, ChainView, DrandClient, RpcChainView, SessionLabel,
     SessionLog, SessionSigner, WitnessClient, FEED_MAX_LIMIT,
@@ -69,6 +72,18 @@ struct Args {
     /// Maximum bytes the prover may receive per session
     #[arg(long, env = "NOTARY_MAX_RECV", default_value_t = 64 * 1024)]
     max_recv: usize,
+
+    /// Live streams accepted per session (512 to 4096); one more ends the
+    /// session. A slow notary holds up to about 2350 at once; each can buffer
+    /// 256 KiB
+    #[arg(long, env = "NOTARY_MAX_STREAMS", default_value_t = DEFAULT_MAX_STREAMS, value_parser = parse_max_streams)]
+    max_streams: usize,
+
+    /// How long a session may take after its admission, in seconds,
+    /// including the server's replies; a session past it fails (and its GUARD
+    /// slot stays spent)
+    #[arg(long, env = "NOTARY_SESSION_TIMEOUT_SECS", default_value_t = DEFAULT_SESSION_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(1..))]
+    session_timeout_secs: u64,
 
     /// TLS certificate chain (PEM). Enables TLS together with --tls-key.
     #[arg(long, env = "NOTARY_TLS_CERT", requires = "tls_key")]
@@ -192,6 +207,9 @@ struct Args {
     allow_plaintext_sessions: bool,
 }
 
+/// Smallest --max-streams.
+const MIN_MAX_STREAMS: usize = 512;
+
 /// Feed requests served at once (more get 503).
 const FEED_CONCURRENCY: usize = 64;
 
@@ -237,6 +255,8 @@ async fn main() -> Result<()> {
             })
             .collect(),
         root_store: root_store()?,
+        max_streams: args.max_streams,
+        session_timeout: Duration::from_secs(args.session_timeout_secs),
     });
 
     if args.session_log.is_some() && args.tls_cert.is_none() {
@@ -593,6 +613,18 @@ mod feed {
         }))
         .into_response()
     }
+}
+
+/// Parses --max-streams: at least the mux default (512), at most what tlsn's
+/// receive window allows.
+fn parse_max_streams(value: &str) -> Result<usize, String> {
+    let streams: usize = value.parse().map_err(|e| format!("{e}"))?;
+    if !(MIN_MAX_STREAMS..=MAX_STREAMS_LIMIT).contains(&streams) {
+        return Err(format!(
+            "{streams} is not in {MIN_MAX_STREAMS}..={MAX_STREAMS_LIMIT}"
+        ));
+    }
+    Ok(streams)
 }
 
 fn tls_acceptor(cert: &PathBuf, key: &PathBuf) -> Result<TlsAcceptor> {

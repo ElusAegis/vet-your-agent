@@ -26,7 +26,10 @@ pub use verify::{inspect_presentation, presentation_client_random, PresentationS
 /// Verifier-as-notary implementation shared by the ephemeral notary and the
 /// standalone `notary` binary.
 pub mod notary {
-    pub use crate::tlsn::notary::{notarize, NotaryPolicy, NotarySignature};
+    pub use crate::tlsn::connection::{session_config, MAX_STREAMS_LIMIT};
+    pub use crate::tlsn::notary::{
+        notarize, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
+    };
     pub use crate::tlsn::roots::{root_store, EXTRA_ROOT_CA_ENV};
     pub use crate::tlsn::NotaryIo;
 }

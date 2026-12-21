@@ -254,6 +254,13 @@ test fixture key** (`notary/notary/notary.key`) instead; anyone can forge
 attestations with it, so use it only for local tests. The in-process
 `ephemeral` notary of `ai-passport prove` also uses a public test key.
 
+| Flag | Env | Default | Description |
+|------|-----|---------|-------------|
+| `--max-streams` | `NOTARY_MAX_STREAMS` | `3072` | Live streams per session (512 to 4096); one more ends the session |
+| `--session-timeout-secs` | `NOTARY_SESSION_TIMEOUT_SECS` | `900` | Longest session; an interactive `tls-single` chat is one session |
+
+`notary --help` lists every flag.
+
 ### Mock Model Server
 
 For testing without real API credentials. It serves `GET /v1/models`,

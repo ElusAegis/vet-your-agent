@@ -25,12 +25,14 @@ pub async fn notarise_session(
     let ProverSession {
         prover_task,
         handle,
-        driver_task,
+        mut connection,
         server_name,
         signature,
         session_start,
     } = session;
-    let mut prover = prover_task.await.context("prover task panicked")??;
+    let mut prover = connection
+        .run(async { Ok(prover_task.await.context("prover task panicked")??) })
+        .await?;
 
     // HttpTranscript is !Send, so keep it out of scope across awaits.
     let transcript_commit = {
@@ -83,7 +85,9 @@ pub async fn notarise_session(
         transcript_commitments,
         transcript_secrets,
         ..
-    } = prover.prove(&prove_config).await?;
+    } = connection
+        .run(async { Ok(prover.prove(&prove_config).await?) })
+        .await?;
 
     let prover_transcript = prover.transcript().clone();
     let tls_transcript = prover.tls_transcript().clone();
@@ -123,12 +127,11 @@ pub async fn notarise_session(
 
     // Close the MPC session and reclaim the raw notary connection.
     handle.close();
-    let mut socket = driver_task.await.context("session driver panicked")??;
+    let (mut socket, mut attestation_bytes) = connection.into_io().await?;
 
     socket.write_all(&bincode::serialize(&request)?).await?;
     socket.close().await?;
 
-    let mut attestation_bytes = Vec::new();
     socket.read_to_end(&mut attestation_bytes).await?;
     anyhow::ensure!(
         !attestation_bytes.is_empty(),

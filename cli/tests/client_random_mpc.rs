@@ -12,7 +12,11 @@
 //! - the server answers in chunks, each in its own TLS record -> the saved
 //!   presentation discloses every response byte, chunk framing included.
 
-use ai_passport::notary::{notarize, NotaryPolicy, NotarySignature};
+mod common;
+
+use ai_passport::notary::{
+    notarize, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
+};
 use ai_passport::presentation_client_random;
 use ai_passport::session_label::drand::LOCAL_TEST_SECRET;
 use ai_passport::session_label::{
@@ -20,26 +24,19 @@ use ai_passport::session_label::{
     SessionExtension, SessionLabel, SessionLog, SessionPolicy, SessionSigner, SessionStart,
     SlotState, VerifiedBeacon, EXTENSION_ID,
 };
-use ai_passport::setup::ProverSession;
 use ai_passport::{http_response::response_body, ApiProvider, Disclosure};
 use anyhow::Result;
-use http_body_util::BodyExt;
-use hyper_util::rt::TokioIo;
-use std::future::IntoFuture;
+use common::{roots, Exchange};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tlsn::attestation::presentation::Presentation;
 use tlsn::attestation::CryptoProvider;
-use tlsn::config::prover::ProverConfig;
-use tlsn::config::tls::TlsClientConfig;
 use tlsn::config::tls_commit::mpc::MpcTlsConfig;
-use tlsn::connection::ServerName;
 use tlsn::transcript::PartialTranscript;
 use tlsn::verifier::ServerCertVerifier;
-use tlsn::webpki::{CertificateDer, RootCertStore};
-use tlsn::Session;
-use tlsn_server_fixture_certs::{CA_CERT_DER, SERVER_CERT_DER, SERVER_DOMAIN, SERVER_KEY_DER};
-use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tlsn::SessionConfig;
+use tlsn_server_fixture_certs::SERVER_DOMAIN;
+use tokio_util::compat::TokioAsyncReadCompatExt;
 
 const NOTARY_KEY: [u8; 32] = [0x4e; 32];
 const HOST_KEY: [u8; 32] = [0x48; 32];
@@ -56,45 +53,6 @@ const CHUNKED: &[&str] = &[
     "4\r\n.2\"}\r\n",
     "0\r\n\r\n",
 ];
-
-fn roots() -> RootCertStore {
-    RootCertStore {
-        roots: vec![CertificateDer(CA_CERT_DER.to_vec())],
-    }
-}
-
-/// One TLS 1.2 HTTP exchange: read a request, write each part of `reply`, close.
-async fn tls_server(sock: tokio::io::DuplexStream, reply: &[&str]) -> Result<()> {
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS12])?
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![rustls::pki_types::CertificateDer::from(
-            SERVER_CERT_DER.to_vec(),
-        )],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(SERVER_KEY_DER.to_vec().into()),
-    )?;
-    let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(config))
-        .accept(sock)
-        .await?;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut req = Vec::new();
-    let mut buf = [0u8; 1024];
-    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = tls.read(&mut buf).await?;
-        anyhow::ensure!(n > 0, "client closed early");
-        req.extend_from_slice(&buf[..n]);
-    }
-    for part in reply {
-        tls.write_all(part.as_bytes()).await?;
-        tls.flush().await?;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    tls.shutdown().await?;
-    Ok(())
-}
 
 struct StaticChain(AccountState);
 
@@ -161,6 +119,8 @@ fn policy() -> NotaryPolicy {
         signing_key: NOTARY_KEY,
         signatures: vec![NotarySignature::Secp256k1Eth],
         root_store: roots(),
+        max_streams: DEFAULT_MAX_STREAMS,
+        session_timeout: DEFAULT_SESSION_TIMEOUT,
     }
 }
 
@@ -203,54 +163,23 @@ async fn run(
     let cr = tamper.unwrap_or(start.checked_entropy().unwrap().client_random);
 
     let prover = async {
-        let (driver, mut handle) =
-            Session::new(Box::new(io) as Box<dyn ai_passport::notary::NotaryIo>).split();
-        let driver_task = tokio::spawn(driver);
-        let mpc = MpcTlsConfig::builder()
-            .max_sent_data(4096)
-            .max_recv_data(16384)
-            .max_recv_data_online(16384)
-            .build()?;
-        let prover = handle
-            .new_prover(ProverConfig::builder().build()?)?
-            .commit_with_client_random(mpc, cr)
-            .await?;
-        let (server_io, server_sock) = tokio::io::duplex(1 << 16);
-        let server = tokio::spawn(tls_server(server_sock, reply));
-        let tls = TlsClientConfig::builder()
-            .server_name(ServerName::Dns(SERVER_DOMAIN.try_into()?))
-            .root_store(roots())
-            .build()?;
-        let (conn, prover) = prover.connect(tls, server_io.compat())?;
-        let prover_task = tokio::spawn(prover.into_future());
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(TokioIo::new(conn.compat())).await?;
-        tokio::spawn(connection);
-        let resp = sender
-            .send_request(
-                hyper::Request::get("/guard")
-                    .header("host", SERVER_DOMAIN)
-                    .header("connection", "close")
-                    .header("x-api-key", "secret")
-                    .body(String::new())?,
-            )
-            .await?;
-        let body = resp.into_body().collect().await?.to_bytes();
+        let exchange = Exchange {
+            mpc: MpcTlsConfig::builder()
+                .max_sent_data(4096)
+                .max_recv_data(16384)
+                .max_recv_data_online(16384)
+                .build()?,
+            request: hyper::Request::get("/guard")
+                .header("host", SERVER_DOMAIN)
+                .header("connection", "close")
+                .header("x-api-key", "secret")
+                .body(String::new())?,
+            reply: reply.iter().map(|part| part.to_string()).collect(),
+            session: SessionConfig::default(),
+        };
+        let (session, body) = common::exchange(io, exchange, Some(start.clone()), Some(cr)).await?;
         assert_eq!(body, BODY.as_bytes());
-        server.await??;
-        ai_passport::notarise::notarise_session(
-            ProverSession {
-                prover_task,
-                handle,
-                driver_task,
-                server_name: SERVER_DOMAIN.into(),
-                signature: NotarySignature::Secp256k1Eth,
-                session_start: Some(start.clone()),
-            },
-            disclosure,
-            &["x-api-key"],
-        )
-        .await
+        ai_passport::notarise::notarise_session(session, disclosure, &["x-api-key"]).await
     };
     let p = tokio::time::timeout(std::time::Duration::from_secs(600), prover)
         .await

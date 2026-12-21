@@ -504,9 +504,17 @@ feed.
   preamble read each have `--handshake-timeout-ms` (default 10 s), so idle
   connections are dropped and free their slot. Raise the process's
   file-descriptor limit above `--max-connections` plus the feed's 64.
+  An admitted session that takes longer than `--session-timeout-secs`
+  (default 900) fails and frees its connection. A session also fails, and
+  frees its connection, as soon as the prover's connection is lost. Either
+  way the slot stays spent.
   Only an empty `0x` result or a revert of `sessionPolicy()` means "not a
   GuardAccount" (cached); malformed data and other RPC errors are refused
   and not cached.
+- **Streams.** A session accepts at most `--max-streams` (default 3072,
+  512 to 4096) live streams; one more ends it. The prover does not wait for
+  the notary while it proves, so a notary under load holds up to about 2350
+  streams at once, for any transcript size. Each stream can buffer 256 KiB.
 - **Stale-cache stranding.** The policy cache (`--session-policy-ttl-ms`,
   default 3 s) can strand an account for up to that long: after the root
   replaces its sessionHost the OLD host is still admitted and the NEW one
