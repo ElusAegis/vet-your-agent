@@ -7,8 +7,9 @@ use tlsn::attestation::request::{Request as AttestationRequest, RequestConfig};
 use tlsn::attestation::{Attestation, CryptoProvider, Secrets};
 use tlsn::config::prove::ProveConfig;
 use tlsn::connection::{CertBinding, HandshakeData, ServerName};
+use tlsn::hash::HashAlgId;
 use tlsn::prover::ProverOutput;
-use tlsn::transcript::TranscriptCommitConfig;
+use tlsn::transcript::{TranscriptCommitConfig, TranscriptCommitmentKind};
 use tlsn_formats::http::{DefaultHttpCommitter, HttpCommit, HttpTranscript};
 use tracing::{debug, trace};
 
@@ -50,8 +51,14 @@ pub async fn notarise_session(
             Disclosure::Selective => {
                 DefaultHttpCommitter::default().commit_transcript(&mut builder, &transcript)?;
             }
-            // Commit to exactly the ranges that will be revealed.
+            // Commit to exactly the ranges that will be revealed, with SHA-256
+            // plaintext hashes: the EVM has a SHA-256 precompile, so a
+            // contract can open these commitments (guard TlsnVerifier; tlsn's
+            // default, BLAKE3, has no precompile).
             Disclosure::AllButAuthHeader => {
+                builder.default_kind(TranscriptCommitmentKind::Hash {
+                    alg: HashAlgId::SHA256,
+                });
                 let d = full_disclosure_ranges(prover.transcript(), auth_headers)?;
                 for r in d.sent {
                     builder
@@ -71,6 +78,12 @@ pub async fn notarise_session(
     };
 
     let mut builder = RequestConfig::builder();
+    if disclosure == Disclosure::AllButAuthHeader {
+        // keccak256 for the attestation body (field hashes, Merkle tree, server
+        // certificate commitment), so that a contract can rebuild the root the
+        // notary signs at EVM-native cost. tlsn's default is BLAKE3.
+        builder.hash_alg(HashAlgId::KECCAK256);
+    }
     builder
         .signature_alg(signature.alg_id())
         .transcript_commit(transcript_commit);

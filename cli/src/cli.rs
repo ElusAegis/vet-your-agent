@@ -40,6 +40,35 @@ pub(crate) enum Command {
 
     /// Verify model interaction
     Verify(VerifyArgs),
+
+    /// Encode a GUARD presentation as calldata for guard's on-chain TlsnVerifier (no attester)
+    EncodeOnchain(EncodeOnchainArgs),
+
+    /// Print a drand chain's public key and timing as `DrandBeacon` constructor arguments (EIP-2537 G2)
+    BeaconArgs(BeaconArgs),
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct EncodeOnchainArgs {
+    /// Presentation JSON written by `prove` (full disclosure, keccak256 attestation)
+    #[arg(long)]
+    pub presentation: PathBuf,
+    /// The prover's session start bundle (`session-start-*.json`), required when the account has a witness policy
+    #[arg(long)]
+    pub session_start: Option<PathBuf>,
+    /// RLP block header (hex) of the block named in GUARD-CONTEXT (`cast block <n> --raw`)
+    #[arg(long, default_value = "")]
+    pub block_header: String,
+    /// Write the JSON result here instead of stdout
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct BeaconArgs {
+    /// drand chain info JSON (`public_key`, `genesis_time`, `period`)
+    #[arg(long)]
+    pub drand_info: PathBuf,
 }
 
 /// Notary server configuration (only used with tls-single and tls-per-message provers)

@@ -35,6 +35,9 @@ rand = { workspace = true }
 drand-verify = "0.6.2"
 bls12_381 = { version = "0.8", features = ["experimental"] }
 sha2_09 = { package = "sha2", version = "0.9" }
+# ABI encoding of the on-chain evidence (guard TlsnVerifier)
+alloy-sol-types = "1"
+alloy-primitives = "1"
 
 # --- Networking (HTTP) ---
 # JSON-RPC eth_call for the session-label notary (already in the lockfile via agent)
