@@ -1261,11 +1261,17 @@ pub struct PreparedTrace {
     /// Effective memory limit: min(aid maxBytes, the verifier's maxMemoryBytes).
     pub max_memory_bytes: u32,
     pub config: VerifierConfig,
+    /// Wall time of the chain side (verifier config, memory root and text, `chain.read` steps, oracle set), ms.
+    pub chain_ms: u64,
+    /// Wall time of the `oracle` steps' `/observe` rounds, ms.
+    pub observe_ms: u64,
 }
 
 /// Run the plan at the pinned block (see the module docs).
 pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTrace> {
     let url = x.rpc_url;
+    let t_start = std::time::Instant::now();
+    let mut observe = std::time::Duration::ZERO;
     let config = read_config(url, &x.verifier, &x.account, x.block).await?;
     if config.inner == Address([0; 20]) {
         bail!(
@@ -1351,6 +1357,7 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
                     format!("step {} {}: signing the /observe request", s.index, s.name)
                 })?;
                 let earliest = x.not_before.saturating_sub(config.max_observation_age);
+                let t_obs = std::time::Instant::now();
                 let observations = collect_observations(
                     &x.http,
                     x.witnesses,
@@ -1361,6 +1368,7 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
                     x.deadline,
                 )
                 .await?;
+                observe += t_obs.elapsed();
                 let median =
                     lower_median(&observations.iter().map(|o| o.value).collect::<Vec<_>>())
                         .expect("k >= 1 observations");
@@ -1392,6 +1400,8 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
         rendered,
         max_memory_bytes: plan.max_memory_bytes.min(config.max_memory_bytes),
         config,
+        chain_ms: t_start.elapsed().saturating_sub(observe).as_millis() as u64,
+        observe_ms: observe.as_millis() as u64,
     })
 }
 

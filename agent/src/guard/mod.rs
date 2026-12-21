@@ -721,6 +721,7 @@ impl Run<'_> {
             }
             _ => crate::build_prover(s)?,
         };
+        let t_model = std::time::Instant::now();
         let presentations = match with_input_source(source, prover.run(&config)).await {
             Ok(p) => p,
             Err(e) => {
@@ -731,6 +732,7 @@ impl Run<'_> {
                 return Err(e);
             }
         };
+        let model_notary_ms = t_model.elapsed().as_millis() as u64;
         let reply = reply
             .lock()
             .unwrap()
@@ -947,6 +949,14 @@ impl Run<'_> {
                 "inputCommitment": hex0x(&o.input_commitment),
                 "maxMemoryBytes": p.max_memory_bytes,
                 "bundle": trace::BUNDLE_FILE,
+                // Wall time per phase (ms): chain side of the trace (config, memory, chain.read steps),
+                // the witnesses' /observe rounds, and the notarised model call (session start, MPC-TLS,
+                // presentation).
+                "timingsMs": {
+                    "chain": p.chain_ms,
+                    "observe": p.observe_ms,
+                    "modelNotary": model_notary_ms,
+                },
             });
         }
         std::fs::create_dir_all(&slot_dir)?;

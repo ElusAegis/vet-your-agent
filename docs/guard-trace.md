@@ -67,7 +67,10 @@ changes (same message, same manifest, a `memory` key in the reply is refused).
    outcome's `inputCommitment = commit(traceHead, memRootNew)` (for an intent
    and for `noAction` alike) and records them in the manifest's `trace`
    object (`traceHead`, `memRootPrev`, `memoryWritten`, `newMemory`,
-   `memRootNew`, `inputCommitment`, `planHash`, `blockNumber`). A memory
+   `memRootNew`, `inputCommitment`, `planHash`, `blockNumber`, and
+   `timingsMs`: `chain` (verifier config, memory, chain reads), `observe`
+   (the `/observe` rounds), `modelNotary` (session start, MPC-TLS model
+   call, presentation), wall clock). A memory
    longer than the limit is a problem (the slot is rejected).
 9. **Memory write.** On an accepted slot the new text is saved in the store
    under its root; it is read back next slot once the outcome has landed and
