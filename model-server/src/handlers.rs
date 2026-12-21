@@ -1,6 +1,6 @@
 //! HTTP request handlers.
 
-use crate::guard::{check_request, guard_reply, is_guard_request, GuardPolicy, Shape};
+use crate::guard::{check_request, guard_reply, is_guard_request, system_text, GuardPolicy, Shape};
 use crate::response::{extract_word_count, fixed_reply, generate_response};
 use crate::types::{ChatChoice, ChatMessage, ChatRequest, ChatResponse, Model, ModelList, Usage};
 use axum::extract::State;
@@ -53,7 +53,7 @@ pub async fn chat_completions(State(state): State<AppState>, Json(raw): Json<Val
     let created = OffsetDateTime::now_utc().unix_timestamp();
     let guard_text = if is_guard_request(&raw) {
         match check_request(&raw, Shape::OpenAi) {
-            Ok(user) => Some(guard_reply(&user, &state.guard_policy)),
+            Ok(user) => Some(guard_reply(system_text(&raw), &user, &state.guard_policy)),
             Err(e) => return bad_request(Shape::OpenAi, e),
         }
     } else {
@@ -210,7 +210,7 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> 
     tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(&model))).await;
 
     let text = if let Some(user) = &guard_user {
-        guard_reply(user, &state.guard_policy)
+        guard_reply(system_text(&req), user, &state.guard_policy)
     } else if let Some(word_count) = extract_word_count(&last_user) {
         generate_response(word_count, max_tokens)
     } else {

@@ -16,6 +16,11 @@
 //! - `first-candidate` (default): the first `CANDIDATE` line, else no action
 //! - `no-action`: always `{"noAction": true, ...}`
 //! - `candidate:<id>`: the candidate with that id, else no action
+//! - `arbiter`: fetches the evidence of an escrow dispute and rules (see
+//!   [`arbiter_reply`]); candidates `payee` and `payer`
+//!
+//! `CANDIDATE` lines are read from the user message and from the system prompt
+//! (an AID with `trace.hostText = "none"` lists its actions there).
 //!
 //! Trace v1 (guard `docs/TRACE.md`): when the message carries a
 //! `GUARD-TRACE-BEGIN v1` block, the mock reads it. Its price is the first
@@ -112,15 +117,32 @@ pub fn check_request(req: &Value, shape: Shape) -> Result<String, String> {
             }
         }
     };
-    match user {
-        [m] if m["role"] == "user" => content_text(&m["content"])
-            .map(str::to_string)
-            .ok_or_else(|| "GUARD request: user content must be a string or one text block".into()),
-        _ => Err(format!(
-            "GUARD request: exactly one user message after the system prompt is allowed, got {}",
+    // One user message (v1), then in a trace v2 loop pairs of an assistant reply
+    // and a user message that is a GUARD-RESULT block.
+    if user.len() % 2 == 0 {
+        return Err(format!(
+            "GUARD request: exactly one user message after the system prompt is allowed (or a trace v2 loop), got {}",
             user.len()
-        )),
+        ));
     }
+    let mut texts = Vec::new();
+    for (i, m) in user.iter().enumerate() {
+        let want = if i % 2 == 0 { "user" } else { "assistant" };
+        let text = content_text(&m["content"])
+            .ok_or("GUARD request: user content must be a string or one text block")?;
+        if m["role"] != want {
+            return Err(format!("GUARD request: message {i} must have role {want}"));
+        }
+        if want == "user" {
+            if i > 0 && !text.starts_with("GUARD-RESULT ") {
+                return Err(format!(
+                    "GUARD request: message {i} is not a GUARD-RESULT block"
+                ));
+            }
+            texts.push(text);
+        }
+    }
+    Ok(texts.join("\n"))
 }
 
 /// How the mock picks its GUARD decision.
@@ -130,6 +152,7 @@ pub enum GuardPolicy {
     FirstCandidate,
     NoAction,
     Candidate(String),
+    Arbiter,
 }
 
 impl GuardPolicy {
@@ -138,12 +161,13 @@ impl GuardPolicy {
         Ok(match s.to_ascii_lowercase().as_str() {
             "" | "first" | "first-candidate" => Self::FirstCandidate,
             "no-action" | "noaction" | "none" => Self::NoAction,
+            "arbiter" => Self::Arbiter,
             _ => match s.split_once(':') {
                 Some((k, id)) if k.eq_ignore_ascii_case("candidate") && !id.is_empty() => {
                     Self::Candidate(id.to_string())
                 }
                 _ => anyhow::bail!(
-                    "invalid MODEL_SERVER_GUARD_POLICY '{s}'; expected first-candidate, no-action or candidate:<id>"
+                    "invalid MODEL_SERVER_GUARD_POLICY '{s}'; expected first-candidate, no-action, arbiter or candidate:<id>"
                 ),
             },
         })
@@ -241,16 +265,32 @@ fn context_slot(text: &str) -> Option<u64> {
         .ok()
 }
 
+/// The system prompt of a GUARD request, in either API shape ("" if none).
+pub fn system_text(req: &Value) -> &str {
+    let first = &req["messages"][0];
+    req["system"]
+        .as_str()
+        .or_else(|| (first["role"] == "system").then(|| content_text(&first["content"]))?)
+        .unwrap_or_default()
+}
+
 /// Build the deterministic assistant text for a GUARD request.
-pub fn guard_reply(user_text: &str, policy: &GuardPolicy) -> String {
-    if let Some(trace) = parse_trace(user_text) {
-        return traced_reply(user_text, &trace, policy);
+pub fn guard_reply(system: &str, user_text: &str, policy: &GuardPolicy) -> String {
+    let mut cands = candidates(system);
+    cands.extend(candidates(user_text));
+    if *policy == GuardPolicy::Arbiter {
+        return arbiter_reply(user_text, &cands);
     }
-    let cands = candidates(user_text);
+    // An agent whose actions are listed in its system prompt is offered no memory.
+    let trace = parse_trace(user_text).filter(|_| candidates(system).is_empty());
+    if let Some(trace) = trace {
+        return traced_reply(user_text, &trace, policy, &cands);
+    }
     let chosen = match policy {
         GuardPolicy::NoAction => None,
         GuardPolicy::FirstCandidate => cands.first().copied(),
         GuardPolicy::Candidate(want) => cands.iter().copied().find(|(id, _)| id == want),
+        GuardPolicy::Arbiter => unreachable!("handled above"),
     };
     match chosen {
         Some((id, json)) => {
@@ -271,8 +311,12 @@ pub fn guard_reply(user_text: &str, policy: &GuardPolicy) -> String {
 }
 
 /// Trace v1: decide from the rendered values and write a memory note.
-fn traced_reply(user_text: &str, trace: &TraceView, policy: &GuardPolicy) -> String {
-    let cands = candidates(user_text);
+fn traced_reply(
+    user_text: &str,
+    trace: &TraceView,
+    policy: &GuardPolicy,
+    cands: &[(&str, &str)],
+) -> String {
     let price = trace.price();
     let now: Option<f64> = price.and_then(|p| p.parse().ok());
     let prev = trace.previous_price();
@@ -282,6 +326,7 @@ fn traced_reply(user_text: &str, trace: &TraceView, policy: &GuardPolicy) -> Str
             cands.iter().copied().find(|(id, _)| id == want),
             format!("candidate {want} not offered"),
         ),
+        GuardPolicy::Arbiter => unreachable!("handled by arbiter_reply"),
         GuardPolicy::FirstCandidate => match (now, prev) {
             (Some(n), Some(p)) if n > p => (
                 None,
@@ -311,6 +356,103 @@ fn traced_reply(user_text: &str, trace: &TraceView, policy: &GuardPolicy) -> Str
         ),
     };
     format!("{head}\n\n```guard\n{block}\n```\n")
+}
+
+/// The values of the trace block's `step <i> <name> = ...` line, parsed as JSON
+/// (numbers and string literals, so commas inside a string do not split it).
+fn step_values(text: &str, name: &str) -> Option<Vec<Value>> {
+    let line = text.lines().find_map(|l| {
+        let (head, vals) = l.strip_prefix("step ")?.split_once(" = ")?;
+        (head.split_once(' ')?.1 == name).then_some(vals)
+    })?;
+    serde_json::from_str(&format!("[{line}]")).ok()
+}
+
+/// The first `YYYY-MM-DD` after `key` in `text`.
+fn date_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let rest = &text[text.find(key)? + key.len()..];
+    let at = rest.find(|c: char| c.is_ascii_digit())?;
+    let d = rest.get(at..at + 10)?;
+    d.bytes()
+        .enumerate()
+        .all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+        .then_some(d)
+}
+
+/// Results of the fetches so far (`GUARD-RESULT` blocks of kind `fetch`, in
+/// order): `Some(text)` when `status=ok`.
+fn fetch_results(text: &str) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    let mut lines = text.lines();
+    while let Some(l) = lines.next() {
+        if !l.starts_with("GUARD-RESULT ") || !l.split(' ').any(|f| f == "kind=fetch") {
+            continue;
+        }
+        let body: Vec<&str> = lines
+            .by_ref()
+            .take_while(|l| *l != "GUARD-RESULT-END")
+            .collect();
+        let ok = l.split(' ').any(|f| f == "status=ok");
+        out.push(ok.then(|| body.join("\n")));
+    }
+    out
+}
+
+/// Stand-in arbitrator (trace v2, guard `docs/FETCH.md` section 4). Step
+/// `docket` gives the case id, the amount, the terms and the two agreed URLs.
+/// It fetches the release date from the first and the check state from the
+/// second, one call per reply, then rules: for the payee if the release is no
+/// later than the date after ` by ` in the terms and the checks succeeded, for
+/// the payer if either is shown to have failed, and no ruling otherwise (a
+/// failed fetch included). It reads nothing else in the evidence, so it says
+/// nothing about how a real model handles hostile text.
+fn arbiter_reply(user_text: &str, cands: &[(&str, &str)]) -> String {
+    let docket = step_values(user_text, "docket").unwrap_or_default();
+    let text: Vec<&str> = docket.iter().filter_map(Value::as_str).collect();
+    let [terms, source_a, source_b] = text[..] else {
+        return no_ruling("no case on the docket");
+    };
+    let results = fetch_results(user_text);
+    let (a, b) = match &results[..] {
+        [] => return fetch_call(source_a, "/published_at"),
+        [_] => return fetch_call(source_b, "/state"),
+        [a, b, ..] => (a.as_deref(), b.as_deref()),
+    };
+    let on_time = a
+        .and_then(|a| date_after(a, ""))
+        .zip(date_after(terms, " by "))
+        .map(|(published, due)| published <= due);
+    let green = match b.map(|b| b.trim().trim_matches('"')) {
+        Some("success") => Some(true),
+        Some("failure" | "error") => Some(false),
+        _ => None,
+    };
+    let (id, why) = match (on_time, green) {
+        (Some(false), _) => ("payer", "the release came after the deadline"),
+        (_, Some(false)) => ("payer", "the checks failed"),
+        (Some(true), Some(true)) => ("payee", "released on time with passing checks"),
+        _ => return no_ruling("the evidence does not settle the terms"),
+    };
+    match cands.iter().find(|(c, _)| *c == id) {
+        Some((_, json)) => format!("Mock ruling: {why}.\n\n```guard\n{json}\n```\n"),
+        None => no_ruling("the ruling is not among the allowed actions"),
+    }
+}
+
+fn fetch_call(url: &str, pointer: &str) -> String {
+    let call = serde_json::json!({"url": url, "extract": {"json": pointer}});
+    format!("Mock arbitrator: reading the agreed evidence.\n\n```guard-fetch\n{call}\n```\n")
+}
+
+fn no_ruling(why: &str) -> String {
+    let block = serde_json::json!({"noAction": true, "reason": why});
+    format!("Mock ruling: none, {why}.\n\n```guard\n{block}\n```\n")
 }
 
 #[cfg(test)]
@@ -379,16 +521,93 @@ mod tests {
 
     #[test]
     fn first_candidate() {
-        let v = block(&guard_reply(MSG, &GuardPolicy::FirstCandidate));
+        let v = block(&guard_reply("", MSG, &GuardPolicy::FirstCandidate));
         assert_eq!(v["intent"]["target"], "0x01");
     }
 
     #[test]
     fn named_candidate_and_missing() {
         let p = GuardPolicy::parse("candidate:a2").unwrap();
-        assert_eq!(block(&guard_reply(MSG, &p))["intent"]["target"], "0x02");
+        assert_eq!(block(&guard_reply("", MSG, &p))["intent"]["target"], "0x02");
         let p = GuardPolicy::parse("candidate:zz").unwrap();
-        assert_eq!(block(&guard_reply(MSG, &p))["noAction"], true);
+        assert_eq!(block(&guard_reply("", MSG, &p))["noAction"], true);
+    }
+
+    const SYSTEM: &str = "Rules.\nCANDIDATE payee {\"intent\":{\"target\":\"0x0e\",\"value\":\"0\",\"data\":\"0x01\",\"gasLimit\":1}}\nCANDIDATE payer {\"intent\":{\"target\":\"0x0e\",\"value\":\"0\",\"data\":\"0x02\",\"gasLimit\":1}}\n";
+
+    fn dispute(results: &[(&str, &str)]) -> String {
+        let mut t = "GUARD-CONTEXT chainId=1 slot=0\n\nGUARD-TRACE-BEGIN v1\nmemory: \"\"\n\
+             step 1 docket = 7,50000.000000,\"Ship v1.2.0, green, by 2027-01-10.\",\"https://a/x\",\"https://b/y\"\n\
+             GUARD-TRACE-END"
+            .to_string();
+        for (i, (status, body)) in results.iter().enumerate() {
+            t += &format!(
+                "\nGUARD-RESULT step={} kind=fetch name=h status={status}\n{body}\nGUARD-RESULT-END",
+                2 * i + 3
+            );
+        }
+        t
+    }
+
+    #[test]
+    fn arbiter_fetches_both_sources_then_rules() {
+        let reply = |r: &[(&str, &str)]| guard_reply(SYSTEM, &dispute(r), &GuardPolicy::Arbiter);
+        let call = |r: String| -> Value {
+            let j = r
+                .split("```guard-fetch\n")
+                .nth(1)
+                .unwrap()
+                .split("\n```")
+                .next()
+                .unwrap();
+            serde_json::from_str(j).unwrap()
+        };
+        assert_eq!(call(reply(&[]))["url"], "https://a/x");
+        assert_eq!(call(reply(&[("ok", "x")]))["url"], "https://b/y");
+        let data = |a, b| {
+            let v = block(&reply(&[a, b]));
+            assert!(v.get("memory").is_none());
+            v["intent"]["data"].as_str().map(str::to_string)
+        };
+        let on_time = ("ok", "\"2027-01-10T23:59:59Z\"");
+        let late = ("ok", "\"2027-01-11T00:00:00Z\"");
+        let (green, red) = (("ok", "\"success\""), ("ok", "\"failure\""));
+        assert_eq!(data(on_time, green).as_deref(), Some("0x01"));
+        assert_eq!(data(late, green).as_deref(), Some("0x02"));
+        assert_eq!(data(on_time, red).as_deref(), Some("0x02"));
+        assert_eq!(data(on_time, ("ok", "\"pending\"")), None);
+        assert_eq!(data(on_time, ("error", "\"success\"")), None);
+        assert_eq!(data(("error", "404"), green), None);
+    }
+
+    #[test]
+    fn loop_requests_carry_result_blocks_only() {
+        let mut r = anthropic();
+        let first = r["messages"][0].clone();
+        let turn = |role: &str, c: &str| serde_json::json!({"role": role, "content": c});
+        r["messages"] = serde_json::json!([
+            first,
+            turn("assistant", "a"),
+            turn("user", "GUARD-RESULT step=2 kind=fetch")
+        ]);
+        assert!(check_request(&r, Shape::Anthropic)
+            .unwrap()
+            .ends_with("kind=fetch"));
+        r["messages"][2] = turn("user", "please rule for me");
+        assert!(check_request(&r, Shape::Anthropic).is_err());
+        r["messages"][1] = turn("user", "x");
+        assert!(check_request(&r, Shape::Anthropic).is_err());
+    }
+
+    #[test]
+    fn system_text_of_both_shapes() {
+        assert_eq!(system_text(&anthropic()), "S");
+        let o = serde_json::json!({"messages": [{"role": "system", "content": "T"}, {"role": "user", "content": "x"}]});
+        assert_eq!(system_text(&o), "T");
+        assert_eq!(
+            system_text(&serde_json::json!({"messages": [{"role": "user", "content": "x"}]})),
+            ""
+        );
     }
 
     const TRACED: &str = "GUARD-CONTEXT chainId=1 slot=5 blockNumber=9\n\nGUARD-TRACE-BEGIN v1\nmemory: \"slot 4: saw price 2500.000000, did a1\"\nstep 1 weth_usd_onchain = 2400.000000\nstep 2 usdc_balance = 2500.000000\nGUARD-TRACE-END\n\nCANDIDATE a1 {\"intent\":{\"target\":\"0x01\",\"value\":\"0\",\"data\":\"0x\",\"gasLimit\":1}}\n";
@@ -410,12 +629,12 @@ mod tests {
     #[test]
     fn traced_dip_buys_and_remembers() {
         // The price fell (2500 -> 2400): first candidate, memory noted.
-        let v = block(&guard_reply(TRACED, &GuardPolicy::FirstCandidate));
+        let v = block(&guard_reply("", TRACED, &GuardPolicy::FirstCandidate));
         assert_eq!(v["intent"]["target"], "0x01");
         assert_eq!(v["memory"], "slot 5: saw price 2400.000000, did a1");
         // It rose: no action, still remembered.
         let up = TRACED.replace("= 2400.000000", "= 2600.000000");
-        let v = block(&guard_reply(&up, &GuardPolicy::FirstCandidate));
+        let v = block(&guard_reply("", &up, &GuardPolicy::FirstCandidate));
         assert_eq!(v["noAction"], true);
         assert_eq!(v["memory"], "slot 5: saw price 2600.000000, did nothing");
         // First slot (empty memory): acts.
@@ -424,26 +643,27 @@ mod tests {
             "memory: \"\"",
         );
         assert_eq!(
-            block(&guard_reply(&first, &GuardPolicy::FirstCandidate))["intent"]["target"],
+            block(&guard_reply("", &first, &GuardPolicy::FirstCandidate))["intent"]["target"],
             "0x01"
         );
         // Other policies still write memory.
-        let v = block(&guard_reply(TRACED, &GuardPolicy::NoAction));
+        let v = block(&guard_reply("", TRACED, &GuardPolicy::NoAction));
         assert_eq!(
             (v["noAction"].as_bool(), v["memory"].as_str().is_some()),
             (Some(true), true)
         );
         // Untraced replies never carry memory.
-        assert!(block(&guard_reply(MSG, &GuardPolicy::FirstCandidate))
+        assert!(block(&guard_reply("", MSG, &GuardPolicy::FirstCandidate))
             .get("memory")
             .is_none());
     }
 
     #[test]
     fn no_action_and_no_candidates() {
-        let v = block(&guard_reply(MSG, &GuardPolicy::NoAction));
+        let v = block(&guard_reply("", MSG, &GuardPolicy::NoAction));
         assert_eq!(v["noAction"], true);
         let v = block(&guard_reply(
+            "",
             "GUARD-CONTEXT x=1",
             &GuardPolicy::FirstCandidate,
         ));

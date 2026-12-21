@@ -670,7 +670,13 @@ impl Run<'_> {
             None => None,
         };
         let user = match &prepared {
-            Some(p) if self.fixed_prompt => format!("{}\n\n{}", ctx.line(), p.rendered),
+            Some(p) if self.fixed_prompt => {
+                let extra = host_text_override(
+                    std::env::var(HOST_TEXT_OVERRIDE_ENV).ok().as_deref(),
+                    s.insecure_test_notary,
+                );
+                format!("{}\n\n{}{extra}", ctx.line(), p.rendered)
+            }
             Some(p) => {
                 build_traced_user_message(&ctx, &p.rendered, p.max_memory_bytes, &candidates)
             }
@@ -1401,6 +1407,25 @@ where
     fetch().await
 }
 
+/// Adversarial testing only: `GUARD_HOST_TEXT_OVERRIDE=<text>` appends `<text>`
+/// to the request although the AID says `trace.hostText = "none"`, i.e. what a
+/// host with a patched binary could do to steer the model. Honoured only
+/// together with `--insecure-test-notary`; an attester refuses the
+/// presentation. Used by GUARD's arbitrator demo.
+fn host_text_override(value: Option<&str>, insecure_test_notary: bool) -> String {
+    match value {
+        Some(t) if !t.is_empty() && insecure_test_notary => {
+            warn!("  {HOST_TEXT_OVERRIDE_ENV}: adding host text to the request");
+            format!("\n\n{t}")
+        }
+        Some(t) if !t.is_empty() => {
+            warn!("  {HOST_TEXT_OVERRIDE_ENV} ignored: it is honoured only with --insecure-test-notary");
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
 /// Adversarial testing only: `GUARD_SESSION_LABEL_OVERRIDE=<chainId>:<account>:<slot>`
 /// makes the agent ask the notary for that label instead of its own, i.e. what
 /// a host with a patched binary could do to get a second session for a slot
@@ -1427,6 +1452,7 @@ fn label_override(value: Option<&str>, insecure_test_notary: bool) -> Result<Opt
 }
 
 const LABEL_OVERRIDE_ENV: &str = "GUARD_SESSION_LABEL_OVERRIDE";
+const HOST_TEXT_OVERRIDE_ENV: &str = "GUARD_HOST_TEXT_OVERRIDE";
 /// Default environment variable holding the sessionHost key (`[guard] host_key_env`).
 pub const DEFAULT_HOST_KEY_ENV: &str = "GUARD_HOST_KEY";
 
@@ -2068,6 +2094,13 @@ mod tests {
         assert!(check_session_transport(&settings(plaintext, toml)).is_ok());
         let tls = toml.replace("remote_non_tls", "remote");
         assert!(check_session_transport(&settings(AgentArgs::default(), &tls)).is_ok());
+    }
+
+    #[test]
+    fn host_text_override_needs_the_test_flag() {
+        assert_eq!(host_text_override(Some("x"), true), "\n\nx");
+        assert_eq!(host_text_override(Some("x"), false), "");
+        assert_eq!(host_text_override(None, true), "");
     }
 
     #[test]
