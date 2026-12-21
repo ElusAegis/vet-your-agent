@@ -60,6 +60,7 @@ pub fn extract_block(text: &str) -> Result<&str> {
 
 impl Envelope {
     /// Parse and validate the guard block in a model reply (no `memory`).
+    #[cfg(test)]
     pub fn from_reply(text: &str) -> Result<(Self, String)> {
         let (env, body, _) = Self::from_reply_with_memory(text, false)?;
         Ok((env, body))

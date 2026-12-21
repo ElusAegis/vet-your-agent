@@ -21,7 +21,7 @@
 //! `inputCommitment = commit(traceHead, memRootNew)`.
 
 use super::context::rpc;
-use super::eth::{from_hex0x, hex0x, keccak256, parse_b32, u128_word, Address};
+use super::eth::{from_hex0x, hex0x, keccak256, u128_word, Address};
 use ai_passport::session_label::observe::{Int256, Observation, ObserveRequest};
 use ai_passport::session_label::SessionSigner;
 use anyhow::{bail, Context, Result};
@@ -1260,7 +1260,6 @@ pub struct PreparedTrace {
     pub rendered: String,
     /// Effective memory limit: min(aid maxBytes, the verifier's maxMemoryBytes).
     pub max_memory_bytes: u32,
-    pub config: VerifierConfig,
     /// Wall time of the chain side (verifier config, memory root and text, `chain.read` steps, oracle set), ms.
     pub chain_ms: u64,
     /// Wall time of the `oracle` steps' `/observe` rounds, ms.
@@ -1399,7 +1398,6 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
         trace_head: head,
         rendered,
         max_memory_bytes: plan.max_memory_bytes.min(config.max_memory_bytes),
-        config,
         chain_ms: t_start.elapsed().saturating_sub(observe).as_millis() as u64,
         observe_ms: observe.as_millis() as u64,
     })
@@ -1511,11 +1509,6 @@ impl TraceOutcome {
     }
 }
 
-/// Parse a `0x` 32-byte value (for config).
-pub fn parse_root(s: &str) -> Result<[u8; 32]> {
-    parse_b32(s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1528,7 +1521,7 @@ mod tests {
     }
 
     fn b32(x: &Value) -> [u8; 32] {
-        parse_b32(x.as_str().unwrap()).unwrap()
+        super::super::eth::parse_b32(x.as_str().unwrap()).unwrap()
     }
 
     fn bytes(x: &Value) -> Vec<u8> {
