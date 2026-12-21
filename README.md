@@ -271,6 +271,9 @@ carries a `GUARD-CONTEXT` line gets a deterministic ```` ```guard ```` block
 have the GUARD v1.1 shape (only `model`, `system`, `messages`, `max_tokens`,
 `temperature`, `stream: false`; one user message), or the mock answers 400.
 
+`MODEL_SERVER_CHUNKED=1` makes both completion routes answer with
+`transfer-encoding: chunked` (at least 3 chunks), as api.anthropic.com does.
+
 ---
 
 ## Sample Agent (VeriTrade)

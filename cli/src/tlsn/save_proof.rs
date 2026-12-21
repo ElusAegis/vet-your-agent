@@ -1,4 +1,4 @@
-use super::disclosure::{full_disclosure_ranges, Disclosure};
+use super::disclosure::{full_disclosure_ranges, parse_transcript, Disclosure};
 use crate::providers::Provider;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use tlsn::attestation::presentation::Presentation;
 use tlsn::attestation::{Attestation, CryptoProvider, Secrets};
 use tlsn::transcript::TranscriptProof;
-use tlsn_formats::http::HttpTranscript;
 
 pub fn save_to_file<P: Provider>(
     dir: &Path,
@@ -43,8 +42,7 @@ pub fn save_to_file<P: Provider>(
 // --- helpers ---
 
 fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Result<TranscriptProof> {
-    let transcript =
-        HttpTranscript::parse(secrets.transcript()).context("parsing HTTP transcript")?;
+    let transcript = parse_transcript(secrets.transcript())?;
 
     // Precompute lowercased header names to censor
     let req_censor: HashSet<String> = provider

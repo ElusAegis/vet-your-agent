@@ -34,6 +34,27 @@ pub struct AgentConfig {
     pub tools: ToolsSection,
     pub portfolio: PortfolioSection,
     pub guard: GuardSection,
+    pub market: Option<MarketSection>,
+}
+
+/// GUARD: prices read from chain through `guard.rpc_url`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketSection {
+    /// uniswap-v3 (the pool's `slot0()`)
+    pub source: String,
+    /// Address of the pool that trades exactly `base` and `quote`
+    pub pool: String,
+    /// Symbol in `[[portfolio.assets]]` that the pool prices
+    pub base: String,
+    /// Symbol of the numeraire, valued at 1.0
+    pub quote: String,
+    /// Look-backs for the prompt's price history, in blocks before the anchor
+    #[serde(default)]
+    pub history_blocks: Vec<u64>,
+    /// Block of the current price (see `--market-block`); default: the freshness block
+    #[serde(default)]
+    pub anchor_block: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -150,8 +171,12 @@ pub struct GuardSection {
     pub identity_registry: Option<String>,
     /// uint256 as a decimal string
     pub agent_id: Option<String>,
-    /// Action target (the mock DEX); `swap` on it must be in `aid.actions.calls`
+    /// Action target (the DEX); the venue's swap function on it must be in `aid.actions.calls`
     pub target: Option<String>,
+    /// mock (default) | uniswap-v3 (SwapRouter02 `exactInputSingle`)
+    pub venue: Option<String>,
+    /// uniswap-v3: fee tier of the pool to trade (500 = 0.05%)
+    pub pool_fee: Option<u32>,
     /// First slot, for offline runs; default: the account's `nextSlot()` via `rpc_url`
     pub slot: Option<u64>,
     /// deadline = now + min(validity_secs, aid.freshness.maxDecisionAgeSecs)

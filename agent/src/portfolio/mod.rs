@@ -4,7 +4,7 @@ pub mod source;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// A position in the portfolio.
@@ -26,12 +26,28 @@ impl Position {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortfolioState {
     positions: Vec<Position>,
+    /// Exact on-chain balances in raw token units, by symbol.
+    #[serde(skip)]
+    raw_balances: HashMap<String, u128>,
 }
 
 impl PortfolioState {
     /// Create a portfolio from a list of positions.
     pub fn from_positions(positions: Vec<Position>) -> Self {
-        Self { positions }
+        Self {
+            positions,
+            ..Self::default()
+        }
+    }
+
+    /// Record the exact balance of `symbol`, which `amount` only approximates.
+    pub fn set_raw_balance(&mut self, symbol: &str, raw: u128) {
+        self.raw_balances.insert(symbol.to_string(), raw);
+    }
+
+    /// The exact balance of `symbol`; `None` for a simulated position.
+    pub fn raw_balance(&self, symbol: &str) -> Option<u128> {
+        self.raw_balances.get(symbol).copied()
     }
 
     /// Add a position to the portfolio.

@@ -8,7 +8,9 @@
 //!   tlsn-attestation, carries that client random in its server identity
 //!   proof (CertBindingV1_2), and it re-derives from the extension;
 //! - the prover uses another client random -> the notary (MPC follower)
-//!   refuses the session ("client random mismatch").
+//!   refuses the session ("client random mismatch");
+//! - the server answers in chunks, each in its own TLS record -> the saved
+//!   presentation discloses every response byte, chunk framing included.
 
 use ai_passport::notary::{notarize, NotaryPolicy, NotarySignature};
 use ai_passport::presentation_client_random;
@@ -19,19 +21,20 @@ use ai_passport::session_label::{
     SlotState, VerifiedBeacon, EXTENSION_ID,
 };
 use ai_passport::setup::ProverSession;
-use ai_passport::Disclosure;
+use ai_passport::{http_response::response_body, ApiProvider, Disclosure};
 use anyhow::Result;
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use std::future::IntoFuture;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tlsn::attestation::presentation::Presentation;
 use tlsn::attestation::CryptoProvider;
 use tlsn::config::prover::ProverConfig;
 use tlsn::config::tls::TlsClientConfig;
 use tlsn::config::tls_commit::mpc::MpcTlsConfig;
 use tlsn::connection::ServerName;
+use tlsn::transcript::PartialTranscript;
 use tlsn::verifier::ServerCertVerifier;
 use tlsn::webpki::{CertificateDer, RootCertStore};
 use tlsn::Session;
@@ -41,6 +44,18 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 const NOTARY_KEY: [u8; 32] = [0x4e; 32];
 const HOST_KEY: [u8; 32] = [0x48; 32];
 const BODY: &str = "{\"guard\":\"v1.2\"}";
+/// BODY with a content-length, in one write.
+const SIZED: &[&str] = &[
+    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 16\r\nconnection: close\r\n\r\n{\"guard\":\"v1.2\"}",
+];
+/// BODY in three chunks, with a header that selective disclosure censors.
+const CHUNKED: &[&str] = &[
+    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nrequest-id: hidden\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+    "5\r\n{\"gua\r\n",
+    "7;x=y\r\nrd\":\"v1\r\n",
+    "4\r\n.2\"}\r\n",
+    "0\r\n\r\n",
+];
 
 fn roots() -> RootCertStore {
     RootCertStore {
@@ -48,8 +63,8 @@ fn roots() -> RootCertStore {
     }
 }
 
-/// One TLS 1.2 HTTP exchange: read a request, answer BODY, close.
-async fn tls_server(sock: tokio::io::DuplexStream) -> Result<()> {
+/// One TLS 1.2 HTTP exchange: read a request, write each part of `reply`, close.
+async fn tls_server(sock: tokio::io::DuplexStream, reply: &[&str]) -> Result<()> {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -72,11 +87,11 @@ async fn tls_server(sock: tokio::io::DuplexStream) -> Result<()> {
         anyhow::ensure!(n > 0, "client closed early");
         req.extend_from_slice(&buf[..n]);
     }
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{BODY}",
-        BODY.len()
-    );
-    tls.write_all(resp.as_bytes()).await?;
+    for part in reply {
+        tls.write_all(part.as_bytes()).await?;
+        tls.flush().await?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     tls.shutdown().await?;
     Ok(())
 }
@@ -150,18 +165,21 @@ fn policy() -> NotaryPolicy {
 }
 
 /// Run one labelled session. `tamper` replaces the client random the prover
-/// uses. Returns (the start, the prover's result, the notary's result).
+/// uses; the server sends `reply`. Returns (the start, the prover's result, the notary's result).
 async fn run(
     tamper: Option<[u8; 32]>,
+    reply: &'static [&'static str],
+    disclosure: Disclosure,
 ) -> (
     SessionStart,
     Result<(tlsn::attestation::Attestation, tlsn::attestation::Secrets)>,
     Result<()>,
 ) {
     let dir = std::env::temp_dir().join(format!(
-        "guard-cr-mpc-{}-{}",
+        "guard-cr-mpc-{}-{}-{}-{disclosure:?}",
         std::process::id(),
-        tamper.is_some()
+        tamper.is_some(),
+        reply.len()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -198,7 +216,7 @@ async fn run(
             .commit_with_client_random(mpc, cr)
             .await?;
         let (server_io, server_sock) = tokio::io::duplex(1 << 16);
-        let server = tokio::spawn(tls_server(server_sock));
+        let server = tokio::spawn(tls_server(server_sock, reply));
         let tls = TlsClientConfig::builder()
             .server_name(ServerName::Dns(SERVER_DOMAIN.try_into()?))
             .root_store(roots())
@@ -213,6 +231,7 @@ async fn run(
                 hyper::Request::get("/guard")
                     .header("host", SERVER_DOMAIN)
                     .header("connection", "close")
+                    .header("x-api-key", "secret")
                     .body(String::new())?,
             )
             .await?;
@@ -228,8 +247,8 @@ async fn run(
                 signature: NotarySignature::Secp256k1Eth,
                 session_start: Some(start.clone()),
             },
-            Disclosure::Selective,
-            &[],
+            disclosure,
+            &["x-api-key"],
         )
         .await
     };
@@ -247,7 +266,7 @@ async fn run(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wrong_client_random_is_refused_by_the_notary() {
     let t0 = Instant::now();
-    let (start, prover, notary) = run(Some([0x42; 32])).await;
+    let (start, prover, notary) = run(Some([0x42; 32]), SIZED, Disclosure::Selective).await;
     let n = format!("{:#}", notary.unwrap_err());
     println!("notary: {n}");
     println!("prover: {:#}", prover.as_ref().err().unwrap());
@@ -263,7 +282,7 @@ async fn wrong_client_random_is_refused_by_the_notary() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notary_client_random_ends_up_in_the_presentation() {
     let t0 = Instant::now();
-    let (start, prover, notary) = run(None).await;
+    let (start, prover, notary) = run(None, SIZED, Disclosure::Selective).await;
     let (attestation, secrets) = prover.unwrap();
     notary.unwrap();
     let e = *start.checked_entropy().unwrap();
@@ -320,4 +339,57 @@ async fn notary_client_random_ends_up_in_the_presentation() {
         ext.finished_at,
         t0.elapsed()
     );
+}
+
+/// Notarise a CHUNKED exchange, save it, and return the transcript it shows.
+async fn chunked_presentation(disclosure: Disclosure) -> PartialTranscript {
+    let (_, prover, notary) = run(None, CHUNKED, disclosure).await;
+    let (attestation, secrets) = prover.unwrap();
+    notary.unwrap();
+    let provider = ApiProvider::builder()
+        .domain(SERVER_DOMAIN)
+        .kind("anthropic")
+        .unwrap()
+        .api_key("secret")
+        .build()
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "guard-chunked-{}-{disclosure:?}",
+        std::process::id()
+    ));
+    let path = ai_passport::save_proof::save_to_file(
+        &dir,
+        "chunked",
+        &attestation,
+        &provider,
+        &secrets,
+        disclosure,
+    )
+    .unwrap();
+    let json = std::fs::read_to_string(path).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let verifier = CryptoProvider {
+        cert: ServerCertVerifier::new(&roots()).unwrap(),
+        ..Default::default()
+    };
+    let presentation: Presentation = serde_json::from_str(&json).unwrap();
+    presentation.verify(&verifier).unwrap().transcript.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chunked_response_is_disclosed_with_its_framing() {
+    let wire = CHUNKED.concat();
+    let full = chunked_presentation(Disclosure::AllButAuthHeader).await;
+    let shown = full.received_unsafe(full.len_received()).unwrap();
+    assert_eq!(shown, wire.as_bytes());
+    assert_eq!(full.received_authed().len(), wire.len());
+    assert_eq!(response_body(&shown).unwrap(), BODY.as_bytes());
+    let sent = full.sent_unsafe(full.len_sent()).unwrap();
+    assert_eq!(full.len_sent() - full.sent_authed().len(), "secret".len());
+    assert!(!String::from_utf8_lossy(&sent).contains("secret"));
+
+    let selective = chunked_presentation(Disclosure::Selective).await;
+    let shown = selective.received_unsafe(selective.len_received()).unwrap();
+    let censored = wire.replace("hidden", "\0\0\0\0\0\0");
+    assert_eq!(String::from_utf8(shown).unwrap(), censored);
 }

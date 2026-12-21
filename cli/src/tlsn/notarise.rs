@@ -1,4 +1,4 @@
-use super::disclosure::{full_disclosure_ranges, Disclosure};
+use super::disclosure::{commit_selective, full_disclosure_ranges, parse_transcript, Disclosure};
 use super::session_label::{eth_address, hex0x, SessionExtension, SessionStart, EXTENSION_ID};
 use super::setup::ProverSession;
 use anyhow::{anyhow, Context, Result};
@@ -9,7 +9,6 @@ use tlsn::config::prove::ProveConfig;
 use tlsn::connection::{CertBinding, HandshakeData, ServerName};
 use tlsn::prover::ProverOutput;
 use tlsn::transcript::TranscriptCommitConfig;
-use tlsn_formats::http::{DefaultHttpCommitter, HttpCommit, HttpTranscript};
 use tracing::{debug, trace};
 
 /// Commit to the transcript, close the MPC session and obtain a signed
@@ -35,7 +34,7 @@ pub async fn notarise_session(
 
     // HttpTranscript is !Send, so keep it out of scope across awaits.
     let transcript_commit = {
-        let transcript = HttpTranscript::parse(prover.transcript())?;
+        let transcript = parse_transcript(prover.transcript())?;
         if let Some(body) = transcript.responses.first().and_then(|r| r.body.as_ref()) {
             trace!(
                 "Response body: {}",
@@ -47,9 +46,7 @@ pub async fn notarise_session(
         match disclosure {
             // Commit to request/response parts separately (headers, bodies, ...).
             // See https://docs.tlsnotary.org/protocol/commit_strategy.html
-            Disclosure::Selective => {
-                DefaultHttpCommitter::default().commit_transcript(&mut builder, &transcript)?;
-            }
+            Disclosure::Selective => commit_selective(&mut builder, &transcript)?,
             // Commit to exactly the ranges that will be revealed.
             Disclosure::AllButAuthHeader => {
                 let d = full_disclosure_ranges(prover.transcript(), auth_headers)?;

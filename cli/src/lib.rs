@@ -1,6 +1,7 @@
 mod app;
 mod cli;
 mod config;
+pub mod http_response;
 mod prover;
 mod providers;
 mod tlsn;

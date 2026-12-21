@@ -1,7 +1,9 @@
 //! The `GUARD-CONTEXT` line and the freshness block behind `inputCommitment`.
 
 use super::aid::AidFreshness;
-use super::eth::{hex0x, keccak256, parse_b32, parse_u256_dec, selector, u128_word, Address};
+use super::eth::{
+    from_hex0x, hex0x, keccak256, parse_b32, parse_u256_dec, selector, u128_word, Address,
+};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -206,19 +208,19 @@ pub async fn fetch_latest_block(url: &str) -> Result<Block> {
 
 /// `GuardAccount.nextSlot()` of `account` (`function nextSlot() view returns (uint64)`).
 pub async fn fetch_next_slot(url: &str, account: &Address) -> Result<u64> {
-    let data = hex0x(&selector("nextSlot()"));
-    let out = rpc(
-        url,
-        "eth_call",
-        json!([{"to": account.to_hex(), "data": data}, "latest"]),
-    )
-    .await?;
-    decode_u64_word(out.as_str().context("eth_call: result is not a string")?)
+    let out = eth_call(url, account, &selector("nextSlot()"), "latest").await?;
+    decode_u64_word(&out)
         .with_context(|| format!("nextSlot() of {} (is it a GuardAccount?)", account.to_hex()))
 }
 
-fn decode_u64_word(hex: &str) -> Result<u64> {
-    let b = super::eth::from_hex0x(hex)?;
+/// `eth_call` of `data` on `to`; `block` is a tag or a `0x` block number.
+pub async fn eth_call(url: &str, to: &Address, data: &[u8], block: &str) -> Result<Vec<u8>> {
+    let params = json!([{"to": to.to_hex(), "data": hex0x(data)}, block]);
+    let out = rpc(url, "eth_call", params).await?;
+    from_hex0x(out.as_str().context("eth_call: result is not a string")?)
+}
+
+fn decode_u64_word(b: &[u8]) -> Result<u64> {
     if b.len() != 32 {
         bail!("expected one ABI word, got {} bytes", b.len());
     }
@@ -354,9 +356,8 @@ mod tests {
 
     #[test]
     fn decodes_next_slot() {
-        let w = format!("0x{:064x}", 42u64);
-        assert_eq!(decode_u64_word(&w).unwrap(), 42);
-        assert!(decode_u64_word("0x").is_err());
-        assert!(decode_u64_word(&format!("0x1{:063x}", 0)).is_err());
+        assert_eq!(decode_u64_word(&u128_word(42)).unwrap(), 42);
+        assert!(decode_u64_word(&[]).is_err());
+        assert!(decode_u64_word(&[0xff; 32]).is_err());
     }
 }

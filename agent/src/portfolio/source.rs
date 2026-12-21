@@ -8,10 +8,9 @@
 
 use super::{PortfolioState, Position};
 use crate::config::AssetConfig;
-use crate::guard::context::rpc;
-use crate::guard::eth::{be_to_u128, encode_call, from_hex0x, hex0x, Address};
+use crate::guard::context::eth_call;
+use crate::guard::eth::{be_to_u128, encode_call, Address};
 use anyhow::{bail, Context, Result};
-use serde_json::json;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -80,28 +79,30 @@ async fn load_rpc(url: &str, account: Address, assets: &[AssetConfig]) -> Result
         bail!("portfolio.source = \"rpc\" needs [[portfolio.assets]] with addresses");
     }
     let mut positions = Vec::new();
+    let mut raw_balances = Vec::new();
     for a in assets {
         let token = Address::parse(
             a.address
                 .as_deref()
                 .with_context(|| format!("asset {} has no address (needed for rpc)", a.symbol))?,
         )?;
-        let data = hex0x(&encode_call("balanceOf(address)", &[account.word()]));
-        let res = rpc(
-            url,
-            "eth_call",
-            json!([{"to": token.to_hex(), "data": data}, "latest"]),
-        )
-        .await
-        .with_context(|| format!("balanceOf for {}", a.symbol))?;
-        let raw = be_to_u128(&from_hex0x(res.as_str().context("eth_call result")?)?)?;
+        let data = encode_call("balanceOf(address)", &[account.word()]);
+        let raw = eth_call(url, &token, &data, "latest")
+            .await
+            .and_then(|out| be_to_u128(&out))
+            .with_context(|| format!("balanceOf for {}", a.symbol))?;
         positions.push(Position {
             symbol: a.symbol.clone(),
             amount: raw as f64 / 10f64.powi(a.decimals as i32),
             price_usd: a.price_usd,
         });
+        raw_balances.push((a.symbol.clone(), raw));
     }
-    Ok(PortfolioState::from_positions(positions))
+    let mut pf = PortfolioState::from_positions(positions);
+    for (symbol, raw) in &raw_balances {
+        pf.set_raw_balance(symbol, *raw);
+    }
+    Ok(pf)
 }
 
 #[cfg(test)]

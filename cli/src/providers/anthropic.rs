@@ -1,6 +1,6 @@
-use super::budget::ExpectedChannelOverhead;
+use super::budget::{ExpectedChannelOverhead, CHUNK_FRAMING_OVERHEAD};
 use super::{ChatMessage, Provider};
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Default)]
@@ -12,8 +12,8 @@ impl Anthropic {
     /// Maximum tokens allowed for chat completion
     pub(crate) const MAX_TOKENS: u32 = 1024 * 10;
 
-    /// Anthropic's response overhead
-    const RESPONSE_OVERHEAD: usize = 1500;
+    /// Anthropic's response overhead (responses are chunked)
+    const RESPONSE_OVERHEAD: usize = 1500 + CHUNK_FRAMING_OVERHEAD;
 
     /// Anthropic's request overhead
     const REQUEST_OVERHEAD: usize = 370;
@@ -51,16 +51,28 @@ impl Provider for Anthropic {
         }
     }
 
+    /// Joins the `text` blocks with a newline and skips the others: with
+    /// thinking on, a reply starts with a `thinking` block.
     fn parse_chat_reply_message(&self, response: &Value) -> Result<ChatMessage> {
-        let message = response["content"][0].as_object().ok_or_else(|| {
-            anyhow::anyhow!("Failed to parse assistant message from Anthropic response")
-        })?;
-
-        let content = message
-            .get("text")
-            .and_then(|c| c.as_str())
-            .ok_or_else(|| anyhow::anyhow!("Missing content in assistant message"))?;
-        Ok(ChatMessage::assistant(content))
+        let blocks = response["content"]
+            .as_array()
+            .context("Anthropic response has no content array")?;
+        let texts = blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .map(|b| {
+                b["text"]
+                    .as_str()
+                    .context("Anthropic text block has no text")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if texts.is_empty() {
+            bail!(
+                "Anthropic response has no text block (stop_reason {}); if it is max_tokens, raise max_tokens",
+                response["stop_reason"]
+            );
+        }
+        Ok(ChatMessage::assistant(texts.join("\n")))
     }
 
     fn models_headers_with_key(&self, api_key: &str) -> Vec<(&'static str, String)> {
@@ -90,5 +102,33 @@ impl Provider for Anthropic {
 
     fn expected_overhead(&self) -> ExpectedChannelOverhead {
         ExpectedChannelOverhead::new(Some(Self::REQUEST_OVERHEAD), Some(Self::RESPONSE_OVERHEAD))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(content: Value) -> Result<String> {
+        let response = json!({"content": content, "stop_reason": "max_tokens"});
+        Anthropic
+            .parse_chat_reply_message(&response)
+            .map(|m| m.content().to_string())
+    }
+
+    #[test]
+    fn reply_is_the_text_blocks() {
+        let thinking = json!({"type": "thinking", "thinking": "", "signature": "c2ln"});
+        let text = |t: &str| json!({"type": "text", "text": t});
+        assert_eq!(parse(json!([text("a")])).unwrap(), "a");
+        assert_eq!(parse(json!([thinking, text("a")])).unwrap(), "a");
+        assert_eq!(
+            parse(json!([thinking, text("a"), text("b")])).unwrap(),
+            "a\nb"
+        );
+        let err = parse(json!([thinking])).unwrap_err().to_string();
+        assert!(err.contains("max_tokens"), "{err}");
+        assert!(parse(json!([])).is_err());
+        assert!(parse(Value::Null).is_err());
     }
 }

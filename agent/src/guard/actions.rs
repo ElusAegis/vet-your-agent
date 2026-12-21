@@ -1,10 +1,6 @@
-//! Deterministic mapping from trades to calldata for the mock DEX.
+//! Deterministic mapping from trades to calldata for the configured DEX.
 //!
-//! Target interface (see `docs/guard-trading.md`):
-//!
-//! ```solidity
-//! function swap(address tokenIn, address tokenOut, uint256 amountIn, uint256 minOut)
-//! ```
+//! [`Venue`] holds the target interfaces (see `docs/guard-trading.md`).
 //!
 //! The agent enumerates a small menu of permitted swaps (every ordered pair of
 //! configured assets x a few fractions of the input balance), encodes each one
@@ -21,7 +17,81 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 
+/// Swap function of the mock DEX.
 pub const SWAP_SIGNATURE: &str = "swap(address,address,uint256,uint256)";
+/// Single-pool swap of Uniswap's SwapRouter02 (selector `0x04e45aaf`).
+pub const EXACT_INPUT_SINGLE_SIGNATURE: &str =
+    "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))";
+
+/// The DEX interface that intents are encoded for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Venue {
+    Mock,
+    /// `fee` selects the pool; `recipient` receives the output tokens.
+    UniswapV3 {
+        fee: u32,
+        recipient: Address,
+    },
+}
+
+impl Venue {
+    /// Check `guard.venue` and `guard.pool_fee`; `account` receives the
+    /// output of every swap.
+    pub fn from_config(
+        venue: Option<&str>,
+        pool_fee: Option<u32>,
+        account: Address,
+    ) -> Result<Self> {
+        match (venue.unwrap_or("mock"), pool_fee) {
+            ("mock", None) => Ok(Self::Mock),
+            ("mock", Some(_)) => bail!("[guard] pool_fee needs venue = \"uniswap-v3\""),
+            ("uniswap-v3", Some(fee)) if (1..1_000_000).contains(&fee) => Ok(Self::UniswapV3 {
+                fee,
+                recipient: account,
+            }),
+            ("uniswap-v3", Some(fee)) => {
+                bail!("[guard] pool_fee {fee} is outside 1..1000000 (hundredths of a basis point)")
+            }
+            ("uniswap-v3", None) => {
+                bail!("[guard] venue = \"uniswap-v3\" needs pool_fee (for example 500)")
+            }
+            (other, _) => bail!("invalid [guard] venue '{other}'; expected mock or uniswap-v3"),
+        }
+    }
+
+    /// The swap function that `aid.actions` must permit on `guard.target`.
+    pub fn signature(self) -> &'static str {
+        match self {
+            Self::Mock => SWAP_SIGNATURE,
+            Self::UniswapV3 { .. } => EXACT_INPUT_SINGLE_SIGNATURE,
+        }
+    }
+
+    pub fn swap_calldata(
+        self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: u128,
+        min_out: u128,
+    ) -> Vec<u8> {
+        let (token_in, token_out) = (token_in.word(), token_out.word());
+        let (amount_in, min_out) = (u128_word(amount_in), u128_word(min_out));
+        let words = match self {
+            Self::Mock => vec![token_in, token_out, amount_in, min_out],
+            // The struct is static, so its fields are encoded inline.
+            Self::UniswapV3 { fee, recipient } => vec![
+                token_in,
+                token_out,
+                u128_word(fee.into()),
+                recipient.word(),
+                amount_in,
+                min_out,
+                u128_word(0), // sqrtPriceLimitX96: no limit, minOut is the bound
+            ],
+        };
+        encode_call(self.signature(), &words)
+    }
+}
 
 /// An asset the agent may trade.
 #[derive(Debug, Clone)]
@@ -56,6 +126,7 @@ impl Candidate {
 #[derive(Debug, Clone)]
 pub struct MenuParams {
     pub target: Address,
+    pub venue: Venue,
     pub gas_limit: u64,
     pub fractions_bps: Vec<u32>,
     pub slippage_bps: u32,
@@ -203,23 +274,6 @@ pub fn check_menu_params(params: &MenuParams, assets: &[Asset]) -> Result<()> {
     Ok(())
 }
 
-pub fn swap_calldata(
-    token_in: Address,
-    token_out: Address,
-    amount_in: u128,
-    min_out: u128,
-) -> Vec<u8> {
-    encode_call(
-        SWAP_SIGNATURE,
-        &[
-            token_in.word(),
-            token_out.word(),
-            u128_word(amount_in),
-            u128_word(min_out),
-        ],
-    )
-}
-
 fn to_raw(amount: f64, decimals: u8) -> u128 {
     if !(amount.is_finite() && amount > 0.0) {
         return 0;
@@ -261,7 +315,9 @@ pub fn build_menu(
         let Some(p_in) = portfolio.get(&a_in.symbol) else {
             continue;
         };
-        let balance_raw = to_raw(p_in.amount, a_in.decimals);
+        let balance_raw = portfolio
+            .raw_balance(&a_in.symbol)
+            .unwrap_or_else(|| to_raw(p_in.amount, a_in.decimals));
         if balance_raw == 0 || p_in.price_usd <= 0.0 {
             continue;
         }
@@ -312,7 +368,7 @@ pub fn build_menu(
                     intent: Intent {
                         target: params.target.to_hex(),
                         value: "0".into(),
-                        data: super::eth::hex0x(&swap_calldata(
+                        data: super::eth::hex0x(&params.venue.swap_calldata(
                             a_in.address,
                             a_out.address,
                             amount_in,
@@ -338,7 +394,7 @@ mod tests {
 
     #[test]
     fn calldata_layout() {
-        let d = swap_calldata(addr(1), addr(2), 3, 4);
+        let d = Venue::Mock.swap_calldata(addr(1), addr(2), 3, 4);
         assert_eq!(d.len(), 4 + 4 * 32);
         assert_eq!(
             hex::encode(&d[..4]),
@@ -348,6 +404,86 @@ mod tests {
         assert_eq!(d[4 + 32 + 12..4 + 64], [2u8; 20]);
         assert_eq!(d[4 + 95], 3);
         assert_eq!(d[4 + 127], 4);
+    }
+
+    fn uniswap() -> Venue {
+        let account = Address::parse("0x00000000000000000000000000000000000000a1").unwrap();
+        Venue::from_config(Some("uniswap-v3"), Some(500), account).unwrap()
+    }
+
+    /// `cast calldata 'exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))'
+    /// '(<USDC>,<WETH>,500,0x..a1,2500000000,612345678901234567,0)'`.
+    #[test]
+    fn uniswap_calldata_matches_cast() {
+        let usdc = Address::parse("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48").unwrap();
+        let weth = Address::parse("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2").unwrap();
+        let data = uniswap().swap_calldata(usdc, weth, 2_500_000_000, 612_345_678_901_234_567);
+        let expected = concat!(
+            "04e45aaf",
+            "000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "000000000000000000000000c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+            "00000000000000000000000000000000000000000000000000000000000001f4",
+            "00000000000000000000000000000000000000000000000000000000000000a1",
+            "000000000000000000000000000000000000000000000000000000009502f900",
+            "000000000000000000000000000000000000000000000000087f7d268ea74b87",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        );
+        assert_eq!(hex::encode(data), expected);
+    }
+
+    #[test]
+    fn venue_config() {
+        let venue = |v, fee| Venue::from_config(v, fee, addr(1));
+        assert_eq!(venue(None, None).unwrap(), Venue::Mock);
+        assert_eq!(venue(Some("mock"), None).unwrap(), Venue::Mock);
+        for (v, fee) in [
+            (Some("uniswap-v3"), None),
+            (Some("uniswap-v3"), Some(0)),
+            (Some("uniswap-v3"), Some(1_000_000)),
+            (Some("uniswap-v2"), Some(500)),
+            (None, Some(500)),
+        ] {
+            assert!(venue(v, fee).is_err(), "{v:?} {fee:?}");
+        }
+    }
+
+    #[test]
+    fn uniswap_menu_obeys_the_policy() {
+        let (pf, assets) = usdc_weth();
+        let mut params = params(vec![1000, 5000], 100, Some(policy(POLICY).unwrap()));
+        params.venue = uniswap();
+        let m = build_menu(&pf, &assets, &params).unwrap();
+        // 5000 USDC is above the cap and WETH may not be sold.
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].amount_in, "1000000000");
+        assert_eq!(m[0].min_out, "495000000000000000");
+        let data = params.venue.swap_calldata(
+            assets[0].address,
+            assets[1].address,
+            1_000_000_000,
+            495_000_000_000_000_000,
+        );
+        assert_eq!(m[0].intent.data, super::super::eth::hex0x(&data));
+        params.slippage_bps = 10_000;
+        assert!(check_menu_params(&params, &assets).is_err());
+        assert!(build_menu(&pf, &assets, &params).is_err());
+    }
+
+    #[test]
+    fn full_balance_never_exceeds_the_raw_balance() {
+        // As f64 this balance rounds up to 1234567890123456768 wei.
+        const RAW: u128 = 1_234_567_890_123_456_701;
+        let (_, assets) = usdc_weth();
+        let mut pf = PortfolioState::from_positions(vec![Position {
+            symbol: "WETH".into(),
+            amount: RAW as f64 / 1e18,
+            price_usd: 2000.0,
+        }]);
+        pf.ensure_asset("USDC", 1.0);
+        assert!(to_raw(RAW as f64 / 1e18, 18) > RAW);
+        pf.set_raw_balance("WETH", RAW);
+        let m = build_menu(&pf, &assets, &params(vec![10_000], 100, None)).unwrap();
+        assert_eq!(m[0].amount_in, RAW.to_string());
     }
 
     #[test]
@@ -378,6 +514,7 @@ mod tests {
         ];
         let params = MenuParams {
             target: addr(9),
+            venue: Venue::Mock,
             gas_limit: 200_000,
             fractions_bps: vec![2500, 5000],
             slippage_bps: 100,
@@ -435,6 +572,7 @@ mod tests {
     fn params(fractions: Vec<u32>, slippage: u32, policy: Option<SwapPolicy>) -> MenuParams {
         MenuParams {
             target: addr(9),
+            venue: Venue::Mock,
             gas_limit: 200_000,
             fractions_bps: fractions,
             slippage_bps: slippage,

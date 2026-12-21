@@ -11,12 +11,15 @@
 //! of the single auth header (`x-api-key` or `authorization`). The prover
 //! commits to exactly the ranges it reveals: `sent = [0, a) ∪ [b, len)` with
 //! `[a, b)` the auth header value, and `recv = [0, len)`.
+//!
+//! Both disclose the chunk framing of a chunked response.
 
+use crate::http_response::response_bodies;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
-use tlsn::transcript::Transcript;
-use tlsn_formats::http::HttpTranscript;
+use tlsn::transcript::{Transcript, TranscriptCommitConfigBuilder};
+use tlsn_formats::http::{DefaultHttpCommitter, HttpCommit, HttpTranscript};
 
 /// How much of the transcript a presentation discloses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +41,29 @@ pub struct FullDisclosure {
     pub redacted: Range<usize>,
 }
 
+/// Parse `transcript`, with strict framing of the responses.
+///
+/// `HttpTranscript::parse` alone panics on a chunk that is cut short.
+pub(crate) fn parse_transcript(transcript: &Transcript) -> Result<HttpTranscript> {
+    response_bodies(transcript.received()).context("checking the HTTP responses")?;
+    HttpTranscript::parse(transcript).context("parsing HTTP transcript")
+}
+
+/// Commit to the parts that [`Disclosure::Selective`] can reveal.
+pub(crate) fn commit_selective(
+    builder: &mut TranscriptCommitConfigBuilder<'_>,
+    http: &HttpTranscript,
+) -> Result<()> {
+    DefaultHttpCommitter::default().commit_transcript(builder, http)?;
+    // The default committer covers the JSON in the chunks, not the framing between them.
+    for body in http.responses.iter().filter_map(|r| r.body.as_ref()) {
+        if body.chunks.is_some() {
+            builder.commit_recv(body)?;
+        }
+    }
+    Ok(())
+}
+
 /// Compute the [`Disclosure::AllButAuthHeader`] ranges of `transcript`.
 ///
 /// `auth_headers` are the (case-insensitive) names of the provider's auth
@@ -46,7 +72,7 @@ pub fn full_disclosure_ranges(
     transcript: &Transcript,
     auth_headers: &[&str],
 ) -> Result<FullDisclosure> {
-    let http = HttpTranscript::parse(transcript).context("parsing HTTP transcript")?;
+    let http = parse_transcript(transcript)?;
     ensure!(
         http.requests.len() == 1 && http.responses.len() == 1,
         "full disclosure needs exactly one request and one response per TLS session, got {} and {}",
@@ -109,6 +135,44 @@ mod tests {
         assert_eq!(d.sent, vec![0..d.redacted.start, d.redacted.end..req.len()]);
         assert_eq!(d.recv.len(), 1);
         assert_eq!(d.recv[0], 0..RESP.len());
+    }
+
+    const CHUNKED: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+        request-id: r\r\ntransfer-encoding: chunked\r\n\r\n\
+        3\r\n{\"a\r\n4;x=y\r\n\":\"b\r\n2\r\n\"}\r\n0\r\n\r\n";
+    const REQ: &str = "POST / HTTP/1.1\r\nx-api-key: secret\r\ncontent-length: 2\r\n\r\n{}";
+
+    #[test]
+    fn discloses_every_byte_of_a_chunked_response() {
+        let d = full_disclosure_ranges(&transcript(REQ, CHUNKED), &["x-api-key"]).unwrap();
+        assert_eq!(d.recv.len(), 1);
+        assert_eq!(d.recv[0], 0..CHUNKED.len());
+        assert_eq!(&REQ[d.redacted], "secret");
+    }
+
+    #[test]
+    fn selective_commits_to_chunk_framing() {
+        let t = transcript(REQ, CHUNKED);
+        let http = parse_transcript(&t).unwrap();
+        let mut builder = TranscriptCommitConfigBuilder::new(&t);
+        commit_selective(&mut builder, &http).unwrap();
+        let config = builder.build().unwrap();
+        let body = CHUNKED.find("\r\n\r\n").unwrap() + 4..CHUNKED.len();
+        assert!(config
+            .iter_hash()
+            .any(|((_, ranges), _)| ranges.clone().into_inner() == [body.clone()]));
+    }
+
+    #[test]
+    fn malformed_chunks_are_errors() {
+        for (from, to) in [
+            ("4;x=y", "ffffffffffffffff"),
+            ("2\r\n\"}", "fff\r\n\"}"),
+            ("0\r\n\r\n", ""),
+        ] {
+            let resp = CHUNKED.replace(from, to);
+            assert!(parse_transcript(&transcript(REQ, &resp)).is_err(), "{to}");
+        }
     }
 
     #[test]

@@ -2,8 +2,8 @@
 
 use crate::cli::{parse_prover_kind, parse_tool_attestation_kind, AgentArgs, ToolAttestationKind};
 use crate::config::{
-    resolve, AgentConfig, AssetConfig, GuardSection, DEFAULT_MODEL_DOMAIN, DEFAULT_PROXY_HOST,
-    DEFAULT_PROXY_PORT,
+    resolve, AgentConfig, AssetConfig, GuardSection, MarketSection, DEFAULT_MODEL_DOMAIN,
+    DEFAULT_PROXY_HOST, DEFAULT_PROXY_PORT,
 };
 use crate::guard::eth::Address;
 use crate::portfolio::source::PortfolioSource;
@@ -45,6 +45,8 @@ pub struct Settings {
     pub round_delay: Option<Duration>,
     /// GUARD section with CLI overrides applied and paths resolved
     pub guard: GuardSection,
+    /// GUARD: `[market]` with `--market-block` applied
+    pub market: Option<MarketSection>,
     pub force: bool,
     /// GUARD: accept the ephemeral notary / public test key
     pub insecure_test_notary: bool,
@@ -89,6 +91,25 @@ fn parse_sig(s: &str) -> Result<NotarySignature> {
         "secp256k1eth" | "secp256k1-eth" => NotarySignature::Secp256k1Eth,
         o => bail!("invalid notary signature '{o}'; expected secp256k1 or secp256k1eth"),
     })
+}
+
+/// `[market]` with `--market-block` applied. Refused where it has no effect:
+/// in trade mode, and `--market-block` without the section.
+fn resolve_market(
+    mode: Mode,
+    section: Option<&MarketSection>,
+    block: Option<u64>,
+) -> Result<Option<MarketSection>> {
+    let mut market = section.cloned();
+    match (&mut market, block) {
+        (Some(_), _) if mode != Mode::Guard => bail!("[market] needs mode = \"guard\""),
+        (Some(m), Some(block)) => m.anchor_block = Some(block),
+        (None, Some(block)) => {
+            bail!("--market-block {block} needs a [market] section in the config file")
+        }
+        (_, None) => {}
+    }
+    Ok(market)
 }
 
 impl Settings {
@@ -206,6 +227,7 @@ impl Settings {
         };
 
         let round_delay = args.round_delay.or(file.round_delay_secs).unwrap_or(0);
+        let market = resolve_market(mode, file.market.as_ref(), args.market_block)?;
 
         Ok(Self {
             mode,
@@ -237,6 +259,7 @@ impl Settings {
             rounds: args.rounds.or(file.rounds).unwrap_or(1),
             round_delay: (round_delay > 0).then(|| Duration::from_secs(round_delay)),
             guard,
+            market,
             force: args.force,
             insecure_test_notary: args.insecure_test_notary,
             notary_session_label: args.notary_session_label
@@ -334,6 +357,34 @@ mod tests {
             }
             _ => panic!("expected proxy tool mode"),
         }
+    }
+
+    #[test]
+    fn market_section_and_block_flag() {
+        let toml = "mode = \"guard\"\n[market]\nsource = \"uniswap-v3\"\npool = \"0x01\"\n\
+                    base = \"WETH\"\nquote = \"USDC\"\nanchor_block = 5\n";
+        let resolve = |toml: &str, market_block| {
+            let args = AgentArgs {
+                market_block,
+                ..Default::default()
+            };
+            Settings::resolve(&args, &AgentConfig::parse(toml).unwrap(), None)
+        };
+        let anchor = |block| {
+            resolve(toml, block)
+                .unwrap()
+                .market
+                .and_then(|m| m.anchor_block)
+        };
+        assert_eq!(anchor(None), Some(5));
+        assert_eq!(anchor(Some(7)), Some(7));
+        assert!(resolve("mode = \"guard\"\n", None)
+            .unwrap()
+            .market
+            .is_none());
+        assert!(resolve("mode = \"guard\"\n", Some(7)).is_err());
+        assert!(resolve(&toml.replace("guard", "trade"), None).is_err());
+        assert!(AgentConfig::parse("[market]\nsource = \"uniswap-v3\"\n").is_err());
     }
 
     #[test]

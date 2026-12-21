@@ -14,7 +14,7 @@ use crate::BYTES_PER_TOKEN;
 use anyhow::{Context, Result};
 use http_body_util::BodyExt;
 use hyper::client::conn::http1::SendRequest;
-use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
+use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST};
 use hyper::{Method, Request, StatusCode};
 use serde_json::Value;
 use tracing::{debug, trace};
@@ -99,22 +99,9 @@ async fn get_response_with_sizes(
         anyhow::bail!("Request failed with status: {}", response.status());
     }
 
-    // Check for Transfer-Encoding header (TLSNotary doesn't support chunked)
-    if let Some(te) = response.headers().get(TRANSFER_ENCODING) {
-        if te
-            .to_str()
-            .is_ok_and(|te| te.eq_ignore_ascii_case("chunked"))
-        {
-            anyhow::bail!(
-                "Server returned Transfer-Encoding: chunked which is not supported by TLSNotary. \
-                 Ensure streaming is disabled in the request."
-            );
-        }
-    }
-
     let headers = response.headers().clone();
 
-    // Collect the response body
+    // Collect the response body (hyper removes any chunk framing)
     let payload = response
         .into_body()
         .collect()
