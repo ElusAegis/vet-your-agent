@@ -6,7 +6,7 @@
 //! (or `remote` when `--tls-cert/--tls-key` are given). With `--session-log`
 //! (GUARD session label) TLS is required.
 
-use ai_passport::notary::{notarize, root_store, NotaryPolicy, NotarySignature};
+use ai_passport::notary::{notarize, notarize_guard, root_store, NotaryPolicy, NotarySignature};
 use ai_passport::session_label::{
     parse_address, Admission, ChainInfo, ChainView, DrandClient, RpcChainView, SessionLabel,
     SessionLog, SessionSigner, WitnessClient, FEED_MAX_LIMIT,
@@ -556,23 +556,28 @@ async fn serve<S: ai_passport::notary::NotaryIo>(
         }
         return notarize(io, policy, None, host_use).await;
     }
-    let start = match guard {
-        None => None,
-        Some(adm) => {
-            // Only reading the preamble is under a timeout (inside serve,
-            // --handshake-timeout-ms).
-            let start = adm.serve(&mut io, peer).await?;
-            let e = start.checked_entropy()?;
-            info!(
-                "session admitted for {peer}: {} drandRound {} clientRandom 0x{}",
-                start.started,
-                e.drand_round,
-                to_hex(&e.client_random)
-            );
-            Some(start)
-        }
-    };
-    notarize(io, policy, start.as_ref(), None).await
+    let adm = guard.expect("handled above");
+    // Only reading the preamble is under a timeout (inside serve_guard,
+    // --handshake-timeout-ms). GRD1: step 0 (v1.3); GRD5: a later step of
+    // an admitted slot (v1.5).
+    let admitted = adm.serve_guard(&mut io, peer).await?;
+    let e = admitted.start.checked_entropy()?;
+    match &admitted.step {
+        None => info!(
+            "session admitted for {peer}: {} drandRound {} clientRandom 0x{}",
+            admitted.start.started,
+            e.drand_round,
+            to_hex(&e.client_random)
+        ),
+        Some(s) => info!(
+            "step {} of {} admitted for {peer}: prevAttestation 0x{} clientRandom 0x{}",
+            s.step,
+            s.label,
+            to_hex(&s.prev_attestation),
+            to_hex(&s.client_random)
+        ),
+    }
+    notarize_guard(io, policy, &admitted, Some(adm.log.clone())).await
 }
 
 /// The v1.4 receipt feed: the notary's signed ClientRandomUsed receipts.
@@ -657,6 +662,7 @@ mod feed {
         Router::new()
             .route("/sessions", get(list))
             .route("/sessions/{chain_id}/{account}/{slot}", get(one))
+            .route("/sessions/{chain_id}/{account}/{slot}/steps", get(steps))
             .route("/stats", get(stats))
             .layer(tower_http::timeout::TimeoutLayer::with_status_code(
                 StatusCode::REQUEST_TIMEOUT,
@@ -733,6 +739,36 @@ mod feed {
             )
                 .into_response(),
         }
+    }
+
+    /// GET /sessions/<chainId>/<account>/<slot>/steps -> session label
+    /// v1.5: {"steps": [StepStart, ..] (steps 1.., in order),
+    /// "attestations": [{"step", "attestation"}, ..]} (hash of the attestation
+    /// signed for each step, 0 = the v1.3 session), or 404 if not started.
+    async fn steps(State(f): St, Path((c, a, n)): Path<(String, String, String)>) -> Response {
+        let Ok(_permit) = f.slots.try_acquire() else {
+            return busy();
+        };
+        let label: SessionLabel = match format!("{c}:{a}:{n}").parse() {
+            Ok(l) => l,
+            Err(e) => return bad(format!("{e:#}")),
+        };
+        if f.adm.log.get(&label).is_none() {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "not started"})),
+            )
+                .into_response();
+        }
+        let steps = f.adm.log.steps(&label);
+        let attestations: Vec<_> = (0..=steps.len() as u32)
+            .filter_map(|s| {
+                f.adm.log.attestation(&label, s).map(
+                    |h| serde_json::json!({"step": s, "attestation": format!("0x{}", to_hex(&h))}),
+                )
+            })
+            .collect();
+        Json(serde_json::json!({"steps": steps, "attestations": attestations})).into_response()
     }
 
     /// GET /stats -> {"chainId", "notary", "starts", "refused",

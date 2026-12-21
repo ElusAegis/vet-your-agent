@@ -40,6 +40,31 @@ pub fn save_to_file<P: Provider>(
     Ok(file_path)
 }
 
+/// Write a presentation revealing exactly `sent` and `recv` (and the server
+/// identity) to `path` (JSON): the proven fetch's selective disclosure.
+pub fn save_ranges(
+    path: &Path,
+    attestation: &Attestation,
+    secrets: &Secrets,
+    sent: &[std::ops::Range<usize>],
+    recv: &[std::ops::Range<usize>],
+) -> Result<()> {
+    let mut b = secrets.transcript_proof_builder();
+    for r in sent {
+        b.reveal_sent(r)?;
+    }
+    for r in recv {
+        b.reveal_recv(r)?;
+    }
+    let presentation = build_presentation(attestation, secrets, b.build()?)?;
+    if let Some(d) = path.parent() {
+        ensure_dir(d)?;
+    }
+    fs::write(path, serde_json::to_string_pretty(&presentation)?)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
 // --- helpers ---
 
 fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Result<TranscriptProof> {

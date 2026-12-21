@@ -1,0 +1,285 @@
+//! Session label v1.5 and the proven fetch through real MPC-TLS, over TCP:
+//! a TLS 1.2 server (tlsn's `test-server.io` certificate) answering a
+//! CoinGecko-shaped JSON with a cookie, the notary as the `notary` binary
+//! serves it (`serve_guard`, then `notarize_guard` with its log), and the
+//! prover's `fetch::notarised_get`.
+//!
+//! - step 0 (GRD1): the attestation is v1.3's (one `guard.session.v2`, no
+//!   `guard.step.v1`); its hash is in the notary's log;
+//! - step 1 (GRD5, `prevAttestation` = step 0's hash): `guard.step.v1`
+//!   `{1, h0, admittedAt}`, client random `sha256(.. cr0 || 1 || h0)`;
+//! - the presentation discloses the exact request, the status line, the
+//!   framing header and the body, never the cookie;
+//! - re-admitting step 1 is refused.
+
+use ai_passport::fetch::{notarised_get, parse_https_url, request_bytes, Extractor};
+use ai_passport::notary::{notarize_guard, NotaryPolicy, NotarySignature};
+use ai_passport::session_label::drand::LOCAL_TEST_SECRET;
+use ai_passport::session_label::{
+    derive_step_client_random, unix_now, AccountState, Admission, BeaconSource, ChainView,
+    LocalBeacon, SessionLabel, SessionLog, SessionPolicy, SessionSigner, SessionStart, SlotState,
+    VerifiedBeacon,
+};
+use ai_passport::{inspect_presentation, GuardSession, GuardStep, NotaryConfig, NotaryMode};
+use anyhow::Result;
+use std::sync::Arc;
+use tlsn::webpki::{CertificateDer, RootCertStore};
+use tlsn_server_fixture_certs::{CA_CERT_DER, SERVER_CERT_DER, SERVER_DOMAIN, SERVER_KEY_DER};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::compat::TokioAsyncReadCompatExt;
+
+const NOTARY_KEY: [u8; 32] = [0x4e; 32];
+const HOST_KEY: [u8; 32] = [0x48; 32];
+const BODY: &str = r#"{"ethereum": {"usd": 2500.12}}"#;
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in data.chunks(3) {
+        let n = c.iter().fold(0u32, |a, &b| a << 8 | b as u32) << (8 * (3 - c.len()));
+        for i in 0..4 {
+            s.push(if i <= c.len() {
+                T[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    s
+}
+
+/// The HTTPS stand-in: answers every connection's GET with BODY.
+async fn https_server(listener: tokio::net::TcpListener, expect: Vec<u8>) -> Result<()> {
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS12])?
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from(
+            SERVER_CERT_DER.to_vec(),
+        )],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(SERVER_KEY_DER.to_vec().into()),
+    )?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    loop {
+        let (tcp, _) = listener.accept().await?;
+        let mut tls = acceptor.accept(tcp).await?;
+        let mut req = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tls.read(&mut buf).await?;
+            anyhow::ensure!(n > 0, "client closed early");
+            req.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(req, expect, "the request must be exactly the fixed one");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nset-cookie: session=SECRET\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{BODY}",
+            BODY.len()
+        );
+        tls.write_all(resp.as_bytes()).await?;
+        tls.shutdown().await?;
+    }
+}
+
+struct StaticChain(AccountState);
+
+#[async_trait::async_trait]
+impl ChainView for StaticChain {
+    async fn chain_id(&self) -> Result<u64> {
+        Ok(31337)
+    }
+    async fn block_number(&self) -> Result<u64> {
+        Ok(1)
+    }
+    async fn session_policy(&self, _: &[u8; 20], _: u64) -> Result<Option<SessionPolicy>> {
+        Ok(Some(self.0.policy()))
+    }
+    async fn slot_state(&self, _: &[u8; 20], _: u64) -> Result<SlotState> {
+        Ok(self.0.slot_state())
+    }
+}
+
+struct Beacon(LocalBeacon);
+
+#[async_trait::async_trait]
+impl BeaconSource for Beacon {
+    async fn latest(&self) -> Result<VerifiedBeacon> {
+        self.0
+            .latest_at(unix_now())
+            .unwrap()
+            .verify(&self.0.info.verifier()?)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetch_steps_chain_through_mpc_tls() {
+    let dir = std::env::temp_dir().join(format!("guard-steps-mpc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The prover's and the presentation check's root store: the fixture CA.
+    let ca = dir.join("ca.pem");
+    std::fs::write(
+        &ca,
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            b64(CA_CERT_DER)
+        ),
+    )
+    .unwrap();
+    std::env::set_var(ai_passport::notary::EXTRA_ROOT_CA_ENV, &ca);
+
+    let notary_key = Arc::new(SessionSigner::new(&NOTARY_KEY).unwrap());
+    let host = Arc::new(SessionSigner::new(&HOST_KEY).unwrap());
+    let log = Arc::new(SessionLog::open(&dir.join("sessions.jsonl"), notary_key.address).unwrap());
+    let adm = Arc::new(Admission::new(
+        log.clone(),
+        notary_key.clone(),
+        Arc::new(StaticChain(AccountState {
+            session_notary: notary_key.address,
+            session_host: host.address,
+            next_slot: 7,
+            ..Default::default()
+        })),
+        31337,
+        Arc::new(Beacon(
+            LocalBeacon::new(&LOCAL_TEST_SECRET, unix_now() - 30, 3).unwrap(),
+        )),
+    ));
+    let policy = NotaryPolicy {
+        max_sent_data: 4096,
+        max_recv_data: 16384,
+        signing_key: NOTARY_KEY,
+        signatures: vec![NotarySignature::Secp256k1Eth],
+        root_store: RootCertStore {
+            roots: vec![CertificateDer(CA_CERT_DER.to_vec())],
+        },
+        replay_cache: None,
+    };
+
+    // The notary, as `notary --session-log` serves each connection.
+    let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let notary_port = nl.local_addr().unwrap().port();
+    let a2 = adm.clone();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, peer) = nl.accept().await.unwrap();
+            let (adm, policy) = (a2.clone(), policy.clone());
+            tokio::spawn(async move {
+                let mut io = tcp.compat();
+                let Ok(admitted) = adm.serve_guard(&mut io, &peer.to_string()).await else {
+                    return;
+                };
+                if let Err(e) = notarize_guard(io, &policy, &admitted, Some(adm.log.clone())).await
+                {
+                    eprintln!("notarize: {e:#}");
+                }
+            });
+        }
+    });
+
+    let url = parse_https_url(&format!(
+        "https://{SERVER_DOMAIN}/api/v3/simple/price?ids=ethereum&vs_currencies=usd"
+    ))
+    .unwrap();
+    let sl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_port = sl.local_addr().unwrap().port();
+    tokio::spawn(https_server(sl, request_bytes(&url)));
+
+    let label: SessionLabel = "31337:0x00000000000000000000000000000000000a11ce:7"
+        .parse()
+        .unwrap();
+    let nc = |step: Option<GuardStep>| -> NotaryConfig {
+        NotaryConfig::builder()
+            .domain("127.0.0.1".to_string())
+            .port(notary_port)
+            .mode(NotaryMode::RemoteNonTLS)
+            .max_total_sent(4096)
+            .max_total_recv(4096)
+            .signature(NotarySignature::Secp256k1Eth)
+            .guard_session(Some(GuardSession {
+                label,
+                host_key: host.clone(),
+                start_dir: Some(dir.clone()),
+                allow_plaintext: true,
+                drand_chain: None,
+                allow_test_beacon: false,
+                budget: Default::default(),
+                client_acks: None,
+                step,
+            }))
+            .build()
+            .unwrap()
+    };
+    let ex = Extractor::Json("/ethereum/usd".into());
+    let connect = Some(("127.0.0.1", server_port));
+
+    // Step 0.
+    let t = std::time::Instant::now();
+    let o0 = notarised_get(&nc(None), &url, &ex, 256, &dir.join("step-0.json"), connect)
+        .await
+        .unwrap();
+    println!("step 0: {} ms", t.elapsed().as_millis());
+    assert!(o0.extracted.ok);
+    assert_eq!(o0.extracted.text, "2500.12");
+    let s0 = inspect_presentation(&o0.presentation).unwrap();
+    assert_eq!(s0.guard_sessions.len(), 1);
+    assert!(s0.guard_steps.is_empty(), "step 0 is exactly v1.3's");
+    assert_eq!(s0.attestation_hash, o0.attestation_hash);
+    assert_eq!(log.attestation(&label, 0), Some(o0.attestation_hash));
+    let recv = String::from_utf8_lossy(&s0.recv).to_string();
+    assert!(recv.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(recv.ends_with(BODY));
+    assert!(!recv.contains("SECRET") && !recv.contains("application/json"));
+    assert_eq!(s0.sent, request_bytes(&url));
+    let start: SessionStart =
+        serde_json::from_slice(&std::fs::read(dir.join(label.session_start_file())).unwrap())
+            .unwrap();
+
+    // Step 1, chained to step 0's attestation.
+    let step1 = GuardStep {
+        step: 1,
+        prev_attestation: o0.attestation_hash,
+        start: start.clone(),
+    };
+    let t = std::time::Instant::now();
+    let o1 = notarised_get(
+        &nc(Some(step1.clone())),
+        &url,
+        &ex,
+        256,
+        &dir.join("step-1.json"),
+        connect,
+    )
+    .await
+    .unwrap();
+    println!("step 1: {} ms", t.elapsed().as_millis());
+    let s1 = inspect_presentation(&o1.presentation).unwrap();
+    assert_eq!(s1.guard_steps.len(), 1);
+    assert_eq!(s1.guard_steps[0].step, 1);
+    assert_eq!(s1.guard_steps[0].prev_attestation, o0.attestation_hash);
+    assert_eq!(
+        s1.client_random,
+        Some(derive_step_client_random(
+            &start.checked_entropy().unwrap().client_random,
+            1,
+            &o0.attestation_hash
+        ))
+    );
+    assert_eq!(s1.guard_sessions[0].started, start.started);
+    assert_eq!(log.attestation(&label, 1), Some(o1.attestation_hash));
+
+    // Step 1 again: refused before any MPC.
+    let e = notarised_get(
+        &nc(Some(step1)),
+        &url,
+        &ex,
+        256,
+        &dir.join("step-1b.json"),
+        connect,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("step already admitted"), "{e:#}");
+    std::fs::remove_dir_all(&dir).ok();
+}

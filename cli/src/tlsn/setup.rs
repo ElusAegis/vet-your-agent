@@ -2,8 +2,10 @@ use super::notary::{notarize, NotaryPolicy, NotarySignature};
 use super::roots::{extra_root_certs, root_store};
 use super::session_label::client_acks::ClientAckBundle;
 use super::session_label::drand::QUICKNET_PERIOD;
+use super::session_label::step::request_step_start;
 use super::session_label::{
-    hex0x, request_session_start, save_session_start, unix_now, SessionStart, REQUEST_VALIDITY,
+    hex0x, request_session_start, save_session_start, unix_now, SessionStart, StepRequest,
+    StepStart, REQUEST_VALIDITY,
 };
 use super::BoxedNotaryIo;
 use crate::config::notary::{GuardSession, NotaryConfig, NotaryMode};
@@ -31,8 +33,11 @@ pub struct ProverSession {
     pub driver_task: JoinHandle<tlsn::Result<BoxedNotaryIo>>,
     pub server_name: String,
     pub signature: NotarySignature,
-    /// The notary's signed SessionStart, when a GUARD label was admitted.
+    /// The notary's signed SessionStart, when a GUARD label was admitted
+    /// (for a v1.5 step: the slot's step-0 start).
     pub session_start: Option<SessionStart>,
+    /// Session label v1.5: the notary's admission of this step (`s >= 1`).
+    pub step_start: Option<StepStart>,
     /// Session label v1.4: the host's ack bundle (its client random is the
     /// ClientHello random), when the label used client-bound acks.
     pub client_acks: Option<ClientAckBundle>,
@@ -48,6 +53,34 @@ pub async fn setup(
     domain: &str,
     port: u16,
 ) -> Result<(ProverSession, SendRequest<String>)> {
+    let (session, tls_connection) = setup_tls(nc, domain, port).await?;
+    let tls_connection = TokioIo::new(tls_connection.compat());
+    let (request_sender, connection) = hyper::client::conn::http1::handshake(tls_connection)
+        .await
+        .context("Error establishing HTTP connection")?;
+    tokio::spawn(connection);
+    Ok((session, request_sender))
+}
+
+/// As [`setup`], returning the raw TLS connection (plaintext application
+/// data, notarised) instead of an HTTP client: the proven fetch writes its
+/// exact request bytes and reads the response to EOF itself.
+pub async fn setup_tls(
+    nc: &NotaryConfig,
+    domain: &str,
+    port: u16,
+) -> Result<(ProverSession, tlsn::prover::TlsConnection)> {
+    setup_tls_via(nc, domain, (domain, port)).await
+}
+
+/// As [`setup_tls`], with the TCP connection to the server made to
+/// `connect` (host, port) while TLS still names and checks `domain` (tests
+/// and local stand-ins whose certificate names another host).
+pub async fn setup_tls_via(
+    nc: &NotaryConfig,
+    domain: &str,
+    connect: (&str, u16),
+) -> Result<(ProverSession, tlsn::prover::TlsConnection)> {
     let mpc_config = MpcTlsConfig::builder()
         .max_sent_data(nc.max_total_sent)
         .max_recv_data(nc.max_total_recv)
@@ -68,7 +101,7 @@ pub async fn setup(
         Some(g) => Some(collect_client_acks(g).await?),
         None => None,
     };
-    let (notary_io, session_start) = match &client_acks {
+    let (notary_io, session_start, step_start) = match &client_acks {
         Some(b) => {
             // v1.4: the host's HostUse first (a notary with a replay cache
             // accepts the client random only with it, and receipts it).
@@ -94,7 +127,7 @@ pub async fn setup(
             super::replay::send_host_use(&mut io, &u)
                 .await
                 .with_context(|| format!("GUARD v1.4 {}", g.label))?;
-            (io, None)
+            (io, None, None)
         }
         None => connect_notary(nc).await?,
     };
@@ -104,6 +137,11 @@ pub async fn setup(
 
     let new_prover = handle.new_prover(ProverConfig::builder().build()?)?;
     let prover = match (&session_start, &client_acks) {
+        // v1.5: a later step of the slot, with the step's client random.
+        (Some(_), _) if step_start.is_some() => {
+            let cr = step_start.as_ref().expect("checked").client_random;
+            new_prover.commit_with_client_random(mpc_config, cr).await
+        }
         // v1.2: the ClientHello random is the notary's (vendored tlsn patch);
         // the notary refuses any other.
         (Some(start), _) => {
@@ -124,7 +162,7 @@ pub async fn setup(
     debug!("Prover setup complete!");
 
     // Open a socket to the application server.
-    let client_socket = tokio::net::TcpStream::connect((domain, port))
+    let client_socket = tokio::net::TcpStream::connect(connect)
         .await
         .context("Error connecting to server")?;
     client_socket.set_nodelay(true)?;
@@ -139,14 +177,8 @@ pub async fn setup(
     let (tls_connection, prover) = prover
         .connect(tls_config, client_socket.compat())
         .context("Error connecting Prover to server")?;
-    let tls_connection = TokioIo::new(tls_connection.compat());
 
     let prover_task = tokio::spawn(prover.into_future());
-
-    let (request_sender, connection) = hyper::client::conn::http1::handshake(tls_connection)
-        .await
-        .context("Error establishing HTTP connection")?;
-    tokio::spawn(connection);
 
     Ok((
         ProverSession {
@@ -156,6 +188,7 @@ pub async fn setup(
             server_name: domain.to_string(),
             signature: nc.signature,
             session_start,
+            step_start,
             expect_receipt: client_acks.is_some(),
             receipt_dir: nc
                 .guard_session
@@ -164,7 +197,7 @@ pub async fn setup(
                 .filter(|_| client_acks.is_some()),
             client_acks,
         },
-        request_sender,
+        tls_connection,
     ))
 }
 
@@ -191,7 +224,9 @@ async fn session_notary(g: &GuardSession) -> Result<[u8; 20]> {
 /// The notary's SessionStart is saved (fsync'ed) right here, before the MPC
 /// starts: from now on the slot is burnt, and if this run dies the file is
 /// what a watcher needs for `reportAbort`.
-async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<SessionStart>)> {
+type Connected = (BoxedNotaryIo, Option<SessionStart>, Option<StepStart>);
+
+async fn connect_notary(nc: &NotaryConfig) -> Result<Connected> {
     if nc.guard_session.is_some() && matches!(nc.mode, NotaryMode::Ephemeral) {
         anyhow::bail!(
             "a GUARD session label needs a remote notary run with --session-log, not the ephemeral one"
@@ -208,13 +243,37 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
     }
     let mut io = connect_notary_io(nc).await?;
     let Some(g) = &nc.guard_session else {
-        return Ok((io, None));
+        return Ok((io, None, None));
     };
     if matches!(nc.mode, NotaryMode::RemoteNonTLS) {
         tracing::warn!(
             "GUARD session {} over a PLAINTEXT notary connection (--allow-plaintext-notary): local tests only",
             g.label
         );
+    }
+    if let Some(st) = &g.step {
+        // v1.5: a later step of the admitted slot: GRD5, chained to the
+        // previous step's attestation. Saved (fsync'ed) as soon as admitted.
+        let req = StepRequest::sign(
+            &g.host_key,
+            &g.label,
+            st.step,
+            st.prev_attestation,
+            unix_now() + REQUEST_VALIDITY,
+        )?;
+        let s = request_step_start(&mut io, &req, &st.start).await?;
+        info!(
+            "GUARD step {} of {} admitted (clientRandom {})",
+            s.step,
+            g.label,
+            hex0x(&s.client_random)
+        );
+        if let Some(dir) = &g.start_dir {
+            if let Err(e) = save_json_fsync(&dir.join(s.file_name()), &s) {
+                tracing::warn!("saving the step start in {}: {e:#}", dir.display());
+            }
+        }
+        return Ok((io, Some(st.start.clone()), Some(s)));
     }
     // A chain anyone can sign rounds of proves nothing about time: refuse it
     // before the slot is requested (tests and demos opt in).
@@ -277,7 +336,18 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
             );
         }
     }
-    Ok((io, Some(start)))
+    Ok((io, Some(start), None))
+}
+
+fn save_json_fsync<T: serde::Serialize>(path: &std::path::Path, v: &T) -> Result<()> {
+    use std::io::Write;
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(serde_json::to_string_pretty(v)?.as_bytes())?;
+    f.sync_all()?;
+    Ok(())
 }
 
 /// Session label v1.4 (guard `docs/session-witness-v4.md`): one attempt per

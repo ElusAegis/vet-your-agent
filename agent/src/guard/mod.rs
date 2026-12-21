@@ -764,6 +764,7 @@ impl Run<'_> {
                     allow_test_beacon: s.allow_test_beacon,
                     budget: session_budget(s),
                     client_acks: s.client_acks.clone(),
+                    step: None,
                 });
                 AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
             }

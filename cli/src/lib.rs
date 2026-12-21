@@ -1,6 +1,7 @@
 mod app;
 mod cli;
 mod config;
+pub mod fetch;
 mod prover;
 mod providers;
 mod tlsn;
@@ -9,7 +10,7 @@ pub mod utils;
 mod verify;
 
 pub use app::run;
-pub use config::notary::{ClientAcks, GuardSession, NotaryConfig, NotaryMode};
+pub use config::notary::{ClientAcks, GuardSession, GuardStep, NotaryConfig, NotaryMode};
 pub use config::ProveConfig;
 
 pub use prover::{
@@ -25,7 +26,7 @@ pub use verify::{inspect_presentation, presentation_client_random, PresentationS
 /// Verifier-as-notary implementation shared by the ephemeral notary and the
 /// standalone `notary` binary.
 pub mod notary {
-    pub use crate::tlsn::notary::{notarize, NotaryPolicy, NotarySignature};
+    pub use crate::tlsn::notary::{notarize, notarize_guard, NotaryPolicy, NotarySignature};
     pub use crate::tlsn::roots::{root_store, EXTRA_ROOT_CA_ENV};
     pub use crate::tlsn::NotaryIo;
 }

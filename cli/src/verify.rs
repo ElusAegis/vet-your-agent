@@ -53,6 +53,7 @@ pub(crate) fn run_verify(app_conf: &VerifyConfig) -> Result<()> {
     };
 
     let client_random = presentation_client_random(&presentation)?;
+
     // Verify the presentation.
     let PresentationOutput {
         attestation,
@@ -155,6 +156,11 @@ pub struct PresentationSummary {
     /// (`CertBindingV1_2`), verified by tlsn-attestation; None without an
     /// identity proof.
     pub client_random: Option<[u8; 32]>,
+    /// Session label v1.5: decoded `guard.step.v1` extensions (none at step 0).
+    pub guard_steps: Vec<session_label::StepExtension>,
+    /// `keccak256(BCS(header))` of the attestation (the next step's
+    /// `prevAttestation`).
+    pub attestation_hash: [u8; 32],
 }
 
 /// Decode every `guard.session.v2` extension.
@@ -203,6 +209,9 @@ pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummar
         serde_json::from_str(&text).context("decoding presentation")?;
     let notary_key = presentation.verifying_key().data.clone();
     let client_random = presentation_client_random(&presentation)?;
+    let attestation_hash = session_label::presentation_attestation_hash(
+        &serde_json::to_value(&presentation).context("serialising presentation")?,
+    )?;
     let provider = CryptoProvider {
         cert: ServerCertVerifier::new(&crate::tlsn::roots::root_store()?)
             .context("building server certificate verifier")?,
@@ -231,7 +240,13 @@ pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummar
         sent_disclosed: t.sent_authed().clone().into_inner(),
         recv_disclosed: t.received_authed().clone().into_inner(),
         guard_sessions: guard_sessions(&extensions)?,
+        guard_steps: extensions
+            .iter()
+            .filter(|e| e.id == session_label::STEP_EXTENSION_ID)
+            .map(|e| session_label::StepExtension::abi_decode(&e.value))
+            .collect::<Result<_>>()?,
         client_random,
+        attestation_hash,
     })
 }
 

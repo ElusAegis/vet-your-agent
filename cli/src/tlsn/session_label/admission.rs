@@ -46,6 +46,8 @@
 
 use super::chain::{SessionPolicy, SlotState};
 use super::drand::BeaconSource;
+use super::log::StepError;
+use super::step::{reply_step_err, reply_step_ok, GuardAdmitted, StepRequest, STEP_MAGIC};
 use super::witness::{WitnessClient, WitnessPolicy, WitnessRequest};
 use super::{
     hex0x, read_frame, unix_now, write_frame, AdmitError, AdmitInput, ChainView, Reply, SessionLog,
@@ -567,7 +569,17 @@ impl Admission {
             }
         };
         let received = Instant::now();
-        match self.admit_at(&req, peer, unix_now(), received).await {
+        self.answer_request(io, &req, peer, received).await
+    }
+
+    async fn answer_request<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        io: &mut S,
+        req: &SessionRequest,
+        peer: &str,
+        received: Instant,
+    ) -> Result<SessionStart> {
+        match self.admit_at(req, peer, unix_now(), received).await {
             Ok(start) => {
                 let r = Reply {
                     ok: true,
@@ -584,6 +596,115 @@ impl Admission {
                 reply_err(io, &r.reply_text()).await.ok();
                 bail!("refused {}: {r}", req.label())
             }
+        }
+    }
+
+    /// Session label v1.5: check a host's `StepRequest` (chain, expiry
+    /// window, signature) and admit the step in the log (see
+    /// [`SessionLog::admit_step`]). Refusals consume nothing.
+    pub async fn admit_step(
+        &self,
+        req: &StepRequest,
+        peer: &str,
+        now: u64,
+    ) -> std::result::Result<GuardAdmitted, Refusal> {
+        let invalid = |s: String| Err(self.refuse(Refusal::Invalid(s)));
+        if req.chain_id != self.chain_id {
+            return invalid(format!(
+                "chainId {} is not the notary's chain {}",
+                req.chain_id, self.chain_id
+            ));
+        }
+        if req.expiry < now {
+            return invalid(format!("StepRequest expired at {}", req.expiry));
+        }
+        if req.expiry > now + MAX_EXPIRY_AHEAD {
+            return invalid(format!(
+                "StepRequest expiry {} is more than {MAX_EXPIRY_AHEAD} s ahead",
+                req.expiry
+            ));
+        }
+        if let Err(e) = req.verify_signature() {
+            return invalid(format!("bad StepRequest signature: {e:#}"));
+        }
+        let (log, signer, req2, peer, clock) = (
+            self.log.clone(),
+            self.signer.clone(),
+            req.clone(),
+            peer.to_string(),
+            self.clock,
+        );
+        let res = tokio::task::spawn_blocking(move || log.admit_step(&req2, &peer, &signer, clock))
+            .await
+            .map_err(|e| Refusal::Internal(anyhow!("session log task: {e}")))
+            .and_then(|r| {
+                r.map_err(|e| match e {
+                    StepError::Refused(s) => Refusal::Invalid(s),
+                    StepError::Internal(e) => Refusal::Internal(e),
+                })
+            });
+        res.map_err(|r| self.refuse(r))
+    }
+
+    /// Serve one GUARD preamble on `io`: a `GRD1` session request (step 0,
+    /// exactly [`Self::serve`]) or a v1.5 `GRD5` step request. Returns what
+    /// was admitted; on refusal the error reply has been sent and an error
+    /// is returned.
+    pub async fn serve_guard<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        io: &mut S,
+        peer: &str,
+    ) -> Result<GuardAdmitted> {
+        enum Pre {
+            Session(SessionRequest),
+            Step(StepRequest),
+        }
+        let read = async {
+            let mut magic = [0u8; 4];
+            io.read_exact(&mut magic)
+                .await
+                .context("reading GUARD preamble")?;
+            let frame = read_frame(io).await?;
+            match &magic {
+                m if m == MAGIC => Ok(Pre::Session(
+                    serde_json::from_slice(&frame).context("decoding preamble JSON")?,
+                )),
+                m if m == STEP_MAGIC => Ok(Pre::Step(
+                    serde_json::from_slice(&frame).context("decoding GRD5 preamble JSON")?,
+                )),
+                _ => Err(anyhow!("expected a GRD1 or GRD5 preamble")),
+            }
+        };
+        let pre = match tokio::time::timeout(self.preamble_timeout, read).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                self.refuse(Refusal::Invalid(String::new()));
+                reply_err(io, &format!("invalid preamble: {e:#}"))
+                    .await
+                    .ok();
+                return Err(e);
+            }
+            Err(_) => {
+                self.refuse(Refusal::Invalid(String::new()));
+                reply_err(io, "GUARD preamble timed out").await.ok();
+                bail!("GUARD preamble timed out");
+            }
+        };
+        match pre {
+            Pre::Session(req) => {
+                let start = self.answer_request(io, &req, peer, Instant::now()).await?;
+                Ok(GuardAdmitted { start, step: None })
+            }
+            Pre::Step(req) => match self.admit_step(&req, peer, unix_now()).await {
+                Ok(a) => {
+                    reply_step_ok(io, a.step.as_ref().expect("a step")).await?;
+                    Ok(a)
+                }
+                Err(r) => {
+                    reply_step_err(io, &r.reply_text()).await.ok();
+                    bail!("refused step {} of {}: {r}", req.step, req.label())
+                }
+            },
         }
     }
 }
@@ -1432,5 +1553,79 @@ pub(crate) mod tests {
         let _ = other.await;
         assert_eq!(results.len(), PEER_MAX_INFLIGHT);
         assert!(adm.peers.lock().unwrap().is_empty(), "peer counts leaked");
+    }
+
+    /// Session label v1.5 over the wire: GRD1 then GRD5 on `serve_guard`;
+    /// a step request with a bad signature, an expired one, one for another
+    /// chain and one with the wrong prevAttestation are refused with the
+    /// reason; the prover checks the admitted step against the start.
+    #[tokio::test]
+    async fn step_requests_over_the_wire() {
+        use super::super::step::{request_step_start, StepRequest};
+        let (adm, _chain, host, _store) = setup();
+        let adm = Arc::new(adm);
+        let label = vector_label();
+        // Step 0 through serve_guard (GRD1, exactly as serve).
+        let (a, b) = tokio::io::duplex(4096);
+        let a2 = adm.clone();
+        let server = tokio::spawn(async move { a2.serve_guard(&mut b.compat(), "p").await });
+        let req = host.sign_request(&label, unix_now() + 60).unwrap();
+        let start = request_session_start(&mut a.compat(), &req).await.unwrap();
+        let admitted = server.await.unwrap().unwrap();
+        assert!(admitted.step.is_none());
+        assert_eq!(admitted.start, start);
+        let h0 = [0x42; 32];
+        adm.log.record_attestation(&label, 0, &h0).unwrap();
+
+        let try_step = |r: StepRequest| {
+            let (adm, start) = (adm.clone(), start.clone());
+            async move {
+                let (a, b) = tokio::io::duplex(4096);
+                let server =
+                    tokio::spawn(async move { adm.serve_guard(&mut b.compat(), "p").await });
+                let got = request_step_start(&mut a.compat(), &r, &start).await;
+                (got, server.await.unwrap())
+            }
+        };
+        let now = unix_now();
+        let mut bad_sig = StepRequest::sign(&host, &label, 1, h0, now + 60).unwrap();
+        bad_sig.expiry += 1;
+        let other = SessionSigner::new(&[0x33; 32]).unwrap();
+        let mut stranger = StepRequest::sign(&other, &label, 1, h0, now + 60).unwrap();
+        stranger.host = other.address;
+        let mut other_chain = label;
+        other_chain.chain_id = 1;
+        for (r, want) in [
+            (bad_sig, "bad StepRequest signature"),
+            (
+                StepRequest::sign(&host, &label, 1, h0, now - 1).unwrap(),
+                "expired",
+            ),
+            (
+                StepRequest::sign(&host, &other_chain, 1, h0, now + 60).unwrap(),
+                "chainId",
+            ),
+            (
+                StepRequest::sign(&host, &label, 1, [0x43; 32], now + 60).unwrap(),
+                "wrong prevAttestation",
+            ),
+            (stranger, "host is not the slot's host"),
+            (
+                StepRequest::sign(&host, &label, 2, h0, now + 60).unwrap(),
+                "step skipped",
+            ),
+        ] {
+            let (got, served) = try_step(r).await;
+            let e = format!("{:#}", got.unwrap_err());
+            assert!(e.contains(want), "{want}: {e}");
+            assert!(served.is_err());
+        }
+        let (got, served) =
+            try_step(StepRequest::sign(&host, &label, 1, h0, now + 60).unwrap()).await;
+        let st = got.unwrap();
+        assert_eq!(served.unwrap().step.unwrap(), st);
+        // Once only.
+        let (got, _) = try_step(StepRequest::sign(&host, &label, 1, h0, now + 60).unwrap()).await;
+        assert!(format!("{:#}", got.unwrap_err()).contains("step already admitted"));
     }
 }

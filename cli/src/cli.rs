@@ -230,6 +230,7 @@ impl TryFrom<NotaryArgs> for NotaryConfig {
                         expected_session_secs: args.guard_expected_session_secs,
                     },
                     client_acks: None,
+                    step: None,
                 })
             }
         };

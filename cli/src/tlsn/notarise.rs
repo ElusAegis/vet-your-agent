@@ -1,5 +1,8 @@
 use super::disclosure::{full_disclosure_ranges, Disclosure};
-use super::session_label::{eth_address, hex0x, SessionExtension, SessionStart, EXTENSION_ID};
+use super::session_label::{
+    eth_address, hex0x, SessionExtension, SessionStart, StepExtension, StepStart, EXTENSION_ID,
+    STEP_EXTENSION_ID,
+};
 use super::setup::ProverSession;
 use anyhow::{anyhow, Context, Result};
 use futures::{AsyncReadExt, AsyncWriteExt};
@@ -24,6 +27,35 @@ pub async fn notarise_session(
     disclosure: Disclosure,
     auth_headers: &[&str],
 ) -> Result<(Attestation, Secrets)> {
+    notarise_with(session, disclosure, auth_headers, None).await
+}
+
+/// As [`notarise_session`], committing exactly the given `sent` and `recv`
+/// ranges (SHA-256 plaintext hashes, keccak256 attestation hashes, as
+/// [`Disclosure::AllButAuthHeader`]): the proven fetch's selective
+/// disclosure.
+pub async fn notarise_session_ranges(
+    session: ProverSession,
+    sent: Vec<std::ops::Range<usize>>,
+    recv: Vec<std::ops::Range<usize>>,
+) -> Result<(Attestation, Secrets)> {
+    notarise_with(
+        session,
+        Disclosure::AllButAuthHeader,
+        &[],
+        Some((sent, recv)),
+    )
+    .await
+}
+
+type Ranges = (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>);
+
+async fn notarise_with(
+    session: ProverSession,
+    disclosure: Disclosure,
+    auth_headers: &[&str],
+    ranges: Option<Ranges>,
+) -> Result<(Attestation, Secrets)> {
     let ProverSession {
         prover_task,
         handle,
@@ -31,6 +63,7 @@ pub async fn notarise_session(
         server_name,
         signature,
         session_start,
+        step_start,
         client_acks,
         expect_receipt,
         receipt_dir,
@@ -62,13 +95,19 @@ pub async fn notarise_session(
                 builder.default_kind(TranscriptCommitmentKind::Hash {
                     alg: HashAlgId::SHA256,
                 });
-                let d = full_disclosure_ranges(prover.transcript(), auth_headers)?;
-                for r in d.sent {
+                let (sent, recv) = match ranges {
+                    Some(r) => r,
+                    None => {
+                        let d = full_disclosure_ranges(prover.transcript(), auth_headers)?;
+                        (d.sent, d.recv)
+                    }
+                };
+                for r in sent {
                     builder
                         .commit_sent(r)
                         .map_err(|e| anyhow!("commit sent: {e:?}"))?;
                 }
-                for r in d.recv {
+                for r in recv {
                     builder
                         .commit_recv(r)
                         .map_err(|e| anyhow!("commit recv: {e:?}"))?;
@@ -109,15 +148,18 @@ pub async fn notarise_session(
     if let Some(start) = &session_start {
         // The handshake used the notary's client random (the notary refuses
         // otherwise; checked here too, before asking for an attestation).
-        let e = start.checked_entropy()?;
+        let cr = match &step_start {
+            Some(s) => s.client_random,
+            None => start.checked_entropy()?.client_random,
+        };
         let CertBinding::V1_2(b) = tls_transcript.certificate_binding() else {
             anyhow::bail!("unsupported TLS certificate binding version");
         };
         anyhow::ensure!(
-            b.client_random == e.client_random,
+            b.client_random == cr,
             "the TLS handshake used client random {}, not the notary's {}",
             hex0x(&b.client_random),
-            hex0x(&e.client_random)
+            hex0x(&cr)
         );
     }
     if let Some(b) = &client_acks {
@@ -198,10 +240,38 @@ pub async fn notarise_session(
         .context("attestation does not match the request")?;
     if let Some(start) = &session_start {
         check_session_start(&attestation, start)?;
+        check_step(&attestation, step_start.as_ref())?;
     }
 
     debug!("Notarization complete!");
     Ok((attestation, secrets))
+}
+
+/// v1.5: a step `s >= 1` carries exactly one `guard.step.v1` extension for
+/// its admission; step 0 none (exactly v1.3's attestation).
+fn check_step(attestation: &Attestation, step: Option<&StepStart>) -> Result<()> {
+    let found: Vec<_> = attestation
+        .body
+        .extensions()
+        .filter(|e| e.id == STEP_EXTENSION_ID)
+        .collect();
+    match (step, found.as_slice()) {
+        (None, []) => Ok(()),
+        (Some(s), [e]) => {
+            let ext = StepExtension::abi_decode(&e.value)?;
+            anyhow::ensure!(
+                ext == s.extension(),
+                "attestation's guard.step.v1 {ext:?} is not the admitted step {:?}",
+                s.extension()
+            );
+            Ok(())
+        }
+        (s, f) => anyhow::bail!(
+            "attestation carries {} guard.step.v1 extension(s) for step {}",
+            f.len(),
+            s.map_or(0, |s| s.step)
+        ),
+    }
 }
 
 /// The attestation must carry exactly one `guard.session.v2` extension for

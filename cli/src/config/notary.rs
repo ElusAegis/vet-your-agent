@@ -74,6 +74,21 @@ pub struct GuardSession {
     /// Session label v1.4: the host collects the witness acks itself (no
     /// GRD1 preamble; the notary runs plain TLSNotary).
     pub client_acks: Option<ClientAcks>,
+    /// Session label v1.5: this session is step `step >= 1` of the slot,
+    /// admitted with a `GRD5` StepRequest (no drand round, no witnesses:
+    /// the step chains to the slot's step-0 start and the previous step's
+    /// attestation). `None`: step 0, exactly v1.3.
+    pub step: Option<GuardStep>,
+}
+
+/// A later step of an admitted slot (session label v1.5).
+#[derive(Clone, Debug)]
+pub struct GuardStep {
+    pub step: u32,
+    /// Hash of the attestation of step `step - 1` (its `prevAttestation`).
+    pub prev_attestation: [u8; 32],
+    /// The slot's step-0 start (the notary's SessionStart).
+    pub start: crate::tlsn::session_label::SessionStart,
 }
 
 /// Session label v1.4 settings of the host.
