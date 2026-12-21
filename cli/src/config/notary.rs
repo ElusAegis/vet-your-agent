@@ -86,6 +86,9 @@ pub struct ClientAcks {
     /// drand HTTP API (the round the client random binds).
     pub drand_url: String,
     pub timeout: std::time::Duration,
+    /// Attack demos and tests only: reuse this saved bundle instead of
+    /// collecting acks (a second session under the same client random).
+    pub reuse: Option<std::path::PathBuf>,
 }
 
 impl NotaryConfig {

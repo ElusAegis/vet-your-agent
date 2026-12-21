@@ -283,6 +283,7 @@ impl Settings {
                             .clone()
                             .context("[notary] ack_mode = \"client\" needs drand_url")?,
                         timeout: Duration::from_millis(file.notary.witness_timeout_ms.unwrap_or(3000)),
+                        reuse: args.reuse_client_acks.clone(),
                     })
                 }
                 o => bail!("[notary] ack_mode = {o:?}: expected \"notary\" or \"client\""),

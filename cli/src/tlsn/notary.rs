@@ -96,6 +96,17 @@ pub async fn notarize<S: NotaryIo>(
     let session = Session::new(socket);
     let (driver, mut handle) = session.split();
     let driver_task = tokio::spawn(driver);
+    // On any early return (a refused session: wrong or replayed client
+    // random, verifier error) the driver task would keep the connection open
+    // and the prover would wait for it until its own timeout: abort it, which
+    // drops the socket. A no-op once the driver has finished.
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _driver_guard = AbortOnDrop(driver_task.abort_handle());
 
     let verifier_config = VerifierConfig::builder()
         .root_store(policy.root_store.clone())

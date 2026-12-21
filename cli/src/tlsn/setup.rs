@@ -238,6 +238,30 @@ async fn collect_client_acks(g: &GuardSession) -> Result<ClientAckBundle> {
     use super::session_label::client_acks::{ClientAckClient, ClientAckRequest, ACK_MODE_CLIENT};
     use super::session_label::DrandClient;
     let c = g.client_acks.as_ref().expect("checked by the caller");
+    if let Some(p) = &c.reuse {
+        let b: ClientAckBundle = serde_json::from_slice(
+            &std::fs::read(p).with_context(|| format!("reading {}", p.display()))?,
+        )
+        .with_context(|| format!("parsing {}", p.display()))?;
+        b.check_self()?;
+        anyhow::ensure!(
+            b.request.label() == g.label,
+            "{} is for {}, not {}",
+            p.display(),
+            b.request.label(),
+            g.label
+        );
+        tracing::warn!(
+            "GUARD v1.4 {}: REUSING the saved acks of {} (client random {}): attack demo / test only",
+            g.label,
+            p.display(),
+            hex0x(&b.client_random)
+        );
+        if let Some(dir) = &g.start_dir {
+            b.save(dir)?;
+        }
+        return Ok(b);
+    }
     if let Some(chain) = &g.drand_chain {
         chain.check_test_beacon(
             g.allow_test_beacon,

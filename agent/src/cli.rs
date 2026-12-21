@@ -177,6 +177,13 @@ pub struct AgentArgs {
     #[arg(long = "allow-test-beacon")]
     pub allow_test_beacon: bool,
 
+    /// GUARD v1.4, ATTACK DEMOS AND TESTS ONLY: skip the witness round and
+    /// reuse this saved client ack bundle (client-acks-*.json) for the slot,
+    /// i.e. run a second TLS session under the same client random (what a
+    /// notary replay cache refuses; docs/session-witness-v4.md, residual)
+    #[arg(long = "reuse-client-acks", value_hint = ValueHint::FilePath)]
+    pub reuse_client_acks: Option<PathBuf>,
+
     /// GUARD: the longest an admitted session may run, from its drand round's
     /// time to the notary's finishedAt, in seconds (default 60, the attester's
     /// --max-session-age default; set both alike: over a slow link to the
