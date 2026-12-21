@@ -384,7 +384,7 @@ pub fn extract(recv: &[u8], ex: &Extractor, max_result_bytes: usize) -> Extracte
             (r, vec![whole_body])
         }
         Extractor::Text { from, to } => {
-            if *to > body.len() {
+            if from > to || *to > body.len() {
                 (Err(errors::OUT_OF_RANGE), vec![])
             } else {
                 let r = std::str::from_utf8(&body[*from..*to])
@@ -642,6 +642,14 @@ mod tests {
             extract(&r, &Extractor::Text { from: 0, to: 99 }, 64).text,
             errors::OUT_OF_RANGE
         );
+    }
+
+    #[test]
+    fn reversed_text_range_is_an_error_result() {
+        let r = resp("200 OK", "", "hello world");
+        let e = extract(&r, &Extractor::Text { from: 5, to: 2 }, 64);
+        assert_eq!((e.ok, e.text.as_str()), (false, errors::OUT_OF_RANGE));
+        assert!(!disclosed(&r, &e.recv_ranges).contains("hello"));
     }
 
     #[test]
