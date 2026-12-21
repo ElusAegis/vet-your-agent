@@ -9,6 +9,10 @@
 //! 1. a `tlsn::Session` (MPC-TLS) until both sides close it;
 //! 2. prover -> notary: bincode `attestation::request::Request`, then EOF;
 //! 3. notary -> prover: bincode `attestation::Attestation`, then EOF.
+//!
+//! Session label v1.4 (`super::replay`): a `GRD4` host-use preamble before
+//! step 1 (read by the caller), and the receipt trailer before the
+//! attestation in step 3.
 
 use super::session_label::{unix_now, SessionStart};
 use super::NotaryIo;
@@ -85,14 +89,36 @@ pub fn attestation_config(policy: &NotaryPolicy) -> Result<AttestationConfig> {
 /// `guard.session.v2` extension (with `finishedAt` = its clock after the
 /// session closed) to the attestation itself; extensions requested by the
 /// prover are still rejected by tlsn's default validator.
+///
+/// With `host_use` (a verified v1.4 `GRD4` preamble) the follower refuses any
+/// client random but the host's; with the replay cache the client random is
+/// recorded together with a notary-signed receipt (signed only once the
+/// cache accepted it), which is sent to the prover before the attestation.
 pub async fn notarize<S: NotaryIo>(
     socket: S,
     policy: &NotaryPolicy,
     guard: Option<&SessionStart>,
+    host_use: Option<std::sync::Arc<super::replay::HostUseSession>>,
 ) -> Result<()> {
-    let client_random = guard
-        .map(|s| s.checked_entropy().map(|e| e.client_random))
-        .transpose()?;
+    anyhow::ensure!(
+        policy.replay_cache.is_none() || host_use.is_some() || guard.is_some(),
+        "{}: this notary keeps a replay cache and needs the host's HostUse (GRD4 preamble) for every session",
+        super::replay::HOST_USE_REFUSED
+    );
+    let client_random = match (guard, &host_use) {
+        (Some(s), _) => Some(s.checked_entropy()?.client_random),
+        (None, Some(u)) => Some(u.client_random),
+        (None, None) => None,
+    };
+    let receipt: std::sync::Arc<
+        std::sync::Mutex<Option<super::session_label::client_acks::ClientRandomReceipt>>,
+    > = Default::default();
+    let receipt_signer = match &host_use {
+        Some(_) => Some(std::sync::Arc::new(
+            super::session_label::SessionSigner::new(&policy.signing_key)?,
+        )),
+        None => None,
+    };
     let session = Session::new(socket);
     let (driver, mut handle) = session.split();
     let driver_task = tokio::spawn(driver);
@@ -132,9 +158,24 @@ pub async fn notarize<S: NotaryIo>(
             // the handshake with "client random mismatch" on any other client
             // random; with the v1.4 replay cache it refuses a client random
             // seen before. Without either this is upstream `accept()`.
+            // v1.4 with a host-use preamble: the follower already refuses any
+            // other client random (exact match); the cache records it and the
+            // receipt is signed only after the cache accepted it.
             let check = policy.replay_cache.clone().map(|c| {
-                tlsn::verifier::ClientRandomCheck(std::sync::Arc::new(move |cr: &[u8; 32]| {
-                    c.check_in_async(cr)
+                let hu = host_use.clone();
+                let signer = receipt_signer.clone();
+                let slot = receipt.clone();
+                tlsn::verifier::ClientRandomCheck(std::sync::Arc::new(move |cr: &[u8; 32]| match (
+                    &hu, &signer,
+                ) {
+                    (Some(u), Some(k)) => {
+                        let r = super::replay::ReplayCache::blocking(|| {
+                            c.check_and_receipt(cr, |t| u.sign_receipt(k, t))
+                        })?;
+                        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+                        Ok(())
+                    }
+                    _ => c.check_in_async(cr),
                 }))
             });
             match (client_random, check) {
@@ -227,6 +268,12 @@ pub async fn notarize<S: NotaryIo>(
     }
     let attestation = builder.build(&provider)?;
 
+    if host_use.is_some() {
+        let r = receipt.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        socket
+            .write_all(&super::replay::receipt_trailer(r.as_ref())?)
+            .await?;
+    }
     socket.write_all(&bincode::serialize(&attestation)?).await?;
     socket.close().await?;
     debug!("attestation issued");

@@ -31,6 +31,8 @@ pub async fn notarise_session(
         signature,
         session_start,
         client_acks,
+        expect_receipt,
+        receipt_dir,
     } = session;
     let mut prover = prover_task.await.context("prover task panicked")??;
 
@@ -144,8 +146,33 @@ pub async fn notarise_session(
     socket.write_all(&bincode::serialize(&request)?).await?;
     socket.close().await?;
 
-    let mut attestation_bytes = Vec::new();
-    socket.read_to_end(&mut attestation_bytes).await?;
+    let mut reply = Vec::new();
+    socket.read_to_end(&mut reply).await?;
+    // v1.4 host-use sessions: the notary's receipt comes first.
+    let attestation_bytes = if expect_receipt {
+        let (receipt, rest) = crate::tlsn::replay::split_receipt_trailer(&reply)?;
+        match receipt {
+            Some(r) => {
+                r.verify().context("the notary's client random receipt")?;
+                debug!(
+                    "notary receipt: client random {} used at {}",
+                    hex0x(&r.client_random),
+                    r.used_at
+                );
+                if let Some(dir) = &receipt_dir {
+                    use crate::tlsn::session_label::client_acks::receipt_file_name;
+                    let p = dir.join(receipt_file_name(&r.label()));
+                    if let Err(e) = std::fs::write(&p, serde_json::to_vec_pretty(&r)?) {
+                        tracing::warn!("saving the notary's receipt to {}: {e}", p.display());
+                    }
+                }
+            }
+            None => debug!("the notary keeps no replay cache: no receipt"),
+        }
+        rest.to_vec()
+    } else {
+        reply
+    };
     anyhow::ensure!(
         !attestation_bytes.is_empty(),
         "notary closed the connection without an attestation"

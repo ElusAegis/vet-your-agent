@@ -426,6 +426,9 @@ impl Run<'_> {
             // Decided or not: the outcome was not submitted and cannot be.
             return self.abandon(&slot_dir, &self.own_label(slot)?, true).await;
         }
+        if let Some(p) = self.v4_preflight(&slot_dir, slot).await? {
+            return Ok(p);
+        }
         if manifest_path.exists() {
             if !s.force {
                 bail!(
@@ -596,7 +599,7 @@ impl Run<'_> {
                             .await
                     }
                     (Some(label), Some(_), Some(c)) if c.reuse.is_none() => {
-                        self.after_failed_client_acks(&slot_dir, &label).await
+                        self.after_failed_client_acks(&slot_dir, &label, &e).await
                     }
                     _ => {}
                 }
@@ -828,6 +831,20 @@ impl Run<'_> {
         });
         std::fs::create_dir_all(&slot_dir)?;
         std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+        if !accepted && client_acks.is_some() && label == Some(own_label) {
+            // v1.4: a rejected outcome cannot be recorded; left open, the
+            // complete attempt is reportable after abortGrace. Abandon it so
+            // that nextSlot advances (the notary's receipt of this session
+            // makes it slashable either way: reportAbandonedUse).
+            if s.auto_abandon {
+                warn!("  {own_label}: the outcome is rejected; abandoning the slot");
+                if let Err(e) = self.abandon(&slot_dir, &own_label, true).await {
+                    warn!("  {own_label}: abandoning failed: {e:#}");
+                }
+            } else {
+                warn!("  {own_label}: rejected outcome NOT abandoned (--no-abandon)");
+            }
+        }
         if !accepted {
             bail!(
                 "slot {slot} rejected ({}): {}",
@@ -940,20 +957,79 @@ impl Run<'_> {
         Ok(p)
     }
 
+    /// v1.4, before running a slot: a slot this host already abandoned is
+    /// not run; its saved `abandonSlot` is RESENT while `nextSlot == slot`
+    /// (a lost, stuck or underfunded transaction would strand the slot). A
+    /// saved complete bundle too old for the attesters' `--max-session-age`
+    /// is abandoned instead of run (no outcome of it can be accepted).
+    /// `Some(abandon file)` when the slot is not to be run.
+    async fn v4_preflight(&self, slot_dir: &Path, slot: u64) -> Result<Option<PathBuf>> {
+        use ai_passport::session_label::client_acks::{abandon_file_name, ClientAckBundle};
+        let s = self.s;
+        if s.client_acks.as_ref().is_none_or(|c| c.reuse.is_some()) || !s.notary_session_label {
+            return Ok(None);
+        }
+        let label = self.own_label(slot)?;
+        if slot_dir.join(abandon_file_name(&label)).exists() {
+            return self.abandon(slot_dir, &label, true).await.map(Some);
+        }
+        if let Some(b) = ClientAckBundle::load(slot_dir, &label)? {
+            let age = now().saturating_sub(b.request.issued_at);
+            if age >= s.max_session_age {
+                warn!(
+                    "  {label}: the saved complete attempt is {age} s old (issuedAt {}), past the attesters' \
+                     max session age ({} s): no outcome of it can be accepted",
+                    b.request.issued_at, s.max_session_age
+                );
+                if !s.auto_abandon {
+                    bail!("{label}: stale complete attempt NOT abandoned (--no-abandon)");
+                }
+                self.abandon(slot_dir, &label, true).await?;
+                bail!("{label}: stale complete attempt abandoned");
+            }
+        }
+        Ok(None)
+    }
+
     /// v1.4, after a failed run: an incomplete attempt (the signed request
-    /// saved, no complete bundle) is abandoned at once (never retried); a
-    /// complete one may be retried with the same bundle.
-    async fn after_failed_client_acks(&self, slot_dir: &Path, label: &SessionLabel) {
+    /// saved, no complete bundle) is abandoned at once (never retried). A
+    /// complete one whose client random the notary refused (already used,
+    /// or no valid HostUse) is abandoned too: it can never run again. Any
+    /// other failure of a complete attempt may be retried with the same
+    /// bundle (a notary that already accepted its client random refuses the
+    /// retry, which then abandons).
+    async fn after_failed_client_acks(
+        &self,
+        slot_dir: &Path,
+        label: &SessionLabel,
+        err: &anyhow::Error,
+    ) {
         use ai_passport::session_label::client_acks::{
             abandon_file_name, request_file_name, ClientAckBundle,
         };
         if slot_dir.join(ClientAckBundle::file_name(label)).exists() {
-            warn!(
-                "  {label}: the attempt is complete and saved ({}); rerun to retry the notary session with \
-                 the same acks. If the notary refuses its client random as already used (front-run, or a \
-                 connection that failed after the notary recorded it), run --abandon-slot",
-                ClientAckBundle::file_name(label)
-            );
+            let text = format!("{err:#}");
+            let refused = text.contains("notary refused the client random")
+                || text.contains(ai_passport::replay::REPLAYED);
+            if !refused {
+                warn!(
+                    "  {label}: the attempt is complete and saved ({}); rerun to retry the notary session with \
+                     the same acks (a notary that already accepted its client random refuses the retry: the \
+                     agent then abandons the slot)",
+                    ClientAckBundle::file_name(label)
+                );
+                return;
+            }
+            if !self.s.auto_abandon {
+                warn!(
+                    "  {label}: client random refused by the notary; NOT abandoned (--no-abandon)"
+                );
+                return;
+            }
+            warn!("  {label}: the notary refused the attempt's client random; abandoning the slot");
+            if let Err(e) = self.abandon(slot_dir, label, true).await {
+                warn!("  {label}: abandoning failed: {e:#}");
+            }
             return;
         }
         if !slot_dir.join(request_file_name(label)).exists()

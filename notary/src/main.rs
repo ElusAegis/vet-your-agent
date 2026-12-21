@@ -83,8 +83,21 @@ struct Args {
     /// appended to this file, fsync'ed, before the session goes on; reloaded
     /// on start). Checked inside MPC-TLS before the ClientHello reaches the
     /// server. Needs no session log: v1.4 notaries run plain TLSNotary.
+    ///
+    /// With the cache every session must start with the host's signed
+    /// HostUse (GRD4 preamble; the v1.4 prover sends it): the client random's
+    /// preimage, checked against the host in it. Once the cache accepts the
+    /// client random the notary signs a ClientRandomUsed receipt (stored with
+    /// the cache line, sent to the prover, served on --receipt-feed).
     #[arg(long, env = "NOTARY_REPLAY_CACHE")]
     replay_cache: Option<PathBuf>,
+
+    /// Serve the replay cache's receipts over HTTP on this address (e.g.
+    /// 127.0.0.1:7051): GET /v1/client-random/<0xclientRandom>,
+    /// GET /v1/receipts/<chainId>/<account>/<slot>. Watchers need them for
+    /// reportAbandonedUse.
+    #[arg(long, env = "NOTARY_RECEIPT_FEED", requires = "replay_cache")]
+    receipt_feed: Option<String>,
 
     /// GUARD session label v1.2: admit at most one session per
     /// (chainId, account, slot), only for the account's host and only for its
@@ -396,6 +409,19 @@ async fn main() -> Result<()> {
         });
     }
 
+    if let (Some(addr), Some(cache)) = (&args.receipt_feed, &policy.replay_cache) {
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("--receipt-feed {addr}"))?;
+        info!("receipt feed on http://{}", listener.local_addr()?);
+        let app = receipts::router(cache.clone());
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                error!("receipt feed stopped: {e}");
+            }
+        });
+    }
+
     let acceptor = match (&args.tls_cert, &args.tls_key) {
         (Some(cert), Some(key)) => Some(tls_acceptor(cert, key)?),
         _ => None,
@@ -451,7 +477,16 @@ async fn main() -> Result<()> {
             let res = match acceptor {
                 Some(acceptor) => {
                     match tokio::time::timeout(handshake_timeout, acceptor.accept(tcp)).await {
-                        Ok(Ok(tls)) => serve(tls.compat(), &policy, guard.as_ref(), &peer).await,
+                        Ok(Ok(tls)) => {
+                            serve(
+                                tls.compat(),
+                                &policy,
+                                guard.as_ref(),
+                                &peer,
+                                handshake_timeout,
+                            )
+                            .await
+                        }
                         Ok(Err(e)) => Err(e.into()),
                         Err(_) => Err(anyhow::anyhow!(
                             "TLS handshake timed out after {} ms",
@@ -459,7 +494,16 @@ async fn main() -> Result<()> {
                         )),
                     }
                 }
-                None => serve(tcp.compat(), &policy, guard.as_ref(), &peer).await,
+                None => {
+                    serve(
+                        tcp.compat(),
+                        &policy,
+                        guard.as_ref(),
+                        &peer,
+                        handshake_timeout,
+                    )
+                    .await
+                }
             };
             match res {
                 Ok(()) => info!("notarization finished for {peer}"),
@@ -473,12 +517,41 @@ async fn main() -> Result<()> {
 /// and client random are logged and on the feed before the reply), then run
 /// the session with the client random enforced and attest it
 /// (`guard.session.v2`).
+///
+/// Without it (v1.4 and plain TLSNotary): a `GRD4` host-use preamble, if the
+/// stream starts with one (required with --replay-cache), is read and
+/// verified within `preamble_timeout`; the session then runs with the host's
+/// client random and, with the cache, a receipt.
 async fn serve<S: ai_passport::notary::NotaryIo>(
     mut io: S,
     policy: &NotaryPolicy,
     guard: Option<&Arc<Admission>>,
     peer: &str,
+    preamble_timeout: Duration,
 ) -> Result<()> {
+    if guard.is_none() {
+        let cache = policy.replay_cache.as_deref();
+        let (io, host_use) = tokio::time::timeout(
+            preamble_timeout,
+            ai_passport::replay::accept_host_use(io, cache),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "no session start within {} ms",
+                preamble_timeout.as_millis()
+            )
+        })??;
+        if let Some(u) = &host_use {
+            info!(
+                "host use for {peer}: {} host 0x{} clientRandom 0x{}",
+                u.host_use.label(),
+                to_hex(&u.host_use.host),
+                to_hex(&u.client_random)
+            );
+        }
+        return notarize(io, policy, None, host_use).await;
+    }
     let start = match guard {
         None => None,
         Some(adm) => {
@@ -495,7 +568,66 @@ async fn serve<S: ai_passport::notary::NotaryIo>(
             Some(start)
         }
     };
-    notarize(io, policy, start.as_ref()).await
+    notarize(io, policy, start.as_ref(), None).await
+}
+
+/// The v1.4 receipt feed: the notary's signed ClientRandomUsed receipts.
+mod receipts {
+    use super::*;
+    use ai_passport::replay::ReplayCache;
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+    use axum::{Json, Router};
+
+    pub fn router(cache: Arc<ReplayCache>) -> Router {
+        Router::new()
+            .route("/v1/client-random/{cr}", get(one))
+            .route("/v1/receipts/{chain_id}/{account}/{slot}", get(label))
+            .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                FEED_TIMEOUT,
+            ))
+            .with_state(cache)
+    }
+
+    fn bad(msg: String) -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": msg})),
+        )
+            .into_response()
+    }
+
+    async fn one(State(c): State<Arc<ReplayCache>>, Path(cr): Path<String>) -> Response {
+        let Ok(b) = hex::decode(cr.trim_start_matches("0x")) else {
+            return bad("client random: hex".into());
+        };
+        let Ok(cr) = <[u8; 32]>::try_from(b) else {
+            return bad("client random: 32 bytes".into());
+        };
+        match c.receipt(&cr) {
+            Some(r) => Json(r).into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "no receipt", "seen": c.contains(&cr)})),
+            )
+                .into_response(),
+        }
+    }
+
+    async fn label(
+        State(c): State<Arc<ReplayCache>>,
+        Path((ch, a, n)): Path<(String, String, String)>,
+    ) -> Response {
+        let l: SessionLabel = match format!("{ch}:{a}:{n}").parse() {
+            Ok(l) => l,
+            Err(e) => return bad(format!("{e:#}")),
+        };
+        Json(serde_json::json!({"receipts": c.receipts_for((l.chain_id, l.account, l.slot))}))
+            .into_response()
+    }
 }
 
 /// The public feed of session starts (spec v1.1 D).

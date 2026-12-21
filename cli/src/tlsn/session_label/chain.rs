@@ -330,6 +330,14 @@ pub fn signed_legacy_tx(
     Ok(rlp_list(&signed))
 }
 
+/// A sent transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentTx {
+    pub hash: String,
+    pub nonce: u64,
+    pub gas_price: u128,
+}
+
 impl RpcChainView {
     /// Send a transaction from `signer` (its own key pays the gas) calling
     /// `to` with `data`, and wait up to `wait` for its receipt. Returns the
@@ -342,14 +350,38 @@ impl RpcChainView {
         data: &[u8],
         wait: Duration,
     ) -> Result<String> {
-        let from = hex0x(&signer.address);
-        let chain_id = hex_u64(&self.rpc("eth_chainId", json!([])).await?, "eth_chainId")?;
-        let nonce = hex_u64(
+        let tx = self.send_raw_call(signer, to, data, None, 0).await?;
+        self.wait_receipt(&tx.hash, wait).await?;
+        Ok(tx.hash)
+    }
+
+    /// `eth_getTransactionCount(address, tag)` (`latest` or `pending`).
+    pub async fn transaction_count(&self, a: &[u8; 20], tag: &str) -> Result<u64> {
+        hex_u64(
             &self
-                .rpc("eth_getTransactionCount", json!([from, "pending"]))
+                .rpc("eth_getTransactionCount", json!([hex0x(a), tag]))
                 .await?,
             "eth_getTransactionCount",
-        )?;
+        )
+    }
+
+    /// Sign and send (no wait). `nonce`: `None` = the pending count; a lower
+    /// one REPLACES a pending transaction (it needs a higher gas price).
+    /// The gas price is `max(eth_gasPrice, min_gas_price)`.
+    pub async fn send_raw_call(
+        &self,
+        signer: &super::SessionSigner,
+        to: &[u8; 20],
+        data: &[u8],
+        nonce: Option<u64>,
+        min_gas_price: u128,
+    ) -> Result<SentTx> {
+        let from = hex0x(&signer.address);
+        let chain_id = hex_u64(&self.rpc("eth_chainId", json!([])).await?, "eth_chainId")?;
+        let nonce = match nonce {
+            Some(n) => n,
+            None => self.transaction_count(&signer.address, "pending").await?,
+        };
         let gp = self.rpc("eth_gasPrice", json!([])).await?;
         let gas_price = u128::from_str_radix(
             gp.as_str()
@@ -357,7 +389,8 @@ impl RpcChainView {
                 .trim_start_matches("0x"),
             16,
         )
-        .context("eth_gasPrice")?;
+        .context("eth_gasPrice")?
+        .max(min_gas_price);
         let est = hex_u64(
             &self
                 .rpc(
@@ -375,6 +408,15 @@ impl RpcChainView {
             .as_str()
             .context("eth_sendRawTransaction: no hash")?
             .to_string();
+        Ok(SentTx {
+            hash,
+            nonce,
+            gas_price,
+        })
+    }
+
+    /// Wait up to `wait` for `hash`'s receipt; fails if it reverted.
+    pub async fn wait_receipt(&self, hash: &str, wait: Duration) -> Result<()> {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let r = self.rpc("eth_getTransactionReceipt", json!([hash])).await?;
@@ -382,7 +424,7 @@ impl RpcChainView {
                 if r["status"].as_str() != Some("0x1") {
                     bail!("transaction {hash} reverted");
                 }
-                return Ok(hash);
+                return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
                 bail!("transaction {hash} not mined within {} s", wait.as_secs());

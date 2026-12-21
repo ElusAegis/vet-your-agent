@@ -36,6 +36,11 @@ pub struct ProverSession {
     /// Session label v1.4: the host's ack bundle (its client random is the
     /// ClientHello random), when the label used client-bound acks.
     pub client_acks: Option<ClientAckBundle>,
+    /// v1.4: the notary sends its receipt trailer before the attestation
+    /// (the session started with a host-use preamble).
+    pub expect_receipt: bool,
+    /// Where the notary's receipt is saved (the slot directory).
+    pub receipt_dir: Option<std::path::PathBuf>,
 }
 
 pub async fn setup(
@@ -64,7 +69,20 @@ pub async fn setup(
         None => None,
     };
     let (notary_io, session_start) = match &client_acks {
-        Some(_) => (connect_notary_io(nc).await?, None),
+        Some(b) => {
+            // v1.4: the host's HostUse first (a notary with a replay cache
+            // accepts the client random only with it, and receipts it).
+            let g = nc
+                .guard_session
+                .as_ref()
+                .expect("client acks need a GUARD session");
+            let mut io = connect_notary_io(nc).await?;
+            let u = super::session_label::client_acks::HostUse::sign(b, &g.host_key)?;
+            super::replay::send_host_use(&mut io, &u)
+                .await
+                .with_context(|| format!("GUARD v1.4 {}", g.label))?;
+            (io, None)
+        }
         None => connect_notary(nc).await?,
     };
     let session = Session::new(notary_io);
@@ -125,6 +143,12 @@ pub async fn setup(
             server_name: domain.to_string(),
             signature: nc.signature,
             session_start,
+            expect_receipt: client_acks.is_some(),
+            receipt_dir: nc
+                .guard_session
+                .as_ref()
+                .and_then(|g| g.start_dir.clone())
+                .filter(|_| client_acks.is_some()),
             client_acks,
         },
         request_sender,
@@ -436,7 +460,7 @@ fn setup_ephemeral_notary(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
     };
 
     tokio::spawn(async move {
-        if let Err(e) = notarize(notary_sock.compat(), &policy, None).await {
+        if let Err(e) = notarize(notary_sock.compat(), &policy, None, None).await {
             tracing::error!("ephemeral notary failed: {e:#}");
         }
     });

@@ -48,6 +48,15 @@ pub const SESSION_WITNESS_V4_TYPE: &str = "SessionWitnessV4(uint256 chainId,addr
 pub const SESSION_WITNESS_NOTICE_V4_TYPE: &str = "SessionWitnessNoticeV4(uint256 chainId,address account,uint64 slot,address host,bytes32 request,uint32 count,uint64 issuedAt,uint64 witnessedAt)";
 pub const ABANDON_SLOT_TYPE: &str =
     "AbandonSlot(uint256 chainId,address account,uint64 slot,address host)";
+/// The host's authorisation to run an MPC-TLS session with a client random:
+/// the notary refuses a v1.4 client random without it (`notary
+/// --replay-cache`), so nobody without the host key can burn one.
+pub const HOST_USE_TYPE: &str = "HostUse(bytes32 clientRandom)";
+/// The notary's receipt for a client random its replay cache accepted.
+pub const CLIENT_RANDOM_USED_TYPE: &str =
+    "ClientRandomUsed(bytes32 clientRandom,address host,uint64 usedAt)";
+/// Version tag of [`ClientRandomReceipt`].
+pub const RECEIPT_VERSION: &str = "guard.client-random-receipt.v1";
 /// Domain tag of the v1.4 client random.
 pub const CLIENT_RANDOM_V4_DOMAIN: &[u8] = b"GUARD-TLS-CR-v4";
 /// Refusal prefix when the host did not get an ack from every target.
@@ -445,6 +454,204 @@ pub fn abandon_digest(label: &SessionLabel, host: &[u8; 20]) -> [u8; 32] {
     eip712(label, &keccak256(&s))
 }
 
+/// EIP-712 digest of the host's `HostUse(bytes32 clientRandom)` on `chain_id`.
+pub fn host_use_digest(chain_id: u64, client_random: &[u8; 32]) -> [u8; 32] {
+    let mut s = Vec::with_capacity(64);
+    s.extend_from_slice(&keccak256(HOST_USE_TYPE.as_bytes()));
+    s.extend_from_slice(client_random);
+    let label = SessionLabel {
+        chain_id,
+        account: [0; 20],
+        slot: 0,
+    };
+    eip712(&label, &keccak256(&s))
+}
+
+/// What the prover sends the notary before the MPC-TLS session (the `GRD4`
+/// preamble, `crate::tlsn::replay`): the client random's preimage (the
+/// label, the host, the drand round and signature, the ack digest) and the
+/// host's `HostUse` signature over it. The notary recomputes the client
+/// random, checks that the host IN THE PREIMAGE signed it, and then accepts
+/// only that client random. The notary learns no acks and no GUARD policy
+/// (no chain access): a front-runner holding a released bundle has no host
+/// key, and changing the host changes the client random.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostUse {
+    pub chain_id: u64,
+    #[serde(with = "addr_hex")]
+    pub account: [u8; 20],
+    pub slot: u64,
+    #[serde(with = "addr_hex")]
+    pub host: [u8; 20],
+    pub drand_round: u64,
+    #[serde(with = "hex_bytes")]
+    pub drand_signature: [u8; 48],
+    #[serde(with = "hex_bytes")]
+    pub ack_digest: [u8; 32],
+    /// `0x` hex of `host`'s signature over [`host_use_digest`].
+    pub signature: String,
+}
+
+impl HostUse {
+    /// The host's authorisation for `bundle`'s client random, signed by `host`
+    /// (whatever key that is: the notary checks it against the bundle's host).
+    pub fn sign(bundle: &ClientAckBundle, host: &SessionSigner) -> Result<Self> {
+        let r = &bundle.request;
+        Ok(Self {
+            chain_id: r.chain_id,
+            account: r.account,
+            slot: r.slot,
+            host: r.host,
+            drand_round: r.drand_round,
+            drand_signature: r.drand_signature,
+            ack_digest: bundle.ack_digest,
+            signature: hex0x(
+                &host.sign_digest(&host_use_digest(r.chain_id, &bundle.client_random))?,
+            ),
+        })
+    }
+
+    pub fn label(&self) -> SessionLabel {
+        SessionLabel {
+            chain_id: self.chain_id,
+            account: self.account,
+            slot: self.slot,
+        }
+    }
+
+    pub fn client_random(&self) -> [u8; 32] {
+        client_random_v4(
+            &self.label(),
+            &self.host,
+            self.drand_round,
+            &self.drand_signature,
+            &self.ack_digest,
+        )
+    }
+
+    /// The client random, if `host` signed it; else an error (the notary's
+    /// refusal).
+    pub fn verify(&self) -> Result<[u8; 32]> {
+        let cr = self.client_random();
+        let signer = recover(
+            &host_use_digest(self.chain_id, &cr),
+            &parse_signature(&self.signature)?,
+        )?;
+        if signer != self.host {
+            bail!(
+                "HostUse for client random {} signed by {}, not by its host {}",
+                hex0x(&cr),
+                hex0x(&signer),
+                hex0x(&self.host)
+            );
+        }
+        Ok(cr)
+    }
+}
+
+/// The notary's receipt: it accepted `client_random` for an MPC-TLS session
+/// at `used_at`, authorised by the host's `HostUse` (included). Given to the
+/// prover (after the attestation) and published on the notary's receipt feed;
+/// with the attempt's bundle it is `reportAbandonedUse` evidence if the host
+/// abandons the slot (guard `docs/session-witness-v4.md` section 4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClientRandomReceipt {
+    pub version: String,
+    #[serde(with = "hex_bytes")]
+    pub client_random: [u8; 32],
+    pub chain_id: u64,
+    #[serde(with = "addr_hex")]
+    pub account: [u8; 20],
+    pub slot: u64,
+    #[serde(with = "addr_hex")]
+    pub host: [u8; 20],
+    pub used_at: u64,
+    pub host_signature: String,
+    #[serde(with = "addr_hex")]
+    pub notary: [u8; 20],
+    /// `0x` hex of the notary's signature over [`Self::digest`].
+    pub signature: String,
+}
+
+impl ClientRandomReceipt {
+    /// The notary's side: sign the receipt for a verified `HostUse`.
+    pub fn sign(u: &HostUse, used_at: u64, notary: &SessionSigner) -> Result<Self> {
+        let mut r = Self {
+            version: RECEIPT_VERSION.into(),
+            client_random: u.client_random(),
+            chain_id: u.chain_id,
+            account: u.account,
+            slot: u.slot,
+            host: u.host,
+            used_at,
+            host_signature: u.signature.clone(),
+            notary: notary.address,
+            signature: String::new(),
+        };
+        r.signature = hex0x(&notary.sign_digest(&r.digest())?);
+        Ok(r)
+    }
+
+    pub fn label(&self) -> SessionLabel {
+        SessionLabel {
+            chain_id: self.chain_id,
+            account: self.account,
+            slot: self.slot,
+        }
+    }
+
+    /// EIP-712 digest of `ClientRandomUsed`.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut s = Vec::with_capacity(4 * 32);
+        s.extend_from_slice(&keccak256(CLIENT_RANDOM_USED_TYPE.as_bytes()));
+        s.extend_from_slice(&self.client_random);
+        s.extend_from_slice(&addr_word(&self.host));
+        s.extend_from_slice(&u64_word(self.used_at));
+        eip712(&self.label(), &keccak256(&s))
+    }
+
+    /// Both signatures: the host's `HostUse` over the client random and the
+    /// notary's `ClientRandomUsed`.
+    pub fn verify(&self) -> Result<()> {
+        if self.version != RECEIPT_VERSION {
+            bail!("receipt version {:?}", self.version);
+        }
+        let h = recover(
+            &host_use_digest(self.chain_id, &self.client_random),
+            &parse_signature(&self.host_signature)?,
+        )?;
+        if h != self.host {
+            bail!(
+                "receipt's HostUse signed by {}, not {}",
+                hex0x(&h),
+                hex0x(&self.host)
+            );
+        }
+        let n = recover(&self.digest(), &parse_signature(&self.signature)?)?;
+        if n != self.notary {
+            bail!(
+                "receipt signed by {}, not {}",
+                hex0x(&n),
+                hex0x(&self.notary)
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The notary's receipt for `label`'s attempt, saved by the prover
+/// (`client-acks-<chainId>-<account>-<slot>-receipt.json`).
+pub fn receipt_file_name(label: &SessionLabel) -> String {
+    format!(
+        "{BUNDLE_PREFIX}-{}-{}-{}-receipt.json",
+        label.chain_id,
+        hex0x(&label.account),
+        label.slot
+    )
+}
+
 /// What the prover saves before the handshake and the attester checks
 /// (`client-acks-<chainId>-<account>-<slot>.json`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -647,6 +854,20 @@ pub fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Replace `path` atomically (temporary file, fsync, rename, fsync of the
+/// directory).
+pub fn write_replace_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("file without a directory")?;
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    write_new_synced(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))?;
+    Ok(())
+}
+
 impl ClientAckRequest {
     /// Persist (fsync'ed) as this label's one request in `dir`; fails if
     /// the label already has one.
@@ -734,8 +955,120 @@ pub struct AbandonRecord {
     pub signature: String,
     /// `0x` hex calldata of `abandonSlot(slot, signature)` (anyone may relay).
     pub calldata: String,
+    /// The last `abandonSlot` transaction sent (hash, nonce, gas price in
+    /// wei as a decimal string) and how many were sent: a rerun RESENDS
+    /// while `nextSlot == slot` (same nonce, higher fee), so a lost, stuck
+    /// or underfunded transaction cannot strand the slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<String>,
+    #[serde(default)]
+    pub sends: u32,
+    /// Whether the slot is known abandoned on chain (`nextSlot` moved past
+    /// it after a send).
+    #[serde(default)]
+    pub landed: bool,
+}
+
+/// Sends of `abandonSlot` per run (each waits [`ABANDON_TX_WAIT`]).
+pub const ABANDON_SENDS: u32 = 3;
+/// How long one `abandonSlot` send waits for its receipt.
+pub const ABANDON_TX_WAIT: Duration = Duration::from_secs(30);
+
+/// Send the saved `abandonSlot` calldata from the host key until the slot
+/// advances (at most [`ABANDON_SENDS`] sends): each resend uses the earlier
+/// transaction's nonce while it is not mined (a replacement) with the gas
+/// price raised by 25% (+1 wei), else a fresh nonce. The record is saved
+/// (fsync'ed, replaced) after every send. `Ok` once `nextSlot > slot`.
+pub async fn send_abandon(
+    path: &Path,
+    rec: &mut AbandonRecord,
+    host: &SessionSigner,
+    rpc: &super::chain::RpcChainView,
+) -> Result<()> {
+    use super::chain::ChainView;
+    let label = rec.label;
+    let data = hex::decode(rec.calldata.trim_start_matches("0x")).context("saved calldata")?;
+    let mut last_err = None;
+    for _ in 0..ABANDON_SENDS {
+        let next = rpc
+            .slot_state(&label.account, rpc.block_number().await?)
+            .await?
+            .next_slot;
+        if next > label.slot {
+            if !rec.landed {
+                rec.landed = true;
+                write_replace_synced(path, &serde_json::to_vec_pretty(rec)?)?;
+            }
+            return Ok(());
+        }
+        if next != label.slot {
+            bail!(
+                "{label}: the account's nextSlot is {next}; not sending abandonSlot (saved in {})",
+                path.display()
+            );
+        }
+        let latest = rpc.transaction_count(&host.address, "latest").await?;
+        let prev_gp = rec
+            .gas_price
+            .as_deref()
+            .map(str::parse::<u128>)
+            .transpose()?;
+        let (nonce, min_gp) = match (rec.nonce, prev_gp) {
+            // The earlier send is not mined (pending, stuck or dropped):
+            // replace it.
+            (Some(n), Some(gp)) if latest <= n => (Some(n), gp + gp / 4 + 1),
+            _ => (None, 0),
+        };
+        let sent = match rpc
+            .send_raw_call(host, &label.account, &data, nonce, min_gp)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(
+                    "GUARD v1.4 {label}: sending abandonSlot failed: {e:#} (anyone may relay the calldata in {})",
+                    path.display()
+                );
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        rec.sends += 1;
+        rec.tx = Some(sent.hash.clone());
+        rec.nonce = Some(sent.nonce);
+        rec.gas_price = Some(sent.gas_price.to_string());
+        write_replace_synced(path, &serde_json::to_vec_pretty(rec)?)?;
+        tracing::info!(
+            "GUARD v1.4 {label}: abandonSlot sent ({}, nonce {}, gas price {} wei, send {})",
+            sent.hash,
+            sent.nonce,
+            sent.gas_price,
+            rec.sends
+        );
+        match rpc.wait_receipt(&sent.hash, ABANDON_TX_WAIT).await {
+            Ok(()) => {
+                rec.landed = true;
+                write_replace_synced(path, &serde_json::to_vec_pretty(rec)?)?;
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::warn!("GUARD v1.4 {label}: abandonSlot {}: {e:#}", sent.hash);
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| anyhow!("no send"))
+        .context(format!(
+            "{label}: abandonSlot not mined after {ABANDON_SENDS} sends; rerun the slot to resend it with a higher \
+             fee (record {})",
+            path.display()
+        )))
 }
 
 /// The honest host's way out of a slot it cannot complete (guard
@@ -756,10 +1089,30 @@ pub async fn abandon_attempt(
     rpc: Option<&super::chain::RpcChainView>,
     held_complete: bool,
 ) -> Result<AbandonRecord> {
-    use super::chain::ChainView;
     let path = dir.join(abandon_file_name(label));
     if path.exists() {
-        bail!("{label} was already abandoned ({})", path.display());
+        // Signed and saved by an earlier run: (re)send it until the slot
+        // advances (a lost, stuck or underfunded transaction).
+        let mut rec: AbandonRecord = serde_json::from_slice(
+            &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+        )
+        .with_context(|| format!("parsing {}", path.display()))?;
+        anyhow::ensure!(
+            rec.label == *label && rec.host == host.address,
+            "{} is not this host's abandon of {label}",
+            path.display()
+        );
+        if let Some(rpc) = rpc {
+            tracing::warn!(
+                "GUARD v1.4 {label}: already abandoned ({}, {} send(s), last {}); resending while nextSlot == {}",
+                path.display(),
+                rec.sends,
+                rec.tx.as_deref().unwrap_or("none"),
+                label.slot
+            );
+            send_abandon(&path, &mut rec, host, rpc).await?;
+        }
+        return Ok(rec);
     }
     let req = ClientAckRequest::load(dir, label)?;
     let bundle = ClientAckBundle::load(dir, label)?;
@@ -767,6 +1120,14 @@ pub async fn abandon_attempt(
         bail!(
             "{label}: this host holds a complete ack bundle; retry the notary session with it instead \
              (abandoning it pauses the account if anyone reports the bundle)"
+        );
+    }
+    if bundle.is_some() && dir.join(receipt_file_name(label)).exists() {
+        tracing::warn!(
+            "GUARD v1.4 {label}: the notary receipted this host's use of the attempt's client random ({}): \
+             abandoning a slot whose session started is slashable (reportAbandonedUse); abandoning anyway \
+             so that nextSlot advances",
+            receipt_file_name(label)
         );
     }
     let mut counted_by = Vec::new();
@@ -823,36 +1184,14 @@ pub async fn abandon_attempt(
         signature: hex0x(&sig),
         calldata: hex0x(&abandon_calldata(label.slot, &sig)),
         tx: None,
+        nonce: None,
+        gas_price: None,
+        sends: 0,
+        landed: false,
     };
     write_new_synced(&path, &serde_json::to_vec_pretty(&rec)?)?;
     if let Some(rpc) = rpc {
-        let next = rpc
-            .slot_state(&label.account, rpc.block_number().await?)
-            .await?
-            .next_slot;
-        if next != label.slot {
-            bail!(
-                "{label}: the account's nextSlot is {next}; not sending abandonSlot (saved in {})",
-                path.display()
-            );
-        }
-        let tx = rpc
-            .send_call(
-                host,
-                &label.account,
-                &abandon_calldata(label.slot, &sig),
-                Duration::from_secs(60),
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "sending abandonSlot({}) (anyone may relay the calldata in {})",
-                    label.slot,
-                    path.display()
-                )
-            })?;
-        tracing::info!("GUARD v1.4 {label}: abandonSlot sent ({tx})");
-        rec.tx = Some(tx);
+        send_abandon(&path, &mut rec, host, rpc).await?;
     }
     Ok(rec)
 }
@@ -895,6 +1234,9 @@ pub struct ClientAckLog {
     witness: [u8; 20],
     writer: Mutex<(File, u64, bool)>,
     index: RwLock<Index>,
+    /// Signed notices by ack index: each is signed once (outside the index
+    /// lock), not per feed request.
+    notices: Mutex<HashMap<usize, ClientAckNotice>>,
 }
 
 impl ClientAckLog {
@@ -955,6 +1297,7 @@ impl ClientAckLog {
             witness,
             writer: Mutex::new((file, keep, false)),
             index: RwLock::new(index),
+            notices: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1001,14 +1344,38 @@ impl ClientAckLog {
             );
         }
         let mut f = ClientAckFeed::default();
-        let g = self.read();
-        for &i in g.by_label.get(&label.key()).into_iter().flatten().rev() {
-            let a = &g.acks[i];
-            if a.replayable(now) {
-                f.notices.push(a.notice(signer)?);
-            } else {
-                f.acks.push(a.clone());
+        let mut withheld = Vec::new();
+        {
+            let g = self.read();
+            for &i in g.by_label.get(&label.key()).into_iter().flatten().rev() {
+                let a = &g.acks[i];
+                if a.replayable(now) {
+                    withheld.push((i, a.clone()));
+                } else {
+                    f.acks.push(a.clone());
+                }
             }
+        }
+        // Outside the index lock: a cached notice, or sign it once.
+        for (i, a) in withheld {
+            let cached = self
+                .notices
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&i)
+                .cloned();
+            let n = match cached {
+                Some(n) => n,
+                None => {
+                    let n = a.notice(signer)?;
+                    self.notices
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(i, n.clone());
+                    n
+                }
+            };
+            f.notices.push(n);
         }
         Ok(f)
     }
@@ -1410,10 +1777,19 @@ pub(crate) mod tests {
         );
         assert_eq!(cd[4 + 31], 7);
         assert_eq!(&cd[4 + 96..4 + 96 + 65], &sig[..]);
-        // Once.
-        assert!(abandon_attempt(&dir, &label, &host, &client, None, true)
+        // Signed once: a rerun loads the saved record (and, with an RPC,
+        // resends its calldata while nextSlot == slot); another key is refused.
+        let again = abandon_attempt(&dir, &label, &host, &client, None, false)
             .await
-            .is_err());
+            .unwrap();
+        assert_eq!(again.signature, rec.signature);
+        assert_eq!((again.sends, again.landed), (0, false));
+        let other_host = SessionSigner::new(&[0x66; 32]).unwrap();
+        assert!(
+            abandon_attempt(&dir, &label, &other_host, &client, None, true)
+                .await
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1511,6 +1887,11 @@ pub(crate) mod tests {
             assert!(feed.counted(&s.address, &b.request.digest()));
             let json = serde_json::to_string(&feed).unwrap();
             assert!(!json.contains(&hex0x(&b.acks[0].share)[2..]), "{json}");
+            // Notices are signed once and cached, not per GET.
+            assert_eq!(log.notices.lock().unwrap().len(), 2);
+            let again = log.feed_for(&b.request.label(), 1_766_000_011, s).unwrap();
+            assert_eq!(again.notices, feed.notices);
+            assert_eq!(log.notices.lock().unwrap().len(), 2);
             assert!(log
                 .feed_for(&b.request.label(), 1_766_000_010, &host)
                 .is_err());
