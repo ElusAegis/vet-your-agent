@@ -1,6 +1,6 @@
 use super::budget::ExpectedChannelOverhead;
 use super::{ChatMessage, Provider};
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Default)]
@@ -51,16 +51,19 @@ impl Provider for Anthropic {
         }
     }
 
+    /// The `\n`-joined text of all `text` blocks, as the guard attester reads
+    /// a reply; other blocks (`thinking`, ..) are skipped.
     fn parse_chat_reply_message(&self, response: &Value) -> Result<ChatMessage> {
-        let message = response["content"][0].as_object().ok_or_else(|| {
-            anyhow::anyhow!("Failed to parse assistant message from Anthropic response")
-        })?;
-
-        let content = message
-            .get("text")
-            .and_then(|c| c.as_str())
-            .ok_or_else(|| anyhow::anyhow!("Missing content in assistant message"))?;
-        Ok(ChatMessage::assistant(content))
+        let blocks = response["content"]
+            .as_array()
+            .context("Anthropic response has no content array")?;
+        let texts = blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .map(|b| b["text"].as_str().context("text block without text"))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(!texts.is_empty(), "Anthropic response has no text block");
+        Ok(ChatMessage::assistant(texts.join("\n")))
     }
 
     fn models_headers_with_key(&self, api_key: &str) -> Vec<(&'static str, String)> {
@@ -90,5 +93,29 @@ impl Provider for Anthropic {
 
     fn expected_overhead(&self) -> ExpectedChannelOverhead {
         ExpectedChannelOverhead::new(Some(Self::REQUEST_OVERHEAD), Some(Self::RESPONSE_OVERHEAD))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_joins_all_text_blocks() {
+        let reply = |content: Value| {
+            Anthropic
+                .parse_chat_reply_message(&json!({ "content": content }))
+                .map(|m| m.content().to_string())
+        };
+        let thinking = json!({"type": "thinking", "thinking": "hm", "signature": "s"});
+        let text = |t: &str| json!({"type": "text", "text": t});
+        assert_eq!(reply(json!([text("a")])).unwrap(), "a");
+        assert_eq!(
+            reply(json!([thinking, text("a"), text("b")])).unwrap(),
+            "a\nb"
+        );
+        for bad in [json!([]), json!([thinking]), json!([{"type": "text"}])] {
+            assert!(reply(bad.clone()).is_err(), "{bad}");
+        }
     }
 }
