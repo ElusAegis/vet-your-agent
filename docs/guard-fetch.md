@@ -82,7 +82,7 @@ In process, debug build (`cli/tests/guard_steps_mpc.rs`): step 0 6.3 s, step 1 7
 - `fetch` present = the slot runs the loop; it needs the `trace` section (and the attester needs at least one
   prefix step). `allow`: exact lower-case hosts, `host:port` for a port other than 443, or `"*"`.
   `"urls": "trace"` limits fetches to URLs that are a string value of the GUARD-TRACE block. `"disclose": "full"`
-  shows the whole response and accepts only final, complete answers (2xx with a proven length, 404, 410); anything
+  shows the whole response and accepts only final, complete answers (200 with a proven length, 404, 410); anything
   else ends the run without an outcome.
   `maxSteps` (1..16) bounds the notarised steps (model calls and fetches); `maxFetchesPerSlot` counts refused
   fetches too. Unknown keys are refused (as the attester does).

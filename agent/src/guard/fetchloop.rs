@@ -86,7 +86,7 @@ fn d_result() -> u32 {
 }
 
 /// `fetch.disclose`: with `full` the presentation shows the whole response, and a response that is cut short, badly
-/// framed or not final (anything but 2xx, 404 and 410) gives no result at all: the slot is void. Otherwise a host
+/// framed or not final (anything but 200, 404 and 410) gives no result at all: the slot is void. Otherwise a host
 /// could hide a header, drop the connection or use up a rate limit to turn a page it dislikes into an error.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
