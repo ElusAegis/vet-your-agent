@@ -86,9 +86,11 @@ struct Args {
     ///
     /// With the cache every session must start with the host's signed
     /// HostUse (GRD4 preamble; the v1.4 prover sends it): the client random's
-    /// preimage, checked against the host in it. Once the cache accepts the
-    /// client random the notary signs a ClientRandomUsed receipt (stored with
-    /// the cache line, sent to the prover, served on --receipt-feed).
+    /// preimage, checked against the host in it and for this notary's
+    /// address. Right before the notary first helps the prover learn server
+    /// data after the handshake it signs a ClientRandomUsed receipt (appended
+    /// to the cache, sent to the prover, served on --receipt-feed); a session
+    /// that fails before any reply has none.
     #[arg(long, env = "NOTARY_REPLAY_CACHE")]
     replay_cache: Option<PathBuf>,
 
@@ -531,9 +533,11 @@ async fn serve<S: ai_passport::notary::NotaryIo>(
 ) -> Result<()> {
     if guard.is_none() {
         let cache = policy.replay_cache.as_deref();
+        // A HostUse names the notary it is for: this notary's address.
+        let me = SessionSigner::new(&policy.signing_key)?.address;
         let (io, host_use) = tokio::time::timeout(
             preamble_timeout,
-            ai_passport::replay::accept_host_use(io, cache),
+            ai_passport::replay::accept_host_use(io, cache, &me),
         )
         .await
         .map_err(|_| {

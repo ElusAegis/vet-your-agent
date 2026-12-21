@@ -76,8 +76,21 @@ pub async fn setup(
                 .guard_session
                 .as_ref()
                 .expect("client acks need a GUARD session");
+            // The HostUse is the host's authorisation to run this attempt:
+            // sent only over TLS (on a plaintext link anyone on path could
+            // take it, also with --allow-plaintext-notary), and only for the
+            // account's notary (named in it: another notary refuses it, and a
+            // receipt needs the account's).
+            anyhow::ensure!(
+                matches!(nc.mode, NotaryMode::RemoteTLS),
+                "GUARD v1.4 {}: the host's HostUse is sent only over TLS to the notary (notary mode remote); \
+                 refused for notary mode {:?}",
+                g.label,
+                nc.mode
+            );
+            let notary = session_notary(g).await?;
             let mut io = connect_notary_io(nc).await?;
-            let u = super::session_label::client_acks::HostUse::sign(b, &g.host_key)?;
+            let u = super::session_label::client_acks::HostUse::sign(b, &g.host_key, notary)?;
             super::replay::send_host_use(&mut io, &u)
                 .await
                 .with_context(|| format!("GUARD v1.4 {}", g.label))?;
@@ -153,6 +166,25 @@ pub async fn setup(
         },
         request_sender,
     ))
+}
+
+/// v1.4: the account's `sessionNotary` (the notary the host's `HostUse`
+/// names; a receipt counts only from it).
+async fn session_notary(g: &GuardSession) -> Result<[u8; 20]> {
+    use super::session_label::chain::{ChainView, RpcChainView};
+    let c = g.client_acks.as_ref().expect("checked by the caller");
+    let chain = RpcChainView::new(&c.rpc_url)?;
+    let block = chain.block_number().await?;
+    let p = chain
+        .session_policy(&g.label.account, block)
+        .await?
+        .with_context(|| format!("{} is not a GuardAccount", hex0x(&g.label.account)))?;
+    anyhow::ensure!(
+        p.session_notary != [0; 20],
+        "account {} has no session notary (aborts disabled): nothing to run a v1.4 session at",
+        hex0x(&g.label.account)
+    );
+    Ok(p.session_notary)
 }
 
 /// Connect to the notary and, with a GUARD label, get the session admitted.

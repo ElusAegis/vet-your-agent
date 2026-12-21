@@ -48,9 +48,12 @@ impl VerifierDeps {
         ctx: Context,
         client_random: Option<[u8; 32]>,
         check: Option<mpc_tls::ClientRandomCheck>,
+        server_data: Option<mpc_tls::ServerDataHook>,
     ) -> Self {
         match config {
-            TlsCommitConfig::Mpc(config) => Self::Mpc(VerifierMpcDeps::new(config, ctx, client_random, check)),
+            TlsCommitConfig::Mpc(config) => {
+                Self::Mpc(VerifierMpcDeps::new(config, ctx, client_random, check, server_data))
+            }
             TlsCommitConfig::Proxy(config) => Self::Proxy(VerifierProxyDeps::new(config, ctx)),
             _ => unreachable!("unknown TLS commit config variant"),
         }
@@ -68,8 +71,14 @@ fn build_mpc_tls_config(
     config: &MpcTlsConfig,
     client_random: Option<[u8; 32]>,
     check: Option<mpc_tls::ClientRandomCheck>,
+    server_data: Option<mpc_tls::ServerDataHook>,
 ) -> mpc_tls::Config {
     let mut builder = mpc_tls::Config::builder();
+
+    // GUARD patch: follower only: run before it first helps reveal server data.
+    if let Some(hook) = server_data {
+        builder.server_data_hook(hook);
+    }
 
     // GUARD patch: follower only: its own policy on the leader's random.
     if let Some(check) = check {

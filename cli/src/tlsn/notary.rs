@@ -92,8 +92,10 @@ pub fn attestation_config(policy: &NotaryPolicy) -> Result<AttestationConfig> {
 ///
 /// With `host_use` (a verified v1.4 `GRD4` preamble) the follower refuses any
 /// client random but the host's; with the replay cache the client random is
-/// recorded together with a notary-signed receipt (signed only once the
-/// cache accepted it), which is sent to the prover before the attestation.
+/// recorded when MPC-TLS receives it, and a notary-signed receipt is added
+/// right before the prover can first learn server data after the handshake
+/// (none if the session fails before); it is sent to the prover before the
+/// attestation.
 pub async fn notarize<S: NotaryIo>(
     socket: S,
     policy: &NotaryPolicy,
@@ -157,32 +159,40 @@ pub async fn notarize<S: NotaryIo>(
             // Vendored tlsn patch: with a v1.2/v1.3 start the follower fails
             // the handshake with "client random mismatch" on any other client
             // random; with the v1.4 replay cache it refuses a client random
-            // seen before. Without either this is upstream `accept()`.
+            // seen before and records it (before the ClientHello reaches the
+            // server). Without either this is upstream `accept()`.
             // v1.4 with a host-use preamble: the follower already refuses any
-            // other client random (exact match); the cache records it and the
-            // receipt is signed only after the cache accepted it.
+            // other client random (exact match). The receipt is NOT signed
+            // when the cache records the client random but in the server data
+            // hook, right before the follower first helps the prover learn
+            // server data after the handshake (and with the hook a session
+            // that reached no server data is refused at the close): a session
+            // that fails before the reply has no receipt.
             let check = policy.replay_cache.clone().map(|c| {
-                let hu = host_use.clone();
-                let signer = receipt_signer.clone();
-                let slot = receipt.clone();
-                tlsn::verifier::ClientRandomCheck(std::sync::Arc::new(move |cr: &[u8; 32]| match (
-                    &hu, &signer,
-                ) {
-                    (Some(u), Some(k)) => {
-                        let r = super::replay::ReplayCache::blocking(|| {
-                            c.check_and_receipt(cr, |t| u.sign_receipt(k, t))
-                        })?;
-                        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
-                        Ok(())
-                    }
-                    _ => c.check_in_async(cr),
+                tlsn::verifier::ClientRandomCheck(std::sync::Arc::new(move |cr: &[u8; 32]| {
+                    c.check_in_async(cr)
                 }))
             });
-            match (client_random, check) {
-                (None, None) => verifier.accept().await?.run().await?,
-                (cr, check) => {
+            let server_data = match (&policy.replay_cache, &host_use, &receipt_signer) {
+                (Some(c), Some(u), Some(k)) => {
+                    let (c, u, k, slot) = (c.clone(), u.clone(), k.clone(), receipt.clone());
+                    Some(tlsn::verifier::ServerDataHook(std::sync::Arc::new(
+                        move || {
+                            let r = super::replay::ReplayCache::blocking(|| {
+                                c.add_receipt(&u.client_random, |t| u.sign_receipt(&k, t))
+                            })?;
+                            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+                            Ok(())
+                        },
+                    )))
+                }
+                _ => None,
+            };
+            match (client_random, check, server_data) {
+                (None, None, None) => verifier.accept().await?.run().await?,
+                (cr, check, server_data) => {
                     verifier
-                        .accept_with_client_random_policy(cr, check)
+                        .accept_with_follower_hooks(cr, check, server_data)
                         .await?
                         .run()
                         .await?

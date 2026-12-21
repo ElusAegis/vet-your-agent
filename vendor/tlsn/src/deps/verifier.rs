@@ -56,6 +56,7 @@ impl VerifierMpcDeps {
         ctx: Context,
         client_random: Option<[u8; 32]>,
         check: Option<mpc_tls::ClientRandomCheck>,
+        server_data: Option<mpc_tls::ServerDataHook>,
     ) -> Self {
         let mut rng = rand::rng();
 
@@ -89,7 +90,7 @@ impl VerifierMpcDeps {
 
         let vm = Arc::new(Mutex::new(Deap::new(tlsn_deap::Role::Follower, mpc, zk)));
         let mpc_tls = MpcTlsFollower::new(
-            build_mpc_tls_config(config, client_random, check),
+            build_mpc_tls_config(config, client_random, check, server_data),
             ctx,
             vm.clone(),
             rcot_send,

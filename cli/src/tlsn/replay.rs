@@ -19,19 +19,25 @@
 //!
 //! **Host authorisation and receipts.** With the cache every session must
 //! start with a `GRD4` preamble: the client random's preimage and the host's
-//! EIP-712 `HostUse(bytes32 clientRandom)` signature
+//! EIP-712 `HostUse(bytes32 clientRandom, address notary)` signature
 //! ([`super::session_label::client_acks::HostUse`]). The notary recomputes the
-//! client random, checks that the host in the preimage signed it (no chain,
-//! no GUARD policy) and accepts no other client random in the session. So
-//! nobody without the host key can use (and burn) a host's client random,
-//! however it learnt the acks. When the cache accepts the client random
-//! (inside MPC-TLS, before the ClientHello reaches the server) the notary
-//! signs a `ClientRandomUsed(clientRandom, host, usedAt)` receipt, stores it
-//! with the cache line (one fsync), sends it to the prover after the session
-//! (before the attestation) and serves it on its receipt feed: the evidence
-//! that the HOST started a session with the attempt (guard
-//! `reportAbandonedUse`). The extra notary duty: keep the receipts as long as
-//! the cache, and publish them.
+//! client random, checks that the host in the preimage signed it for THIS
+//! notary (its own address; no chain, no GUARD policy) and accepts no other
+//! client random in the session. So nobody without the host key can use (and
+//! burn) a host's client random, however it learnt the acks, and a `HostUse`
+//! the host gave another notary is refused here. The cache records the
+//! client random when MPC-TLS receives it (before the ClientHello reaches the
+//! server). The receipt `ClientRandomUsed(clientRandom, host, usedAt)` is
+//! signed LATER: right before the notary first helps the prover learn server
+//! data after the handshake (vendored tlsn patch, `ServerDataHook`: the first
+//! online decryption of a server record after the Finished, or the server
+//! key's reveal at the close), appended to the cache (one fsync), sent to the
+//! prover after the session (before the attestation) and served on the
+//! receipt feed: the evidence that the HOST ran the attempt up to the reply
+//! (guard `reportAbandonedUse`). A session that fails before any reply has
+//! a cache line (it cannot be retried) but no receipt (its abandon is free).
+//! The extra notary duty: keep the receipts as long as the cache, and
+//! publish them.
 //!
 //! Wire (prover -> notary, before the tlsn session): `"GRD4" || u32_be(len)
 //! || HostUse JSON`; notary -> prover: one JSON line `{"ok":true}` or
@@ -126,6 +132,8 @@ impl ReplayCache {
             let cr: [u8; 32] = b
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("{}: not 32 bytes: {t:?}", path.display()))?;
+            // A client random is recorded when it is accepted (a bare line)
+            // and its receipt appended later (a second line with it).
             let receipt = match rest.trim() {
                 "" => None,
                 j => {
@@ -134,11 +142,22 @@ impl ReplayCache {
                     if r.client_random != cr {
                         bail!("{}: receipt for another client random", path.display());
                     }
-                    by_label.entry(r.label().key()).or_default().push(cr);
                     Some(r)
                 }
             };
-            seen.insert(cr, receipt);
+            match (seen.get(&cr), receipt) {
+                (Some(Some(_)), Some(_)) => {
+                    bail!("{}: two receipts for 0x{}", path.display(), hex::encode(cr))
+                }
+                (Some(_), None) => {}
+                (_, Some(r)) => {
+                    by_label.entry(r.label().key()).or_default().push(cr);
+                    seen.insert(cr, Some(r));
+                }
+                (None, None) => {
+                    seen.insert(cr, None);
+                }
+            }
         }
         drop(reader);
         if file.metadata()?.len() > keep {
@@ -216,51 +235,49 @@ impl ReplayCache {
     /// and accept. Check and insert are one step under the lock, so two
     /// concurrent sessions with one client random cannot both pass.
     pub fn check_and_insert(&self, cr: &[u8; 32]) -> std::result::Result<(), String> {
-        self.record(cr, None::<fn(u64) -> Result<ClientRandomReceipt>>)
-            .map(|_| ())
+        self.record(cr)
     }
 
-    /// [`Self::check_and_insert`] that also signs a receipt, AFTER the check
-    /// passed (`sign(usedAt)`), and stores it with the line (one fsync).
-    pub fn check_and_receipt(
+    /// Sign (`sign(usedAt)`) and store (appended, one fsync) the receipt of a
+    /// client random this cache accepted earlier in the session and has no
+    /// receipt for yet (the server data hook: the session reached the reply).
+    pub fn add_receipt(
         &self,
         cr: &[u8; 32],
         sign: impl FnOnce(u64) -> Result<ClientRandomReceipt>,
     ) -> std::result::Result<ClientRandomReceipt, String> {
-        self.record(cr, Some(sign))?
-            .ok_or_else(|| "no receipt".to_string())
-    }
-
-    fn record(
-        &self,
-        cr: &[u8; 32],
-        sign: Option<impl FnOnce(u64) -> Result<ClientRandomReceipt>>,
-    ) -> std::result::Result<Option<ClientRandomReceipt>, String> {
         let mut g = self.lock();
         if g.poisoned {
             return Err("replay cache disabled after a write failure; restart the notary".into());
         }
-        if g.seen.contains_key(cr) {
-            return Err(format!("{REPLAYED}: 0x{}", hex::encode(cr)));
-        }
-        let receipt = match sign {
-            None => None,
-            Some(f) => {
-                let r = f(unix_now()).map_err(|e| format!("signing the receipt: {e:#}"))?;
-                if &r.client_random != cr {
-                    return Err("receipt for another client random".into());
-                }
-                Some(r)
+        match g.seen.get(cr) {
+            None => {
+                return Err(format!(
+                    "0x{} was not accepted by this cache",
+                    hex::encode(cr)
+                ))
             }
-        };
-        let line = match &receipt {
-            None => format!("{}\n", hex::encode(cr)),
-            Some(r) => format!(
+            Some(Some(_)) => return Err(format!("0x{} already has a receipt", hex::encode(cr))),
+            Some(None) => {}
+        }
+        let r = sign(unix_now()).map_err(|e| format!("signing the receipt: {e:#}"))?;
+        if &r.client_random != cr {
+            return Err("receipt for another client random".into());
+        }
+        Self::append(
+            &mut g,
+            format!(
                 "{} {}\n",
                 hex::encode(cr),
-                serde_json::to_string(r).map_err(|e| e.to_string())?
+                serde_json::to_string(&r).map_err(|e| e.to_string())?
             ),
-        };
+        )?;
+        g.by_label.entry(r.label().key()).or_default().push(*cr);
+        g.seen.insert(*cr, Some(r.clone()));
+        Ok(r)
+    }
+
+    fn append(g: &mut Inner, line: String) -> std::result::Result<(), String> {
         if let Err(e) = g
             .file
             .write_all(line.as_bytes())
@@ -269,11 +286,20 @@ impl ReplayCache {
             g.poisoned = true;
             return Err(format!("replay cache write failed: {e}"));
         }
-        if let Some(r) = &receipt {
-            g.by_label.entry(r.label().key()).or_default().push(*cr);
+        Ok(())
+    }
+
+    fn record(&self, cr: &[u8; 32]) -> std::result::Result<(), String> {
+        let mut g = self.lock();
+        if g.poisoned {
+            return Err("replay cache disabled after a write failure; restart the notary".into());
         }
-        g.seen.insert(*cr, receipt.clone());
-        Ok(receipt)
+        if g.seen.contains_key(cr) {
+            return Err(format!("{REPLAYED}: 0x{}", hex::encode(cr)));
+        }
+        Self::append(&mut g, format!("{}\n", hex::encode(cr)))?;
+        g.seen.insert(*cr, None);
+        Ok(())
     }
 }
 
@@ -285,11 +311,18 @@ pub struct HostUseSession {
 }
 
 impl HostUseSession {
-    /// Check `u` (host signature over the recomputed client random) and,
-    /// with a cache, that the client random is new (early refusal; the
-    /// binding check is the one inside MPC-TLS).
-    pub fn verify(u: HostUse, cache: Option<&ReplayCache>) -> Result<Self> {
+    /// Check `u` (host signature over the recomputed client random, for this
+    /// notary's address `notary`) and, with a cache, that the client random
+    /// is new (early refusal; the binding check is the one inside MPC-TLS).
+    pub fn verify(u: HostUse, cache: Option<&ReplayCache>, notary: &[u8; 20]) -> Result<Self> {
         let cr = u.verify().context(HOST_USE_REFUSED)?;
+        if &u.notary != notary {
+            bail!(
+                "{HOST_USE_REFUSED}: the HostUse is for notary 0x{}, this notary is 0x{}",
+                hex::encode(u.notary),
+                hex::encode(notary)
+            );
+        }
         if cache.is_some_and(|c| c.contains(&cr)) {
             bail!("{REPLAYED}: 0x{}", hex::encode(cr));
         }
@@ -355,6 +388,7 @@ pub async fn send_host_use<S: AsyncRead + AsyncWrite + Unpin>(
 pub async fn accept_host_use<S: AsyncRead + AsyncWrite + Unpin>(
     mut io: S,
     cache: Option<&ReplayCache>,
+    notary: &[u8; 20],
 ) -> Result<(Prefixed<S>, Option<std::sync::Arc<HostUseSession>>)> {
     let mut magic = [0u8; 4];
     io.read_exact(&mut magic).await?;
@@ -368,7 +402,7 @@ pub async fn accept_host_use<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok((Prefixed::new(magic.to_vec(), io), None));
     }
     let res = match read_host_use(&mut io).await {
-        Ok(u) => HostUseSession::verify(u, cache),
+        Ok(u) => HostUseSession::verify(u, cache, notary),
         Err(e) => Err(e),
     };
     match res {
@@ -542,14 +576,14 @@ mod tests {
     #[test]
     fn receipt_vector() {
         let (b, host, notary) = vector();
-        let hu = host_use_digest(31337, &b.client_random);
+        let hu = host_use_digest(31337, &b.client_random, &notary.address);
         assert_eq!(
             hex0x(&hu),
-            "0x01671b3919252e14706f5214484526febc92333d52f9cb1847febabae8203764"
+            "0xe0d1d191a536f9724b459a18a3d67143c03265ad49ec4755571ffbe35e448baf"
         );
-        let u = HostUse::sign(&b, &host).unwrap();
-        assert_eq!(u.signature, "0xf55f24b662895c355aca71ba72e7194ce1c007f705d8308a16cb27e82946331214a0c7541bed6aaf6a1fcf5b5417affda86db4301eabcbce8ebbe28efd423d8e1c");
-        let s = HostUseSession::verify(u, None).unwrap();
+        let u = HostUse::sign(&b, &host, notary.address).unwrap();
+        assert_eq!(u.signature, "0x55bd323fe655f058db3589ad705d176f126d30da197f608f412cd6923dce09354bb83f75aa28c722920789b29b49591c0a138f2fa4e2f80dd9c6f14a6ccba1211b");
+        let s = HostUseSession::verify(u, None, &notary.address).unwrap();
         assert_eq!(s.client_random, b.client_random);
         let r = s.sign_receipt(&notary, 1_766_000_002).unwrap();
         assert_eq!(
@@ -565,47 +599,81 @@ mod tests {
     /// random.
     #[test]
     fn front_runner_without_the_host_key_is_refused() {
-        let (b, _, _) = vector();
+        let (b, _, notary) = vector();
         let thief = SessionSigner::new(&[0x66; 32]).unwrap();
-        let u = HostUse::sign(&b, &thief).unwrap();
-        let e = HostUseSession::verify(u.clone(), None).err().unwrap();
+        let u = HostUse::sign(&b, &thief, notary.address).unwrap();
+        let e = HostUseSession::verify(u.clone(), None, &notary.address)
+            .err()
+            .unwrap();
         assert!(format!("{e:#}").contains(HOST_USE_REFUSED), "{e:#}");
         let mut v = u;
         v.host = thief.address;
         v.signature = hex0x(
             &thief
-                .sign_digest(&host_use_digest(31337, &v.client_random()))
+                .sign_digest(&host_use_digest(31337, &v.client_random(), &notary.address))
                 .unwrap(),
         );
-        let s = HostUseSession::verify(v, None).unwrap();
+        let s = HostUseSession::verify(v, None, &notary.address).unwrap();
         assert_ne!(s.client_random, b.client_random);
     }
 
+    /// Round 3 #2: a HostUse the host signed for another notary (leaked from a
+    /// session there) is refused here, and no receipt can be made from it.
     #[test]
-    fn receipts_are_signed_after_the_check_and_persisted() {
+    fn host_use_for_another_notary_is_refused() {
+        let (b, host, notary) = vector();
+        let other = SessionSigner::new(&[0x4f; 32]).unwrap();
+        let u = HostUse::sign(&b, &host, other.address).unwrap();
+        let e = HostUseSession::verify(u.clone(), None, &notary.address)
+            .err()
+            .unwrap();
+        assert!(format!("{e:#}").contains("is for notary"), "{e:#}");
+        assert!(ClientRandomReceipt::sign(&u, 5, &notary).is_err());
+    }
+
+    /// Round 3 #3: the cache records the client random when MPC-TLS receives
+    /// it (a repeat is refused from then on) but the receipt only comes with
+    /// `add_receipt` (the server data hook); both survive a restart.
+    #[test]
+    fn receipts_are_added_later_and_persisted() {
         let path = tmp("receipts");
         let (b, host, notary) = vector();
-        let s = HostUseSession::verify(HostUse::sign(&b, &host).unwrap(), None).unwrap();
+        let s = HostUseSession::verify(
+            HostUse::sign(&b, &host, notary.address).unwrap(),
+            None,
+            &notary.address,
+        )
+        .unwrap();
+        let other = [9u8; 32];
         {
             let c = ReplayCache::open(&path).unwrap();
+            // No receipt for a client random the cache never accepted.
+            assert!(c
+                .add_receipt(&s.client_random, |t| s.sign_receipt(&notary, t))
+                .is_err());
+            c.check_and_insert(&s.client_random).unwrap();
+            c.check_and_insert(&other).unwrap();
+            assert_eq!(
+                c.receipt(&s.client_random),
+                None,
+                "accepted, no receipt yet"
+            );
+            let e = c.check_and_insert(&s.client_random).unwrap_err();
+            assert!(e.contains(REPLAYED), "{e}");
+            assert!(HostUseSession::verify(s.host_use.clone(), Some(&c), &notary.address).is_err());
             let r = c
-                .check_and_receipt(&s.client_random, |t| s.sign_receipt(&notary, t))
+                .add_receipt(&s.client_random, |t| s.sign_receipt(&notary, t))
                 .unwrap();
             r.verify().unwrap();
-            let mut signed = false;
-            let e = c
-                .check_and_receipt(&s.client_random, |t| {
-                    signed = true;
-                    s.sign_receipt(&notary, t)
-                })
-                .unwrap_err();
-            assert!(e.contains(REPLAYED), "{e}");
-            assert!(!signed, "no receipt for a refused client random");
-            assert!(HostUseSession::verify(s.host_use.clone(), Some(&c)).is_err());
+            assert!(c
+                .add_receipt(&s.client_random, |t| s.sign_receipt(&notary, t))
+                .is_err());
         }
         let c = ReplayCache::open(&path).unwrap();
         let r = c.receipt(&b.client_random).unwrap();
         r.verify().unwrap();
+        assert!(c.contains(&other) && c.receipt(&other).is_none());
+        assert_eq!(c.len(), 2);
         assert_eq!(c.receipts_for(b.request.label().key()), vec![r]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -613,7 +681,12 @@ mod tests {
     #[test]
     fn trailer_round_trip() {
         let (b, host, notary) = vector();
-        let s = HostUseSession::verify(HostUse::sign(&b, &host).unwrap(), None).unwrap();
+        let s = HostUseSession::verify(
+            HostUse::sign(&b, &host, notary.address).unwrap(),
+            None,
+            &notary.address,
+        )
+        .unwrap();
         let r = s.sign_receipt(&notary, 5).unwrap();
         let mut t = receipt_trailer(Some(&r)).unwrap();
         t.extend_from_slice(b"ATT");

@@ -338,6 +338,13 @@ pub struct SentTx {
     pub gas_price: u128,
 }
 
+/// A signed transaction not yet broadcast.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedTx {
+    pub sent: SentTx,
+    pub raw: Vec<u8>,
+}
+
 impl RpcChainView {
     /// Send a transaction from `signer` (its own key pays the gas) calling
     /// `to` with `data`, and wait up to `wait` for its receipt. Returns the
@@ -353,6 +360,18 @@ impl RpcChainView {
         let tx = self.send_raw_call(signer, to, data, None, 0).await?;
         self.wait_receipt(&tx.hash, wait).await?;
         Ok(tx.hash)
+    }
+
+    /// `eth_gasPrice`.
+    pub async fn gas_price(&self) -> Result<u128> {
+        let gp = self.rpc("eth_gasPrice", json!([])).await?;
+        u128::from_str_radix(
+            gp.as_str()
+                .context("eth_gasPrice: not a string")?
+                .trim_start_matches("0x"),
+            16,
+        )
+        .context("eth_gasPrice")
     }
 
     /// `eth_getTransactionCount(address, tag)` (`latest` or `pending`).
@@ -376,21 +395,46 @@ impl RpcChainView {
         nonce: Option<u64>,
         min_gas_price: u128,
     ) -> Result<SentTx> {
+        let tx = self
+            .prepare_raw_call(signer, to, data, nonce, min_gas_price)
+            .await?;
+        self.send_prepared(&tx).await?;
+        Ok(tx.sent)
+    }
+
+    /// Broadcast a [`PreparedTx`]; its hash is known before (persist it
+    /// first: a crash after the broadcast then still knows the nonce).
+    pub async fn send_prepared(&self, tx: &PreparedTx) -> Result<()> {
+        let hash = self
+            .rpc("eth_sendRawTransaction", json!([hex0x(&tx.raw)]))
+            .await?;
+        let hash = hash.as_str().context("eth_sendRawTransaction: no hash")?;
+        if !hash.eq_ignore_ascii_case(&tx.sent.hash) {
+            bail!(
+                "eth_sendRawTransaction returned {hash}, the signed transaction is {}",
+                tx.sent.hash
+            );
+        }
+        Ok(())
+    }
+
+    /// [`Self::send_raw_call`] without the broadcast: the signed transaction,
+    /// its hash, nonce and gas price.
+    pub async fn prepare_raw_call(
+        &self,
+        signer: &super::SessionSigner,
+        to: &[u8; 20],
+        data: &[u8],
+        nonce: Option<u64>,
+        min_gas_price: u128,
+    ) -> Result<PreparedTx> {
         let from = hex0x(&signer.address);
         let chain_id = hex_u64(&self.rpc("eth_chainId", json!([])).await?, "eth_chainId")?;
         let nonce = match nonce {
             Some(n) => n,
             None => self.transaction_count(&signer.address, "pending").await?,
         };
-        let gp = self.rpc("eth_gasPrice", json!([])).await?;
-        let gas_price = u128::from_str_radix(
-            gp.as_str()
-                .context("eth_gasPrice: not a string")?
-                .trim_start_matches("0x"),
-            16,
-        )
-        .context("eth_gasPrice")?
-        .max(min_gas_price);
+        let gas_price = self.gas_price().await?.max(min_gas_price);
         let est = hex_u64(
             &self
                 .rpc(
@@ -402,16 +446,13 @@ impl RpcChainView {
         )?;
         let gas = est + est / 4 + 10_000;
         let raw = signed_legacy_tx(signer, chain_id, nonce, gas_price, gas, to, 0, data)?;
-        let hash = self
-            .rpc("eth_sendRawTransaction", json!([hex0x(&raw)]))
-            .await?
-            .as_str()
-            .context("eth_sendRawTransaction: no hash")?
-            .to_string();
-        Ok(SentTx {
-            hash,
-            nonce,
-            gas_price,
+        Ok(PreparedTx {
+            sent: SentTx {
+                hash: hex0x(&keccak256(&raw)),
+                nonce,
+                gas_price,
+            },
+            raw,
         })
     }
 

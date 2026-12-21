@@ -1,7 +1,7 @@
 diff -ru upstream/crates/mpc-tls/src/config.rs vendor/tlsn-mpc-tls/src/config.rs
 --- upstream/crates/mpc-tls/src/config.rs	2026-12-19 06:49:48.114589436 +0000
-+++ vendor/tlsn-mpc-tls/src/config.rs	2026-12-21 17:03:21.794074486 +0000
-@@ -62,6 +62,30 @@
++++ vendor/tlsn-mpc-tls/src/config.rs	2026-12-21 19:58:41.221340909 +0000
+@@ -62,6 +62,55 @@
      /// Network mode for the PRF.
      #[builder(setter(custom))]
      pub(crate) prf: NetworkMode,
@@ -15,6 +15,31 @@ diff -ru upstream/crates/mpc-tls/src/config.rs vendor/tlsn-mpc-tls/src/config.rs
 +    /// sends it, before the ClientHello reaches the server.
 +    #[builder(setter(strip_option))]
 +    pub(crate) client_random_check: Option<ClientRandomCheck>,
++    /// GUARD patch: a follower-side hook run once, before the follower
++    /// first helps the leader learn any server data after the handshake
++    /// (see [`ServerDataHook`]).
++    #[builder(setter(strip_option))]
++    pub(crate) server_data_hook: Option<ServerDataHook>,
++}
++
++/// GUARD patch: run by the follower exactly once, BEFORE the first moment
++/// the leader can learn any server data after the handshake: before it
++/// helps decrypt a received record other than the server's Finished and one
++/// 2-byte alert (online), and at the latest before it reveals the server
++/// write key at the close. With the hook set, the follower refuses to close
++/// (reveal the key) if the leader never sent such a record, so a session
++/// that fails before the reply (the server closes or errs first, the
++/// connection drops) never runs the hook. An `Err` aborts the session
++/// before anything is decrypted. See `record_layer::ServerDataFilter` for
++/// the bytes a dishonest leader can still learn first (at most 18).
++#[derive(Clone)]
++#[allow(clippy::type_complexity)]
++pub struct ServerDataHook(pub std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>);
++
++impl std::fmt::Debug for ServerDataHook {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("ServerDataHook")
++    }
 +}
 +
 +/// GUARD patch: a follower-side policy on the leader's client random; an
@@ -32,23 +57,45 @@ diff -ru upstream/crates/mpc-tls/src/config.rs vendor/tlsn-mpc-tls/src/config.rs
  }
  
  impl Config {
-@@ -110,7 +134,12 @@
+@@ -110,7 +159,14 @@
  
          let prf = self.prf.unwrap_or(NetworkMode::Normal);
  
 +        let client_random = self.client_random.flatten();
 +        let client_random_check = self.client_random_check.clone().flatten();
++        let server_data_hook = self.server_data_hook.clone().flatten();
 +
          Ok(Config {
 +            client_random,
 +            client_random_check,
++            server_data_hook,
              defer_decryption,
              max_sent_records,
              max_sent,
 diff -ru upstream/crates/mpc-tls/src/follower.rs vendor/tlsn-mpc-tls/src/follower.rs
 --- upstream/crates/mpc-tls/src/follower.rs	2026-12-19 06:49:48.114741551 +0000
-+++ vendor/tlsn-mpc-tls/src/follower.rs	2026-12-21 17:03:21.794392554 +0000
-@@ -225,6 +225,26 @@
++++ vendor/tlsn-mpc-tls/src/follower.rs	2026-12-21 19:58:32.651597522 +0000
+@@ -1,7 +1,7 @@
+ use crate::{
+     Config, MpcTlsError, Role, SessionKeys, Vm,
+     msg::{Message, ServerHello},
+-    record_layer::{RecordLayer, aead::MpcAesGcm},
++    record_layer::{RecordLayer, ServerDataFilter, aead::MpcAesGcm},
+     utils::{alloc_session, flush_prf, verify_transcript},
+ };
+ use hmac_sha256::{MSMode, Prf, PrfConfig};
+@@ -217,6 +217,10 @@
+         let mut time = None;
+         let mut expected_cf_vd = None;
+         let mut expected_sf_vd = None;
++        // GUARD patch: whether the server data hook ran, and the records it
++        // exempts (the server's Finished, one alert).
++        let mut server_data_hooked = false;
++        let mut server_data_filter = ServerDataFilter::default();
+         loop {
+             let msg: Message = self.ctx.io_mut().expect_next().await?;
+             match msg {
+@@ -225,6 +229,26 @@
                          return Err(MpcTlsError::hs("client random already set"));
                      }
  
@@ -75,7 +122,50 @@ diff -ru upstream/crates/mpc-tls/src/follower.rs vendor/tlsn-mpc-tls/src/followe
                      prf.set_client_random(random);
                      client_random = Some(random);
                  }
-@@ -415,3 +435,8 @@
+@@ -324,6 +348,18 @@
+                     record_layer.start_traffic();
+                 }
+                 Message::Flush { is_decrypting } => {
++                    // GUARD patch: the hook runs before the follower helps
++                    // decrypt the first record after the server's Finished.
++                    if let Some(hook) = &self.config.server_data_hook
++                        && !server_data_hooked
++                        && record_layer
++                            .flush_decrypts_server_data(is_decrypting, &mut server_data_filter)
++                    {
++                        (hook.0)().map_err(|e| {
++                            MpcTlsError::other(format!("server data hook refused: {e}"))
++                        })?;
++                        server_data_hooked = true;
++                    }
+                     record_layer
+                         .flush(&mut self.ctx, vm.clone(), is_decrypting)
+                         .await?;
+@@ -335,6 +371,23 @@
+             }
+         }
+ 
++        // GUARD patch: the commit reveals the server write key to the leader,
++        // which then decrypts every record it holds, also records it never
++        // sent here. So the hook runs before it, and with the hook set a
++        // session in which the leader sent no server data after the Finished
++        // is refused instead (no key reveal): such a session has failed
++        // before any reply, and must not run the hook.
++        if let Some(hook) = &self.config.server_data_hook
++            && !server_data_hooked
++        {
++            if !record_layer.has_buffered_server_data(&mut server_data_filter) {
++                return Err(MpcTlsError::other(
++                    "no server data after the handshake: the follower does not reveal the server write key",
++                ));
++            }
++            (hook.0)().map_err(|e| MpcTlsError::other(format!("server data hook refused: {e}")))?;
++        }
++
+         debug!("committing");
+ 
+         let (sent_records, recv_records) = record_layer.commit(&mut self.ctx, vm).await?;
+@@ -415,3 +468,8 @@
          })
      }
  }
@@ -102,19 +192,80 @@ diff -ru upstream/crates/mpc-tls/src/leader.rs vendor/tlsn-mpc-tls/src/leader.rs
              let mut vm = core
 diff -ru upstream/crates/mpc-tls/src/lib.rs vendor/tlsn-mpc-tls/src/lib.rs
 --- upstream/crates/mpc-tls/src/lib.rs	2026-12-19 06:49:48.114914178 +0000
-+++ vendor/tlsn-mpc-tls/src/lib.rs	2026-12-21 17:03:22.149547593 +0000
++++ vendor/tlsn-mpc-tls/src/lib.rs	2026-12-21 19:55:20.174169968 +0000
 @@ -14,7 +14,7 @@
  mod record_layer;
  pub(crate) mod utils;
  
 -pub use config::{Config, ConfigBuilder, ConfigBuilderError};
-+pub use config::{ClientRandomCheck, Config, ConfigBuilder, ConfigBuilderError};
++pub use config::{ClientRandomCheck, Config, ConfigBuilder, ConfigBuilderError, ServerDataHook};
  pub use error::MpcTlsError;
  pub use follower::MpcTlsFollower;
  pub use leader::MpcTlsLeader;
+diff -ru upstream/crates/mpc-tls/src/record_layer.rs vendor/tlsn-mpc-tls/src/record_layer.rs
+--- upstream/crates/mpc-tls/src/record_layer.rs	2026-12-19 06:49:48.115088726 +0000
++++ vendor/tlsn-mpc-tls/src/record_layer.rs	2026-12-21 19:58:32.649948196 +0000
+@@ -370,6 +370,24 @@
+         Ok(())
+     }
+ 
++    /// GUARD patch: whether `flush(.., is_decrypting)` will decrypt server
++    /// data (see [`ServerDataFilter`]); records the exemptions it uses.
++    pub(crate) fn flush_decrypts_server_data(
++        &self,
++        is_decrypting: bool,
++        filter: &mut ServerDataFilter,
++    ) -> bool {
++        self.decrypt_buffer
++            .iter()
++            .take_while(|op| is_decrypting || op.typ != ContentType::ApplicationData)
++            .any(|op| filter.is_server_data(op))
++    }
++
++    /// GUARD patch: whether a buffered (deferred) decrypt is server data.
++    pub(crate) fn has_buffered_server_data(&self, filter: &mut ServerDataFilter) -> bool {
++        self.decrypt_buffer.iter().any(|op| filter.is_server_data(op))
++    }
++
+     /// Returns the next encrypted record.
+     pub(crate) fn next_encrypted(&mut self) -> Option<EncryptedRecord> {
+         let typ = self.encrypted_buffer.front().map(|r| r.typ)?;
+@@ -650,3 +668,32 @@
+     pub(crate) explicit_nonce: Vec<u8>,
+     pub(crate) aad: Vec<u8>,
+ }
++
++/// GUARD patch: which received records count as server data (for the
++/// follower's `ServerDataHook`): every record except the server's Finished
++/// and one alert. The Finished: the first record after the server's
++/// ChangeCipherSpec (`seq == 0`), of type handshake, with the 16-byte
++/// ciphertext of a TLS 1.2 Finished message (4-byte header + 12-byte verify
++/// data). The alert: the first record of type alert with a 2-byte ciphertext
++/// (a server that closes or fails before its reply). Both are decrypted in
++/// public mode. Their content type and ciphertext are the leader's word
++/// until the tag is checked, so a leader that sends the start of a reply
++/// record cut to 16 (2) bytes and labelled as the Finished (an alert) learns
++/// at most those 16 + 2 bytes before the tag check fails the session.
++#[derive(Debug, Default)]
++pub(crate) struct ServerDataFilter {
++    alert_seen: bool,
++}
++
++impl ServerDataFilter {
++    fn is_server_data(&mut self, op: &DecryptOp) -> bool {
++        if op.seq == 0 && op.typ == ContentType::Handshake && op.ciphertext.len() == 16 {
++            return false;
++        }
++        if op.typ == ContentType::Alert && op.ciphertext.len() == 2 && !self.alert_seen {
++            self.alert_seen = true;
++            return false;
++        }
++        true
++    }
++}
 diff -ru upstream/crates/tlsn/src/deps/prover.rs vendor/tlsn/src/deps/prover.rs
 --- upstream/crates/tlsn/src/deps/prover.rs	2026-12-19 06:49:48.122192038 +0000
-+++ vendor/tlsn/src/deps/prover.rs	2026-12-21 17:03:30.885292246 +0000
++++ vendor/tlsn/src/deps/prover.rs	2026-12-21 19:55:41.724295772 +0000
 @@ -50,7 +50,7 @@
  }
  
@@ -129,14 +280,14 @@ diff -ru upstream/crates/tlsn/src/deps/prover.rs vendor/tlsn/src/deps/prover.rs
          let vm = Arc::new(Mutex::new(Deap::new(tlsn_deap::Role::Leader, mpc, zk)));
          let mpc_tls = MpcTlsLeader::new(
 -            build_mpc_tls_config(config),
-+            build_mpc_tls_config(config, client_random, None),
++            build_mpc_tls_config(config, client_random, None, None),
              ctx,
              vm.clone(),
              (rcot_send.clone(), rcot_send.clone(), rcot_send),
 diff -ru upstream/crates/tlsn/src/deps/verifier.rs vendor/tlsn/src/deps/verifier.rs
 --- upstream/crates/tlsn/src/deps/verifier.rs	2026-12-19 06:49:48.122251836 +0000
-+++ vendor/tlsn/src/deps/verifier.rs	2026-12-21 17:03:30.885443078 +0000
-@@ -51,7 +51,12 @@
++++ vendor/tlsn/src/deps/verifier.rs	2026-12-21 19:55:30.695549988 +0000
+@@ -51,7 +51,13 @@
  }
  
  impl VerifierMpcDeps {
@@ -146,22 +297,23 @@ diff -ru upstream/crates/tlsn/src/deps/verifier.rs vendor/tlsn/src/deps/verifier
 +        ctx: Context,
 +        client_random: Option<[u8; 32]>,
 +        check: Option<mpc_tls::ClientRandomCheck>,
++        server_data: Option<mpc_tls::ServerDataHook>,
 +    ) -> Self {
          let mut rng = rand::rng();
  
          let delta = Delta::random(&mut rng);
-@@ -84,7 +89,7 @@
+@@ -84,7 +90,7 @@
  
          let vm = Arc::new(Mutex::new(Deap::new(tlsn_deap::Role::Follower, mpc, zk)));
          let mpc_tls = MpcTlsFollower::new(
 -            build_mpc_tls_config(config),
-+            build_mpc_tls_config(config, client_random, check),
++            build_mpc_tls_config(config, client_random, check, server_data),
              ctx,
              vm.clone(),
              rcot_send,
 diff -ru upstream/crates/tlsn/src/deps.rs vendor/tlsn/src/deps.rs
 --- upstream/crates/tlsn/src/deps.rs	2026-12-19 06:49:48.122126417 +0000
-+++ vendor/tlsn/src/deps.rs	2026-12-21 17:03:30.885102371 +0000
++++ vendor/tlsn/src/deps.rs	2026-12-21 19:55:30.695844398 +0000
 @@ -20,9 +20,9 @@
  }
  
@@ -174,7 +326,7 @@ diff -ru upstream/crates/tlsn/src/deps.rs vendor/tlsn/src/deps.rs
              TlsCommitConfig::Proxy(config) => Self::Proxy(ProverProxyDeps::new(&config, ctx)),
              _ => unreachable!("unknown TLS commit config variant"),
          }
-@@ -43,9 +43,14 @@
+@@ -43,9 +43,17 @@
  }
  
  impl VerifierDeps {
@@ -184,14 +336,17 @@ diff -ru upstream/crates/tlsn/src/deps.rs vendor/tlsn/src/deps.rs
 +        ctx: Context,
 +        client_random: Option<[u8; 32]>,
 +        check: Option<mpc_tls::ClientRandomCheck>,
++        server_data: Option<mpc_tls::ServerDataHook>,
 +    ) -> Self {
          match config {
 -            TlsCommitConfig::Mpc(config) => Self::Mpc(VerifierMpcDeps::new(config, ctx)),
-+            TlsCommitConfig::Mpc(config) => Self::Mpc(VerifierMpcDeps::new(config, ctx, client_random, check)),
++            TlsCommitConfig::Mpc(config) => {
++                Self::Mpc(VerifierMpcDeps::new(config, ctx, client_random, check, server_data))
++            }
              TlsCommitConfig::Proxy(config) => Self::Proxy(VerifierProxyDeps::new(config, ctx)),
              _ => unreachable!("unknown TLS commit config variant"),
          }
-@@ -59,9 +64,23 @@
+@@ -59,9 +67,29 @@
      }
  }
  
@@ -200,9 +355,15 @@ diff -ru upstream/crates/tlsn/src/deps.rs vendor/tlsn/src/deps.rs
 +    config: &MpcTlsConfig,
 +    client_random: Option<[u8; 32]>,
 +    check: Option<mpc_tls::ClientRandomCheck>,
++    server_data: Option<mpc_tls::ServerDataHook>,
 +) -> mpc_tls::Config {
      let mut builder = mpc_tls::Config::builder();
  
++    // GUARD patch: follower only: run before it first helps reveal server data.
++    if let Some(hook) = server_data {
++        builder.server_data_hook(hook);
++    }
++
 +    // GUARD patch: follower only: its own policy on the leader's random.
 +    if let Some(check) = check {
 +        builder.client_random_check(check);
@@ -264,23 +425,23 @@ diff -ru upstream/crates/tlsn/src/prover.rs vendor/tlsn/src/prover.rs
          debug!("setup complete");
 diff -ru upstream/crates/tlsn/src/verifier.rs vendor/tlsn/src/verifier.rs
 --- upstream/crates/tlsn/src/verifier.rs	2026-12-19 06:49:48.124666454 +0000
-+++ vendor/tlsn/src/verifier.rs	2026-12-21 17:03:42.171203705 +0000
++++ vendor/tlsn/src/verifier.rs	2026-12-21 19:55:41.747304882 +0000
 @@ -4,6 +4,8 @@
  mod verify;
  
  pub use tlsn_core::{VerifierOutput, webpki::ServerCertVerifier};
-+/// GUARD patch: the follower-side client random policy type.
-+pub use mpc_tls::ClientRandomCheck;
++/// GUARD patch: the follower-side client random policy and server data hook types.
++pub use mpc_tls::{ClientRandomCheck, ServerDataHook};
  
  use crate::{
      Error, Mpc, PROXY_STREAM_PREFIX, Proxy, Result,
-@@ -157,7 +159,47 @@
+@@ -157,7 +159,65 @@
  impl<P> Verifier<state::CommitStart<P>> {
      /// Accepts the proposed protocol configuration.
      #[instrument(parent = &self.span, level = "info", skip_all, err)]
 -    pub async fn accept(mut self) -> Result<Verifier<state::CommitAccepted<P>>> {
 +    pub async fn accept(self) -> Result<Verifier<state::CommitAccepted<P>>> {
-+        self.accept_inner(None, None).await
++        self.accept_inner(None, None, None).await
 +    }
 +
 +    /// GUARD patch: like [`Verifier::accept`], but MPC-TLS refuses the
@@ -305,30 +466,48 @@ diff -ru upstream/crates/tlsn/src/verifier.rs vendor/tlsn/src/verifier.rs
 +        client_random: Option<[u8; 32]>,
 +        check: Option<ClientRandomCheck>,
 +    ) -> Result<Verifier<state::CommitAccepted<P>>> {
-+        if (client_random.is_some() || check.is_some())
++        self.accept_with_follower_hooks(client_random, check, None)
++            .await
++    }
++
++    /// GUARD patch: [`Verifier::accept_with_client_random_policy`] plus an
++    /// optional `server_data` hook, run once by the MPC-TLS follower before
++    /// the prover can first learn any server data after the handshake (see
++    /// [`ServerDataHook`]); with it, a session that sent no server data after
++    /// the handshake is refused at the close (the server write key is not
++    /// revealed).
++    #[instrument(parent = &self.span, level = "info", skip_all, err)]
++    pub async fn accept_with_follower_hooks(
++        self,
++        client_random: Option<[u8; 32]>,
++        check: Option<ClientRandomCheck>,
++        server_data: Option<ServerDataHook>,
++    ) -> Result<Verifier<state::CommitAccepted<P>>> {
++        if (client_random.is_some() || check.is_some() || server_data.is_some())
 +            && matches!(self.state.config, TlsCommitConfig::Proxy(_))
 +        {
 +            const MSG: &str = "a client random policy needs MPC-TLS; proxy-TLS cannot check it";
 +            self.reject(Some(MSG)).await?;
 +            return Err(Error::config().with_msg(MSG));
 +        }
-+        self.accept_inner(client_random, check).await
++        self.accept_inner(client_random, check, server_data).await
 +    }
 +
 +    async fn accept_inner(
 +        mut self,
 +        client_random: Option<[u8; 32]>,
 +        check: Option<ClientRandomCheck>,
++        server_data: Option<ServerDataHook>,
 +    ) -> Result<Verifier<state::CommitAccepted<P>>> {
          let mut ctx = self
              .ctx
              .take()
-@@ -169,7 +211,7 @@
+@@ -169,7 +229,7 @@
                  .with_source(e)
          })?;
  
 -        let mut deps = VerifierDeps::new(&self.state.config, ctx);
-+        let mut deps = VerifierDeps::new(&self.state.config, ctx, client_random, check);
++        let mut deps = VerifierDeps::new(&self.state.config, ctx, client_random, check, server_data);
          deps.setup().await?;
  
          debug!("setup complete");

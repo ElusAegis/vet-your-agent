@@ -54,6 +54,12 @@ fn roots() -> RootCertStore {
 
 /// One TLS 1.2 HTTP exchange: read a request, answer BODY, close.
 async fn tls_server(sock: tokio::io::DuplexStream) -> Result<()> {
+    tls_server_with(sock, true).await
+}
+
+/// `reply == false`: read the request and close (close_notify) without
+/// answering: the session fails after the handshake, before any reply.
+async fn tls_server_with(sock: tokio::io::DuplexStream, reply: bool) -> Result<()> {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -75,6 +81,10 @@ async fn tls_server(sock: tokio::io::DuplexStream) -> Result<()> {
         let n = tls.read(&mut buf).await?;
         anyhow::ensure!(n > 0, "client closed early");
         req.extend_from_slice(&buf[..n]);
+    }
+    if !reply {
+        tls.shutdown().await?;
+        return Ok(());
     }
     let resp = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{BODY}",
@@ -342,14 +352,33 @@ async fn run_plain(
     Result<(tlsn::attestation::Attestation, tlsn::attestation::Secrets)>,
     Result<()>,
 ) {
+    run_plain_with(cr, cache, host_use, receipt_dir, true).await
+}
+
+/// [`run_plain`]; `reply == false`: the server closes after the request
+/// without answering.
+async fn run_plain_with(
+    cr: [u8; 32],
+    cache: Option<Arc<ai_passport::replay::ReplayCache>>,
+    host_use: Option<HostUse>,
+    receipt_dir: Option<std::path::PathBuf>,
+    reply: bool,
+) -> (
+    Result<(tlsn::attestation::Attestation, tlsn::attestation::Secrets)>,
+    Result<()>,
+) {
     let (prover_io, notary_io) = tokio::io::duplex(1 << 23);
     let notary = tokio::spawn(async move {
         let mut p = policy();
         p.replay_cache = cache;
         // As the notary binary serves it: the optional GRD4 preamble first.
-        let (io, hu) =
-            ai_passport::replay::accept_host_use(notary_io.compat(), p.replay_cache.as_deref())
-                .await?;
+        let me = SessionSigner::new(&p.signing_key)?.address;
+        let (io, hu) = ai_passport::replay::accept_host_use(
+            notary_io.compat(),
+            p.replay_cache.as_deref(),
+            &me,
+        )
+        .await?;
         notarize(io, &p, None, hu).await
     });
     let prover = async {
@@ -370,7 +399,7 @@ async fn run_plain(
             .commit_with_client_random(mpc, cr)
             .await?;
         let (server_io, server_sock) = tokio::io::duplex(1 << 16);
-        let server = tokio::spawn(tls_server(server_sock));
+        let server = tokio::spawn(tls_server_with(server_sock, reply));
         let tls = TlsClientConfig::builder()
             .server_name(ServerName::Dns(SERVER_DOMAIN.try_into()?))
             .root_store(roots())
@@ -421,6 +450,7 @@ async fn run_plain(
 /// A host's `HostUse` for a v1.4 client random preimage (the notary does not
 /// need valid acks: it never sees them, only their digest).
 fn host_use(slot: u64, signer: &SessionSigner, host: [u8; 20]) -> HostUse {
+    let notary = SessionSigner::new(&NOTARY_KEY).unwrap().address;
     let mut u = HostUse {
         chain_id: 31337,
         account: [0xa1; 20],
@@ -429,9 +459,10 @@ fn host_use(slot: u64, signer: &SessionSigner, host: [u8; 20]) -> HostUse {
         drand_round: 101,
         drand_signature: [0x95; 48],
         ack_digest: [0x22; 32],
+        notary,
         signature: String::new(),
     };
-    let d = host_use_digest(31337, &u.client_random());
+    let d = host_use_digest(31337, &u.client_random(), &notary);
     u.signature = hex0x(&signer.sign_digest(&d).unwrap());
     u
 }
@@ -506,5 +537,52 @@ async fn plain_notary_replay_cache_refuses_a_repeated_client_random() {
     let (p, n) = run_plain(cr, None, Some(u), None).await;
     p.unwrap();
     n.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Round 3 #3: the receipt comes with the first server data, not with the
+/// client random. A session whose server closes after the request without
+/// answering (after the handshake, before any reply) leaves the client
+/// random in the cache (no retry) but NO receipt: the notary refuses to reveal
+/// the server write key at the close. With a reply, the receipt exists and
+/// was signed no earlier than the handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receipt_only_once_the_reply_is_decryptable() {
+    let dir = std::env::temp_dir().join(format!("guard-v4-noreply-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = Arc::new(ai_passport::replay::ReplayCache::open(&dir.join("cr.txt")).unwrap());
+    let host = SessionSigner::new(&HOST_KEY).unwrap();
+
+    let u = host_use(9, &host, host.address);
+    let cr = u.client_random();
+    let (p, n) = run_plain_with(cr, Some(cache.clone()), Some(u), Some(dir.clone()), false).await;
+    let ne = format!("{:#}", n.unwrap_err());
+    println!(
+        "no reply: notary {ne}; prover {:#}",
+        p.as_ref().err().unwrap()
+    );
+    assert!(cache.contains(&cr), "the client random is burnt (no retry)");
+    assert_eq!(cache.receipt(&cr), None, "no receipt before any reply");
+    assert!(!dir
+        .join(receipt_file_name(&host_use(9, &host, host.address).label()))
+        .exists());
+
+    let t0 = unix_now();
+    let u = host_use(10, &host, host.address);
+    let cr = u.client_random();
+    let (p, n) = run_plain_with(cr, Some(cache.clone()), Some(u), Some(dir.clone()), true).await;
+    p.unwrap();
+    n.unwrap();
+    let r = cache
+        .receipt(&cr)
+        .expect("receipt once the reply was decryptable");
+    r.verify().unwrap();
+    assert!(r.used_at >= t0, "signed after the session started");
+    // A reloaded cache has both: the burnt one without, the used one with a receipt.
+    drop(cache);
+    let c = ai_passport::replay::ReplayCache::open(&dir.join("cr.txt")).unwrap();
+    assert_eq!(c.len(), 2);
+    assert!(c.receipt(&cr).is_some());
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -84,7 +84,7 @@ impl ProverMpcDeps {
 
         let vm = Arc::new(Mutex::new(Deap::new(tlsn_deap::Role::Leader, mpc, zk)));
         let mpc_tls = MpcTlsLeader::new(
-            build_mpc_tls_config(config, client_random, None),
+            build_mpc_tls_config(config, client_random, None, None),
             ctx,
             vm.clone(),
             (rcot_send.clone(), rcot_send.clone(), rcot_send),

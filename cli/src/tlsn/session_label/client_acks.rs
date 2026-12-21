@@ -48,15 +48,18 @@ pub const SESSION_WITNESS_V4_TYPE: &str = "SessionWitnessV4(uint256 chainId,addr
 pub const SESSION_WITNESS_NOTICE_V4_TYPE: &str = "SessionWitnessNoticeV4(uint256 chainId,address account,uint64 slot,address host,bytes32 request,uint32 count,uint64 issuedAt,uint64 witnessedAt)";
 pub const ABANDON_SLOT_TYPE: &str =
     "AbandonSlot(uint256 chainId,address account,uint64 slot,address host)";
-/// The host's authorisation to run an MPC-TLS session with a client random:
-/// the notary refuses a v1.4 client random without it (`notary
-/// --replay-cache`), so nobody without the host key can burn one.
-pub const HOST_USE_TYPE: &str = "HostUse(bytes32 clientRandom)";
-/// The notary's receipt for a client random its replay cache accepted.
+/// The host's authorisation to run an MPC-TLS session with a client random
+/// at one notary: the notary refuses a v1.4 client random without it, or with
+/// one for another notary (`notary --replay-cache`), so nobody without the
+/// host key can burn one, and a `HostUse` seen by another notary is no
+/// receipt at this one.
+pub const HOST_USE_TYPE: &str = "HostUse(bytes32 clientRandom,address notary)";
+/// The notary's receipt that a session with a client random reached the
+/// server's reply (signed before the notary first helps decrypt server data).
 pub const CLIENT_RANDOM_USED_TYPE: &str =
     "ClientRandomUsed(bytes32 clientRandom,address host,uint64 usedAt)";
 /// Version tag of [`ClientRandomReceipt`].
-pub const RECEIPT_VERSION: &str = "guard.client-random-receipt.v1";
+pub const RECEIPT_VERSION: &str = "guard.client-random-receipt.v2";
 /// Domain tag of the v1.4 client random.
 pub const CLIENT_RANDOM_V4_DOMAIN: &[u8] = b"GUARD-TLS-CR-v4";
 /// Refusal prefix when the host did not get an ack from every target.
@@ -454,11 +457,13 @@ pub fn abandon_digest(label: &SessionLabel, host: &[u8; 20]) -> [u8; 32] {
     eip712(label, &keccak256(&s))
 }
 
-/// EIP-712 digest of the host's `HostUse(bytes32 clientRandom)` on `chain_id`.
-pub fn host_use_digest(chain_id: u64, client_random: &[u8; 32]) -> [u8; 32] {
-    let mut s = Vec::with_capacity(64);
+/// EIP-712 digest of the host's `HostUse(bytes32 clientRandom,address
+/// notary)` on `chain_id`.
+pub fn host_use_digest(chain_id: u64, client_random: &[u8; 32], notary: &[u8; 20]) -> [u8; 32] {
+    let mut s = Vec::with_capacity(96);
     s.extend_from_slice(&keccak256(HOST_USE_TYPE.as_bytes()));
     s.extend_from_slice(client_random);
+    s.extend_from_slice(&addr_word(notary));
     let label = SessionLabel {
         chain_id,
         account: [0; 20],
@@ -489,14 +494,19 @@ pub struct HostUse {
     pub drand_signature: [u8; 48],
     #[serde(with = "hex_bytes")]
     pub ack_digest: [u8; 32],
+    /// The notary the host runs the session at (the account's
+    /// `sessionNotary`); a notary refuses a `HostUse` for another.
+    #[serde(with = "addr_hex")]
+    pub notary: [u8; 20],
     /// `0x` hex of `host`'s signature over [`host_use_digest`].
     pub signature: String,
 }
 
 impl HostUse {
-    /// The host's authorisation for `bundle`'s client random, signed by `host`
-    /// (whatever key that is: the notary checks it against the bundle's host).
-    pub fn sign(bundle: &ClientAckBundle, host: &SessionSigner) -> Result<Self> {
+    /// The host's authorisation for `bundle`'s client random at `notary`,
+    /// signed by `host` (whatever key that is: the notary checks it against
+    /// the bundle's host).
+    pub fn sign(bundle: &ClientAckBundle, host: &SessionSigner, notary: [u8; 20]) -> Result<Self> {
         let r = &bundle.request;
         Ok(Self {
             chain_id: r.chain_id,
@@ -506,9 +516,12 @@ impl HostUse {
             drand_round: r.drand_round,
             drand_signature: r.drand_signature,
             ack_digest: bundle.ack_digest,
-            signature: hex0x(
-                &host.sign_digest(&host_use_digest(r.chain_id, &bundle.client_random))?,
-            ),
+            notary,
+            signature: hex0x(&host.sign_digest(&host_use_digest(
+                r.chain_id,
+                &bundle.client_random,
+                &notary,
+            ))?),
         })
     }
 
@@ -535,7 +548,7 @@ impl HostUse {
     pub fn verify(&self) -> Result<[u8; 32]> {
         let cr = self.client_random();
         let signer = recover(
-            &host_use_digest(self.chain_id, &cr),
+            &host_use_digest(self.chain_id, &cr, &self.notary),
             &parse_signature(&self.signature)?,
         )?;
         if signer != self.host {
@@ -550,11 +563,15 @@ impl HostUse {
     }
 }
 
-/// The notary's receipt: it accepted `client_random` for an MPC-TLS session
-/// at `used_at`, authorised by the host's `HostUse` (included). Given to the
-/// prover (after the attestation) and published on the notary's receipt feed;
-/// with the attempt's bundle it is `reportAbandonedUse` evidence if the host
-/// abandons the slot (guard `docs/session-witness-v4.md` section 4).
+/// The notary's receipt: an MPC-TLS session with `client_random`, authorised
+/// by the host's `HostUse` for this notary (included), reached the server's
+/// reply at `used_at`: the notary signs it right before it first helps the
+/// prover learn server data after the handshake (vendored tlsn patch,
+/// `ServerDataHook`), so a session that fails before the reply has none.
+/// Given to the prover (before the attestation) and published on the
+/// notary's receipt feed; with the attempt's bundle it is
+/// `reportAbandonedUse` evidence if the host abandons the slot (guard
+/// `docs/session-witness-v4.md` section 4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ClientRandomReceipt {
@@ -578,6 +595,13 @@ pub struct ClientRandomReceipt {
 impl ClientRandomReceipt {
     /// The notary's side: sign the receipt for a verified `HostUse`.
     pub fn sign(u: &HostUse, used_at: u64, notary: &SessionSigner) -> Result<Self> {
+        if u.notary != notary.address {
+            bail!(
+                "HostUse for notary {}, not this notary {}",
+                hex0x(&u.notary),
+                hex0x(&notary.address)
+            );
+        }
         let mut r = Self {
             version: RECEIPT_VERSION.into(),
             client_random: u.client_random(),
@@ -619,7 +643,7 @@ impl ClientRandomReceipt {
             bail!("receipt version {:?}", self.version);
         }
         let h = recover(
-            &host_use_digest(self.chain_id, &self.client_random),
+            &host_use_digest(self.chain_id, &self.client_random, &self.notary),
             &parse_signature(&self.host_signature)?,
         )?;
         if h != self.host {
@@ -978,6 +1002,50 @@ pub const ABANDON_SENDS: u32 = 3;
 /// How long one `abandonSlot` send waits for its receipt.
 pub const ABANDON_TX_WAIT: Duration = Duration::from_secs(30);
 
+/// The nonce and minimum gas price of the next `abandonSlot` send, from the
+/// record's last (intended) send and the host's `latest` / `pending`
+/// transaction counts. The record is written before each broadcast, so its
+/// nonce is known even after a crash right after the broadcast.
+/// * The recorded nonce is not mined (`latest <= n`): send at `n` again; if
+///   something is pending there (`pending > n`: the earlier send, stuck or
+///   slow) it is a replacement, gas price +25% + 1 wei; else (never
+///   broadcast, or dropped) the plain price.
+/// * No recorded nonce, or it was mined (by an `abandonSlot` that did not
+///   advance the slot, or by another transaction): `latest` if the host has
+///   transactions pending (`pending > latest`: replace the oldest, so the
+///   abandon is not queued behind a stuck one; the unknown old price is
+///   outbid by doubling the node's), else the pending count.
+///
+/// `abandonSlot` works while the account is paused, so a resend while paused
+/// is not wasted.
+pub fn abandon_nonce(
+    recorded: Option<u64>,
+    recorded_gas_price: Option<u128>,
+    latest: u64,
+    pending: u64,
+) -> (Option<u64>, AbandonFee) {
+    match (recorded, recorded_gas_price) {
+        (Some(n), gp) if latest <= n => match gp {
+            Some(gp) if pending > n => (Some(n), AbandonFee::AtLeast(gp + gp / 4 + 1)),
+            _ => (Some(n), AbandonFee::Node),
+        },
+        _ if pending > latest => (Some(latest), AbandonFee::DoubleNode),
+        _ => (None, AbandonFee::Node),
+    }
+}
+
+/// Gas price of an `abandonSlot` send ([`abandon_nonce`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbandonFee {
+    /// The node's `eth_gasPrice`.
+    Node,
+    /// At least this (a replacement of our own earlier send).
+    AtLeast(u128),
+    /// Twice the node's (a replacement of a pending transaction whose price
+    /// is unknown).
+    DoubleNode,
+}
+
 /// Send the saved `abandonSlot` calldata from the host key until the slot
 /// advances (at most [`ABANDON_SENDS`] sends): each resend uses the earlier
 /// transaction's nonce while it is not mined (a replacement) with the gas
@@ -1012,20 +1080,23 @@ pub async fn send_abandon(
             );
         }
         let latest = rpc.transaction_count(&host.address, "latest").await?;
+        let pending = rpc.transaction_count(&host.address, "pending").await?;
         let prev_gp = rec
             .gas_price
             .as_deref()
             .map(str::parse::<u128>)
             .transpose()?;
-        let (nonce, min_gp) = match (rec.nonce, prev_gp) {
-            // The earlier send is not mined (pending, stuck or dropped):
-            // replace it.
-            (Some(n), Some(gp)) if latest <= n => (Some(n), gp + gp / 4 + 1),
-            _ => (None, 0),
+        let (nonce, fee) = abandon_nonce(rec.nonce, prev_gp, latest, pending);
+        let min_gp = match fee {
+            AbandonFee::Node => Ok(0),
+            AbandonFee::AtLeast(gp) => Ok(gp),
+            AbandonFee::DoubleNode => rpc.gas_price().await.map(|gp| gp.saturating_mul(2)),
         };
-        let sent = match rpc
-            .send_raw_call(host, &label.account, &data, nonce, min_gp)
-            .await
+        let prepared = match async {
+            rpc.prepare_raw_call(host, &label.account, &data, nonce, min_gp?)
+                .await
+        }
+        .await
         {
             Ok(t) => t,
             Err(e) => {
@@ -1038,11 +1109,24 @@ pub async fn send_abandon(
                 continue;
             }
         };
+        let sent = prepared.sent.clone();
+        // Persisted BEFORE the broadcast: a crash after it still knows the
+        // nonce, so the next run replaces this transaction instead of
+        // queueing a new one behind it.
         rec.sends += 1;
         rec.tx = Some(sent.hash.clone());
         rec.nonce = Some(sent.nonce);
         rec.gas_price = Some(sent.gas_price.to_string());
         write_replace_synced(path, &serde_json::to_vec_pretty(rec)?)?;
+        if let Err(e) = rpc.send_prepared(&prepared).await {
+            tracing::warn!(
+                "GUARD v1.4 {label}: sending abandonSlot failed: {e:#} (anyone may relay the calldata in {})",
+                path.display()
+            );
+            last_err = Some(e);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
         tracing::info!(
             "GUARD v1.4 {label}: abandonSlot sent ({}, nonce {}, gas price {} wei, send {})",
             sent.hash,
@@ -1791,6 +1875,35 @@ pub(crate) mod tests {
                 .is_err()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 3 #4: the nonce of an abandon resend. The record holds the
+    /// intended nonce before the broadcast, so a crash right after it is a
+    /// replacement on the rerun, never a new transaction queued behind.
+    #[test]
+    fn abandon_nonce_replaces_instead_of_queueing() {
+        // Recorded nonce 5 pending (crash after the broadcast): replace, +25%.
+        assert_eq!(
+            abandon_nonce(Some(5), Some(100), 5, 6),
+            (Some(5), AbandonFee::AtLeast(126))
+        );
+        // Recorded nonce 5, nothing pending there (never broadcast / dropped).
+        assert_eq!(
+            abandon_nonce(Some(5), Some(100), 5, 5),
+            (Some(5), AbandonFee::Node)
+        );
+        // Recorded nonce mined, nothing pending: a fresh nonce.
+        assert_eq!(
+            abandon_nonce(Some(5), Some(100), 6, 6),
+            (None, AbandonFee::Node)
+        );
+        // No record (an older record format, or another stuck transaction):
+        // replace the oldest pending one at `latest`.
+        assert_eq!(
+            abandon_nonce(None, None, 7, 9),
+            (Some(7), AbandonFee::DoubleNode)
+        );
+        assert_eq!(abandon_nonce(None, None, 7, 7), (None, AbandonFee::Node));
     }
 
     #[test]
