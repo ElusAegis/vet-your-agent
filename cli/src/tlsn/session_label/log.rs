@@ -38,6 +38,11 @@
 //!
 //! Back it up like a key; never restore an older copy.
 
+use super::step::{
+    GuardAdmitted, StepRequest, StepStart, MAX_STEPS_PER_SLOT, STEP_ALREADY_ADMITTED,
+    STEP_NOT_STARTED, STEP_PREV_NOT_ATTESTED, STEP_SKIPPED, STEP_TOO_MANY, STEP_WRONG_HOST,
+    STEP_WRONG_PREV,
+};
 use super::{
     hex0x, parse_address, parse_signature, recover, SessionLabel, SessionSigner, SessionStart,
 };
@@ -83,6 +88,47 @@ enum LogLine {
         slot: u64,
         started_at: u64,
     },
+    /// v1.5: step `step >= 1` of a started slot was admitted.
+    #[serde(rename = "step", rename_all = "camelCase")]
+    Step {
+        #[serde(flatten)]
+        start: StepStart,
+        peer: String,
+    },
+    /// v1.5: the attestation the notary signed for step `step` of a slot
+    /// (0 = the v1.3 session), by its hash (`prevAttestation` of the next).
+    #[serde(rename = "attested", rename_all = "camelCase")]
+    Attested {
+        chain_id: u64,
+        account: String,
+        slot: u64,
+        step: u32,
+        attestation: String,
+    },
+}
+
+/// Why a step was not admitted (v1.5). Nothing is written.
+#[derive(Debug)]
+pub enum StepError {
+    /// Refused; the text goes to the prover.
+    Refused(String),
+    /// Logging or signing failed.
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for StepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StepError::Refused(s) => write!(f, "{s}"),
+            StepError::Internal(e) => write!(f, "session log: {e:#}"),
+        }
+    }
+}
+
+fn parse_b32(s: &str) -> Result<[u8; 32]> {
+    let v = hex::decode(s.trim_start_matches("0x")).context("hex")?;
+    v.try_into()
+        .map_err(|v: Vec<u8>| anyhow::anyhow!("expected 32 bytes, got {}", v.len()))
 }
 
 /// What an admission brings besides the label: the verified drand round and
@@ -173,6 +219,8 @@ struct Record {
     witnessed: Option<WitnessedStart>,
 }
 
+type LabelKey = (u64, [u8; 20], u64);
+
 /// The in-memory index of admitted starts.
 #[derive(Default)]
 struct Index {
@@ -181,6 +229,10 @@ struct Index {
     by_account: HashMap<(u64, [u8; 20]), Vec<usize>>,
     /// v1.3: the latest attempt's `startedAt` per label not (yet) started.
     attempts: HashMap<(u64, [u8; 20], u64), u64>,
+    /// v1.5: admitted steps `1..` per label, in order.
+    steps: HashMap<LabelKey, Vec<StepStart>>,
+    /// v1.5: hash of the attestation signed for `(label, step)`.
+    attested: HashMap<(LabelKey, u32), [u8; 32]>,
 }
 
 impl Index {
@@ -330,6 +382,67 @@ impl SessionLog {
                             bail!("{}: attempt for {label} after its start", at());
                         }
                         index.attempt(&label, started_at);
+                        continue;
+                    }
+                    LogLine::Step { start, .. } => {
+                        let key = start.label.key();
+                        let first = index
+                            .by_label
+                            .get(&key)
+                            .map(|&i| &index.records[i])
+                            .with_context(|| format!("{}: step of a slot never started", at()))?;
+                        let first = SessionStart {
+                            started: first.started,
+                            signature: hex0x(&first.signature),
+                            notary: hex0x(&notary),
+                            entropy: first.entropy,
+                            witnessed: first.witnessed.clone(),
+                        };
+                        let n = index.steps.get(&key).map_or(0, Vec::len) as u32;
+                        if start.step != n + 1 {
+                            bail!("{}: step {} after {n} step(s)", at(), start.step);
+                        }
+                        if index.attested.get(&(key, start.step - 1))
+                            != Some(&start.prev_attestation)
+                        {
+                            bail!(
+                                "{}: step {} does not chain to the attested step",
+                                at(),
+                                start.step
+                            );
+                        }
+                        start
+                            .check_against(&first)
+                            .with_context(|| format!("{}: edited step line?", at()))?;
+                        index.steps.entry(key).or_default().push(start);
+                        continue;
+                    }
+                    LogLine::Attested {
+                        chain_id,
+                        account,
+                        slot,
+                        step,
+                        attestation,
+                    } => {
+                        let label = SessionLabel {
+                            chain_id,
+                            account: parse_address(&account).with_context(at)?,
+                            slot,
+                        };
+                        let key = label.key();
+                        let admitted = index.by_label.contains_key(&key)
+                            && (step == 0
+                                || index.steps.get(&key).map_or(0, Vec::len) >= step as usize);
+                        if !admitted {
+                            bail!(
+                                "{}: attestation for step {step} of {label}, never admitted",
+                                at()
+                            );
+                        }
+                        let h = parse_b32(&attestation).with_context(at)?;
+                        if index.attested.insert((key, step), h).is_some() {
+                            bail!("{}: second attestation for step {step} of {label}", at());
+                        }
                         continue;
                     }
                     LogLine::Start {
@@ -496,6 +609,146 @@ impl SessionLog {
         g.by_label
             .get(&label.key())
             .map(|&i| self.to_start(&g.records[i]))
+    }
+
+    /// v1.5: the admitted steps `1..` of `label`, in order.
+    pub fn steps(&self, label: &SessionLabel) -> Vec<StepStart> {
+        self.read()
+            .steps
+            .get(&label.key())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// v1.5: the hash of the attestation signed for `step` of `label`.
+    pub fn attestation(&self, label: &SessionLabel, step: u32) -> Option<[u8; 32]> {
+        self.read().attested.get(&(label.key(), step)).copied()
+    }
+
+    /// v1.5: atomically check-and-insert step `req.step >= 1` of a started
+    /// slot (the request's signature and expiry are the caller's): the
+    /// slot's start must be logged, its host must be the request's, steps
+    /// `1..s-1` admitted and `s` not, and `prevAttestation` the logged hash
+    /// of step `s-1`'s attestation. Signs the `StepStart`, appends and
+    /// fsyncs it, then returns it with the slot's start. Blocking (fsync).
+    pub fn admit_step(
+        &self,
+        req: &StepRequest,
+        peer: &str,
+        signer: &SessionSigner,
+        clock: impl FnOnce() -> u64,
+    ) -> std::result::Result<GuardAdmitted, StepError> {
+        let refuse = |s: String| Err(StepError::Refused(s));
+        let mut w = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        let label = req.label();
+        let Some(start) = self.get(&label) else {
+            return refuse(STEP_NOT_STARTED.into());
+        };
+        if start.started.host != req.host {
+            return refuse(STEP_WRONG_HOST.into());
+        }
+        let n = self.steps(&label).len() as u32;
+        if req.step == 0 || req.step <= n {
+            return refuse(format!("{STEP_ALREADY_ADMITTED} (step {})", req.step));
+        }
+        if req.step > n + 1 {
+            return refuse(format!(
+                "{STEP_SKIPPED}: the next step of {label} is {}",
+                n + 1
+            ));
+        }
+        if req.step >= MAX_STEPS_PER_SLOT {
+            return refuse(format!("{STEP_TOO_MANY} (at most {MAX_STEPS_PER_SLOT})"));
+        }
+        match self.attestation(&label, req.step - 1) {
+            None => return refuse(format!("{STEP_PREV_NOT_ATTESTED} (step {})", req.step - 1)),
+            Some(h) if h != req.prev_attestation => {
+                return refuse(format!(
+                    "{STEP_WRONG_PREV}: step {} was attested as {}",
+                    req.step - 1,
+                    hex0x(&h)
+                ))
+            }
+            Some(_) => {}
+        }
+        let cr0 = match start.checked_entropy() {
+            Ok(e) => e.client_random,
+            Err(e) => return Err(StepError::Internal(e)),
+        };
+        let mut step = StepStart {
+            label,
+            step: req.step,
+            prev_attestation: req.prev_attestation,
+            client_random: super::step::derive_step_client_random(
+                &cr0,
+                req.step,
+                &req.prev_attestation,
+            ),
+            admitted_at: clock(),
+            host: req.host,
+            signature: String::new(),
+        };
+        step.signature = hex0x(
+            &signer
+                .sign_digest(&step.digest())
+                .map_err(StepError::Internal)?,
+        );
+        let line = LogLine::Step {
+            start: step.clone(),
+            peer: peer.into(),
+        };
+        let mut b = serde_json::to_vec(&line).map_err(|e| StepError::Internal(e.into()))?;
+        b.push(b'\n');
+        w.append(&b).map_err(StepError::Internal)?;
+        self.index
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .steps
+            .entry(label.key())
+            .or_default()
+            .push(step.clone());
+        Ok(GuardAdmitted {
+            start,
+            step: Some(step),
+        })
+    }
+
+    /// v1.5: log (fsync) the hash of the attestation signed for `step` of
+    /// `label` (before it is sent). A second one for the same step is
+    /// refused (the notary signs at most one attestation per step).
+    pub fn record_attestation(
+        &self,
+        label: &SessionLabel,
+        step: u32,
+        hash: &[u8; 32],
+    ) -> Result<()> {
+        let mut w = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        if self.started_at(label).is_none() || (step > 0 && self.steps(label).len() < step as usize)
+        {
+            bail!("attestation for step {step} of {label}, which was never admitted");
+        }
+        if let Some(h) = self.attestation(label, step) {
+            bail!(
+                "step {step} of {label} was already attested as {}",
+                hex0x(&h)
+            );
+        }
+        let line = LogLine::Attested {
+            chain_id: label.chain_id,
+            account: hex0x(&label.account),
+            slot: label.slot,
+            step,
+            attestation: hex0x(hash),
+        };
+        let mut b = serde_json::to_vec(&line)?;
+        b.push(b'\n');
+        w.append(&b)?;
+        self.index
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .attested
+            .insert((label.key(), step), *hash);
+        Ok(())
     }
 
     /// The signed starts of `(chainId, account)`, in admission order (newest
@@ -987,5 +1240,140 @@ mod tests {
         let old =
             SessionLog::from_parts(Path::new("mem"), s.address, Box::new(store), &v11).unwrap();
         assert!(old.get(&vector_label()).unwrap().entropy.is_none());
+    }
+
+    fn step_req(step: u32, prev: [u8; 32], host: [u8; 20]) -> StepRequest {
+        let l = vector_label();
+        StepRequest {
+            chain_id: l.chain_id,
+            account: l.account,
+            slot: l.slot,
+            step,
+            prev_attestation: prev,
+            host,
+            expiry: 0,
+            signature: String::new(),
+        }
+    }
+
+    fn refused(r: std::result::Result<GuardAdmitted, StepError>) -> String {
+        match r {
+            Err(StepError::Refused(s)) => s,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// Session label v1.5: steps chain to the previous step's attestation,
+    /// in order, once each; every refusal writes nothing; the log reloads
+    /// them and refuses the same way after a restart.
+    #[test]
+    fn steps_chain_once_in_order() {
+        let path = tmp_log("steps");
+        let s = signer();
+        let label = vector_label();
+        let (h0, h1) = ([0xa0; 32], [0xa1; 32]);
+        {
+            let log = SessionLog::open(&path, s.address).unwrap();
+            // Nothing started yet.
+            let e = refused(log.admit_step(&step_req(1, h0, HOST), "p", &s, || 5));
+            assert!(e.contains(STEP_NOT_STARTED), "{e}");
+            let start = log.admit(&label, &HOST, "p", &s, || 100, &input()).unwrap();
+            // Step 0 is not attested yet.
+            let e = refused(log.admit_step(&step_req(1, h0, HOST), "p", &s, || 101));
+            assert!(e.contains(STEP_PREV_NOT_ATTESTED), "{e}");
+            log.record_attestation(&label, 0, &h0).unwrap();
+            // A second attestation for step 0 is refused.
+            assert!(log.record_attestation(&label, 0, &[1; 32]).is_err());
+            // Not yet admitted steps cannot be attested.
+            assert!(log.record_attestation(&label, 1, &h1).is_err());
+            let len = std::fs::metadata(&path).unwrap().len();
+            for (req, want) in [
+                (step_req(1, [0xbb; 32], HOST), STEP_WRONG_PREV),
+                (step_req(1, h0, [0x22; 20]), STEP_WRONG_HOST),
+                (step_req(2, h0, HOST), STEP_SKIPPED),
+                (step_req(0, h0, HOST), STEP_ALREADY_ADMITTED),
+                (step_req(MAX_STEPS_PER_SLOT + 5, h0, HOST), STEP_SKIPPED),
+            ] {
+                let e = refused(log.admit_step(&req, "p", &s, || 102));
+                assert!(e.contains(want), "{want}: {e}");
+            }
+            // Refusals write nothing.
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+            let a = log
+                .admit_step(&step_req(1, h0, HOST), "p", &s, || 103)
+                .unwrap();
+            let st = a.step.clone().unwrap();
+            assert_eq!(a.start, start);
+            assert_eq!(st.admitted_at, 103);
+            st.check_against(&start).unwrap();
+            assert_eq!(
+                st.client_random,
+                super::super::step::derive_step_client_random(
+                    &start.entropy.unwrap().client_random,
+                    1,
+                    &h0
+                )
+            );
+            assert_eq!(a.client_random().unwrap(), st.client_random);
+            assert_eq!(a.extensions(110).unwrap().len(), 2);
+            // Re-admission of step 1 is refused, before and after its attestation.
+            let e = refused(log.admit_step(&step_req(1, h0, HOST), "p", &s, || 104));
+            assert!(e.contains(STEP_ALREADY_ADMITTED), "{e}");
+            log.record_attestation(&label, 1, &h1).unwrap();
+            let e = refused(log.admit_step(&step_req(1, h0, HOST), "p", &s, || 105));
+            assert!(e.contains(STEP_ALREADY_ADMITTED), "{e}");
+            assert_eq!(log.steps(&label), vec![st]);
+        }
+        // Reloaded: steps and attestations survive a restart.
+        let log = SessionLog::open(&path, s.address).unwrap();
+        assert_eq!(log.steps(&label).len(), 1);
+        assert_eq!(log.attestation(&label, 0), Some(h0));
+        assert_eq!(log.attestation(&label, 1), Some(h1));
+        let e = refused(log.admit_step(&step_req(1, h0, HOST), "p", &s, || 106));
+        assert!(e.contains(STEP_ALREADY_ADMITTED), "{e}");
+        let e = refused(log.admit_step(&step_req(2, h0, HOST), "p", &s, || 106));
+        assert!(e.contains(STEP_WRONG_PREV), "{e}");
+        log.admit_step(&step_req(2, h1, HOST), "p", &s, || 107)
+            .unwrap();
+        drop(log);
+        // An edited step line (its client random) refuses to load.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.contains("\"kind\":\"step\""))
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        let cr = v["clientRandom"].as_str().unwrap().to_string();
+        let edited = text.replace(&cr, &hex0x(&[0x77; 32]));
+        let err = SessionLog::from_parts(
+            Path::new("mem"),
+            s.address,
+            Box::new(FileStore(std::fs::File::open(&path).unwrap())),
+            &edited,
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{err:#}").contains("edited step line"), "{err:#}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn steps_are_capped_per_slot() {
+        let path = tmp_log("steps-cap");
+        let s = signer();
+        let label = vector_label();
+        let log = SessionLog::open(&path, s.address).unwrap();
+        log.admit(&label, &HOST, "p", &s, || 100, &input()).unwrap();
+        let mut prev = [0u8; 32];
+        log.record_attestation(&label, 0, &prev).unwrap();
+        for step in 1..MAX_STEPS_PER_SLOT {
+            log.admit_step(&step_req(step, prev, HOST), "p", &s, || 101)
+                .unwrap();
+            prev = [step as u8; 32];
+            log.record_attestation(&label, step, &prev).unwrap();
+        }
+        let e = refused(log.admit_step(&step_req(MAX_STEPS_PER_SLOT, prev, HOST), "p", &s, || 102));
+        assert!(e.contains(STEP_TOO_MANY), "{e}");
+        std::fs::remove_file(&path).ok();
     }
 }

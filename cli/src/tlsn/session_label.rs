@@ -38,12 +38,17 @@ pub mod client_acks;
 pub mod drand;
 pub mod log;
 pub mod observe;
+pub mod step;
 pub mod witness;
 
 pub use admission::{Admission, Refusal};
 pub use chain::{AccountState, ChainView, RpcChainView, SessionPolicy, SlotState};
 pub use drand::{BeaconSource, ChainInfo, DrandClient, LocalBeacon, VerifiedBeacon};
 pub use log::{AdmitError, AdmitInput, FileStore, LogStore, SessionLog, FEED_MAX_LIMIT};
+pub use step::{
+    attestation_hash, derive_step_client_random, presentation_attestation_hash, GuardAdmitted,
+    StepExtension, StepRequest, StepStart, STEP_EXTENSION_ID,
+};
 pub use witness::{
     Witness, WitnessAck, WitnessClient, WitnessLog, WitnessPolicy, WitnessRequest, WitnessedStart,
 };

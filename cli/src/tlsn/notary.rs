@@ -14,7 +14,7 @@
 //! step 1 (read by the caller), and the receipt trailer before the
 //! attestation in step 3.
 
-use super::session_label::{unix_now, SessionStart};
+use super::session_label::{unix_now, GuardAdmitted, SessionLog, SessionStart};
 use super::NotaryIo;
 use anyhow::{anyhow, bail, Context, Result};
 use futures::{AsyncReadExt, AsyncWriteExt};
@@ -102,13 +102,40 @@ pub async fn notarize<S: NotaryIo>(
     guard: Option<&SessionStart>,
     host_use: Option<std::sync::Arc<super::replay::HostUseSession>>,
 ) -> Result<()> {
+    let admitted = guard.map(|s| GuardAdmitted {
+        start: s.clone(),
+        step: None,
+    });
+    notarize_inner(socket, policy, admitted.as_ref(), None, host_use).await
+}
+
+/// Session label v1.5: notarize an admitted step (0 = the v1.3 session,
+/// byte-identical attestation; `s >= 1` adds `guard.step.v1` and uses the
+/// step's client random). With `log`, the attestation's hash is logged
+/// (fsync'ed) before it is sent: the `prevAttestation` the next step needs.
+pub async fn notarize_guard<S: NotaryIo>(
+    socket: S,
+    policy: &NotaryPolicy,
+    admitted: &GuardAdmitted,
+    log: Option<std::sync::Arc<SessionLog>>,
+) -> Result<()> {
+    notarize_inner(socket, policy, Some(admitted), log, None).await
+}
+
+async fn notarize_inner<S: NotaryIo>(
+    socket: S,
+    policy: &NotaryPolicy,
+    guard: Option<&GuardAdmitted>,
+    log: Option<std::sync::Arc<SessionLog>>,
+    host_use: Option<std::sync::Arc<super::replay::HostUseSession>>,
+) -> Result<()> {
     anyhow::ensure!(
         policy.replay_cache.is_none() || host_use.is_some() || guard.is_some(),
         "{}: this notary keeps a replay cache and needs the host's HostUse (GRD4 preamble) for every session",
         super::replay::HOST_USE_REFUSED
     );
     let client_random = match (guard, &host_use) {
-        (Some(s), _) => Some(s.checked_entropy()?.client_random),
+        (Some(g), _) => Some(g.client_random()?),
         (None, Some(u)) => Some(u.client_random),
         (None, None) => None,
     };
@@ -273,10 +300,21 @@ pub async fn notarize<S: NotaryIo>(
         })
         .server_ephemeral_key(binding.server_ephemeral_key.clone())
         .transcript_commitments(transcript_commitments);
-    if let Some(start) = guard {
-        builder.extension(start.extension_at(finished_at)?.extension());
+    if let Some(g) = guard {
+        for ext in g.extensions(finished_at)? {
+            builder.extension(ext);
+        }
     }
     let attestation = builder.build(&provider)?;
+    if let (Some(g), Some(log)) = (guard, log) {
+        // v1.5: the next step chains to this attestation; log its hash
+        // before the prover gets it.
+        let hash = super::session_label::attestation_hash(&attestation)?;
+        let (label, step) = (g.start.label(), g.step_index());
+        tokio::task::spawn_blocking(move || log.record_attestation(&label, step, &hash))
+            .await
+            .context("session log task")??;
+    }
 
     if host_use.is_some() {
         let r = receipt.lock().unwrap_or_else(|p| p.into_inner()).clone();

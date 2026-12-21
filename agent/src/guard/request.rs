@@ -284,6 +284,8 @@ pub(crate) mod tests {
         bytes[hidden.clone()].fill(0);
         PresentationSummary {
             guard_sessions: vec![],
+            guard_steps: vec![],
+            attestation_hash: [0; 32],
             client_random: None,
             notary_key: vec![],
             signature_alg: String::new(),
