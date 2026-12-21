@@ -32,8 +32,8 @@ use crate::guard::actions::{
 };
 use crate::guard::aid::{sha256_hex, Aid};
 use crate::guard::context::{
-    check_chain_id, check_session_time, fetch_latest_block, fetch_next_slot, plan_window, Block,
-    GuardContext,
+    check_chain_id, check_session_time, fetch_block, fetch_latest_block, fetch_next_slot,
+    plan_window, Block, GuardContext,
 };
 use crate::guard::envelope::Envelope;
 use crate::guard::eth::{hex0x, selector, Address};
@@ -593,9 +593,27 @@ impl Run<'_> {
         }
 
         info!("═══ GUARD slot {slot} ═══");
-        let block = self.block().await?;
-        let (not_before, deadline) =
-            plan_window(block.timestamp, now(), freshness, g.validity_secs)?;
+        let pinned = match &self.trace {
+            Some(t) => t.plan.pinned_context(&t.rpc_url).await?.map(|p| (t, p)),
+            None => None,
+        };
+        let (block, not_before, deadline) = match pinned {
+            Some((t, (number, time))) => {
+                let deadline = time + freshness.max_decision_age_secs;
+                if now() + MIN_PINNED_SECS_LEFT > deadline {
+                    bail!(
+                        "slot {slot}: too late to decide (deadline {deadline}), no session opened"
+                    );
+                }
+                (fetch_block(&t.rpc_url, number).await?, time, deadline)
+            }
+            None => {
+                let block = self.block().await?;
+                let (not_before, deadline) =
+                    plan_window(block.timestamp, now(), freshness, g.validity_secs)?;
+                (block, not_before, deadline)
+            }
+        };
         let mut ctx = GuardContext::new(
             *required(&g.chain_id, "chain_id")?,
             required(&g.account, "account")?,
@@ -1453,6 +1471,9 @@ fn label_override(value: Option<&str>, insecure_test_notary: bool) -> Result<Opt
 }
 
 const LABEL_OVERRIDE_ENV: &str = "GUARD_SESSION_LABEL_OVERRIDE";
+/// With `trace.context` the deadline is fixed by the chain: do not open a
+/// session with less than this left to prove, attest and submit.
+const MIN_PINNED_SECS_LEFT: u64 = 300;
 const HOST_TEXT_OVERRIDE_ENV: &str = "GUARD_HOST_TEXT_OVERRIDE";
 /// Default environment variable holding the sessionHost key (`[guard] host_key_env`).
 pub const DEFAULT_HOST_KEY_ENV: &str = "GUARD_HOST_KEY";

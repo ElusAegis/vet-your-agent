@@ -204,6 +204,20 @@ pub async fn fetch_latest_block(url: &str) -> Result<Block> {
     )
 }
 
+pub async fn fetch_block(url: &str, number: u64) -> Result<Block> {
+    let b = rpc(
+        url,
+        "eth_getBlockByNumber",
+        json!([format!("{number:#x}"), false]),
+    )
+    .await?;
+    Block::new(
+        hex_u64(&b, "number")?,
+        b["hash"].as_str().context("block.hash missing")?,
+        hex_u64(&b, "timestamp")?,
+    )
+}
+
 /// `GuardAccount.nextSlot()` of `account` (`function nextSlot() view returns (uint64)`).
 pub async fn fetch_next_slot(url: &str, account: &Address) -> Result<u64> {
     let data = hex0x(&selector("nextSlot()"));

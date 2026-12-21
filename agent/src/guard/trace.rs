@@ -503,6 +503,20 @@ pub struct AidTrace {
     /// Text of the host's own after the block (menu, instructions).
     #[serde(default)]
     pub host_text: HostText,
+    /// Take the request's block and times from the chain.
+    #[serde(default)]
+    pub context: Option<AidTraceContext>,
+}
+
+/// `trace.context`: `blockNumber`, `notBefore` and (plus
+/// `maxDecisionAgeSecs`) `deadline` of the request are words of the
+/// `chain.read` step `step`, so the host has no value of its own to vary.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AidTraceContext {
+    pub step: String,
+    pub block_word: u8,
+    pub time_word: u8,
 }
 
 /// `trace.hostText`: whether the user message may go on after the
@@ -611,6 +625,7 @@ pub struct TracePlan {
     /// `planHash` (what `TraceVerifier.configure` pins).
     pub hash: [u8; 32],
     pub max_memory_bytes: u32,
+    pub context: Option<AidTraceContext>,
 }
 
 fn set_bit(mask: &mut [u8; 32], i: u8) {
@@ -762,15 +777,67 @@ impl AidTrace {
             p = plan_step(&p, step.kind_code(), &step.tool_id, &step.input_hash);
             steps.push(step);
         }
+        if let Some(c) = &self.context {
+            let spec = steps.iter().find_map(|s| match &s.kind {
+                StepKind::ChainRead(r) if s.name == c.step && r.tolerance_bps == 0 => Some(r),
+                _ => None,
+            });
+            let Some(spec) = spec else {
+                bail!(
+                    "trace.context: step {:?} must be a chain.read with toleranceBps 0",
+                    c.step
+                );
+            };
+            for w in [c.block_word, c.time_word] {
+                if !has_bit(&spec.check_mask, w as usize) {
+                    bail!("trace.context: word {w} is not among the step's checked words");
+                }
+            }
+        }
         Ok(TracePlan {
             steps,
             hash: p,
             max_memory_bytes: self.memory.max_bytes,
+            context: self.context.clone(),
         })
     }
 }
 
 impl TracePlan {
+    /// With `trace.context`: the block number and time it names, read at the
+    /// latest block. Fails if the block word is zero, i.e. there is nothing to
+    /// decide, before any session is opened.
+    pub async fn pinned_context(&self, url: &str) -> Result<Option<(u64, u64)>> {
+        let Some(c) = &self.context else {
+            return Ok(None);
+        };
+        let spec = self.steps.iter().find_map(|s| match &s.kind {
+            StepKind::ChainRead(r) if s.name == c.step => Some(r),
+            _ => None,
+        });
+        let spec = spec.context("trace.context: no such step")?;
+        let latest = super::context::fetch_latest_block(url).await?.number;
+        let seen = eth_call_at(url, &spec.target, &spec.data, latest).await?;
+        let word = |i: u8| -> Result<u64> {
+            let at = i as usize * 32;
+            let w = seen
+                .get(at..at + 32)
+                .with_context(|| format!("trace.context: word {i} is past the returndata"))?;
+            if w[..24].iter().any(|b| *b != 0) {
+                bail!("trace.context: word {i} does not fit uint64");
+            }
+            Ok(u64::from_be_bytes(w[24..].try_into().expect("8 bytes")))
+        };
+        let (block, time) = (word(c.block_word)?, word(c.time_word)?);
+        if block == 0 {
+            bail!(
+                "step {} is empty: nothing to decide in this slot, no session opened",
+                c.step
+            );
+        }
+        Ok(Some((block, time)))
+    }
+
     /// What `--print-plan` prints (for the deploy script).
     pub fn describe(&self, account: &Address) -> Value {
         json!({
