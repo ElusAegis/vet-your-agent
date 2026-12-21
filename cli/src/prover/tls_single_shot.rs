@@ -67,7 +67,7 @@ impl Prover for TlsSingleShotProver {
         let mut budget = ChannelBudget::from_config(&optimal_notary, config);
 
         // 4) Interaction loop
-        let mut all_messages = vec![];
+        let mut all_messages = config.history.clone();
         let mut exchange_count = 0u32;
 
         loop {

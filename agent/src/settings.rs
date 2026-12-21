@@ -195,6 +195,10 @@ impl Settings {
         if !args.observe_witness.is_empty() {
             guard.observe_witnesses = Some(args.observe_witness.clone());
         }
+        guard.zk_prover = args.zk_prover.clone().or(guard.zk_prover);
+        if !args.fetch_resolve.is_empty() {
+            guard.fetch_resolve = Some(args.fetch_resolve.clone());
+        }
         let guard_rpc = guard.rpc_url.clone();
         if args.block_number.is_some() {
             guard.block_number = args.block_number;

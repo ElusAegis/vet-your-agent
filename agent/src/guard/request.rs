@@ -37,12 +37,26 @@ fn content_text(c: &Value) -> Option<&str> {
 
 /// Violations of rule 2 by a request body, given the AID's model section and
 /// the exact system prompt and user message the agent meant to send.
+#[cfg(test)]
 pub fn request_shape_problems(
     body: &Value,
     shape: ApiShape,
     model: &AidModel,
     system: &str,
     user: &str,
+) -> Vec<String> {
+    conversation_shape_problems(body, shape, model, system, &[("user", user)])
+}
+
+/// As [`request_shape_problems`] for a trace v2 loop step: after the
+/// system prompt, exactly the `expected` `(role, text)` messages (the
+/// append-only conversation: user, assistant, user GUARD-RESULT, ...).
+pub fn conversation_shape_problems(
+    body: &Value,
+    shape: ApiShape,
+    model: &AidModel,
+    system: &str,
+    expected: &[(&str, &str)],
 ) -> Vec<String> {
     let mut p = Vec::new();
     let Some(obj) = body.as_object() else {
@@ -107,15 +121,29 @@ pub fn request_shape_problems(
             }
         }
     };
-    match user_msgs {
-        [m] if m["role"] == "user" => {
-            if content_text(&m["content"]) != Some(user) {
+    match (user_msgs, expected) {
+        ([m], [(_, user)]) if m["role"] == "user" => {
+            if content_text(&m["content"]) != Some(*user) {
                 p.push("the user message is not the one the agent built".into());
             }
         }
-        _ => p.push(format!(
+        (_, [_]) => p.push(format!(
             "request must carry exactly one user message after the system prompt, got {} message(s)",
             user_msgs.len()
+        )),
+        (msgs, exp) if msgs.len() == exp.len() => {
+            for (i, (m, (role, text))) in msgs.iter().zip(exp).enumerate() {
+                if m["role"] != *role || content_text(&m["content"]) != Some(*text) {
+                    p.push(format!(
+                        "message {i} is not the {role} message of the conversation the agent built"
+                    ));
+                }
+            }
+        }
+        (msgs, exp) => p.push(format!(
+            "request must carry the {} messages of the conversation, got {}",
+            exp.len(),
+            msgs.len()
         )),
     }
     p
@@ -153,6 +181,28 @@ pub fn presentation_problems(
     model: &AidModel,
     system: &str,
     user: &str,
+) -> Vec<String> {
+    conversation_presentation_problems(
+        s,
+        auth_headers,
+        path,
+        shape,
+        model,
+        system,
+        &[("user", user)],
+    )
+}
+
+/// As [`presentation_problems`] for a request carrying the conversation
+/// `expected` (trace v2 loop steps).
+pub fn conversation_presentation_problems(
+    s: &PresentationSummary,
+    auth_headers: &[&str],
+    path: &str,
+    shape: ApiShape,
+    model: &AidModel,
+    system: &str,
+    expected: &[(&str, &str)],
 ) -> Vec<String> {
     let mut p = Vec::new();
     if !undisclosed(&s.recv_disclosed, s.recv.len()).is_empty() {
@@ -201,7 +251,9 @@ pub fn presentation_problems(
         ));
     }
     match serde_json::from_slice::<Value>(body) {
-        Ok(v) => p.extend(request_shape_problems(&v, shape, model, system, user)),
+        Ok(v) => p.extend(conversation_shape_problems(
+            &v, shape, model, system, expected,
+        )),
         Err(e) => p.push(format!("request body is not JSON: {e}")),
     }
     p

@@ -276,9 +276,8 @@ pub mod errors {
     pub const NOT_UTF8: &str = "not UTF-8";
 }
 
-/// Decode a chunked body starting at `b0`: the body bytes and, per
-/// decoded byte run, `(decoded offset, transcript offset, len)`.
-fn dechunk(recv: &[u8], b0: usize) -> Option<Vec<u8>> {
+/// Decode a chunked body starting at `b0` (`None` if malformed).
+pub fn dechunk(recv: &[u8], b0: usize) -> Option<Vec<u8>> {
     let mut at = b0;
     let mut out = Vec::new();
     loop {

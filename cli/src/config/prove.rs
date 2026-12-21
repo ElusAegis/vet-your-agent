@@ -50,6 +50,10 @@ pub struct ProveConfig {
     /// What the TLSNotary presentation discloses.
     #[builder(default)]
     pub disclosure: Disclosure,
+    /// Messages sent before the first new one (GUARD trace v2 loop steps:
+    /// the conversation so far). Single-shot prover only.
+    #[builder(default)]
+    pub history: Vec<crate::providers::message::ChatMessage>,
 }
 
 impl ProveConfigBuilder {}
