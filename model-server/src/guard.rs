@@ -32,7 +32,25 @@
 //! `system`, `messages`, `max_tokens`, `temperature` (and `stream: false`);
 //! `temperature` and `max_tokens` present; the system prompt as `system`
 //! (Anthropic) or one leading system message (OpenAI); exactly one user
-//! message whose content is a string or a single text block.
+//! message whose content is a string or a single text block (trace v2 loop:
+//! user, then (assistant, user) pairs).
+//!
+//! Trace v2 (guard `docs/FETCH.md`, a `GUARD-FETCH` line in the first user
+//! message): a scripted loop, one call per reply, chosen by how many
+//! `GUARD-RESULT` messages the conversation already has:
+//! 1. fetch the ETH price (`MODEL_SERVER_FETCH_PRICE_URL`, else CoinGecko's
+//!    `simple/price` on `api.coingecko.com` when allowed, else on the first
+//!    allowed host), extractor `{"json": "/ethereum/usd"}`;
+//! 2. fetch a Polymarket market (`MODEL_SERVER_FETCH_MARKETS_URL`, else
+//!    Gamma's `/markets?limit=1&active=true&closed=false` on
+//!    `gamma-api.polymarket.com` when allowed, else on the first allowed
+//!    host), extractor `{"json": "/0/outcomePrices"}` (set the variable empty
+//!    to skip);
+//! 3. call one listed `GUARD-TOOL` (`MODEL_SERVER_GUARD_TOOL=<name>`, default
+//!    the first listed; `none` skips): `kind=compute` with
+//!    `[previous, current]` prices, `kind=zk` with the prices it knows;
+//! 4. decide as trace v1 (buy the dip) from the fetched price and write
+//!    memory `slot <n>: saw price <p>, did <x>` (plus the market odds).
 
 use serde_json::Value;
 
@@ -70,8 +88,9 @@ pub fn is_guard_request(req: &Value) -> bool {
         .any(has_guard_context)
 }
 
-/// Check the GUARD v1.1 request shape; returns the user message text.
-pub fn check_request(req: &Value, shape: Shape) -> Result<String, String> {
+/// Check the GUARD v1.1 request shape; returns the message texts after the
+/// system prompt (one user message; in loop mode user, (assistant, user)+).
+pub fn check_request(req: &Value, shape: Shape) -> Result<Vec<String>, String> {
     let obj = req.as_object().ok_or("request body is not a JSON object")?;
     if let Some(k) = obj.keys().find(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
         return Err(format!("GUARD request: top-level key '{k}' is not allowed"));
@@ -112,15 +131,28 @@ pub fn check_request(req: &Value, shape: Shape) -> Result<String, String> {
             }
         }
     };
-    match user {
-        [m] if m["role"] == "user" => content_text(&m["content"])
-            .map(str::to_string)
-            .ok_or_else(|| "GUARD request: user content must be a string or one text block".into()),
-        _ => Err(format!(
-            "GUARD request: exactly one user message after the system prompt is allowed, got {}",
+    // Trace v2 (loop mode): user, (assistant, user)* — the conversation so
+    // far, each later user message a GUARD-RESULT.
+    if user.len() % 2 == 0 {
+        return Err(format!(
+            "GUARD request: expected one user message, or user, (assistant, user)+ after the system prompt; got {} message(s)",
             user.len()
-        )),
+        ));
     }
+    user.iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            if m["role"] != role {
+                return Err(format!("GUARD request: message {i} must be role {role}"));
+            }
+            content_text(&m["content"])
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    format!("GUARD request: message {i} content must be a string or one text block")
+                })
+        })
+        .collect()
 }
 
 /// How the mock picks its GUARD decision.
@@ -241,10 +273,40 @@ fn context_slot(text: &str) -> Option<u64> {
         .ok()
 }
 
-/// Build the deterministic assistant text for a GUARD request.
-pub fn guard_reply(user_text: &str, policy: &GuardPolicy) -> String {
+/// Trace v2 settings of the scripted loop (see the module docs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoopEnv {
+    /// `None`: the default URL; `Some("")`: skip.
+    pub price_url: Option<String>,
+    pub markets_url: Option<String>,
+    /// `None`: the first listed tool; `Some("none")`: no tool call.
+    pub tool: Option<String>,
+}
+
+impl LoopEnv {
+    pub fn from_env() -> Self {
+        let v = |k: &str| std::env::var(k).ok();
+        Self {
+            price_url: v("MODEL_SERVER_FETCH_PRICE_URL"),
+            markets_url: v("MODEL_SERVER_FETCH_MARKETS_URL"),
+            tool: v("MODEL_SERVER_GUARD_TOOL").filter(|t| !t.is_empty()),
+        }
+    }
+}
+
+/// Build the deterministic assistant text for a GUARD request (`conv`: the
+/// message texts after the system prompt, see [`check_request`]).
+pub fn guard_reply(conv: &[String], policy: &GuardPolicy) -> String {
+    guard_reply_with(conv, policy, &LoopEnv::from_env())
+}
+
+pub fn guard_reply_with(conv: &[String], policy: &GuardPolicy, env: &LoopEnv) -> String {
+    let user_text = conv.first().map(String::as_str).unwrap_or_default();
+    if let (Some(trace), Some(allow)) = (parse_trace(user_text), fetch_allow(user_text)) {
+        return loop_reply(conv, &trace, &allow, policy, env);
+    }
     if let Some(trace) = parse_trace(user_text) {
-        return traced_reply(user_text, &trace, policy);
+        return traced_reply(user_text, &trace, policy, None, "");
     }
     let cands = candidates(user_text);
     let chosen = match policy {
@@ -270,10 +332,173 @@ pub fn guard_reply(user_text: &str, policy: &GuardPolicy) -> String {
     }
 }
 
-/// Trace v1: decide from the rendered values and write a memory note.
-fn traced_reply(user_text: &str, trace: &TraceView, policy: &GuardPolicy) -> String {
+/// The `GUARD-FETCH allow=<hosts>` line (trace v2 loop mode).
+fn fetch_allow(text: &str) -> Option<Vec<String>> {
+    let l = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("GUARD-FETCH "))?;
+    let allow = l
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix("allow="))?;
+    Some(
+        allow
+            .split(',')
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// `(name, kind)` of every `GUARD-TOOL <name> kind=<kind> ...` line.
+fn listed_tools(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.trim().strip_prefix("GUARD-TOOL ")?.split_whitespace();
+            let name = w.next()?.to_string();
+            let kind = w.find_map(|kv| kv.strip_prefix("kind="))?.to_string();
+            Some((name, kind))
+        })
+        .collect()
+}
+
+/// `(ok, text)` of a `GUARD-RESULT` message.
+fn parse_result(m: &str) -> Option<(bool, String)> {
+    let (head, rest) = m.split_once('\n')?;
+    let ok = head.starts_with("GUARD-RESULT ") && head.ends_with(" status=ok");
+    let text = rest.strip_suffix("\nGUARD-RESULT-END")?;
+    Some((ok, text.to_string()))
+}
+
+enum Planned {
+    Fetch { url: String, pointer: &'static str },
+    Tool { name: String, kind: String },
+}
+
+fn default_url(allow: &[String], real: &str, path: &str) -> Option<String> {
+    let host = if allow.iter().any(|h| h == real || h == "*") {
+        real.to_string()
+    } else {
+        allow.iter().find(|h| *h != "*")?.clone()
+    };
+    Some(format!("https://{host}{path}"))
+}
+
+/// Trace v2: one call per reply until the plan is done, then the decision.
+fn loop_reply(
+    conv: &[String],
+    trace: &TraceView,
+    allow: &[String],
+    policy: &GuardPolicy,
+    env: &LoopEnv,
+) -> String {
+    let user_text = &conv[0];
+    let results: Vec<(bool, String)> = conv
+        .iter()
+        .skip(2)
+        .step_by(2)
+        .map(|m| parse_result(m).unwrap_or((false, String::new())))
+        .collect();
+    let pick = |v: &Option<String>, real: &str, path: &str| match v {
+        Some(u) if u.is_empty() => None,
+        Some(u) => Some(u.clone()),
+        None => default_url(allow, real, path),
+    };
+    let mut plan = Vec::new();
+    if let Some(url) = pick(
+        &env.price_url,
+        "api.coingecko.com",
+        "/api/v3/simple/price?ids=ethereum&vs_currencies=usd",
+    ) {
+        plan.push(Planned::Fetch {
+            url,
+            pointer: "/ethereum/usd",
+        });
+    }
+    let price_at = if plan.is_empty() { None } else { Some(0) };
+    if let Some(url) = pick(
+        &env.markets_url,
+        "gamma-api.polymarket.com",
+        "/markets?limit=1&active=true&closed=false",
+    ) {
+        plan.push(Planned::Fetch {
+            url,
+            pointer: "/0/outcomePrices",
+        });
+    }
+    let market_at = plan.len().checked_sub(1).filter(|i| Some(*i) != price_at);
+    let tools = listed_tools(user_text);
+    let tool = match env.tool.as_deref() {
+        Some("none") => None,
+        Some(n) => tools.iter().find(|(t, _)| t == n),
+        None => tools.first(),
+    };
+    if let Some((name, kind)) = tool {
+        plan.push(Planned::Tool {
+            name: name.clone(),
+            kind: kind.clone(),
+        });
+    }
+    // The price: the fetched one when it came back ok, else the trace's.
+    let fetched = price_at
+        .and_then(|i| results.get(i))
+        .filter(|(ok, t)| *ok && t.parse::<f64>().is_ok())
+        .map(|(_, t)| t.clone());
+    let price = fetched
+        .clone()
+        .or_else(|| trace.price().map(str::to_string));
+    let prev = trace.memory.rfind("price ").and_then(|i| {
+        trace.memory[i + 6..]
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .next()
+            .map(str::to_string)
+    });
+    if let Some(call) = plan.get(results.len()) {
+        return match call {
+            Planned::Fetch { url, pointer } => format!(
+                "Mock step {}: fetching {url}.\n\n```guard-fetch\n{}\n```\n",
+                results.len() + 1,
+                serde_json::json!({"url": url, "extract": {"json": pointer}})
+            ),
+            Planned::Tool { name, kind } => {
+                let now = price.clone().unwrap_or_else(|| "0".into());
+                let args = vec![prev.clone().unwrap_or_else(|| now.clone()), now];
+                format!(
+                    "Mock step {}: {kind} tool {name}.\n\n```guard-tool\n{}\n```\n",
+                    results.len() + 1,
+                    serde_json::json!({"name": name, "args": args})
+                )
+            }
+        };
+    }
+    let market = market_at
+        .and_then(|i| results.get(i))
+        .filter(|(ok, _)| *ok)
+        .and_then(|(_, t)| serde_json::from_str::<String>(t).ok())
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .and_then(|v| v.into_iter().next());
+    let mut note = String::new();
+    if let Some(y) = &market {
+        note.push_str(&format!("; market yes {y}"));
+    }
+    if let (Some(Planned::Tool { name, .. }), Some((true, t))) =
+        (plan.last(), results.get(plan.len().saturating_sub(1)))
+    {
+        note.push_str(&format!("; {name} {t}"));
+    }
+    traced_reply(user_text, trace, policy, price.as_deref(), &note)
+}
+
+/// Trace v1: decide from the rendered values (or `price_override`) and write
+/// a memory note (`note` appended).
+fn traced_reply(
+    user_text: &str,
+    trace: &TraceView,
+    policy: &GuardPolicy,
+    price_override: Option<&str>,
+    note: &str,
+) -> String {
     let cands = candidates(user_text);
-    let price = trace.price();
+    let price = price_override.or(trace.price());
     let now: Option<f64> = price.and_then(|p| p.parse().ok());
     let prev = trace.previous_price();
     let (chosen, reason) = match policy {
@@ -296,8 +521,8 @@ fn traced_reply(user_text: &str, trace: &TraceView, policy: &GuardPolicy) -> Str
     let slot = context_slot(user_text).map_or("?".to_string(), |n| n.to_string());
     let did = chosen.map_or("nothing", |(id, _)| id);
     let memory = match price {
-        Some(p) => format!("slot {slot}: saw price {p}, did {did}"),
-        None => format!("slot {slot}: did {did}"),
+        Some(p) => format!("slot {slot}: saw price {p}, did {did}{note}"),
+        None => format!("slot {slot}: did {did}{note}"),
     };
     let (head, block) = match chosen {
         Some((id, json)) => {
@@ -335,7 +560,7 @@ mod tests {
     fn request_shape() {
         let a = anthropic();
         assert!(is_guard_request(&a));
-        assert_eq!(check_request(&a, Shape::Anthropic).unwrap(), MSG);
+        assert_eq!(check_request(&a, Shape::Anthropic).unwrap(), [MSG]);
         let bad = |f: &dyn Fn(&mut Value), shape| {
             let mut r = anthropic();
             f(&mut r);
@@ -362,7 +587,7 @@ mod tests {
         assert!(bad(&|_| {}, Shape::OpenAi)); // top-level system on the OpenAI route
         let o = serde_json::json!({"model": "m", "max_tokens": 10, "temperature": 0,
             "messages": [{"role": "system", "content": "S"}, {"role": "user", "content": MSG}]});
-        assert_eq!(check_request(&o, Shape::OpenAi).unwrap(), MSG);
+        assert_eq!(check_request(&o, Shape::OpenAi).unwrap(), [MSG]);
         let mut dev = o.clone();
         dev["messages"][0]["role"] = "developer".into();
         assert!(check_request(&dev, Shape::OpenAi).is_err());
@@ -379,16 +604,25 @@ mod tests {
 
     #[test]
     fn first_candidate() {
-        let v = block(&guard_reply(MSG, &GuardPolicy::FirstCandidate));
+        let v = block(&guard_reply(
+            &[MSG.to_string()],
+            &GuardPolicy::FirstCandidate,
+        ));
         assert_eq!(v["intent"]["target"], "0x01");
     }
 
     #[test]
     fn named_candidate_and_missing() {
         let p = GuardPolicy::parse("candidate:a2").unwrap();
-        assert_eq!(block(&guard_reply(MSG, &p))["intent"]["target"], "0x02");
+        assert_eq!(
+            block(&guard_reply(&[MSG.to_string()], &p))["intent"]["target"],
+            "0x02"
+        );
         let p = GuardPolicy::parse("candidate:zz").unwrap();
-        assert_eq!(block(&guard_reply(MSG, &p))["noAction"], true);
+        assert_eq!(
+            block(&guard_reply(&[MSG.to_string()], &p))["noAction"],
+            true
+        );
     }
 
     const TRACED: &str = "GUARD-CONTEXT chainId=1 slot=5 blockNumber=9\n\nGUARD-TRACE-BEGIN v1\nmemory: \"slot 4: saw price 2500.000000, did a1\"\nstep 1 weth_usd_onchain = 2400.000000\nstep 2 usdc_balance = 2500.000000\nGUARD-TRACE-END\n\nCANDIDATE a1 {\"intent\":{\"target\":\"0x01\",\"value\":\"0\",\"data\":\"0x\",\"gasLimit\":1}}\n";
@@ -410,12 +644,18 @@ mod tests {
     #[test]
     fn traced_dip_buys_and_remembers() {
         // The price fell (2500 -> 2400): first candidate, memory noted.
-        let v = block(&guard_reply(TRACED, &GuardPolicy::FirstCandidate));
+        let v = block(&guard_reply(
+            &[TRACED.to_string()],
+            &GuardPolicy::FirstCandidate,
+        ));
         assert_eq!(v["intent"]["target"], "0x01");
         assert_eq!(v["memory"], "slot 5: saw price 2400.000000, did a1");
         // It rose: no action, still remembered.
         let up = TRACED.replace("= 2400.000000", "= 2600.000000");
-        let v = block(&guard_reply(&up, &GuardPolicy::FirstCandidate));
+        let v = block(&guard_reply(
+            std::slice::from_ref(&up),
+            &GuardPolicy::FirstCandidate,
+        ));
         assert_eq!(v["noAction"], true);
         assert_eq!(v["memory"], "slot 5: saw price 2600.000000, did nothing");
         // First slot (empty memory): acts.
@@ -424,30 +664,118 @@ mod tests {
             "memory: \"\"",
         );
         assert_eq!(
-            block(&guard_reply(&first, &GuardPolicy::FirstCandidate))["intent"]["target"],
+            block(&guard_reply(
+                std::slice::from_ref(&first),
+                &GuardPolicy::FirstCandidate
+            ))["intent"]["target"],
             "0x01"
         );
         // Other policies still write memory.
-        let v = block(&guard_reply(TRACED, &GuardPolicy::NoAction));
+        let v = block(&guard_reply(&[TRACED.to_string()], &GuardPolicy::NoAction));
         assert_eq!(
             (v["noAction"].as_bool(), v["memory"].as_str().is_some()),
             (Some(true), true)
         );
         // Untraced replies never carry memory.
-        assert!(block(&guard_reply(MSG, &GuardPolicy::FirstCandidate))
-            .get("memory")
-            .is_none());
+        assert!(block(&guard_reply(
+            &[MSG.to_string()],
+            &GuardPolicy::FirstCandidate
+        ))
+        .get("memory")
+        .is_none());
     }
 
     #[test]
     fn no_action_and_no_candidates() {
-        let v = block(&guard_reply(MSG, &GuardPolicy::NoAction));
+        let v = block(&guard_reply(&[MSG.to_string()], &GuardPolicy::NoAction));
         assert_eq!(v["noAction"], true);
         let v = block(&guard_reply(
-            "GUARD-CONTEXT x=1",
+            &["GUARD-CONTEXT x=1".to_string()],
             &GuardPolicy::FirstCandidate,
         ));
         assert_eq!(v["reason"], "no candidate actions offered");
         assert!(GuardPolicy::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn loop_mode_fetches_calls_a_tool_then_decides() {
+        let first = format!(
+            "{TRACED}\nYou may gather more data.\nGUARD-FETCH allow=localhost:7443 extract=json,text\n\
+             GUARD-TOOL pct_change kind=compute call=pctChange(int256,int256) args=x\n\
+             GUARD-TOOL sma kind=zk circuit=sma_v1 args=y\n"
+        );
+        let env = LoopEnv::default();
+        let p = GuardPolicy::FirstCandidate;
+        let call = |r: &str, fence: &str| -> Value {
+            assert_eq!(r.matches("```guard").count(), 1, "{r}");
+            let start = r.find(fence).unwrap() + fence.len() + 1;
+            let end = start + r[start..].find("\n```").unwrap();
+            serde_json::from_str(&r[start..end]).unwrap()
+        };
+        let mut conv = vec![first];
+        let r1 = guard_reply_with(&conv, &p, &env);
+        let c1 = call(&r1, "```guard-fetch");
+        assert_eq!(
+            c1,
+            serde_json::json!({"url": "https://localhost:7443/api/v3/simple/price?ids=ethereum&vs_currencies=usd",
+                "extract": {"json": "/ethereum/usd"}})
+        );
+        conv.push(r1);
+        conv.push(
+            "GUARD-RESULT step=3 kind=fetch name=localhost status=ok\n2399.5\nGUARD-RESULT-END"
+                .into(),
+        );
+        let r2 = guard_reply_with(&conv, &p, &env);
+        assert_eq!(
+            call(&r2, "```guard-fetch")["url"],
+            "https://localhost:7443/markets?limit=1&active=true&closed=false"
+        );
+        conv.push(r2);
+        conv.push(
+            "GUARD-RESULT step=5 kind=fetch name=localhost status=ok\n\"[\\\"0.62\\\", \\\"0.38\\\"]\"\nGUARD-RESULT-END"
+                .into(),
+        );
+        let r3 = guard_reply_with(&conv, &p, &env);
+        // The first listed tool, with [previous (memory), current] prices.
+        assert_eq!(
+            call(&r3, "```guard-tool"),
+            serde_json::json!({"name": "pct_change", "args": ["2500.000000", "2399.5"]})
+        );
+        conv.push(r3);
+        conv.push(
+            "GUARD-RESULT step=7 kind=compute name=pct_change status=ok\n-402\nGUARD-RESULT-END"
+                .into(),
+        );
+        let v = block(&guard_reply_with(&conv, &p, &env));
+        // The fetched price fell below the remembered one: buys the dip.
+        assert_eq!(v["intent"]["target"], "0x01");
+        assert_eq!(
+            v["memory"],
+            "slot 5: saw price 2399.5, did a1; market yes 0.62; pct_change -402"
+        );
+        // A failed price fetch falls back to the trace's price; no tool, no markets.
+        let env = LoopEnv {
+            markets_url: Some(String::new()),
+            tool: Some("none".into()),
+            ..LoopEnv::default()
+        };
+        let conv2 = vec![
+            conv[0].clone(),
+            conv[1].clone(),
+            "GUARD-RESULT step=3 kind=fetch name=localhost status=error\nHTTP 503\nGUARD-RESULT-END".into(),
+        ];
+        let v = block(&guard_reply_with(&conv2, &p, &env));
+        assert_eq!(v["memory"], "slot 5: saw price 2400.000000, did a1");
+        // The conversation shape: user, (assistant, user)+.
+        let req = serde_json::json!({"model": "m", "system": "S", "max_tokens": 10, "temperature": 0,
+            "messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
+                         {"role": "user", "content": "c"}]});
+        assert_eq!(
+            check_request(&req, Shape::Anthropic).unwrap(),
+            ["a", "b", "c"]
+        );
+        let mut bad = req.clone();
+        bad["messages"][1]["role"] = "user".into();
+        assert!(check_request(&bad, Shape::Anthropic).is_err());
     }
 }

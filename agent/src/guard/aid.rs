@@ -40,6 +40,10 @@ pub struct AidDoc {
     /// Trace v1 (guard docs/TRACE.md section 4): the tool plan and memory.
     #[serde(default)]
     pub trace: Option<super::trace::AidTrace>,
+    /// Trace v2 (guard docs/FETCH.md section 3): the fetch policy of the
+    /// model-driven loop. Present: the slot runs the loop.
+    #[serde(default)]
+    pub fetch: Option<super::fetchloop::AidFetch>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,10 +67,33 @@ pub struct AidFreshness {
     pub max_decision_age_secs: u64,
 }
 
+/// A tool entry. v1.1 entries name the proof (`proof`); trace v2 local
+/// tools carry a `kind` (`compute`: `target`, `selector`, `signature`;
+/// `zk`: `verifier` + `circuit`), see [`super::fetchloop::LoopTool`].
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AidTool {
     pub name: String,
+    #[serde(default)]
     pub proof: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    /// `compute`: ABI signature, e.g. `pctChange(int256,int256)`.
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// `compute`: `0x` selector; must match `signature` if both are given.
+    #[serde(default)]
+    pub selector: Option<String>,
+    /// How result words render for the model: `int` (compute default) or
+    /// `fixed8` (zk default).
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub verifier: Option<String>,
+    #[serde(default)]
+    pub circuit: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -130,6 +157,14 @@ impl Aid {
         }
         if let Some(t) = &doc.trace {
             t.validate().context("aid.trace")?;
+        }
+        if let Some(f) = &doc.fetch {
+            f.validate().context("aid.fetch")?;
+            anyhow::ensure!(
+                doc.trace.is_some(),
+                "aid.fetch (trace v2) needs the aid.trace section (memory, prefix steps)"
+            );
+            super::fetchloop::loop_tools(&doc.tools).context("aid.tools")?;
         }
         let swap_policy = doc
             .actions
@@ -391,6 +426,21 @@ mod tests {
             .unwrap();
         assert_eq!(plan.steps.len(), 3);
         assert_eq!(plan.max_memory_bytes, 1024);
+        // Trace v2: the fetch section and the loop tools.
+        let ex = Aid::parse(include_str!("../../guard/aid.fetch.example.json")).unwrap();
+        let f = ex.doc.fetch.as_ref().unwrap();
+        assert_eq!((f.max_steps, f.max_fetches_per_slot), (8, 4));
+        let tools = super::super::fetchloop::loop_tools(&ex.doc.tools).unwrap();
+        assert_eq!(tools.len(), 2);
+        // A fetch section without a trace section is refused.
+        let v: Value =
+            serde_json::from_str(include_str!("../../guard/aid.fetch.example.json")).unwrap();
+        let mut no_trace = v.clone();
+        no_trace.as_object_mut().unwrap().remove("trace");
+        assert!(Aid::parse(&no_trace.to_string()).is_err());
+        let mut bad = v;
+        bad["fetch"]["maxSteps"] = 17.into();
+        assert!(Aid::parse(&bad.to_string()).is_err());
     }
 
     #[test]

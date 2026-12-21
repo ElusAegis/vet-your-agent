@@ -53,7 +53,7 @@ pub async fn chat_completions(State(state): State<AppState>, Json(raw): Json<Val
     let created = OffsetDateTime::now_utc().unix_timestamp();
     let guard_text = if is_guard_request(&raw) {
         match check_request(&raw, Shape::OpenAi) {
-            Ok(user) => Some(guard_reply(&user, &state.guard_policy)),
+            Ok(conv) => Some(guard_reply(&conv, &state.guard_policy)),
             Err(e) => return bad_request(Shape::OpenAi, e),
         }
     } else {
@@ -183,7 +183,7 @@ fn anthropic_text(content: &Value) -> String {
 pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> Response {
     let guard_user = if is_guard_request(&req) {
         match check_request(&req, Shape::Anthropic) {
-            Ok(user) => Some(user),
+            Ok(conv) => Some(conv),
             Err(e) => return bad_request(Shape::Anthropic, e),
         }
     } else {

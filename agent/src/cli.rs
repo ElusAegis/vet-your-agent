@@ -235,6 +235,18 @@ pub struct AgentArgs {
     )]
     pub observe_witness: Vec<String>,
 
+    /// GUARD trace v2: command that proves a `zk` tool call: run with `sh -c`,
+    /// it gets {"tool","circuit","args"} JSON on stdin and prints
+    /// {"proof","publicInputs","publicOutputs"[,"text"]} JSON
+    #[arg(long = "zk-prover", env = "GUARD_ZK_PROVER")]
+    pub zk_prover: Option<String>,
+
+    /// GUARD trace v2: connect fetches of HOST[:PORT] to ADDR:PORT instead
+    /// (TLS still checks HOST), like curl --resolve; repeatable. Local
+    /// stand-ins and tests only
+    #[arg(long = "fetch-resolve", value_delimiter = ',')]
+    pub fetch_resolve: Vec<String>,
+
     /// GUARD trace v1: print the AID's trace plan for [guard] account (plan
     /// hash for TraceVerifier.configure, toolIds) as JSON and exit
     #[arg(long = "print-plan")]

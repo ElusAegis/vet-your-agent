@@ -190,6 +190,10 @@ pub struct GuardSection {
     /// Trace v1: first block searched for `MemoryWritten` logs when the
     /// local memory store lacks the account's current memory (default 0)
     pub trace_logs_from_block: Option<u64>,
+    /// Trace v2: the `zk` tool prover command (see `--zk-prover`)
+    pub zk_prover: Option<String>,
+    /// Trace v2: `HOST[:PORT]=ADDR:PORT` fetch address overrides (see `--fetch-resolve`)
+    pub fetch_resolve: Option<Vec<String>>,
 }
 
 impl AgentConfig {

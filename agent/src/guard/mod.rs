@@ -24,6 +24,7 @@ pub mod aid;
 pub mod context;
 pub mod envelope;
 pub mod eth;
+pub mod fetchloop;
 pub mod request;
 pub mod trace;
 
@@ -518,6 +519,78 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
 }
 
 impl Run<'_> {
+    /// The notarised model call's configuration: one exchange, `history`
+    /// (trace v2 loop steps: the conversation so far) then `user`, proofs
+    /// written into `proofs_dir`.
+    fn model_config(
+        &self,
+        proofs_dir: &Path,
+        history: Vec<ChatMessage>,
+        user: &str,
+    ) -> Result<(ProveConfig, Vec<&'static str>, ApiShape)> {
+        let s = self.s;
+        let aid_model = &self.aid.doc.model;
+        let api_key = std::env::var("MODEL_API_KEY").context("MODEL_API_KEY not set")?;
+        let provider = ai_passport::ApiProvider::builder()
+            .kind(&s.model_provider)?
+            .domain(s.api_domain.clone())
+            .port(s.api_port)
+            .api_key(api_key)
+            .build()?;
+        if provider.chat_endpoint() != aid_model.path {
+            bail!(
+                "provider '{}' posts to {} but aid.model.path is {} (set [model] provider)",
+                provider.provider_name(),
+                provider.chat_endpoint(),
+                aid_model.path
+            );
+        }
+        let shape = if provider.chat_endpoint() == "/v1/messages" {
+            ApiShape::Anthropic
+        } else {
+            ApiShape::OpenAi
+        };
+        let auth_headers = provider.request_censor_headers().to_vec();
+        let history_len = serde_json::to_string(&history)?.len();
+        let config = ProveConfig::builder()
+            .provider(provider)
+            .model_id(self.model_id.clone())
+            .system_prompt(self.system_prompt.clone())
+            .proofs_dir(proofs_dir.to_path_buf())
+            .expected_exchanges(1u32)
+            .max_tokens(aid_model.max_tokens)
+            .temperature(aid_model.temperature.clone())
+            .disclosure(Disclosure::AllButAuthHeader)
+            .max_request_bytes(
+                s.max_request_bytes
+                    .unwrap_or(0)
+                    .max((history_len + user.len() + self.system_prompt.len()) as u32 + 4096),
+            )
+            .max_response_bytes(
+                s.max_response_bytes
+                    .max(aid_model.max_tokens.saturating_mul(BYTES_PER_TOKEN)),
+            )
+            .history(history)
+            .build()?;
+        Ok((config, auth_headers, shape))
+    }
+
+    /// The GUARD session settings for `label` (None without a host key).
+    fn guard_session(&self, label: SessionLabel, slot_dir: &Path) -> Option<GuardSession> {
+        let s = self.s;
+        Some(GuardSession {
+            label,
+            host_key: self.host_key.clone()?,
+            start_dir: Some(slot_dir.to_path_buf()),
+            allow_plaintext: s.allow_plaintext_notary,
+            drand_chain: s.drand_chain.clone(),
+            allow_test_beacon: s.allow_test_beacon,
+            budget: session_budget(s),
+            client_acks: s.client_acks.clone(),
+            step: None,
+        })
+    }
+
     async fn block(&self) -> Result<Block> {
         let g = &self.s.guard;
         match (g.block_number, &g.block_hash, g.block_timestamp, &g.rpc_url) {
@@ -579,6 +652,9 @@ impl Run<'_> {
         }
 
         info!("═══ GUARD slot {slot} ═══");
+        if self.aid.doc.fetch.is_some() && s.client_acks.is_some() {
+            bail!("trace v2 (aid.fetch) does not run with v1.4 client acks: its steps are admitted by the v1.5 notary");
+        }
         let block = self.block().await?;
         let (not_before, deadline) =
             plan_window(block.timestamp, now(), freshness, g.validity_secs)?;
@@ -658,6 +734,15 @@ impl Run<'_> {
             }
             None => build_user_message(&ctx, &outputs, &candidates),
         };
+        // Trace v2: how to call fetches and tools.
+        let user = match &self.aid.doc.fetch {
+            Some(f) => format!(
+                "{}\n\n{}",
+                user.trim_end(),
+                fetchloop::loop_instructions(f, &fetchloop::loop_tools(&self.aid.doc.tools)?)
+            ),
+            None => user,
+        };
         info!(
             "  {} candidate actions, request message {} bytes",
             candidates.len(),
@@ -665,46 +750,7 @@ impl Run<'_> {
         );
 
         // Prove the model call
-        let api_key = std::env::var("MODEL_API_KEY").context("MODEL_API_KEY not set")?;
-        let provider = ai_passport::ApiProvider::builder()
-            .kind(&s.model_provider)?
-            .domain(s.api_domain.clone())
-            .port(s.api_port)
-            .api_key(api_key)
-            .build()?;
-        if provider.chat_endpoint() != aid_model.path {
-            bail!(
-                "provider '{}' posts to {} but aid.model.path is {} (set [model] provider)",
-                provider.provider_name(),
-                provider.chat_endpoint(),
-                aid_model.path
-            );
-        }
-        let shape = if provider.chat_endpoint() == "/v1/messages" {
-            ApiShape::Anthropic
-        } else {
-            ApiShape::OpenAi
-        };
-        let auth_headers = provider.request_censor_headers();
-        let config = ProveConfig::builder()
-            .provider(provider)
-            .model_id(self.model_id.clone())
-            .system_prompt(self.system_prompt.clone())
-            .proofs_dir(slot_dir.clone())
-            .expected_exchanges(1u32)
-            .max_tokens(aid_model.max_tokens)
-            .temperature(aid_model.temperature.clone())
-            .disclosure(Disclosure::AllButAuthHeader)
-            .max_request_bytes(
-                s.max_request_bytes
-                    .unwrap_or(0)
-                    .max((user.len() + self.system_prompt.len()) as u32 + 4096),
-            )
-            .max_response_bytes(
-                s.max_response_bytes
-                    .max(aid_model.max_tokens.saturating_mul(BYTES_PER_TOKEN)),
-            )
-            .build()?;
+        let (config, auth_headers, shape) = self.model_config(&slot_dir, Vec::new(), &user)?;
         let reply = Arc::new(Mutex::new(None));
         let source = OneShot {
             message: Some(ChatMessage::user(&user)),
@@ -727,24 +773,14 @@ impl Run<'_> {
             ),
             false => None,
         };
-        let prover = match (label, &self.host_key) {
-            (Some(label), Some(host_key)) => {
-                info!("  session label {label}");
+        let prover = match label.and_then(|l| self.guard_session(l, &slot_dir)) {
+            Some(g) => {
+                info!("  session label {}", g.label);
                 let mut notary = s.notary.clone();
-                notary.guard_session = Some(GuardSession {
-                    label,
-                    host_key: host_key.clone(),
-                    start_dir: Some(slot_dir.clone()),
-                    allow_plaintext: s.allow_plaintext_notary,
-                    drand_chain: s.drand_chain.clone(),
-                    allow_test_beacon: s.allow_test_beacon,
-                    budget: session_budget(s),
-                    client_acks: s.client_acks.clone(),
-                    step: None,
-                });
+                notary.guard_session = Some(g);
                 AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
             }
-            _ => crate::build_prover(s)?,
+            None => crate::build_prover(s)?,
         };
         let t_model = std::time::Instant::now();
         let presentations = match with_input_source(source, prover.run(&config)).await {
@@ -801,7 +837,7 @@ impl Run<'_> {
         }
         problems.extend(presentation_problems(
             &summary,
-            auth_headers,
+            &auth_headers,
             &aid_model.path,
             shape,
             aid_model,
@@ -862,19 +898,74 @@ impl Run<'_> {
             None => None,
         };
 
+        // Trace v2: the loop of notarised model calls, fetches and local
+        // tools, until a reply carries the ```guard block.
+        let mut presentations = presentations.clone();
+        let mut reply = reply;
+        let t_loop = std::time::Instant::now();
+        let looped = match (&self.aid.doc.fetch, &prepared, &self.trace) {
+            (Some(_), Some(p), Some(t)) => {
+                let p0 = presentations[0].clone();
+                let out = self
+                    .run_loop(fetchloop::LoopInput {
+                        slot_dir: &slot_dir,
+                        ctx: &ctx,
+                        label,
+                        start: session_start.as_ref().map(|c| c.start.clone()),
+                        user0: &user,
+                        reply0: reply.clone(),
+                        presentation0: &p0,
+                        summary0: &summary,
+                        model_ms0: model_notary_ms,
+                        prefix_steps: p.plan.steps.len() as u32,
+                        block: p.block,
+                        rpc_url: &t.rpc_url,
+                    })
+                    .await
+                    .with_context(|| format!("trace v2 loop of slot {slot}"))?;
+                problems.extend(out.problems.iter().cloned());
+                reply = out.reply.clone();
+                presentations.extend(out.presentations.iter().skip(1).cloned());
+                let root = fetchloop::trace_root(&p.trace_head, &out.steps);
+                Some((out, root))
+            }
+            (Some(_), _, _) => bail!("aid.fetch (trace v2) needs the trace setup"),
+            _ => None,
+        };
+        let loop_ms = t_loop.elapsed().as_millis() as u64;
+
         // Decode and check the envelope
         let (envelope, block_text, reply_memory) =
             Envelope::from_reply_with_memory(&reply, prepared.is_some())
                 .with_context(|| format!("model reply for slot {slot}:\n{reply}"))?;
-        // Trace v1: memory written by the reply and the outcome's commitment.
+        // Trace v1: memory written by the reply and the outcome's commitment
+        // (v2: over the loop's traceRoot).
         let traced = prepared.as_ref().map(|p| {
             TraceOutcome::from_reply(
-                &p.trace_head,
+                looped.as_ref().map_or(&p.trace_head, |(_, root)| root),
                 &p.mem_root_prev,
                 reply_memory.as_deref(),
                 p.max_memory_bytes,
             )
         });
+        if let (Some((lo, root)), Some(p), Some(t)) = (&looped, &prepared, &self.trace) {
+            let account = Address::parse(&ctx.account)?;
+            let mut b = p.bundle(ctx.chain_id, &account, slot, &self.aid.hash, &t.verifier);
+            b["version"] = json!(fetchloop::LOOP_VERSION);
+            b["loop"] = json!(lo
+                .steps
+                .iter()
+                .map(fetchloop::bundle_entry)
+                .collect::<Vec<_>>());
+            b["traceRoot"] = json!(hex0x(root));
+            let path = p.write_bundle(&slot_dir, &b)?;
+            info!(
+                "  trace root {} ({} loop steps), bundle {}",
+                hex0x(root),
+                lo.steps.len(),
+                path.display()
+            );
+        }
         if let Some(o) = &traced {
             problems.extend(o.problems.iter().cloned());
         }
@@ -1024,6 +1115,26 @@ impl Run<'_> {
                     "modelNotary": model_notary_ms,
                 },
             });
+            // Trace v2: the loop (per entry: kind, name, status, notary
+            // step, wall time) and its root.
+            if let Some((lo, root)) = &looped {
+                manifest["trace"]["version"] = json!(fetchloop::LOOP_VERSION);
+                manifest["trace"]["traceRoot"] = json!(hex0x(root));
+                manifest["trace"]["loop"] = json!(lo
+                    .steps
+                    .iter()
+                    .map(|st| json!({
+                        "index": st.index,
+                        "kind": fetchloop::kind_name(st.kind),
+                        "name": st.name,
+                        "status": st.result.as_ref().map(|_| if st.ok { "ok" } else { "error" }),
+                        "result": st.result,
+                        "step": st.notary_step,
+                        "ms": st.record.get("ms"),
+                    }))
+                    .collect::<Vec<_>>());
+                manifest["trace"]["timingsMs"]["loop"] = json!(loop_ms);
+            }
         }
         std::fs::create_dir_all(&slot_dir)?;
         std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
