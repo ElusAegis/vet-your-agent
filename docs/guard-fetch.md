@@ -152,10 +152,11 @@ notary -> prover:  u32_be(len) || {"ok": true, <StepStart>} | {"ok": false, "err
 `GET <target> HTTP/1.1\r\nHost: <authority>\r\nAccept: application/json\r\nUser-Agent: guard-fetch/1\r\nConnection: close\r\n\r\n`,
 with the path and query exactly as in the URL (no normalisation; printable ASCII, no userinfo or fragment). The
 request capacity is the request's size, the response capacity `maxResponseBytes` (a larger response fails the
-session). Disclosed: the whole request; of the response, the status line, the framing headers
-(`content-length`, `transfer-encoding`, `content-encoding`) and the blank line, and for a 2xx response the body
-(`json`: the whole body, since a pointer cannot be checked against a partly hidden document; `text`: bytes
-`[from, to)`, or the whole body when chunked). Other headers (cookies) stay hidden.
+session). Disclosed: the whole request; of the response, the whole head (status line, every header line, the
+blank line), and for a 2xx response the body (`json`: the whole body, since a pointer cannot be checked against a
+partly hidden document; `text`: bytes `[from, to)`, or the whole body when chunked). The head is disclosed whole
+because a hidden header could be a framing header (`transfer-encoding`, `content-encoding`) or hide an earlier
+`\r\n\r\n`; the request carries no cookies, so response headers hold nothing private.
 
 The commitments partition the request and the whole response: one per disclosed range, one per hidden range
 between them. `step-<s>.full.presentation.tlsn` (mode 0600) opens all of them and is the private witness of the
@@ -208,6 +209,13 @@ target?, data?, seen?, verifier?, publicInputs?, publicOutputs?, proof?, toolId,
 - The notary does not read the chain for steps `s >= 1` (step 0's admission already did); it caps a slot at 64
   steps and leaves `maxSteps` / `maxSlotAge` to attesters.
 - Presentations are JSON despite the `.tlsn` name FETCH.md section 7 gives them.
+
+## Attack simulation (demo only)
+
+`GUARD_SIMULATE_HOST_ATTACK` makes the agent act like a host that patched it, on the slot's first notarised fetch:
+`fetch-url=<https url>` fetches that URL instead of the one the model asked for, `fetch-result=<text>` tells the
+model (and the bundle) that text instead of the extracted result. The host runs the agent, so this adds no power;
+it saves guard's `TRACE=2 scripts/demo-trace.sh` (attacks v3, v4) a second binary. Honest attesters refuse both.
 
 ## Stand-ins
 
