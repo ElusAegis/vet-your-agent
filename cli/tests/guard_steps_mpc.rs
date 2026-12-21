@@ -12,7 +12,8 @@
 //!   framing header and the body, never the cookie;
 //! - re-admitting step 1 is refused.
 
-use ai_passport::fetch::{notarised_get, parse_https_url, request_bytes, Extractor};
+use ai_passport::disclosure::partition;
+use ai_passport::fetch::{notarised_get, parse_https_url, request_bytes, Extractor, FetchOutcome};
 use ai_passport::notary::{notarize_guard, NotaryPolicy, NotarySignature};
 use ai_passport::session_label::drand::LOCAL_TEST_SECRET;
 use ai_passport::session_label::{
@@ -22,6 +23,10 @@ use ai_passport::session_label::{
 };
 use ai_passport::{inspect_presentation, GuardSession, GuardStep, NotaryConfig, NotaryMode};
 use anyhow::Result;
+use serde_json::Value;
+use std::ops::Range;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::Arc;
 use tlsn::webpki::{CertificateDer, RootCertStore};
 use tlsn_server_fixture_certs::{CA_CERT_DER, SERVER_CERT_DER, SERVER_DOMAIN, SERVER_KEY_DER};
@@ -46,6 +51,52 @@ fn b64(data: &[u8]) -> String {
         }
     }
     s
+}
+
+/// Received ranges of the hash commitments in a presentation file, sorted.
+fn recv_commitments(path: &Path) -> Vec<Range<usize>> {
+    fn walk(v: &Value, out: &mut Vec<Range<usize>>) {
+        if v["direction"] == "Received" && v.get("hash").is_some() {
+            let ranges: Vec<Range<usize>> = serde_json::from_value(v["idx"].clone()).unwrap();
+            out.extend(ranges);
+            return;
+        }
+        match v {
+            Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut out = Vec::new();
+    walk(&v, &mut out);
+    out.sort_by_key(|r| r.start);
+    out
+}
+
+/// The public presentation reveals only the extractor's ranges; the private
+/// one opens the whole response, which the commitments partition.
+fn check_full(o: &FetchOutcome) {
+    let public = inspect_presentation(&o.presentation).unwrap();
+    assert_eq!(public.recv_disclosed, o.extracted.recv_ranges);
+    for file in [&o.presentation, &o.full_presentation] {
+        assert_eq!(
+            recv_commitments(file),
+            partition(&o.extracted.recv_ranges, o.response_len)
+        );
+    }
+    let text = std::fs::read_to_string(&o.presentation).unwrap();
+    assert!(!text.contains("SECRET"));
+
+    let full = inspect_presentation(&o.full_presentation).unwrap();
+    assert_eq!(full.attestation_hash, o.attestation_hash);
+    assert_eq!(full.sent, o.request);
+    assert_eq!(full.recv_disclosed.len(), 1);
+    assert_eq!(full.recv_disclosed[0], 0..o.response_len);
+    let recv = String::from_utf8(full.recv).unwrap();
+    assert!(recv.contains("SECRET") && recv.ends_with(BODY));
+    let mode = std::fs::metadata(&o.full_presentation).unwrap().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }
 
 /// The HTTPS stand-in: answers every connection's GET with BODY.
@@ -216,10 +267,19 @@ async fn fetch_steps_chain_through_mpc_tls() {
 
     // Step 0.
     let t = std::time::Instant::now();
-    let o0 = notarised_get(&nc(None), &url, &ex, 256, &dir.join("step-0.json"), connect)
-        .await
-        .unwrap();
+    let o0 = notarised_get(
+        &nc(None),
+        &url,
+        &ex,
+        256,
+        &dir.join("step-0.json"),
+        &dir.join("step-0.full.json"),
+        connect,
+    )
+    .await
+    .unwrap();
     println!("step 0: {} ms", t.elapsed().as_millis());
+    check_full(&o0);
     assert!(o0.extracted.ok);
     assert_eq!(o0.extracted.text, "2500.12");
     let s0 = inspect_presentation(&o0.presentation).unwrap();
@@ -246,14 +306,18 @@ async fn fetch_steps_chain_through_mpc_tls() {
     let o1 = notarised_get(
         &nc(Some(step1.clone())),
         &url,
-        &ex,
+        // `2500.12`: the rest of the body stays hidden.
+        &Extractor::Text { from: 21, to: 28 },
         256,
         &dir.join("step-1.json"),
+        &dir.join("step-1.full.json"),
         connect,
     )
     .await
     .unwrap();
     println!("step 1: {} ms", t.elapsed().as_millis());
+    assert_eq!(o1.extracted.text, "2500.12");
+    check_full(&o1);
     let s1 = inspect_presentation(&o1.presentation).unwrap();
     assert_eq!(s1.guard_steps.len(), 1);
     assert_eq!(s1.guard_steps[0].step, 1);
@@ -276,6 +340,7 @@ async fn fetch_steps_chain_through_mpc_tls() {
         &ex,
         256,
         &dir.join("step-1b.json"),
+        &dir.join("step-1b.full.json"),
         connect,
     )
     .await

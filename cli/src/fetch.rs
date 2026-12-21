@@ -32,8 +32,9 @@
 //! result too large) are results with `ok = false` and a fixed error text.
 
 use crate::config::notary::NotaryConfig;
+use crate::tlsn::disclosure::partition;
 use crate::tlsn::notarise::notarise_session_ranges;
-use crate::tlsn::save_proof::save_ranges;
+use crate::tlsn::save_proof::{save_full, save_ranges};
 use crate::tlsn::session_label::attestation_hash;
 use crate::tlsn::setup::setup_tls_via;
 use anyhow::{bail, Context, Result};
@@ -421,6 +422,9 @@ pub fn extract(recv: &[u8], ex: &Extractor, max_result_bytes: usize) -> Extracte
 pub struct FetchOutcome {
     /// The presentation file (JSON).
     pub presentation: PathBuf,
+    /// The private presentation file (JSON, mode 0600). It holds the full
+    /// page: never publish it.
+    pub full_presentation: PathBuf,
     /// The exact request bytes.
     pub request: Vec<u8>,
     /// The whole response (only `extracted.recv_ranges` are disclosed).
@@ -435,7 +439,9 @@ pub struct FetchOutcome {
 /// Run one notarised GET of `url` under `nc` (with a GUARD step label in
 /// `nc.guard_session`, if any): the request capacity is the request's size,
 /// the response capacity `nc.max_total_recv` (a larger response fails the
-/// session). Writes the presentation to `out`. `connect` overrides the TCP
+/// session). The commitments partition the request and the whole response.
+/// Writes the presentation to `out`, and the private one that opens every
+/// commitment to `full_out` (see [`save_full`]). `connect` overrides the TCP
 /// address (tests, local stand-ins); TLS always checks `url.host`.
 pub async fn notarised_get(
     nc: &NotaryConfig,
@@ -443,6 +449,7 @@ pub async fn notarised_get(
     ex: &Extractor,
     max_result_bytes: usize,
     out: &Path,
+    full_out: &Path,
     connect: Option<(&str, u16)>,
 ) -> Result<FetchOutcome> {
     let t0 = std::time::Instant::now();
@@ -481,13 +488,21 @@ pub async fn notarised_get(
         .context("the server did not answer in time")??;
     let extracted = extract(&response, ex, max_result_bytes);
     let sent: Vec<Range<usize>> = std::iter::once(0..request.len()).collect();
-    let (attestation, secrets) =
-        notarise_session_ranges(session, sent.clone(), extracted.recv_ranges.clone())
-            .await
-            .context("notarising the fetch")?;
+    let committed = partition(&extracted.recv_ranges, response.len());
+    let (attestation, secrets) = notarise_session_ranges(session, sent.clone(), committed)
+        .await
+        .context("notarising the fetch")?;
+    let notarised_len = secrets.transcript().received().len();
+    anyhow::ensure!(
+        notarised_len == response.len(),
+        "read {} response bytes, but the notarised transcript has {notarised_len}",
+        response.len()
+    );
     save_ranges(out, &attestation, &secrets, &sent, &extracted.recv_ranges)?;
+    save_full(full_out, &attestation, &secrets)?;
     Ok(FetchOutcome {
         presentation: out.to_path_buf(),
+        full_presentation: full_out.to_path_buf(),
         request,
         response_len: response.len(),
         attestation_hash: attestation_hash(&attestation)?,

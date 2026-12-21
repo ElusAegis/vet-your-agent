@@ -890,6 +890,12 @@ pub fn step_file(s: u32) -> String {
     format!("step-{s}.presentation.tlsn")
 }
 
+/// The private presentation file of fetch step `s`: it opens the full page,
+/// so never publish it.
+pub fn full_step_file(s: u32) -> String {
+    format!("step-{s}.full.presentation.tlsn")
+}
+
 // ================================================================ the driver
 
 /// Step 0 and everything the loop needs from `Run::slot`.
@@ -1001,6 +1007,7 @@ impl Run<'_> {
                                 &fc.extract.extractor(),
                                 policy.max_result_bytes as usize,
                                 &out,
+                                &x.slot_dir.join(full_step_file(n)),
                                 connect.as_ref().map(|(h, p)| (h.as_str(), *p)),
                             )
                             .await

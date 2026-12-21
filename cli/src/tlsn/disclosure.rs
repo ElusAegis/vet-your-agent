@@ -12,6 +12,7 @@
 //! commits to exactly the ranges it reveals: `sent = [0, a) ∪ [b, len)` with
 //! `[a, b)` the auth header value, and `recv = [0, len)`.
 
+use crate::fetch::merge_ranges;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -90,9 +91,62 @@ pub fn full_disclosure_ranges(
     })
 }
 
+/// Split `0..len` into disjoint ranges: the merged `disclosed` ranges and the
+/// gaps between them, in order. `disclosed` must lie inside `0..len`.
+pub fn partition(disclosed: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for r in merge_ranges(disclosed.to_vec()) {
+        if at < r.start {
+            out.push(at..r.start);
+        }
+        at = r.end;
+        out.push(r);
+    }
+    if at < len {
+        out.push(at..len);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Checks that `parts` is disjoint, ordered, and covers `0..len`.
+    fn assert_covers(parts: &[Range<usize>], len: usize) {
+        let mut at = 0;
+        for r in parts {
+            assert!(r.start == at && r.end > at, "{parts:?}");
+            at = r.end;
+        }
+        assert_eq!(at, len, "{parts:?}");
+    }
+
+    #[test]
+    fn partition_covers_everything_and_keeps_each_disclosed_range() {
+        let cases: [&[Range<usize>]; 6] = [
+            &[],
+            &[0..4, 4..10],
+            &[2..4, 6..8],
+            &[0..3, 9..10],
+            // Unsorted, touching and overlapping.
+            &[5..7, 0..3, 2..5],
+            &[4..4, 9..9],
+        ];
+        for disclosed in cases {
+            let parts = partition(disclosed, 10);
+            assert_covers(&parts, 10);
+            for r in merge_ranges(disclosed.to_vec()) {
+                assert!(parts.contains(&r), "{r:?} not in {parts:?}");
+            }
+        }
+        assert!(partition(&[], 0).is_empty());
+        assert_eq!(
+            partition(&[2..4, 6..8], 10),
+            vec![0..2, 2..4, 4..6, 6..8, 8..10]
+        );
+    }
 
     fn transcript(req: &str, resp: &str) -> Transcript {
         Transcript::new(req.as_bytes().to_vec(), resp.as_bytes().to_vec())

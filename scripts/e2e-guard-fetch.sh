@@ -215,6 +215,26 @@ run_slot() { # SLOT
     || { tail -40 "agent-$1.log"; tail -20 notary.log; tail -20 model-server.log; die "agent slot $1"; }
   echo "    agent run: $(( ($(date +%s%N) - t0) / 1000000 )) ms"
 }
+check_full() { # SLOT: every fetch step has a private presentation (0600), no model step has one
+  local d="out/slot-$1" f s
+  for s in $(jq -r '.loop[] | select(.kind == "fetch" and .step) | .step' "$d/trace-bundle.json"); do
+    f="$d/step-$s.full.presentation.tlsn"
+    [ -s "$f" ] && [ "$(ls -l "$f" | cut -c1-10)" = "-rw-------" ] || die "slot $1: private presentation of step $s"
+  done
+  for s in $(jq -r '.loop[] | select(.kind == "model") | .step' "$d/trace-bundle.json"); do
+    [ ! -e "$d/step-$s.full.presentation.tlsn" ] || die "slot $1: model step $s has a private presentation"
+  done
+}
+save_chain_data() { # SLOT: the trace's block header (JSON, RLP) and the contract addresses, while anvil runs
+  local d="out/slot-$1" n
+  n=$(jq -r .blockNumber "$d/trace-bundle.json")
+  cast rpc --rpc-url "$RPC" eth_getBlockByNumber "$(cast to-hex "$n")" false | jq . > "$d/block-$n.json"
+  cast block "$n" --raw --rpc-url "$RPC" > "$d/block-$n.rlp.hex"
+  jq -n --arg account "$ACCOUNT" --arg tv "$TV" --arg gm "$GM" --arg sv "$SV" --arg dex "$DEX" \
+    --arg notary "$NOTARY_ADDR" --arg pub "$NOTARY_PUB" --arg host "$HOST_ADDR" --arg plan "$PLAN" \
+    '{chainId: 31337, account: $account, traceVerifier: $tv, guardMath: $gm, smaVerifier: $sv, actionTarget: $dex,
+      notaryAddress: $notary, notaryPublicKey: $pub, hostAddress: $host, planHash: $plan}' > "$d/contracts.json"
+}
 show_loop() { # SLOT
   jq -r '.trace.loop[] | "      [\(.index)] \(.kind) \(.name) \(.status // "") step=\(.step // "-") \(.ms // "-") ms \((.result // "") | tostring | .[0:60])"' \
     "out/slot-$1/manifest.json"
@@ -235,6 +255,8 @@ jq -e '.loop[1].result == "2500.12" and .loop[3].result == "\"[\\\"0.62\\\",\\\"
 [ "$(jq -r '.loop[5].result' "$B")" = 0 ] || die "compute result"
 [ "$(cast call "$GM" "$(jq -r '.loop[5].data' "$B")" --rpc-url "$RPC")" = "$(jq -r '.loop[5].seen' "$B")" ] || die "compute re-run"
 for s in 0 1 2 3 4 5; do [ -s "out/slot-100/step-$s.presentation.tlsn" ] || die "missing step-$s presentation"; done
+check_full 100
+save_chain_data 100
 STEPS=$(curl -sf "$FEED/sessions/31337/$ACCOUNT/100/steps")
 [ "$(echo "$STEPS" | jq '.steps | length')" = 5 ] && [ "$(echo "$STEPS" | jq '.attestations | length')" = 6 ] \
   || { echo "$STEPS"; die "notary feed steps"; }
@@ -263,6 +285,8 @@ if [ "${NO_ZK:-0}" != 1 ]; then
   # The memory came back (slot 100's note), the price fell: the mock buys the dip.
   jq -e '.memory | startswith("slot 100: saw price 2500.12")' "$B" > /dev/null || die "slot 100's memory not in slot 101's prompt"
   jq -e '.envelope.intent != null' "$M" > /dev/null || die "slot 101 should buy the dip"
+  check_full 101
+  save_chain_data 101
   # The zk proof verifies on chain: SmaVerifier.verify(proof, publicInputs ++ publicOutputs).
   Z=$(jq -c '.loop[5]' "$B")
   INS=$(echo "$Z" | jq -r '(.publicInputs + .publicOutputs) | join(",")')

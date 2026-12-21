@@ -157,6 +157,11 @@ session). Disclosed: the whole request; of the response, the status line, the fr
 (`json`: the whole body, since a pointer cannot be checked against a partly hidden document; `text`: bytes
 `[from, to)`, or the whole body when chunked). Other headers (cookies) stay hidden.
 
+The commitments partition the request and the whole response: one per disclosed range, one per hidden range
+between them. `step-<s>.full.presentation.tlsn` (mode 0600) opens all of them and is the private witness of the
+ZK slot proof. It holds the full page: never publish it. Model steps have no such file, because their presentation
+already opens every byte except the auth header value.
+
 Result texts: the extracted value (`json`: the raw value with whitespace outside strings removed; `text`: the
 bytes, UTF-8), or an error: `HTTP <code>`, `invalid JSON`, `JSON pointer not found`, `range out of bounds`,
 `not UTF-8`, `result too large (<n> bytes)`, `unsupported response: content-encoding <x>`, .. Refused before any
@@ -178,7 +183,7 @@ prices zero-padded to 16, then the count. Results render as signed integers (`in
 trailing zeros dropped (`fixed8`).
 
 `slot-<n>/`: `step-<s>.presentation.tlsn` (JSON presentation of notary step `s`; step 0 also stays under its v1
-name), `step-start-<chainId>-<account>-<slot>-<s>.json` (the notary's StepStart), and `trace-bundle.json` with
+name), `step-<s>.full.presentation.tlsn` (fetch steps, private), `step-start-<chainId>-<account>-<slot>-<s>.json` (the notary's StepStart), and `trace-bundle.json` with
 `"version": "guard.trace.v2"`, `"loop": [{index, kind, name, step?, status?, result?, request?, presentation?,
 target?, data?, seen?, verifier?, publicInputs?, publicOutputs?, proof?, toolId, inputHash, outputHash, ms}]` and
 `"traceRoot"`. The manifest's `trace` gains `version`, `traceRoot`, a `loop` summary and `timingsMs.loop`.
