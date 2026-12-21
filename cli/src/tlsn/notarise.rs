@@ -30,6 +30,7 @@ pub async fn notarise_session(
         server_name,
         signature,
         session_start,
+        client_acks,
     } = session;
     let mut prover = prover_task.await.context("prover task panicked")??;
 
@@ -102,6 +103,18 @@ pub async fn notarise_session(
             "the TLS handshake used client random {}, not the notary's {}",
             hex0x(&b.client_random),
             hex0x(&e.client_random)
+        );
+    }
+    if let Some(b) = &client_acks {
+        // v1.4: the handshake used the host's client random (bound to the acks).
+        let CertBinding::V1_2(cb) = tls_transcript.certificate_binding() else {
+            anyhow::bail!("session label v1.4 needs a TLS 1.2 certificate binding");
+        };
+        anyhow::ensure!(
+            cb.client_random == b.client_random,
+            "the TLS handshake used client random {}, not the acks' {}",
+            hex0x(&cb.client_random),
+            hex0x(&b.client_random)
         );
     }
     prover.close().await?;

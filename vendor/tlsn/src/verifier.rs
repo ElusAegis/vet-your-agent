@@ -4,6 +4,8 @@ pub mod state;
 mod verify;
 
 pub use tlsn_core::{VerifierOutput, webpki::ServerCertVerifier};
+/// GUARD patch: the follower-side client random policy type.
+pub use mpc_tls::ClientRandomCheck;
 
 use crate::{
     Error, Mpc, PROXY_STREAM_PREFIX, Proxy, Result,
@@ -158,7 +160,7 @@ impl<P> Verifier<state::CommitStart<P>> {
     /// Accepts the proposed protocol configuration.
     #[instrument(parent = &self.span, level = "info", skip_all, err)]
     pub async fn accept(self) -> Result<Verifier<state::CommitAccepted<P>>> {
-        self.accept_inner(None).await
+        self.accept_inner(None, None).await
     }
 
     /// GUARD patch: like [`Verifier::accept`], but MPC-TLS refuses the
@@ -168,17 +170,35 @@ impl<P> Verifier<state::CommitStart<P>> {
         self,
         client_random: [u8; 32],
     ) -> Result<Verifier<state::CommitAccepted<P>>> {
-        if matches!(self.state.config, TlsCommitConfig::Proxy(_)) {
-            const MSG: &str = "a fixed client random needs MPC-TLS; proxy-TLS cannot check it";
+        self.accept_with_client_random_policy(Some(client_random), None)
+            .await
+    }
+
+    /// GUARD patch: like [`Verifier::accept`], with an optional fixed client
+    /// random (see [`Verifier::accept_with_client_random`]) and an optional
+    /// policy `check` run on the prover's client random as soon as MPC-TLS
+    /// receives it, before the ClientHello reaches the server (an `Err`
+    /// fails the handshake). With neither, this is [`Verifier::accept`].
+    #[instrument(parent = &self.span, level = "info", skip_all, err)]
+    pub async fn accept_with_client_random_policy(
+        self,
+        client_random: Option<[u8; 32]>,
+        check: Option<ClientRandomCheck>,
+    ) -> Result<Verifier<state::CommitAccepted<P>>> {
+        if (client_random.is_some() || check.is_some())
+            && matches!(self.state.config, TlsCommitConfig::Proxy(_))
+        {
+            const MSG: &str = "a client random policy needs MPC-TLS; proxy-TLS cannot check it";
             self.reject(Some(MSG)).await?;
             return Err(Error::config().with_msg(MSG));
         }
-        self.accept_inner(Some(client_random)).await
+        self.accept_inner(client_random, check).await
     }
 
     async fn accept_inner(
         mut self,
         client_random: Option<[u8; 32]>,
+        check: Option<ClientRandomCheck>,
     ) -> Result<Verifier<state::CommitAccepted<P>>> {
         let mut ctx = self
             .ctx
@@ -191,7 +211,7 @@ impl<P> Verifier<state::CommitStart<P>> {
                 .with_source(e)
         })?;
 
-        let mut deps = VerifierDeps::new(&self.state.config, ctx, client_random);
+        let mut deps = VerifierDeps::new(&self.state.config, ctx, client_random, check);
         deps.setup().await?;
 
         debug!("setup complete");

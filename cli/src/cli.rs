@@ -200,6 +200,7 @@ impl TryFrom<NotaryArgs> for NotaryConfig {
                         max_session_age: args.guard_max_session_age,
                         expected_session_secs: args.guard_expected_session_secs,
                     },
+                    client_acks: None,
                 })
             }
         };

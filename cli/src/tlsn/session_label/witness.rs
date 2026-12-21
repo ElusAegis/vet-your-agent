@@ -905,6 +905,9 @@ pub struct Witness {
     /// Pre-filter cache.
     policies: Mutex<PolicyCache>,
     policy_ttl: Duration,
+    /// Session label v1.4: the log of counted host-signed requests (None:
+    /// v4 requests are refused).
+    pub log_v4: Option<Arc<super::client_acks::ClientAckLog>>,
     /// Pre-filter policy reads in flight.
     policy_slots: Semaphore,
     slot_wait: Duration,
@@ -999,6 +1002,7 @@ impl Witness {
             notaries: None,
             policies: Mutex::new(PolicyCache::new(WITNESS_POLICY_CACHE_MAX)),
             policy_ttl: WITNESS_POLICY_TTL,
+            log_v4: None,
             policy_slots: Semaphore::new(WITNESS_POLICY_CONCURRENCY),
             slot_wait: WITNESS_SLOT_WAIT,
         }
@@ -1033,6 +1037,12 @@ impl Witness {
 
     pub fn with_max_round_age(mut self, secs: u64) -> Self {
         self.max_round_age = secs;
+        self
+    }
+
+    /// Serve session label v1.4 (host-signed requests) with this log.
+    pub fn with_log_v4(mut self, log: Arc<super::client_acks::ClientAckLog>) -> Self {
+        self.log_v4 = Some(log);
         self
     }
 
@@ -1237,6 +1247,118 @@ impl Witness {
         tokio::task::spawn_blocking(move || log.record(&req2, &signer, &secret, now))
             .await
             .map_err(|e| anyhow!("witness log task: {e}"))?
+    }
+}
+
+impl Witness {
+    /// Session label v1.4 (guard `docs/session-witness-v4.md`): check a
+    /// host-signed `WitnessRequestV4`, count it per label and sign the ack.
+    /// Cheap checks first (chain, the host's ECDSA signature, this witness
+    /// among the targets, issuedAt within [`WITNESS_MAX_SKEW`]); an identical
+    /// request already counted is answered from the log; then the CACHED
+    /// policy (sessionHost, witness set) pre-filters; then the drand round
+    /// (BLS, fresh at issuedAt) and, at one block, sessionPolicy(),
+    /// witnessPolicy(), ackMode() == 1, paused() and nextSlot() decide.
+    pub async fn handle_v4(
+        &self,
+        req: &super::client_acks::ClientAckRequest,
+    ) -> Result<super::client_acks::ClientAck> {
+        use super::client_acks::ACK_MODE_CLIENT;
+        let log = self
+            .log_v4
+            .as_ref()
+            .context("this witness does not serve session label v1.4 (no --log-v4)")?;
+        let now = (self.clock)();
+        let me = self.signer.address;
+        if req.chain_id != self.chain_id {
+            bail!(
+                "chainId {} is not the witness's chain {}",
+                req.chain_id,
+                self.chain_id
+            );
+        }
+        req.verify()
+            .map_err(|e| anyhow!("bad WitnessRequestV4: {e:#}"))?;
+        if !req.targets.contains(&me) {
+            bail!(
+                "this witness {} is not among the request's targets",
+                hex0x(&me)
+            );
+        }
+        if req.issued_at.abs_diff(now) > WITNESS_MAX_SKEW {
+            bail!(
+                "issuedAt {} is more than {WITNESS_MAX_SKEW} s from the witness's clock {now}",
+                req.issued_at
+            );
+        }
+        if let Some(a) = log.counted(req) {
+            return Ok(a);
+        }
+        let check = |p: Option<SessionPolicy>, w: Option<WitnessPolicy>| -> Result<()> {
+            let p = p.with_context(|| format!("{} is not a GuardAccount", hex0x(&req.account)))?;
+            if p.session_host != req.host {
+                bail!("host {} is not the account's sessionHost", hex0x(&req.host));
+            }
+            let w = w.unwrap_or_default();
+            if !w.enabled() || !w.contains(&me) {
+                bail!(
+                    "this witness {} is not in the account's witness set",
+                    hex0x(&me)
+                );
+            }
+            if req.targets.len() < w.threshold as usize {
+                bail!(
+                    "{} targets, the account's threshold is {}",
+                    req.targets.len(),
+                    w.threshold
+                );
+            }
+            if let Some(t) = req.targets.iter().find(|t| !w.contains(t)) {
+                bail!("target {} is not in the account's witness set", hex0x(t));
+            }
+            Ok(())
+        };
+        let (p, w) = self.cached_policy(req.chain_id, &req.account).await?;
+        check(p, w)?;
+        let v = self.drand.verifier()?;
+        v.verify(req.drand_round, &req.drand_signature)
+            .map_err(|e| anyhow!("drand round {}: {e:#}", req.drand_round))?;
+        let rt = v.round_time(req.drand_round);
+        if rt > req.issued_at + WITNESS_MAX_SKEW
+            || req.issued_at.saturating_sub(rt) > self.max_round_age
+        {
+            bail!(
+                "drand round {} (time {rt}) is not fresh at issuedAt {}",
+                req.drand_round,
+                req.issued_at
+            );
+        }
+        let block = self.chain.block_number().await?;
+        let (p, w, slot, mode) = tokio::try_join!(
+            self.chain.session_policy(&req.account, block),
+            self.chain.witness_policy(&req.account, block),
+            self.chain.slot_state(&req.account, block),
+            self.chain.ack_mode(&req.account, block),
+        )?;
+        check(p, w)?;
+        if mode != ACK_MODE_CLIENT {
+            bail!("the account's ackMode() is {mode}, not client-bound acks ({ACK_MODE_CLIENT})");
+        }
+        if slot.paused {
+            bail!("account is paused");
+        }
+        if slot.next_slot != req.slot {
+            bail!(
+                "slot {} is not the account's nextSlot {}",
+                req.slot,
+                slot.next_slot
+            );
+        }
+        let (log, signer, secret, req2) =
+            (log.clone(), self.signer.clone(), self.secret, req.clone());
+        tokio::task::spawn_blocking(move || log.record(&req2, &signer, &secret, now))
+            .await
+            .map_err(|e| anyhow!("v4 witness log task: {e}"))?
     }
 }
 

@@ -22,7 +22,7 @@ connection began after drand round R was published, without trusting the notary'
 Stock tlsn draws the client random inside `MpcTlsLeader::alloc()` (`Random::new()`), and the follower
 takes whatever the leader sends in `Message::SetClientRandom`. Neither can be set from outside.
 
-## What changed (`guard-patch.diff`: 31 changed lines in tlsn-mpc-tls, 76 in tlsn, src only)
+## What changed (`guard-patch.diff`, src only; regenerate with `diff -ru upstream/crates/{mpc-tls,tlsn}/src vendor/...`)
 
 `tlsn-mpc-tls` (src only):
 - `Config` gains `client_random: Option<[u8; 32]>` (builder setter `client_random([u8; 32])`, default None).
@@ -38,6 +38,15 @@ takes whatever the leader sends in `Message::SetClientRandom`. Neither can be se
 - Proxy-TLS cannot fix or check the client random, so `commit_with_client_random` fails (config error) before
   sending anything when the protocol config is proxy-TLS, and `accept_with_client_random` rejects such a
   session (`reject(..)`, then a config error) instead of silently running it without the check.
+
+Session label v1.4 (client-bound witness acks, guard `docs/session-witness-v4.md`) adds an optional check:
+- `tlsn-mpc-tls`: `Config` gains `client_random_check: Option<ClientRandomCheck>` (a
+  `Fn(&[u8; 32]) -> Result<(), String>`, re-exported as `tlsn_mpc_tls::ClientRandomCheck`). The follower runs it on
+  `SetClientRandom`, before the leader's ClientHello reaches the server, and fails the handshake with
+  `"client random refused: <reason>"` if it errs. The notary uses it as a replay cache (refuse a client random
+  it has seen before); it holds no other GUARD logic.
+- `tlsn`: `Verifier<CommitStart<_>>::accept_with_client_random_policy(Option<[u8; 32]>, Option<ClientRandomCheck>)`;
+  `accept_with_client_random(cr)` is that with no check. Proxy-TLS is rejected when either is set.
 
 Without the new calls behaviour is byte-for-byte that of upstream (same wire protocol, same `VERSION`).
 

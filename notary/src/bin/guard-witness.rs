@@ -55,6 +55,9 @@
 //! attempt's request read off a feed cannot be replayed to the witnesses the
 //! notary missed (which would burn their count 1).
 
+use ai_passport::session_label::client_acks::{
+    ClientAckFeed, ClientAckLog, ClientAckReply, ClientAckRequest,
+};
 use ai_passport::session_label::witness::{
     share_secret, Precheck, WitnessReply, MAX_REQUEST_BYTES, WITNESS_FEED_MAX, WITNESS_SLOT_WAIT,
 };
@@ -97,6 +100,12 @@ struct Args {
     #[arg(long, env = "GUARD_WITNESS_LOG")]
     log: PathBuf,
     /// JSON-RPC endpoint of the accounts' chain
+    /// Session label v1.4 (client-bound acks): serve host-signed requests
+    /// (`POST /v1/witness/v4`) and count them in this separate fsync'ed log
+    /// (feed: `GET /v1/witness/v4/<chainId>/<account>/<slot>`). Without it
+    /// v4 requests are refused.
+    #[arg(long, env = "GUARD_WITNESS_LOG_V4")]
+    log_v4: Option<PathBuf>,
     #[arg(long, env = "GUARD_WITNESS_RPC")]
     rpc: String,
     /// drand chain info JSON (drand's /info) the notaries admit on
@@ -245,6 +254,15 @@ async fn main() -> Result<()> {
     if !a.any_notary {
         w = w.with_notaries(notaries.iter().copied());
     }
+    if let Some(p) = &a.log_v4 {
+        let l = ClientAckLog::open(p, signer.address)?;
+        info!(
+            "session label v1.4: v4 log {} with {} ack(s)",
+            p.display(),
+            l.len()
+        );
+        w = w.with_log_v4(Arc::new(l));
+    }
     let st = St {
         w: Arc::new(w),
         slots: Arc::new(Semaphore::new(64)),
@@ -257,6 +275,8 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/v1/witness", post(witness).get(list))
         .route("/v1/witness/{chain_id}/{account}/{slot}", get(one))
+        .route("/v1/witness/v4", post(witness_v4))
+        .route("/v1/witness/v4/{chain_id}/{account}/{slot}", get(one_v4))
         .route("/v1/stats", get(stats))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
@@ -360,6 +380,76 @@ async fn witness(
     }
 }
 
+/// POST /v1/witness/v4: a host-signed `WitnessRequestV4` (session label v1.4).
+async fn witness_v4(
+    State(st): State<St>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<ClientAckRequest>,
+) -> Response {
+    if !st.limit.allow(peer.ip()) {
+        return bad(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many requests from this peer".into(),
+        );
+    }
+    let label = req.label();
+    let permit = match st.slots.clone().try_acquire_owned() {
+        Ok(p) => Some(p),
+        Err(_) => tokio::time::timeout(WITNESS_SLOT_WAIT, st.slots.clone().acquire_owned())
+            .await
+            .ok()
+            .and_then(|r| r.ok()),
+    };
+    let Some(_p) = permit else {
+        return bad(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "witness busy, retry".into(),
+        );
+    };
+    match st.w.handle_v4(&req).await {
+        Ok(ack) => {
+            info!(
+                "counted v4 {label} for host {} (attempt {}, round {}): count {}",
+                hex0x(&req.host),
+                hex0x(&req.attempt_nonce),
+                req.drand_round,
+                ack.count
+            );
+            Json(ClientAckReply {
+                ok: true,
+                ack: Some(ack),
+                error: None,
+            })
+            .into_response()
+        }
+        Err(e) => {
+            st.refused.fetch_add(1, Ordering::Relaxed);
+            warn!("refused v4 {label}: {e:#}");
+            Json(ClientAckReply {
+                ok: false,
+                ack: None,
+                error: Some(format!("{e:#}")),
+            })
+            .into_response()
+        }
+    }
+}
+
+/// GET /v1/witness/v4/<chainId>/<account>/<slot>: every v4 ack for the label, newest first (the host's request
+/// signature withheld while the request is replayable).
+async fn one_v4(State(st): State<St>, Path((c, a, n)): Path<(String, String, String)>) -> Response {
+    let Some(log) = &st.w.log_v4 else {
+        return bad(StatusCode::NOT_FOUND, "no v4 log".into());
+    };
+    match format!("{c}:{a}:{n}").parse::<SessionLabel>() {
+        Ok(l) => Json(ClientAckFeed {
+            acks: log.feed_for(&l, unix_now()),
+        })
+        .into_response(),
+        Err(e) => bad(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
 /// GET /v1/witness?chainId=..&account=0x..[&limit=..]
 async fn list(State(st): State<St>, Query(q): Query<HashMap<String, String>>) -> Response {
     let Some(Ok(chain_id)) = q.get("chainId").map(|c| c.parse::<u64>()) else {
@@ -396,6 +486,7 @@ async fn stats(State(st): State<St>) -> Response {
         "witness": hex0x(&st.w.signer.address),
         "chainId": st.w.chain_id,
         "acks": st.w.log.len(),
+        "acksV4": st.w.log_v4.as_ref().map(|l| l.len()),
         "refused": st.refused.load(Ordering::Relaxed),
         "maxSkewSecs": ai_passport::session_label::witness::WITNESS_MAX_SKEW,
     }))

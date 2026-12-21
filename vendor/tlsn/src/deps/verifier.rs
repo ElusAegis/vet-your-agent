@@ -51,7 +51,12 @@ impl std::fmt::Debug for VerifierMpcDeps {
 }
 
 impl VerifierMpcDeps {
-    pub(crate) fn new(config: &MpcTlsConfig, ctx: Context, client_random: Option<[u8; 32]>) -> Self {
+    pub(crate) fn new(
+        config: &MpcTlsConfig,
+        ctx: Context,
+        client_random: Option<[u8; 32]>,
+        check: Option<mpc_tls::ClientRandomCheck>,
+    ) -> Self {
         let mut rng = rand::rng();
 
         let delta = Delta::random(&mut rng);
@@ -84,7 +89,7 @@ impl VerifierMpcDeps {
 
         let vm = Arc::new(Mutex::new(Deap::new(tlsn_deap::Role::Follower, mpc, zk)));
         let mpc_tls = MpcTlsFollower::new(
-            build_mpc_tls_config(config, client_random),
+            build_mpc_tls_config(config, client_random, check),
             ctx,
             vm.clone(),
             rcot_send,

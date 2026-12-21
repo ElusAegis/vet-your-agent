@@ -56,6 +56,10 @@ pub struct NotaryPolicy {
     /// attestation request. The same key is used for all of them.
     pub signatures: Vec<NotarySignature>,
     pub root_store: RootCertStore,
+    /// Session label v1.4 (optional): refuse any client random this notary
+    /// has taken part in before (checked inside MPC-TLS, before the
+    /// ClientHello reaches the server). `None`: upstream behaviour.
+    pub replay_cache: Option<std::sync::Arc<super::replay::ReplayCache>>,
 }
 
 /// The notary's attestation config. It keeps tlsn's default extension
@@ -113,11 +117,24 @@ pub async fn notarize<S: NotaryIo>(
                 verifier.reject(Some(&msg)).await?;
                 bail!(msg);
             }
-            match client_random {
-                // Vendored tlsn patch: the follower fails the handshake with
-                // "client random mismatch" on any other client random.
-                Some(cr) => verifier.accept_with_client_random(cr).await?.run().await?,
-                None => verifier.accept().await?.run().await?,
+            // Vendored tlsn patch: with a v1.2/v1.3 start the follower fails
+            // the handshake with "client random mismatch" on any other client
+            // random; with the v1.4 replay cache it refuses a client random
+            // seen before. Without either this is upstream `accept()`.
+            let check = policy.replay_cache.clone().map(|c| {
+                tlsn::verifier::ClientRandomCheck(std::sync::Arc::new(move |cr: &[u8; 32]| {
+                    c.check_and_insert(cr)
+                }))
+            });
+            match (client_random, check) {
+                (None, None) => verifier.accept().await?.run().await?,
+                (cr, check) => {
+                    verifier
+                        .accept_with_client_random_policy(cr, check)
+                        .await?
+                        .run()
+                        .await?
+                }
             }
         }
         VerifierCommitStart::Proxy(verifier) => {
@@ -219,6 +236,7 @@ mod tests {
             signing_key: [0x4e; 32],
             signatures: vec![NotarySignature::Secp256k1Eth],
             root_store: RootCertStore::empty(),
+            replay_cache: None,
         };
         let config = attestation_config(&policy).unwrap();
         let request = |extensions: serde_json::Value| -> AttestationRequest {

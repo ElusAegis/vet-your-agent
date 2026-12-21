@@ -78,6 +78,14 @@ struct Args {
     #[arg(long, env = "NOTARY_TLS_KEY", requires = "tls_cert")]
     tls_key: Option<PathBuf>,
 
+    /// Session label v1.4 (optional): refuse every MPC-TLS session whose TLS
+    /// client random this notary has seen before (the client randoms are
+    /// appended to this file, fsync'ed, before the session goes on; reloaded
+    /// on start). Checked inside MPC-TLS before the ClientHello reaches the
+    /// server. Needs no session log: v1.4 notaries run plain TLSNotary.
+    #[arg(long, env = "NOTARY_REPLAY_CACHE")]
+    replay_cache: Option<PathBuf>,
+
     /// GUARD session label v1.2: admit at most one session per
     /// (chainId, account, slot), only for the account's host and only for its
     /// current slot. Every stream must start with a host-signed GRD1 preamble.
@@ -237,6 +245,18 @@ async fn main() -> Result<()> {
             })
             .collect(),
         root_store: root_store()?,
+        replay_cache: match &args.replay_cache {
+            Some(p) => {
+                let c = ai_passport::replay::ReplayCache::open(p)?;
+                info!(
+                    "client random replay cache {} ({} entries): a client random is notarised at most once",
+                    p.display(),
+                    c.len()
+                );
+                Some(Arc::new(c))
+            }
+            None => None,
+        },
     });
 
     if args.session_log.is_some() && args.tls_cert.is_none() {

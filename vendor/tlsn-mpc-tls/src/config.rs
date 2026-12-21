@@ -67,6 +67,25 @@ pub struct Config {
     /// session if the leader's client random differs.
     #[builder(setter(strip_option))]
     pub(crate) client_random: Option<[u8; 32]>,
+    /// GUARD patch: a follower-side policy on the leader's client random
+    /// (e.g. "never the same client random twice"), run when the leader
+    /// sends it, before the ClientHello reaches the server.
+    #[builder(setter(strip_option))]
+    pub(crate) client_random_check: Option<ClientRandomCheck>,
+}
+
+/// GUARD patch: a follower-side policy on the leader's client random; an
+/// `Err` fails the handshake with that message.
+#[derive(Clone)]
+#[allow(clippy::type_complexity)]
+pub struct ClientRandomCheck(
+    pub std::sync::Arc<dyn Fn(&[u8; 32]) -> Result<(), String> + Send + Sync>,
+);
+
+impl std::fmt::Debug for ClientRandomCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClientRandomCheck")
+    }
 }
 
 impl Config {
@@ -116,9 +135,11 @@ impl ConfigBuilder {
         let prf = self.prf.unwrap_or(NetworkMode::Normal);
 
         let client_random = self.client_random.flatten();
+        let client_random_check = self.client_random_check.clone().flatten();
 
         Ok(Config {
             client_random,
+            client_random_check,
             defer_decryption,
             max_sent_records,
             max_sent,

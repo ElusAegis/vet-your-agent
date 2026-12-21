@@ -1,11 +1,12 @@
 use super::notary::{notarize, NotaryPolicy, NotarySignature};
 use super::roots::{extra_root_certs, root_store};
+use super::session_label::client_acks::ClientAckBundle;
 use super::session_label::drand::QUICKNET_PERIOD;
 use super::session_label::{
     hex0x, request_session_start, save_session_start, unix_now, SessionStart, REQUEST_VALIDITY,
 };
 use super::BoxedNotaryIo;
-use crate::config::notary::{NotaryConfig, NotaryMode};
+use crate::config::notary::{GuardSession, NotaryConfig, NotaryMode};
 use anyhow::{Context, Result};
 use dialoguer::console::style;
 use hyper::client::conn::http1::SendRequest;
@@ -32,6 +33,9 @@ pub struct ProverSession {
     pub signature: NotarySignature,
     /// The notary's signed SessionStart, when a GUARD label was admitted.
     pub session_start: Option<SessionStart>,
+    /// Session label v1.4: the host's ack bundle (its client random is the
+    /// ClientHello random), when the label used client-bound acks.
+    pub client_acks: Option<ClientAckBundle>,
 }
 
 pub async fn setup(
@@ -49,21 +53,41 @@ pub async fn setup(
         .context("Error building MPC-TLS configuration")?;
 
     // Connect to the notary and start a session over that connection.
-    let (notary_io, session_start) = connect_notary(nc).await?;
+    // v1.4: the host collects the witness acks BEFORE it connects to the
+    // notary and binds them into the client random (saved, fsync'ed).
+    let client_acks = match nc
+        .guard_session
+        .as_ref()
+        .filter(|g| g.client_acks.is_some())
+    {
+        Some(g) => Some(collect_client_acks(g).await?),
+        None => None,
+    };
+    let (notary_io, session_start) = match &client_acks {
+        Some(_) => (connect_notary_io(nc).await?, None),
+        None => connect_notary(nc).await?,
+    };
     let session = Session::new(notary_io);
     let (driver, mut handle) = session.split();
     let driver_task = tokio::spawn(driver);
 
     let new_prover = handle.new_prover(ProverConfig::builder().build()?)?;
-    let prover = match &session_start {
+    let prover = match (&session_start, &client_acks) {
         // v1.2: the ClientHello random is the notary's (vendored tlsn patch);
         // the notary refuses any other.
-        Some(start) => {
+        (Some(start), _) => {
             new_prover
                 .commit_with_client_random(mpc_config, start.checked_entropy()?.client_random)
                 .await
         }
-        None => new_prover.commit(mpc_config).await,
+        // v1.4: the host's, derived from drand and every target's ack; a
+        // plain notary takes it (with its replay cache, at most once).
+        (None, Some(b)) => {
+            new_prover
+                .commit_with_client_random(mpc_config, b.client_random)
+                .await
+        }
+        (None, None) => new_prover.commit(mpc_config).await,
     }
     .map_err(|e| notary_setup_error(nc, e.into()))?;
     debug!("Prover setup complete!");
@@ -101,6 +125,7 @@ pub async fn setup(
             server_name: domain.to_string(),
             signature: nc.signature,
             session_start,
+            client_acks,
         },
         request_sender,
     ))
@@ -199,6 +224,98 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<(BoxedNotaryIo, Option<Sess
     Ok((io, Some(start)))
 }
 
+/// Session label v1.4 (guard `docs/session-witness-v4.md`): take the latest
+/// drand round, choose the targets (the `k` lowest-address witnesses of the
+/// account that answer), sign a `WitnessRequestV4` with a fresh attempt
+/// nonce, collect EVERY target's count-1 ack, derive the client random and
+/// save the bundle (fsync'ed) before anything is sent to the notary. Without
+/// every target's ack the attempt is incomplete: the slot must not be
+/// retried (a second host-signed attempt is slashable); the host abandons it
+/// (`abandonSlot`) once the feeds show the attempt never completed. The
+/// failed request is saved next to the bundle (`client-acks-...-failed`).
+async fn collect_client_acks(g: &GuardSession) -> Result<ClientAckBundle> {
+    use super::session_label::chain::{ChainView, RpcChainView};
+    use super::session_label::client_acks::{ClientAckClient, ClientAckRequest, ACK_MODE_CLIENT};
+    use super::session_label::DrandClient;
+    let c = g.client_acks.as_ref().expect("checked by the caller");
+    if let Some(chain) = &g.drand_chain {
+        chain.check_test_beacon(
+            g.allow_test_beacon,
+            "--guard-allow-test-beacon (agent: --allow-test-beacon)",
+        )?;
+    }
+    let period = g.drand_chain.as_ref().map_or(QUICKNET_PERIOD, |c| c.period);
+    g.budget.check(period)?;
+    let chain = RpcChainView::new(&c.rpc_url)?;
+    let block = chain.block_number().await?;
+    let (wp, mode) = tokio::try_join!(
+        chain.witness_policy(&g.label.account, block),
+        chain.ack_mode(&g.label.account, block)
+    )?;
+    let wp = wp.unwrap_or_default();
+    anyhow::ensure!(
+        wp.enabled() && mode == ACK_MODE_CLIENT,
+        "account {} has no client-bound witness policy (threshold {}, ackMode {mode})",
+        hex0x(&g.label.account),
+        wp.threshold
+    );
+    let drand = DrandClient::connect(&c.drand_url, g.drand_chain.clone()).await?;
+    let beacon = drand.fetch(None).await.context("latest drand round")?;
+    let client = ClientAckClient::new(c.witnesses.clone(), c.timeout)?;
+    let targets = client.choose_targets(&wp).await?;
+    let nonce: [u8; 32] = rand::random();
+    let req = ClientAckRequest::sign(
+        &g.host_key,
+        &g.label,
+        beacon.round,
+        beacon.signature,
+        nonce,
+        targets,
+        unix_now(),
+    )?;
+    let t0 = std::time::Instant::now();
+    let acks = match client.collect(&req).await {
+        Ok(a) => a,
+        Err(e) => {
+            if let Some(dir) = &g.start_dir {
+                let p = dir.join(format!(
+                    "client-acks-{}-{}-{}-failed.json",
+                    g.label.chain_id,
+                    hex0x(&g.label.account),
+                    g.label.slot
+                ));
+                std::fs::create_dir_all(dir).ok();
+                std::fs::write(
+                    &p,
+                    serde_json::to_vec_pretty(
+                        &serde_json::json!({"request": req, "error": format!("{e:#}")}),
+                    )?,
+                )
+                .ok();
+            }
+            return Err(e.context(format!(
+                "GUARD v1.4 slot {}: the attempt is incomplete; do not retry this slot (a second attempt is                  slashable): abandon it (abandonSlot) once the targets' feeds show it never completed",
+                g.label
+            )));
+        }
+    };
+    let bundle = ClientAckBundle::new(req, acks)?;
+    info!(
+        "GUARD v1.4 {}: {} acks in {} ms (drand round {}, attempt {}), clientRandom {}",
+        g.label,
+        bundle.acks.len(),
+        t0.elapsed().as_millis(),
+        bundle.request.drand_round,
+        hex0x(&bundle.request.attempt_nonce),
+        hex0x(&bundle.client_random)
+    );
+    if let Some(dir) = &g.start_dir {
+        let p = bundle.save(dir)?;
+        debug!("client ack bundle saved to {}", p.display());
+    }
+    Ok(bundle)
+}
+
 /// How far behind startedAt the notary's drand round may be (prover check).
 const MAX_ROUND_LAG: u64 = 30;
 
@@ -257,6 +374,7 @@ fn setup_ephemeral_notary(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
         signing_key,
         signatures: vec![NotarySignature::Secp256k1, NotarySignature::Secp256k1Eth],
         root_store: root_store()?,
+        replay_cache: None,
     };
 
     tokio::spawn(async move {

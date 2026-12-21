@@ -71,6 +71,21 @@ pub struct GuardSession {
     /// Checked before the slot is requested: worst-case drand round age +
     /// expected session time must fit the attesters' `--max-session-age`.
     pub budget: crate::tlsn::session_label::SessionBudget,
+    /// Session label v1.4: the host collects the witness acks itself (no
+    /// GRD1 preamble; the notary runs plain TLSNotary).
+    pub client_acks: Option<ClientAcks>,
+}
+
+/// Session label v1.4 settings of the host.
+#[derive(Clone, Debug)]
+pub struct ClientAcks {
+    /// Witness endpoints (`0xADDRESS` -> base URL).
+    pub witnesses: std::collections::HashMap<[u8; 20], String>,
+    /// JSON-RPC of the account's chain (witnessPolicy(), ackMode()).
+    pub rpc_url: String,
+    /// drand HTTP API (the round the client random binds).
+    pub drand_url: String,
+    pub timeout: std::time::Duration,
 }
 
 impl NotaryConfig {

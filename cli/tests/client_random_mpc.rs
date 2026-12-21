@@ -146,6 +146,7 @@ fn policy() -> NotaryPolicy {
         signing_key: NOTARY_KEY,
         signatures: vec![NotarySignature::Secp256k1Eth],
         root_store: roots(),
+        replay_cache: None,
     }
 }
 
@@ -227,6 +228,7 @@ async fn run(
                 server_name: SERVER_DOMAIN.into(),
                 signature: NotarySignature::Secp256k1Eth,
                 session_start: Some(start.clone()),
+                client_acks: None,
             },
             Disclosure::Selective,
             &[],
@@ -320,4 +322,124 @@ async fn notary_client_random_ends_up_in_the_presentation() {
         ext.finished_at,
         t0.elapsed()
     );
+}
+
+/// Session label v1.4: a PLAIN notary (no admission, no GUARD extension)
+/// with the client random replay cache; the prover sets the client random.
+/// Returns the prover's and the notary's results.
+async fn run_plain(
+    cr: [u8; 32],
+    cache: Option<Arc<ai_passport::replay::ReplayCache>>,
+) -> (
+    Result<(tlsn::attestation::Attestation, tlsn::attestation::Secrets)>,
+    Result<()>,
+) {
+    let (prover_io, notary_io) = tokio::io::duplex(1 << 23);
+    let notary = tokio::spawn(async move {
+        let mut p = policy();
+        p.replay_cache = cache;
+        notarize(notary_io.compat(), &p, None).await
+    });
+    let prover = async {
+        let (driver, mut handle) =
+            Session::new(Box::new(prover_io.compat()) as Box<dyn ai_passport::notary::NotaryIo>)
+                .split();
+        let driver_task = tokio::spawn(driver);
+        let mpc = MpcTlsConfig::builder()
+            .max_sent_data(4096)
+            .max_recv_data(16384)
+            .max_recv_data_online(16384)
+            .build()?;
+        let prover = handle
+            .new_prover(ProverConfig::builder().build()?)?
+            .commit_with_client_random(mpc, cr)
+            .await?;
+        let (server_io, server_sock) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(tls_server(server_sock));
+        let tls = TlsClientConfig::builder()
+            .server_name(ServerName::Dns(SERVER_DOMAIN.try_into()?))
+            .root_store(roots())
+            .build()?;
+        let (conn, prover) = prover.connect(tls, server_io.compat())?;
+        let prover_task = tokio::spawn(prover.into_future());
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(conn.compat())).await?;
+        tokio::spawn(connection);
+        let resp = sender
+            .send_request(
+                hyper::Request::get("/guard")
+                    .header("host", SERVER_DOMAIN)
+                    .header("connection", "close")
+                    .body(String::new())?,
+            )
+            .await?;
+        let body = resp.into_body().collect().await?.to_bytes();
+        assert_eq!(body, BODY.as_bytes());
+        server.await??;
+        ai_passport::notarise::notarise_session(
+            ProverSession {
+                prover_task,
+                handle,
+                driver_task,
+                server_name: SERVER_DOMAIN.into(),
+                signature: NotarySignature::Secp256k1Eth,
+                session_start: None,
+                client_acks: None,
+            },
+            Disclosure::Selective,
+            &[],
+        )
+        .await
+    };
+    let p = tokio::time::timeout(std::time::Duration::from_secs(600), prover)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("prover timed out")));
+    let n = tokio::time::timeout(std::time::Duration::from_secs(60), notary)
+        .await
+        .map(|j| j.unwrap())
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("notary timed out")));
+    (p, n)
+}
+
+/// v1.4: the prover's (ack-bound) client random reaches the presentation
+/// through a plain notary; the same client random a second time is refused by
+/// the notary's replay cache inside MPC-TLS (before the ClientHello reaches
+/// the server); without the cache the plain notary attests it again (the
+/// residual the spec names).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_notary_replay_cache_refuses_a_repeated_client_random() {
+    let dir = std::env::temp_dir().join(format!("guard-v4-replay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = Arc::new(ai_passport::replay::ReplayCache::open(&dir.join("cr.txt")).unwrap());
+    let cr = [0x22; 32];
+    let (p, n) = run_plain(cr, Some(cache.clone())).await;
+    let (attestation, secrets) = p.unwrap();
+    n.unwrap();
+    assert_eq!(
+        attestation.body.extensions().count(),
+        0,
+        "a plain notary adds no extension"
+    );
+    let provider = CryptoProvider::default();
+    let mut pb = attestation.presentation_builder(&provider);
+    pb.identity_proof(secrets.identity_proof());
+    let presentation: Presentation = pb.build().unwrap();
+    assert_eq!(presentation_client_random(&presentation).unwrap(), Some(cr));
+
+    let (p, n) = run_plain(cr, Some(cache.clone())).await;
+    let n = format!("{:#}", n.unwrap_err());
+    println!(
+        "second session: notary {n}; prover {:#}",
+        p.as_ref().err().unwrap()
+    );
+    assert!(p.is_err());
+    assert!(n.contains(ai_passport::replay::REPLAYED), "{n}");
+    assert_eq!(cache.len(), 1);
+
+    // Without the cache: upstream behaviour, notarised again.
+    let (p, n) = run_plain(cr, None).await;
+    p.unwrap();
+    n.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
 }

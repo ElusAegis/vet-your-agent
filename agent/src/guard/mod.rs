@@ -40,6 +40,7 @@ use crate::guard::request::{presentation_problems, ApiShape};
 use crate::portfolio::PortfolioState;
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
+use ai_passport::session_label::client_acks::ClientAckBundle;
 use ai_passport::session_label::drand::QUICKNET_PERIOD;
 use ai_passport::session_label::{
     self, ChainInfo, SessionBudget, SessionExtension, SessionLabel, SessionSigner, SessionStart,
@@ -562,6 +563,7 @@ impl Run<'_> {
                     drand_chain: s.drand_chain.clone(),
                     allow_test_beacon: s.allow_test_beacon,
                     budget: session_budget(s),
+                    client_acks: s.client_acks.clone(),
                 });
                 AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
             }
@@ -570,7 +572,7 @@ impl Run<'_> {
         let presentations = match with_input_source(source, prover.run(&config)).await {
             Ok(p) => p,
             Err(e) => {
-                if let (Some(label), Some(hk)) = (label, &self.host_key) {
+                if let (Some(label), Some(hk), None) = (label, &self.host_key, &s.client_acks) {
                     self.after_failed_session(&slot_dir, &label, &hk.address, &e)
                         .await;
                 }
@@ -622,7 +624,30 @@ impl Run<'_> {
             &user,
         ));
         problems.extend(check_session_time(&ctx, summary.time, freshness));
-        let session_start = match label {
+        // v1.4: the host's ack bundle instead of a notary SessionStart.
+        let client_acks = match (label, &s.client_acks) {
+            (Some(label), Some(_)) => {
+                let host = self.host_key.as_ref().context("host key")?.address;
+                let c = check_client_acks(
+                    &slot_dir,
+                    &label,
+                    &host,
+                    &summary,
+                    s.drand_chain.as_ref(),
+                    s.allow_test_beacon,
+                    s.max_session_age,
+                )?;
+                problems.extend(c.problems.iter().cloned());
+                if label != own_label {
+                    problems.push(format!(
+                        "session label {label} is not this slot's ({own_label}): an attester refuses it"
+                    ));
+                }
+                Some(c)
+            }
+            _ => None,
+        };
+        let session_start = match label.filter(|_| s.client_acks.is_none()) {
             Some(label) => {
                 let host = self.host_key.as_ref().context("host key")?.address;
                 // The prover saved it on admission; if that failed, the feed has it.
@@ -755,6 +780,18 @@ impl Run<'_> {
                     "toolSeed": st.tool_seed().ok().map(|x| hex0x(&x)),
                 })
             }),
+            // v1.4: the host's ack bundle (what the attesters check, and the
+            // evidence for reportClientAckAbort if this outcome never lands).
+            "clientAcks": client_acks.as_ref().map(|c| json!({
+                "file": ClientAckBundle::file_name(&c.bundle.request.label()),
+                "attemptNonce": hex0x(&c.bundle.request.attempt_nonce),
+                "targets": c.bundle.request.targets.iter().map(|t| hex0x(t)).collect::<Vec<_>>(),
+                "drandRound": c.bundle.request.drand_round,
+                "issuedAt": c.bundle.request.issued_at,
+                "ackDigest": hex0x(&c.bundle.ack_digest),
+                "clientRandom": hex0x(&c.bundle.client_random),
+                "roundTime": c.round_time,
+            })),
             "presentations": presentations.iter().map(|p| rel(p)).collect::<Vec<_>>(),
             "guardBlock": block_text,
             "envelope": envelope,
@@ -1140,6 +1177,85 @@ fn check_session_start(
     Ok(SessionCheck {
         start,
         ext,
+        round_time,
+        problems,
+    })
+}
+
+/// What [`check_client_acks`] found.
+struct ClientAckCheck {
+    bundle: ClientAckBundle,
+    round_time: Option<u64>,
+    problems: Vec<String>,
+}
+
+/// Session label v1.4: read the ack bundle the prover saved and check it
+/// against the presentation as an attester would: label and host, every
+/// target's count-1 ack with one attempt nonce, the client random recomputed
+/// and equal to the TLS handshake's, no `guard.session` extension (a plain
+/// notary adds none), and with `drand` the round's signature and
+/// roundTime(R) <= connection time <= roundTime(R) + `max_age`.
+fn check_client_acks(
+    slot_dir: &Path,
+    label: &SessionLabel,
+    host: &[u8; 20],
+    summary: &PresentationSummary,
+    drand: Option<&ChainInfo>,
+    allow_test_beacon: bool,
+    max_age: u64,
+) -> Result<ClientAckCheck> {
+    let path = slot_dir.join(ClientAckBundle::file_name(label));
+    let bundle: ClientAckBundle = serde_json::from_str(
+        &std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?,
+    )
+    .with_context(|| format!("decoding {}", path.display()))?;
+    let mut problems = Vec::new();
+    if bundle.request.label() != *label || bundle.request.host != *host {
+        problems.push(format!(
+            "ack bundle is for {} host {}, not {label} host {}",
+            bundle.request.label(),
+            hex0x(&bundle.request.host),
+            hex0x(host)
+        ));
+    }
+    if let Err(e) = bundle.check_self() {
+        problems.push(format!("ack bundle: {e:#}"));
+    }
+    if !summary.guard_sessions.is_empty() {
+        problems.push("a v1.4 session carries a guard.session extension".into());
+    }
+    match summary.client_random {
+        Some(cr) if cr == bundle.client_random => {}
+        Some(cr) => problems.push(format!(
+            "the TLS handshake's client random {} is not the acks' {}",
+            hex0x(&cr),
+            hex0x(&bundle.client_random)
+        )),
+        None => problems.push("presentation has no server identity proof (client random)".into()),
+    }
+    let mut round_time = None;
+    if let Some(chain) = drand {
+        if chain.is_local_test_beacon() && !allow_test_beacon {
+            problems.push(format!(
+                "drand chain {} is the public local test beacon (--allow-test-beacon: tests only)",
+                chain.hash
+            ));
+        }
+        match bundle.verify_drand(chain) {
+            Ok(rt) => {
+                round_time = Some(rt);
+                let t = summary.time;
+                if rt > t || t - rt > max_age {
+                    problems.push(format!(
+                        "connection time {t} is not within drand round time {rt} .. +{max_age} s"
+                    ));
+                }
+            }
+            Err(e) => problems.push(format!("drand round {}: {e:#}", bundle.request.drand_round)),
+        }
+    }
+    Ok(ClientAckCheck {
+        bundle,
         round_time,
         problems,
     })

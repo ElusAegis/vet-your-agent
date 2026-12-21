@@ -96,6 +96,12 @@ pub trait ChainView: Send + Sync {
         Ok(None)
     }
 
+    /// `ackMode()` at `block` (session label v1.4: 1 = client-bound acks);
+    /// 0 when the account has no such function. Default: 0.
+    async fn ack_mode(&self, _account: &[u8; 20], _block: u64) -> Result<u8> {
+        Ok(0)
+    }
+
     /// Everything at the latest block (tests, tools).
     async fn account_state(&self, account: &[u8; 20]) -> Result<AccountState> {
         let block = self.block_number().await?;
@@ -119,6 +125,7 @@ pub const SESSION_POLICY_SIG: &str = "sessionPolicy()";
 pub const NEXT_SLOT_SIG: &str = "nextSlot()";
 pub const PAUSED_SIG: &str = "paused()";
 pub const WITNESS_POLICY_SIG: &str = "witnessPolicy()";
+pub const ACK_MODE_SIG: &str = "ackMode()";
 
 fn word(b: &[u8], i: usize) -> Result<&[u8]> {
     b.get(i * 32..(i + 1) * 32)
@@ -327,6 +334,20 @@ impl ChainView for RpcChainView {
                     .is_some_and(NodeError::is_revert) =>
             {
                 Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn ack_mode(&self, account: &[u8; 20], block: u64) -> Result<u8> {
+        match self.call(account, ACK_MODE_SIG, block).await {
+            Ok(b) if b.is_empty() => Ok(0),
+            Ok(b) => Ok(decode_u64(&b).context("ackMode()")?.min(255) as u8),
+            Err(e)
+                if e.downcast_ref::<NodeError>()
+                    .is_some_and(NodeError::is_revert) =>
+            {
+                Ok(0)
             }
             Err(e) => Err(e),
         }

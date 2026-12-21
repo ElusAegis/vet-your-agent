@@ -237,6 +237,14 @@ impl MpcTlsFollower {
                         )));
                     }
 
+                    // GUARD patch: the follower's own policy (e.g. a replay
+                    // cache), before the ClientHello reaches the server.
+                    if let Some(check) = &self.config.client_random_check {
+                        (check.0)(&random).map_err(|e| {
+                            MpcTlsError::hs(format!("client random refused: {e}"))
+                        })?;
+                    }
+
                     prf.set_client_random(random);
                     client_random = Some(random);
                 }

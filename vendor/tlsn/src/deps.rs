@@ -43,9 +43,14 @@ pub(crate) enum VerifierDeps {
 }
 
 impl VerifierDeps {
-    pub(crate) fn new(config: &TlsCommitConfig, ctx: Context, client_random: Option<[u8; 32]>) -> Self {
+    pub(crate) fn new(
+        config: &TlsCommitConfig,
+        ctx: Context,
+        client_random: Option<[u8; 32]>,
+        check: Option<mpc_tls::ClientRandomCheck>,
+    ) -> Self {
         match config {
-            TlsCommitConfig::Mpc(config) => Self::Mpc(VerifierMpcDeps::new(config, ctx, client_random)),
+            TlsCommitConfig::Mpc(config) => Self::Mpc(VerifierMpcDeps::new(config, ctx, client_random, check)),
             TlsCommitConfig::Proxy(config) => Self::Proxy(VerifierProxyDeps::new(config, ctx)),
             _ => unreachable!("unknown TLS commit config variant"),
         }
@@ -59,8 +64,17 @@ impl VerifierDeps {
     }
 }
 
-fn build_mpc_tls_config(config: &MpcTlsConfig, client_random: Option<[u8; 32]>) -> mpc_tls::Config {
+fn build_mpc_tls_config(
+    config: &MpcTlsConfig,
+    client_random: Option<[u8; 32]>,
+    check: Option<mpc_tls::ClientRandomCheck>,
+) -> mpc_tls::Config {
     let mut builder = mpc_tls::Config::builder();
+
+    // GUARD patch: follower only: its own policy on the leader's random.
+    if let Some(check) = check {
+        builder.client_random_check(check);
+    }
 
     // GUARD patch: leader: the ClientHello random; follower: the expected one.
     if let Some(client_random) = client_random {
