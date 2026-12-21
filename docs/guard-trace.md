@@ -23,21 +23,30 @@ changes (same message, same manifest, a `memory` key in the reply is refused).
    only for the root the chain shows), else from the latest
    `MemoryWritten(account, slot, root, bytes)` log up to the pinned block
    (searched from `[guard] trace_logs_from_block`, default 0), which is then
-   stored. If neither matches the root (e.g. root reset by `setMemoryRoot`),
+   stored. The root's reset, `TraceVerifier.setMemory(bytes)`, is logged the
+   same way (`MemoryWritten` with `slot = type(uint64).max`) and is taken like
+   any other write: the latest matching log wins. If neither matches the root
+   (e.g. an RPC with incomplete logs or a too late `trace_logs_from_block`),
    the slot fails with an explicit error.
 4. **`chain.read` steps.** `eth_call(target, data)` at the pinned block; the
    raw return data is `seen`. The contract re-runs the call at execution and
    compares the checked words within `toleranceBps`.
-5. **`oracle` steps.** `POST <url>/observe {"chainId","account","slot","step","name","source"}`
-   to every `--observe-witness` URL; an answer is kept if its EIP-712
+5. **`oracle` steps.** `POST <url>/observe {"chainId","account","slot","step","name","source","hostSignature"}`
+   to every `--observe-witness` URL. `hostSignature` is the account's
+   sessionHost key (`[guard] host_key_env`, default the session label's)
+   signing the EIP-712 `ObserveRequest(address account,uint64 slot,uint32
+   step,bytes32 toolId,bytes32 inputHash)`, domain `{name "GUARD Trace",
+   version "1", chainId}`; trace mode with an oracle step needs that key even
+   without the session label. An answer is kept if its EIP-712
    `ToolObservation` signature recovers to the claimed witness, the witness is
    in `oracleSet(account)` (read at the pinned block), and
    `notBefore - maxObservationAge <= observedAt <= deadline`. At least `k`
    (the set's threshold) are needed; they are listed by ascending witness and
    the lower median is the step's value.
 6. **Head and prompt.** `traceHead = h_n` goes into the GUARD-CONTEXT
-   `inputCommitment=` field. The user message is: the context line, a blank
-   line, the rendered block, a blank line, then the usual slot text and menu
+   `inputCommitment=` field. The user message is exactly
+   `<GUARD-CONTEXT line>\n\n<block>\n\n<rest>` (attesters check this
+   placement and that the block occurs once): the rest is the usual slot text and menu
    (the host's own tool data sections are left out: the trace is the data),
    plus a paragraph telling the model it may add `"memory": "<text>"` (at
    most `min(aid maxBytes, verifier maxMemoryBytes)` bytes) to its guard block.
@@ -74,10 +83,14 @@ memory up to 1024 bytes. Replace the placeholder addresses with the deployed
 ones (`0x..f1` MockOracle, `0x..c1` USDC, `0x..e1` WETH).
 
 Formats: `uint`, `int` (sets the word's `signedMask` bit), `units(d)`,
-`price_sqrtx96(d0,d1)` (token1 per token0, exact 512-bit arithmetic). Words
-render in the order listed. Step names are `[A-Za-z0-9_.-]`, 1 to 128 bytes.
-An oracle step's value is a signed `int256`, so its format is `uint`, `int` or
-`units(d)`.
+`price_sqrtx96(d0,d1)` (token1 per token0, `trunc(w^2 * 10^d0 * 10^6 /
+(2^192 * 10^d1))`, exact big-integer arithmetic) and `price_sqrtx96_inv(d0,d1)`
+(token0 per token1, `trunc(2^192 * 10^d1 * 10^6 / (w^2 * 10^d0))`; `w = 0` is
+an error). Words render in the order listed. Step names are `[A-Za-z0-9_.-]`,
+1 to 128 bytes. An oracle step's value is a signed `int256`, so its format is
+`uint`, `int` or `units(d)` (the price formats are refused; a negative value
+in `uint` is an error, and a negative value whose scaled `S` truncates to 0
+renders `0.000000`, no sign).
 
 ### A mainnet-fork backtest needs only AID entries
 
@@ -94,8 +107,9 @@ Uniswap v3 `slot0()` and ERC-20 balances, on an anvil fork at a past block:
 
 (WETH/USDT 0.05 % pool: WETH is token0, so `price_sqrtx96(18,6)` is USDT per
 WETH; word 1 is the tick.) For a pool whose token0 is the stablecoin (USDC/WETH
-`0x88e6A0c2...5640`) the format gives WETH per USDC, about `0.000400` with six
-fractional digits: too coarse to trade on (see "Open points").
+`0x88e6A0c2...5640`), `price_sqrtx96(6,18)` would give WETH per USDC (about
+`0.000400`, too coarse); use `price_sqrtx96_inv(6,18)` for USDC per WETH
+(about `2500.000000`).
 
 ## Witness `/observe`
 
@@ -108,13 +122,22 @@ guard-witness --key 0x.. --log w1.log --rpc http://127.0.0.1:8545 --drand-chain 
   default. A prefix not ending in `/` must be followed by `/`, `?`, `#` or the
   end (`https://api.example.org` does not allow `https://api.example.org.evil`).
   Redirects are not followed; bodies over 256 KiB are refused.
-- The number at the JSON pointer is taken in its shortest round-trip decimal
-  form and scaled with exact decimal arithmetic (`2500.12 * 1e8 =
-  250012000000`, never a float product), truncated towards zero to `int256`.
-- One observation per `(chainId, account, slot, step)`, appended to
+- Every request must carry `hostSignature` (above). The witness computes
+  `toolId = keccak256(name)` and `inputHash = keccak256(source)` itself,
+  recovers the signer and, over `--rpc` at one block, requires it to be the
+  account's `sessionPolicy().sessionHost` (so nobody else can spend a step's
+  observation first, with a wrong source or too early). `--observe-any-host`
+  (TEST ONLY) accepts any signer.
+- The number at the JSON pointer is scaled with exact decimal arithmetic on
+  its literal text in the response (serde_json `RawValue`; the pointer is
+  walked over raw values, duplicate keys: last wins), never through a float:
+  `2500.12 * 1e8 = 250012000000`, and a literal with more digits than an f64
+  holds keeps them all. Truncated towards zero to `int256`.
+- One observation per `(chainId, account, slot, step, toolId, inputHash)`, appended to
   `--observe-log` (default `<log>.observations`, fsync'ed, `flock`ed,
-  signature-checked on start) before it is returned; a repeat returns it
-  unchanged, and concurrent requests for one step are serialised.
+  signature-checked on start) before it is returned; a repeat (any valid
+  hostSignature) returns it unchanged, and concurrent requests for one key
+  are serialised.
 - Unless `--observe-any-slot`, `slot` must be the account's `nextSlot()`.
 
 `guard-price-stub [--listen 127.0.0.1:7070] [--usd 2500.12]` serves
@@ -141,8 +164,8 @@ and always writes `"memory": "slot <n>: saw price <p>, did <id|nothing>"`.
 
 ## Open points
 
-- The spec says "after the GUARD-CONTEXT line"; the agent puts one blank line
-  between the context line and the block and one after it.
-- A negative value that truncates to zero renders as `0.000000` (no sign).
-- `price_sqrtx96` gives only token1 per token0 with 6 fractional digits; an
-  inverse format (or more digits) is needed for stablecoin-token0 pools.
+- The memory text is rendered inside the block as a JSON string, which does not
+  escape `GUARD-TRACE-BEGIN` / `GUARD-TRACE-END`: a memory containing either
+  marker would make every later slot fail the "block exactly once" check
+  until the root resets it with `setMemory`. The agent treats such a reply as a
+  problem (the slot is rejected); attesters do not check it at write time.

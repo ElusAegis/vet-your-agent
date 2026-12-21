@@ -2,10 +2,22 @@
 //! and 8): the witness side of an `oracle` step, shared with the agent.
 //!
 //! A witness answers `POST /observe {"chainId", "account", "slot", "step",
-//! "name", "source"}`: it fetches `source` (`GET <url>#<json-pointer>*<scale>`)
-//! only if the URL starts with one of its allowed prefixes, takes the JSON
-//! number at the pointer, multiplies it by `scale` (a power of ten),
-//! truncates towards zero to `int256`, and signs the EIP-712
+//! "name", "source", "hostSignature"}`. `hostSignature` is the account's
+//! `sessionHost` signing the EIP-712
+//!
+//! ```text
+//! ObserveRequest(address account,uint64 slot,uint32 step,bytes32 toolId,bytes32 inputHash)
+//! ```
+//!
+//! (same domain as below), so only the host can spend a step's observation:
+//! nobody else can stall a slot by asking first with a wrong source or too
+//! early. The witness computes `toolId` and `inputHash` itself from `name`
+//! and `source`, recovers the signer and (over RPC, at one block) checks it
+//! is `sessionPolicy().sessionHost` and that `slot == nextSlot()`. It then
+//! fetches `source` (`GET <url>#<json-pointer>*<scale>`) only if the URL
+//! starts with one of its allowed prefixes, takes the JSON number at the
+//! pointer, multiplies it by `scale` (a power of ten), truncates towards zero
+//! to `int256`, and signs the EIP-712
 //!
 //! ```text
 //! ToolObservation(address account,uint64 slot,uint32 step,bytes32 toolId,bytes32 inputHash,int256 value,uint64 observedAt)
@@ -13,14 +25,17 @@
 //! toolId = keccak256(bytes(name)), inputHash = keccak256(bytes(source))
 //! ```
 //!
-//! It signs **at most one** observation per `(chainId, account, slot, step)`:
-//! the observation is appended to an fsync'ed log before it is returned, and
-//! a repeat request returns the stored one unchanged (no value shopping).
+//! It signs **at most one** observation per
+//! `(chainId, account, slot, step, toolId, inputHash)`: the observation is
+//! appended to an fsync'ed log before it is returned, and a repeat request
+//! returns the stored one unchanged (no value shopping; the signature must
+//! still recover, but the sessionHost is checked only for the first).
 //!
-//! Numbers: the JSON number is taken in its shortest round-trip decimal form
-//! (`serde_json`'s `Display`; exact for integers and for decimals with up to
-//! 15 significant digits, as an API writes them) and scaled with exact
-//! decimal arithmetic, never through a float product.
+//! Numbers: the scaling is exact decimal arithmetic on the number's literal
+//! text as it appears in the response (`serde_json`'s `RawValue`; the JSON
+//! pointer is walked over raw values), never through a float: `2500.12*1e8 =
+//! 250012000000`, and `0.1000000000000000055511151231257827` keeps all its
+//! digits.
 
 use super::{hex0x, keccak256, parse_address, recover, unix_now, ChainView, SessionSigner};
 use anyhow::{anyhow, bail, Context, Result};
@@ -36,6 +51,8 @@ use std::time::Duration;
 pub const TRACE_DOMAIN_NAME: &str = "GUARD Trace";
 pub const TRACE_DOMAIN_VERSION: &str = "1";
 pub const OBSERVATION_TYPE: &str = "ToolObservation(address account,uint64 slot,uint32 step,bytes32 toolId,bytes32 inputHash,int256 value,uint64 observedAt)";
+pub const OBSERVE_REQUEST_TYPE: &str =
+    "ObserveRequest(address account,uint64 slot,uint32 step,bytes32 toolId,bytes32 inputHash)";
 const DOMAIN_TYPE: &str = "EIP712Domain(string name,string version,uint256 chainId)";
 
 /// Largest `/observe` request body the witness reads.
@@ -266,6 +283,31 @@ pub fn observation_digest(
     keccak256(&m)
 }
 
+/// The EIP-712 digest the account's sessionHost signs for one `/observe`
+/// request (`hostSignature`).
+pub fn observe_request_digest(
+    chain_id: u64,
+    account: &[u8; 20],
+    slot: u64,
+    step: u32,
+    tool_id: &[u8; 32],
+    input_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut enc = Vec::with_capacity(6 * 32);
+    enc.extend_from_slice(&keccak256(OBSERVE_REQUEST_TYPE.as_bytes()));
+    enc.extend_from_slice(&addr_word(account));
+    enc.extend_from_slice(&u64_word(slot));
+    enc.extend_from_slice(&u64_word(step as u64));
+    enc.extend_from_slice(tool_id);
+    enc.extend_from_slice(input_hash);
+    let struct_hash = keccak256(&enc);
+    let mut m = Vec::with_capacity(66);
+    m.extend_from_slice(b"\x19\x01");
+    m.extend_from_slice(&trace_domain_separator(chain_id));
+    m.extend_from_slice(&struct_hash);
+    keccak256(&m)
+}
+
 // ================================================================ source
 
 /// A parsed oracle `source`: `GET <url>#<json-pointer>*<scale>`.
@@ -328,12 +370,6 @@ pub fn parse_scale(s: &str) -> Result<u32> {
         bail!("scale 1e{e} is above 1e{MAX_SCALE_EXP}");
     }
     Ok(e)
-}
-
-/// `trunc(n * 10^exp)` as `int256`, with exact decimal arithmetic on `n`'s
-/// shortest round-trip decimal form.
-pub fn scale_number(n: &serde_json::Number, exp: u32) -> Result<Int256> {
-    scale_decimal(&n.to_string(), exp)
 }
 
 /// `trunc(x * 10^exp)` for a JSON-style decimal `x` (`-?d+(.d+)?([eE][+-]?d+)?`).
@@ -431,20 +467,61 @@ pub async fn fetch_source(http: &reqwest::Client, src: &OracleSource) -> Result<
     value_at(&body, src)
 }
 
-/// The scaled number at `src.pointer` in the JSON document `body`.
+/// The scaled number at `src.pointer` in the JSON document `body`, scaled
+/// from the number's literal text in `body` (exact).
 pub fn value_at(body: &[u8], src: &OracleSource) -> Result<Int256> {
-    let doc: serde_json::Value =
-        serde_json::from_slice(body).with_context(|| format!("{}: not JSON", src.url))?;
-    let v = doc
-        .pointer(&src.pointer)
-        .with_context(|| format!("{}: nothing at JSON pointer '{}'", src.url, src.pointer))?;
-    let n = v.as_number().with_context(|| {
-        format!(
-            "{}: the value at '{}' is not a JSON number ({v})",
-            src.url, src.pointer
+    let text = std::str::from_utf8(body).with_context(|| format!("{}: not UTF-8", src.url))?;
+    let raw = raw_at(text, &src.pointer)
+        .with_context(|| format!("{}: JSON pointer '{}'", src.url, src.pointer))?;
+    let lit = raw.get().trim();
+    // Only a JSON number (not a string, bool, null, object or array).
+    serde_json::from_str::<serde_json::Number>(lit).map_err(|_| {
+        anyhow!(
+            "{}: the value at '{}' is not a JSON number ({})",
+            src.url,
+            src.pointer,
+            lit.chars().take(80).collect::<String>()
         )
     })?;
-    scale_number(n, src.scale_exp)
+    scale_decimal(lit, src.scale_exp)
+}
+
+/// The raw JSON value at an RFC 6901 `pointer` in `doc` (duplicate object
+/// keys: the last wins, as in `serde_json::Value`).
+fn raw_at<'a>(doc: &'a str, pointer: &str) -> Result<&'a serde_json::value::RawValue> {
+    use serde_json::value::RawValue;
+    let mut cur: &'a RawValue = serde_json::from_str(doc).context("not JSON")?;
+    if pointer.is_empty() {
+        return Ok(cur);
+    }
+    let tokens = pointer
+        .strip_prefix('/')
+        .context("the pointer must be empty or start with '/'")?;
+    for tok in tokens.split('/') {
+        let key = tok.replace("~1", "/").replace("~0", "~");
+        let t = cur.get().trim_start();
+        cur = if t.starts_with('{') {
+            let m: HashMap<String, &'a RawValue> =
+                serde_json::from_str(cur.get()).context("malformed object")?;
+            *m.get(&key)
+                .with_context(|| format!("nothing at key '{key}'"))?
+        } else if t.starts_with('[') {
+            let a: Vec<&'a RawValue> =
+                serde_json::from_str(cur.get()).context("malformed array")?;
+            if key.is_empty()
+                || !key.bytes().all(|c| c.is_ascii_digit())
+                || (key.len() > 1 && key.starts_with('0'))
+            {
+                bail!("'{key}' is not an array index");
+            }
+            let i: usize = key.parse().context("array index")?;
+            *a.get(i)
+                .with_context(|| format!("index {i} beyond the array"))?
+        } else {
+            bail!("nothing at '{key}': not an object or array");
+        };
+    }
+    Ok(cur)
 }
 
 // ================================================================ wire types
@@ -492,6 +569,11 @@ pub struct ObserveRequest {
     pub name: String,
     /// The AID oracle source (`inputHash = keccak256(source)`).
     pub source: String,
+    /// `0x` + 65-byte signature of the account's sessionHost over
+    /// [`observe_request_digest`] (required; `default` only so that
+    /// observation logs written before it existed still load).
+    #[serde(default)]
+    pub host_signature: String,
 }
 
 impl ObserveRequest {
@@ -503,8 +585,43 @@ impl ObserveRequest {
         keccak256(self.source.as_bytes())
     }
 
+    /// The digest the host signs ([`observe_request_digest`]).
+    pub fn host_digest(&self) -> [u8; 32] {
+        observe_request_digest(
+            self.chain_id,
+            &self.account,
+            self.slot,
+            self.step,
+            &self.tool_id(),
+            &self.input_hash(),
+        )
+    }
+
+    /// Fill `host_signature` with `host`'s signature.
+    pub fn sign_as_host(&mut self, host: &SessionSigner) -> Result<()> {
+        self.host_signature = hex0x(&host.sign_digest(&self.host_digest())?);
+        Ok(())
+    }
+
+    /// The address `host_signature` recovers to.
+    pub fn host(&self) -> Result<[u8; 20]> {
+        if self.host_signature.is_empty() {
+            bail!("hostSignature is required (the account's sessionHost signs ObserveRequest)");
+        }
+        let sig = hex::decode(self.host_signature.trim_start_matches("0x"))
+            .context("hostSignature hex")?;
+        recover(&self.host_digest(), &sig).context("hostSignature")
+    }
+
     fn key(&self) -> ObsKey {
-        (self.chain_id, self.account, self.slot, self.step)
+        (
+            self.chain_id,
+            self.account,
+            self.slot,
+            self.step,
+            self.tool_id(),
+            self.input_hash(),
+        )
     }
 }
 
@@ -549,7 +666,8 @@ impl Observation {
 
 // ================================================================ log
 
-type ObsKey = (u64, [u8; 20], u64, u32);
+/// `(chainId, account, slot, step, toolId, inputHash)`.
+type ObsKey = (u64, [u8; 20], u64, u32, [u8; 32], [u8; 32]);
 
 /// One logged observation: the request and what was signed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -577,7 +695,7 @@ struct ObsWriter {
 }
 
 /// The witness's append-only, fsync'ed log of signed observations: one per
-/// `(chainId, account, slot, step)` (SAFETY-CRITICAL like the ack log: a
+/// `(chainId, account, slot, step, toolId, inputHash)` (SAFETY-CRITICAL like the ack log: a
 /// rolled-back log lets the witness sign a second value for a step, which is
 /// equivocation). One process per log (`flock`); signature-checked on load.
 pub struct ObservationLog {
@@ -643,7 +761,9 @@ impl ObservationLog {
                 .verify_for(&o.request)
                 .with_context(|| at.clone())?;
             if index.insert(o.request.key(), o).is_some() {
-                bail!("{at}: a second observation for the same (chainId, account, slot, step)");
+                bail!(
+                    "{at}: a second observation for the same (chainId, account, slot, step, toolId, inputHash)"
+                );
             }
         }
         drop(reader);
@@ -676,7 +796,7 @@ impl ObservationLog {
         self.len() == 0
     }
 
-    /// The stored observation for `req`'s `(chainId, account, slot, step)`.
+    /// The stored observation for `req`'s `(chainId, account, slot, step, toolId, inputHash)`.
     pub fn get(&self, req: &ObserveRequest) -> Option<StoredObservation> {
         self.index
             .read()
@@ -725,11 +845,16 @@ pub struct Observer {
     pub chain_id: u64,
     /// URL prefixes the witness fetches (`--observe-allow`); empty: none.
     allow: Vec<String>,
-    /// With a chain view: refuse unless `slot == account.nextSlot()`.
+    /// The chain the host (and slot) checks read; without one every request
+    /// is refused unless `any_host` (tests).
     chain: Option<Arc<dyn ChainView>>,
+    /// Refuse unless `slot == account.nextSlot()` (needs `chain`).
+    check_slot: bool,
+    /// TEST ONLY: accept any hostSignature signer (no sessionHost check).
+    any_host: bool,
     http: reqwest::Client,
     clock: fn() -> u64,
-    /// One request at a time per `(chainId, account, slot, step)`, so two
+    /// One request at a time per observation key, so two
     /// concurrent requests can never get two different signed values.
     inflight: Mutex<HashMap<ObsKey, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -750,6 +875,8 @@ impl Observer {
             chain_id,
             allow,
             chain: None,
+            check_slot: false,
+            any_host: false,
             http: reqwest::Client::builder()
                 .timeout(SOURCE_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
@@ -760,9 +887,20 @@ impl Observer {
         })
     }
 
-    /// Check `slot == nextSlot()` of the account over `chain` before signing.
-    pub fn with_slot_check(mut self, chain: Arc<dyn ChainView>) -> Self {
+    /// Read the chain (at one block per request) to check that the
+    /// hostSignature signer is the account's `sessionPolicy().sessionHost`
+    /// and, with `check_slot`, that `slot == nextSlot()`.
+    pub fn with_chain(mut self, chain: Arc<dyn ChainView>, check_slot: bool) -> Self {
         self.chain = Some(chain);
+        self.check_slot = check_slot;
+        self
+    }
+
+    /// TEST ONLY (`--observe-any-host`): accept a hostSignature from any key
+    /// (it must still be present and recover). Anyone can then spend a step's
+    /// observation first.
+    pub fn allow_any_host(mut self) -> Self {
+        self.any_host = true;
         self
     }
 
@@ -800,6 +938,9 @@ impl Observer {
         if req.source.len() > MAX_SOURCE_STRING_BYTES {
             bail!("source longer than {MAX_SOURCE_STRING_BYTES} bytes");
         }
+        // A repeat request gets the stored observation back (it was fixed
+        // by the first, host-checked request; serving it again shops nothing).
+        let host = req.host()?;
         if let Some(o) = self.log.get(req) {
             return Ok(o.observation);
         }
@@ -816,7 +957,7 @@ impl Observer {
         };
         let res = {
             let _g = lock.lock().await;
-            self.observe_locked(req, &src).await
+            self.observe_locked(req, &host, &src).await
         };
         {
             let mut m = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
@@ -830,21 +971,47 @@ impl Observer {
     async fn observe_locked(
         &self,
         req: &ObserveRequest,
+        host: &[u8; 20],
         src: &OracleSource,
     ) -> Result<Observation> {
         if let Some(o) = self.log.get(req) {
             return Ok(o.observation);
         }
-        if let Some(chain) = &self.chain {
-            let block = chain.block_number().await?;
-            let s = chain.slot_state(&req.account, block).await?;
-            if s.next_slot != req.slot {
-                bail!(
-                    "slot {} is not the account's nextSlot {}",
-                    req.slot,
-                    s.next_slot
-                );
+        match &self.chain {
+            Some(chain) if !self.any_host || self.check_slot => {
+                let block = chain.block_number().await?;
+                if !self.any_host {
+                    let p = chain
+                        .session_policy(&req.account, block)
+                        .await?
+                        .with_context(|| {
+                            format!(
+                                "{} is not a GuardAccount (no sessionPolicy())",
+                                hex0x(&req.account)
+                            )
+                        })?;
+                    if p.session_host != *host {
+                        bail!(
+                            "hostSignature signer {} is not the account's sessionHost {}",
+                            hex0x(host),
+                            hex0x(&p.session_host)
+                        );
+                    }
+                }
+                if self.check_slot {
+                    let s = chain.slot_state(&req.account, block).await?;
+                    if s.next_slot != req.slot {
+                        bail!(
+                            "slot {} is not the account's nextSlot {}",
+                            req.slot,
+                            s.next_slot
+                        );
+                    }
+                }
             }
+            Some(_) => {}
+            None if self.any_host => {}
+            None => bail!("the witness has no chain view to check the account's sessionHost"),
         }
         let value = fetch_source(&self.http, src).await?;
         let observed_at = (self.clock)();
@@ -940,6 +1107,7 @@ mod tests {
             step: 3,
             name: "eth_usd".into(),
             source: "GET https://api.example.org/price?ids=ethereum#/ethereum/usd*1e8".into(),
+            host_signature: String::new(),
         };
         let obs = Observation {
             witness: signer.address,
@@ -951,6 +1119,19 @@ mod tests {
         let mut other = req.clone();
         other.slot = 5;
         assert!(obs.verify_for(&other).is_err());
+        // The host's EIP-712 ObserveRequest digest (computed independently
+        // with `cast keccak` / `cast abi-encode`).
+        let mut r = req.clone();
+        r.account = [0xaa; 20];
+        assert_eq!(
+            hex0x(&r.host_digest()),
+            "0x17b5a30434e59f2830a8f2b4b249a2841a20633d8653cc42c69c9707d08ffeb8"
+        );
+        let host = SessionSigner::new(&[0x48; 32]).unwrap();
+        r.sign_as_host(&host).unwrap();
+        assert_eq!(r.host().unwrap(), host.address);
+        r.step = 2;
+        assert_ne!(r.host().unwrap(), host.address);
     }
 
     #[test]
@@ -1076,14 +1257,57 @@ mod tests {
         Arc::new(SessionSigner::new(&[0x57; 32]).unwrap())
     }
 
+    fn host() -> SessionSigner {
+        SessionSigner::new(&[0x48; 32]).unwrap()
+    }
+
     fn request(base: &str, slot: u64, step: u32) -> ObserveRequest {
-        ObserveRequest {
+        let mut r = ObserveRequest {
             chain_id: 31337,
             account: [0xaa; 20],
             slot,
             step,
             name: "eth_usd".into(),
             source: format!("GET {base}/simple/price?ids=ethereum#/ethereum/usd*1e8"),
+            host_signature: String::new(),
+        };
+        r.sign_as_host(&host()).unwrap();
+        r
+    }
+
+    /// `sessionPolicy().sessionHost` and `nextSlot()` of every account.
+    struct HostChain {
+        host: [u8; 20],
+        next_slot: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl ChainView for HostChain {
+        async fn chain_id(&self) -> Result<u64> {
+            Ok(31337)
+        }
+        async fn block_number(&self) -> Result<u64> {
+            Ok(7)
+        }
+        async fn session_policy(
+            &self,
+            _account: &[u8; 20],
+            _block: u64,
+        ) -> Result<Option<super::super::SessionPolicy>> {
+            Ok(Some(super::super::SessionPolicy {
+                session_host: self.host,
+                ..Default::default()
+            }))
+        }
+        async fn slot_state(
+            &self,
+            _account: &[u8; 20],
+            _block: u64,
+        ) -> Result<super::super::SlotState> {
+            Ok(super::super::SlotState {
+                paused: false,
+                next_slot: self.next_slot,
+            })
         }
     }
 
@@ -1100,6 +1324,7 @@ mod tests {
         let log = Arc::new(ObservationLog::open(&path, s.address).unwrap());
         let obs = Observer::new(log.clone(), s.clone(), 31337, vec![base.clone()])
             .unwrap()
+            .allow_any_host()
             .with_http(client());
         let req = request(&base, 4, 3);
         let a = obs.observe(&req).await.unwrap();
@@ -1120,6 +1345,7 @@ mod tests {
         assert_eq!(log.len(), 2);
         let obs = Observer::new(log, s.clone(), 31337, vec![base.clone()])
             .unwrap()
+            .allow_any_host()
             .with_http(client());
         assert_eq!(obs.observe(&req).await.unwrap(), a);
         // Another witness cannot open this log.
@@ -1139,6 +1365,7 @@ mod tests {
         let obs = Arc::new(
             Observer::new(log.clone(), s, 31337, vec![base.clone()])
                 .unwrap()
+                .allow_any_host()
                 .with_http(client()),
         );
         let req = request(&base, 1, 1);
@@ -1166,6 +1393,7 @@ mod tests {
         // Nothing allowed by default.
         let none = Observer::new(log.clone(), s.clone(), 31337, vec![])
             .unwrap()
+            .allow_any_host()
             .with_http(client());
         let e = none.observe(&request(&base, 1, 1)).await.unwrap_err();
         assert!(format!("{e:#}").contains("allowed prefix"), "{e:#}");
@@ -1176,10 +1404,12 @@ mod tests {
             vec!["https://api.example.org".into()],
         )
         .unwrap()
+        .allow_any_host()
         .with_http(client());
         assert!(other.observe(&request(&base, 1, 1)).await.is_err());
         let ok = Observer::new(log.clone(), s, 31337, vec![base.clone()])
             .unwrap()
+            .allow_any_host()
             .with_http(client());
         let mut wrong = request(&base, 1, 1);
         wrong.chain_id = 1;
@@ -1193,5 +1423,105 @@ mod tests {
         assert!(ok.observe(&bad).await.is_err());
         assert!(log.is_empty());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn only_the_session_host_spends_an_observation() {
+        let body = Arc::new(Mutex::new(r#"{"ethereum":{"usd":2500.12}}"#.to_string()));
+        let base = price_server(body).await;
+        let path = tmp("host");
+        let s = signer();
+        let log = Arc::new(ObservationLog::open(&path, s.address).unwrap());
+        let chain = Arc::new(HostChain {
+            host: host().address,
+            next_slot: 4,
+        });
+        let obs = Observer::new(log.clone(), s.clone(), 31337, vec![base.clone()])
+            .unwrap()
+            .with_chain(chain, true)
+            .with_http(client());
+        // No signature, a stranger's signature, a signature over another step.
+        let mut none = request(&base, 4, 1);
+        none.host_signature.clear();
+        let e = obs.observe(&none).await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("hostSignature is required"),
+            "{e:#}"
+        );
+        let mut stranger = request(&base, 4, 1);
+        stranger
+            .sign_as_host(&SessionSigner::new(&[0x49; 32]).unwrap())
+            .unwrap();
+        let e = obs.observe(&stranger).await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("not the account's sessionHost"),
+            "{e:#}"
+        );
+        let mut moved = request(&base, 4, 1);
+        moved.step = 2;
+        let e = obs.observe(&moved).await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("not the account's sessionHost"),
+            "{e:#}"
+        );
+        // The source is part of the signed request.
+        let mut swapped = request(&base, 4, 1);
+        swapped.source = format!("GET {base}/other#/ethereum/usd*1e8");
+        assert!(obs.observe(&swapped).await.is_err());
+        // Too early: not the account's nextSlot.
+        let e = obs.observe(&request(&base, 5, 1)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("nextSlot"), "{e:#}");
+        assert!(log.is_empty());
+        // The host gets it; the same key again returns it unchanged.
+        let req = request(&base, 4, 1);
+        let a = obs.observe(&req).await.unwrap();
+        assert_eq!(a.value.to_dec(), "250012000000");
+        assert_eq!(obs.observe(&req).await.unwrap(), a);
+        // Keyed by (chainId, account, slot, step, toolId, inputHash): another
+        // source for the same step is another observation (the plan pins
+        // which inputHash counts).
+        let mut other = request(&base, 4, 1);
+        other.source = format!("GET {base}/b#/ethereum/usd*1e2");
+        other.sign_as_host(&host()).unwrap();
+        assert_eq!(obs.observe(&other).await.unwrap().value.to_dec(), "250012");
+        assert_eq!(log.len(), 2);
+        // Without a chain view and without the test escape hatch: refused.
+        drop(obs);
+        let bare = Observer::new(log, s, 31337, vec![base.clone()])
+            .unwrap()
+            .with_http(client());
+        let e = bare.observe(&request(&base, 4, 3)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("no chain view"), "{e:#}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn numbers_are_scaled_from_their_literal_text() {
+        let src = |p: &str, e: u32| OracleSource {
+            url: "http://x".into(),
+            pointer: p.into(),
+            scale_exp: e,
+        };
+        // 0.1000000000000000055511151231257827 is not an f64's shortest form;
+        // every digit is kept.
+        let doc =
+            br#"{"a": {"b/c": [1, 0.1000000000000000055511151231257827]}, "t~": 2500.12, "n": "7",
+                      "big": 123456789012345678901234567890.5, "dup": 1, "dup": 2}"#;
+        let v = |p: &str, e| value_at(doc, &src(p, e)).map(|x| x.to_dec());
+        assert_eq!(
+            v("/a/b~1c/1", 34).unwrap(),
+            "1000000000000000055511151231257827"
+        );
+        assert_eq!(v("/a/b~1c/0", 0).unwrap(), "1");
+        assert_eq!(v("/t~0", 8).unwrap(), "250012000000");
+        assert_eq!(v("/big", 1).unwrap(), "1234567890123456789012345678905");
+        assert_eq!(v("/dup", 0).unwrap(), "2");
+        assert!(v("/n", 0).is_err(), "a string is not a number");
+        assert!(v("/a/b~1c/01", 0).is_err());
+        assert!(v("/a/b~1c/2", 0).is_err());
+        assert!(v("/a", 0).is_err());
+        assert!(v("/missing", 0).is_err());
+        assert_eq!(value_at(b" 42 ", &src("", 1)).unwrap().to_dec(), "420");
+        assert!(value_at(b"{", &src("", 0)).is_err());
     }
 }

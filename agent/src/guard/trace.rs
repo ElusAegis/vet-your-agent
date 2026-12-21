@@ -6,9 +6,12 @@
 //! 1. `TraceVerifier.config(account)` must pin this AID's plan hash;
 //! 2. memory: `memoryRoot(account)` at the pinned block; the text comes from
 //!    the local store (`<out_dir>/memory/<account>/<root>.txt`, content
-//!    addressed) or else from the latest `MemoryWritten(account, ..)` log;
+//!    addressed) or else from the latest `MemoryWritten(account, ..)` log
+//!    (the root's `setMemory(bytes)` reset is logged the same way, with
+//!    `slot = type(uint64).max`, and is taken like any other write);
 //! 3. every `chain.read` is an `eth_call` at the pinned block (`seen`);
-//! 4. every `oracle` step asks each configured witness (`POST /observe`),
+//! 4. every `oracle` step asks each configured witness (`POST /observe`,
+//!    signed by the account's sessionHost key: `hostSignature`),
 //!    keeps the observations signed by a member of `oracleSet(account)`
 //!    within the age window, needs `k`, and takes the lower median;
 //! 5. `traceHead` goes into the GUARD-CONTEXT line, the rendered block into
@@ -20,6 +23,7 @@
 use super::context::rpc;
 use super::eth::{from_hex0x, hex0x, keccak256, parse_b32, u128_word, Address};
 use ai_passport::session_label::observe::{Int256, Observation, ObserveRequest};
+use ai_passport::session_label::SessionSigner;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -166,6 +170,14 @@ pub enum Format {
     Int,
     Units(u32),
     PriceSqrtX96(u32, u32),
+    PriceSqrtX96Inv(u32, u32),
+}
+
+impl Format {
+    /// `price_sqrtx96` / `price_sqrtx96_inv`: unsigned `chain.read` words only.
+    pub fn is_price(&self) -> bool {
+        matches!(self, Format::PriceSqrtX96(..) | Format::PriceSqrtX96Inv(..))
+    }
 }
 
 impl std::str::FromStr for Format {
@@ -196,8 +208,19 @@ impl std::str::FromStr for Format {
                         .split_once(',')
                         .with_context(|| format!("format '{s}': expected price_sqrtx96(d0,d1)"))?;
                     Format::PriceSqrtX96(dec(d0)?, dec(d1)?)
+                } else if let Some(a) = s
+                    .strip_prefix("price_sqrtx96_inv(")
+                    .and_then(|r| r.strip_suffix(')'))
+                {
+                    let (d0, d1) = a.split_once(',').with_context(|| {
+                        format!("format '{s}': expected price_sqrtx96_inv(d0,d1)")
+                    })?;
+                    Format::PriceSqrtX96Inv(dec(d0)?, dec(d1)?)
                 } else {
-                    bail!("unknown format '{s}' (uint, int, units(d), price_sqrtx96(d0,d1))")
+                    bail!(
+                        "unknown format '{s}' (uint, int, units(d), price_sqrtx96(d0,d1), \
+                         price_sqrtx96_inv(d0,d1))"
+                    )
                 }
             }
         })
@@ -364,25 +387,40 @@ fn render_scaled(negative: bool, x: &Big, d: &Big) -> String {
     )
 }
 
-/// Render a value given as sign and big-endian magnitude.
-fn render_magnitude(negative: bool, mag: &[u8], f: Format) -> String {
+/// Render a value given as sign and big-endian magnitude. Errors: a negative
+/// `uint` or price, a zero `price_sqrtx96_inv` (as the attester).
+fn render_magnitude(negative: bool, mag: &[u8], f: Format) -> Result<String> {
     let x = Big::from_be(mag);
-    match f {
+    let negative = negative && !x.is_zero();
+    if negative && (f == Format::Uint || f.is_price()) {
+        bail!("format {f:?} cannot render a negative value");
+    }
+    Ok(match f {
         Format::Uint | Format::Int => {
-            let sign = if negative && !x.is_zero() { "-" } else { "" };
+            let sign = if negative { "-" } else { "" };
             format!("{sign}{}", x.to_dec())
         }
         Format::Units(d) => render_scaled(negative, &x, &Big::pow10(d)),
         Format::PriceSqrtX96(d0, d1) => render_scaled(
-            negative,
+            false,
             &x.mul(&x).mul(&Big::pow10(d0)),
             &Big::pow2(192).mul(&Big::pow10(d1)),
         ),
-    }
+        Format::PriceSqrtX96Inv(d0, d1) => {
+            if x.is_zero() {
+                bail!("format price_sqrtx96_inv cannot render a zero sqrtPriceX96");
+            }
+            render_scaled(
+                false,
+                &Big::pow2(192).mul(&Big::pow10(d1)),
+                &x.mul(&x).mul(&Big::pow10(d0)),
+            )
+        }
+    })
 }
 
 /// A `chain.read` word in its format: two's complement for `int`, unsigned otherwise.
-pub fn render_word(word: &[u8; 32], f: Format) -> String {
+pub fn render_word(word: &[u8; 32], f: Format) -> Result<String> {
     if f == Format::Int {
         let v = Int256(*word);
         render_magnitude(v.is_negative(), &v.magnitude(), f)
@@ -392,7 +430,7 @@ pub fn render_word(word: &[u8; 32], f: Format) -> String {
 }
 
 /// An `int256` value (an oracle median, or a signed test value) in its format.
-pub fn render_int(v: &Int256, f: Format) -> String {
+pub fn render_int(v: &Int256, f: Format) -> Result<String> {
     render_magnitude(v.is_negative(), &v.magnitude(), f)
 }
 
@@ -640,8 +678,8 @@ impl AidTrace {
                         .with_context(|| format!("{at}: format"))?
                         .parse()
                         .with_context(|| at.clone())?;
-                    if matches!(format, Format::PriceSqrtX96(..)) {
-                        bail!("{at}: price_sqrtx96 is for chain.read words (an oracle value is a signed number)");
+                    if format.is_price() {
+                        bail!("{at}: price_sqrtx96 / price_sqrtx96_inv are for chain.read words (an oracle value is a signed number)");
                     }
                     StepKind::Oracle(OracleSpec { source, format })
                 }
@@ -749,12 +787,15 @@ pub fn render_step(step: &PlanStep, res: &StepResult) -> Result<Vec<String>> {
                         );
                     }
                     let word: [u8; 32] = seen[i * 32..(i + 1) * 32].try_into().expect("32 bytes");
-                    Ok(render_word(&word, *f))
+                    render_word(&word, *f)
+                        .with_context(|| format!("step {} {}: word {i}", step.index, step.name))
                 })
                 .collect()
         }
         (StepKind::Oracle(o), StepResult::Oracle { median, .. }) => {
-            Ok(vec![render_int(median, o.format)])
+            Ok(vec![render_int(median, o.format).with_context(|| {
+                format!("step {} {}", step.index, step.name)
+            })?])
         }
         _ => bail!(
             "step {} {}: result of the wrong kind",
@@ -1089,7 +1130,8 @@ pub async fn resolve_memory(
         }
         Some((log_root, _)) => bail!(
             "memoryRoot(account) is {} but the latest MemoryWritten log (blocks {from_block}..={block}) has root {} \
-             (was the root reset with setMemoryRoot?); put the memory text in {} or reset the root",
+             (every write, the root's setMemory reset included, is logged, so this should not happen: is the RPC's \
+             log index complete?); put the memory text in {} or reset the memory with setMemory",
             hex0x(root),
             hex0x(&log_root),
             store.path(account, root).display()
@@ -1185,6 +1227,7 @@ pub async fn collect_observations(
 // ================================================================ the traced slot
 
 /// Everything [`prepare`] needs besides the plan.
+#[derive(Clone)]
 pub struct TraceInputs<'a> {
     pub rpc_url: &'a str,
     pub verifier: Address,
@@ -1200,6 +1243,9 @@ pub struct TraceInputs<'a> {
     pub witnesses: &'a [String],
     pub logs_from_block: u64,
     pub http: reqwest::Client,
+    /// The account's sessionHost key: signs each `/observe` request
+    /// (`hostSignature`); required when the plan has an oracle step.
+    pub host_key: Option<&'a SessionSigner>,
 }
 
 /// A trace ready for the model call.
@@ -1285,14 +1331,25 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
                 if x.witnesses.is_empty() {
                     bail!("step {} {} is an oracle step: give the witnesses' URLs (--observe-witness)", s.index, s.name);
                 }
-                let req = ObserveRequest {
+                let host = x.host_key.with_context(|| {
+                    format!(
+                        "step {} {} is an oracle step: the witnesses only answer requests signed by the \
+                         account's sessionHost (set its key)",
+                        s.index, s.name
+                    )
+                })?;
+                let mut req = ObserveRequest {
                     chain_id: x.chain_id,
                     account: x.account.0,
                     slot: x.slot,
                     step: s.index,
                     name: s.name.clone(),
                     source: o.source.clone(),
+                    host_signature: String::new(),
                 };
+                req.sign_as_host(host).with_context(|| {
+                    format!("step {} {}: signing the /observe request", s.index, s.name)
+                })?;
                 let earliest = x.not_before.saturating_sub(config.max_observation_age);
                 let observations = collect_observations(
                     &x.http,
@@ -1419,6 +1476,15 @@ impl TraceOutcome {
                     "the reply's memory is {} bytes, more than the {max_bytes} allowed",
                     m.len()
                 ));
+            }
+            // Rendered next slot inside the block as a JSON string, which
+            // does not escape the markers: the block would no longer occur
+            // exactly once and every later slot would be refused.
+            if m.contains("GUARD-TRACE-BEGIN") || m.contains("GUARD-TRACE-END") {
+                problems.push(
+                    "the reply's memory contains a GUARD-TRACE marker (it would break the next slots' block)"
+                        .to_string(),
+                );
             }
         }
         let mem_root_new = match memory {
@@ -1606,6 +1672,7 @@ mod tests {
             step: 3,
             name: "eth_usd".into(),
             source: "GET https://api.example.org/price?ids=ethereum#/ethereum/usd*1e8".into(),
+            host_signature: String::new(),
         };
         for o in &obs {
             o.verify_for(&req).unwrap();
@@ -1641,6 +1708,11 @@ mod tests {
         assert!(!TraceOutcome::from_reply(&head, &prev, Some("xx"), 1)
             .problems
             .is_empty());
+        assert!(
+            !TraceOutcome::from_reply(&head, &prev, Some("x GUARD-TRACE-END"), 1024)
+                .problems
+                .is_empty()
+        );
         // Rendering of the vector steps.
         let r = render_trace("", &plan, &results).unwrap();
         assert_eq!(
@@ -1657,11 +1729,13 @@ mod tests {
             let wtxt = case["word"].as_str().unwrap();
             let f: Format = case["format"].as_str().unwrap().parse().unwrap();
             let val = Int256::from_dec(wtxt).unwrap();
+            // A negative word is a signed (oracle) render; the "note" key is ignored.
             let got = if f == Format::Int || val.is_negative() {
                 render_int(&val, f)
             } else {
                 render_word(&val.0, f)
-            };
+            }
+            .unwrap();
             assert_eq!(got, case["rendered"].as_str().unwrap(), "{wtxt} {f:?}");
         }
         let b = &r["block"];
@@ -1680,6 +1754,7 @@ mod tests {
                         .map(|x| {
                             let val = Int256::from_dec(x["word"].as_str().unwrap()).unwrap();
                             render_int(&val, x["format"].as_str().unwrap().parse().unwrap())
+                                .unwrap()
                         })
                         .collect(),
                 )
@@ -1694,18 +1769,30 @@ mod tests {
     #[test]
     fn signed_words_and_edges() {
         let minus = Int256::from_i128(-887272).0;
-        assert_eq!(render_word(&minus, Format::Int), "-887272");
+        assert_eq!(render_word(&minus, Format::Int).unwrap(), "-887272");
         // The same word read as uint is huge, not negative.
-        assert!(!render_word(&minus, Format::Uint).starts_with('-'));
+        assert!(!render_word(&minus, Format::Uint).unwrap().starts_with('-'));
         assert_eq!(
-            render_int(&Int256::from_i128(-1), Format::Units(18)),
+            render_int(&Int256::from_i128(-1), Format::Units(18)).unwrap(),
             "0.000000"
         );
         assert_eq!(
-            render_word(&[0xff; 32], Format::Uint),
+            render_word(&[0xff; 32], Format::Uint).unwrap(),
             "115792089237316195423570985008687907853269984665640564039457584007913129639935"
         );
-        assert_eq!(render_word(&u128_word(5), Format::Units(0)), "5.000000");
+        assert_eq!(
+            render_word(&u128_word(5), Format::Units(0)).unwrap(),
+            "5.000000"
+        );
+        // Refused like the attester: negative uint / price, zero inverse price.
+        assert!(render_int(&Int256::from_i128(-1), Format::Uint).is_err());
+        assert!(render_int(&Int256::from_i128(-1), Format::PriceSqrtX96(18, 6)).is_err());
+        assert!(render_word(&[0; 32], Format::PriceSqrtX96Inv(6, 18)).is_err());
+        assert_eq!(
+            "price_sqrtx96_inv(6,18)".parse::<Format>().unwrap(),
+            Format::PriceSqrtX96Inv(6, 18)
+        );
+        assert!("price_sqrtx96_inv(6)".parse::<Format>().is_err());
         assert!("units(78)".parse::<Format>().is_err());
         assert!("units( 6)".parse::<Format>().is_err());
         assert!("price_sqrtx96(18)".parse::<Format>().is_err());
@@ -1856,8 +1943,33 @@ mod tests {
     // ------------------------------------------------------------ prepare, end to end
 
     use ai_passport::session_label::observe::{ObservationLog, Observer};
-    use ai_passport::session_label::SessionSigner;
+    use ai_passport::session_label::{ChainView, SessionPolicy, SlotState};
     use std::collections::HashMap;
+
+    const HOST_KEY: [u8; 32] = [0x48; 32];
+
+    /// The witnesses' chain view: every account's sessionHost is the
+    /// [`HOST_KEY`] address; nextSlot is not checked.
+    struct HostChain([u8; 20]);
+
+    #[async_trait::async_trait]
+    impl ChainView for HostChain {
+        async fn chain_id(&self) -> Result<u64> {
+            Ok(31337)
+        }
+        async fn block_number(&self) -> Result<u64> {
+            Ok(123)
+        }
+        async fn session_policy(&self, _a: &[u8; 20], _b: u64) -> Result<Option<SessionPolicy>> {
+            Ok(Some(SessionPolicy {
+                session_host: self.0,
+                ..Default::default()
+            }))
+        }
+        async fn slot_state(&self, _a: &[u8; 20], _b: u64) -> Result<SlotState> {
+            bail!("not read (no slot check)")
+        }
+    }
     use std::sync::{Arc, Mutex};
 
     type Calls = Arc<Mutex<HashMap<(String, String), Vec<u8>>>>;
@@ -1916,6 +2028,10 @@ mod tests {
         let o = Arc::new(
             Observer::new(log, s.clone(), 31337, vec![allow.to_string()])
                 .unwrap()
+                .with_chain(
+                    Arc::new(HostChain(SessionSigner::new(&HOST_KEY).unwrap().address)),
+                    false,
+                )
                 .with_http(reqwest::Client::builder().no_proxy().build().unwrap()),
         );
         let app = axum::Router::new()
@@ -2038,6 +2154,7 @@ mod tests {
             "http://127.0.0.1:1".to_string(),
         ];
         let now = ai_passport::session_label::unix_now();
+        let host = SessionSigner::new(&HOST_KEY).unwrap();
         let x = TraceInputs {
             rpc_url: &node,
             verifier,
@@ -2052,6 +2169,7 @@ mod tests {
             witnesses: &witnesses,
             logs_from_block: 0,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            host_key: Some(&host),
         };
         let p = prepare(&plan, &x).await.unwrap();
         assert_eq!(p.memory, memory);
@@ -2101,6 +2219,25 @@ mod tests {
         other.hash = [1; 32];
         let e = prepare(&other, &x).await.unwrap_err();
         assert!(format!("{e:#}").contains("planHash"), "{e:#}");
+        // Requests signed by a key that is not the sessionHost get nothing.
+        let stranger = SessionSigner::new(&[0x49; 32]).unwrap();
+        let xs = TraceInputs {
+            slot: 7,
+            host_key: Some(&stranger),
+            ..x.clone()
+        };
+        let e = prepare(&plan, &xs).await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("not the account's sessionHost"),
+            "{e:#}"
+        );
+        let xn = TraceInputs {
+            slot: 7,
+            host_key: None,
+            ..x.clone()
+        };
+        let e = prepare(&plan, &xn).await.unwrap_err();
+        assert!(format!("{e:#}").contains("sessionHost"), "{e:#}");
         // Too few witnesses for k = 2.
         let one = vec![w1.clone()];
         let x1 = TraceInputs {

@@ -129,6 +129,8 @@ struct TraceSetup {
     witnesses: Vec<String>,
     logs_from_block: u64,
     store: MemoryStore,
+    /// The sessionHost key that signs `/observe` requests (oracle steps).
+    host_key: Option<Arc<SessionSigner>>,
 }
 
 fn required<'a, T>(v: &'a Option<T>, name: &str) -> Result<&'a T> {
@@ -138,7 +140,12 @@ fn required<'a, T>(v: &'a Option<T>, name: &str) -> Result<&'a T> {
 
 /// Trace v1 setup: with an AID `trace` section, the TraceVerifier, an RPC
 /// endpoint and the plan for the account are required.
-fn trace_setup(s: &Settings, aid: &Aid, out_dir: &Path) -> Result<Option<TraceSetup>> {
+fn trace_setup(
+    s: &Settings,
+    aid: &Aid,
+    out_dir: &Path,
+    host_key: Option<Arc<SessionSigner>>,
+) -> Result<Option<TraceSetup>> {
     let g = &s.guard;
     let Some(t) = &aid.doc.trace else {
         if g.trace_verifier.is_some() {
@@ -170,6 +177,26 @@ fn trace_setup(s: &Settings, aid: &Aid, out_dir: &Path) -> Result<Option<TraceSe
     if oracles > 0 && witnesses.is_empty() {
         bail!("aid.trace has {oracles} oracle step(s): give the witnesses' URLs (--observe-witness, repeatable)");
     }
+    // Witnesses answer only /observe requests signed by the account's
+    // sessionHost (hostSignature), so oracle steps need its key.
+    let host_key = match (oracles, host_key) {
+        (0, k) => k,
+        (_, Some(k)) => Some(k),
+        (_, None) => {
+            let var = g.host_key_env.as_deref().unwrap_or(DEFAULT_HOST_KEY_ENV);
+            let key = SessionSigner::from_env(var).with_context(|| {
+                format!(
+                    "aid.trace has {oracles} oracle step(s): the witnesses need /observe requests signed by \
+                     the account's sessionHost key (${var})"
+                )
+            })?;
+            info!(
+                "  session host {} (signs /observe requests)",
+                hex0x(&key.address)
+            );
+            Some(Arc::new(key))
+        }
+    };
     info!(
         "  trace v1: verifier {}, planHash {}, {} step(s), memory up to {} bytes, {} witness URL(s)",
         verifier.to_hex(),
@@ -185,6 +212,7 @@ fn trace_setup(s: &Settings, aid: &Aid, out_dir: &Path) -> Result<Option<TraceSe
         witnesses,
         logs_from_block: g.trace_logs_from_block.unwrap_or(0),
         store: MemoryStore::new(out_dir.join("memory")),
+        host_key,
     }))
 }
 
@@ -416,7 +444,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         trace: None,
         aid,
     };
-    run.trace = trace_setup(s, &run.aid, &run.out_dir)?;
+    run.trace = trace_setup(s, &run.aid, &run.out_dir, run.host_key.clone())?;
 
     check_menu_params(&run.menu, &run.assets).context("checking the [guard] trade menu")?;
     match &run.aid.swap_policy {
@@ -584,6 +612,7 @@ impl Run<'_> {
                     witnesses: &t.witnesses,
                     logs_from_block: t.logs_from_block,
                     http: reqwest::Client::new(),
+                    host_key: t.host_key.as_deref(),
                 };
                 let p = trace::prepare(&t.plan, &x)
                     .await

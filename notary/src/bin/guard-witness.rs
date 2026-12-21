@@ -51,18 +51,25 @@
 //!
 //! Trace v1 oracle observations (guard `docs/TRACE.md` section 8):
 //!
-//!   POST /observe {"chainId", "account", "slot", "step", "name", "source"}
+//!   POST /observe {"chainId", "account", "slot", "step", "name", "source", "hostSignature"}
 //!        -> {"witness", "value", "observedAt", "signature"}
 //!
-//! `source` is `GET <url>#<json-pointer>*<scale>`; the witness fetches it
-//! only if the URL starts with a prefix given with `--observe-allow`
-//! (repeatable; nothing is allowed by default), takes the JSON number at the
-//! pointer, scales it by the power of ten, truncates to int256 and signs the
-//! EIP-712 `ToolObservation` with its key. It signs at most one observation
-//! per `(chainId, account, slot, step)`: each is appended to
-//! `--observe-log` (fsync'ed, default `<log>.observations`) before it is
-//! returned, and a repeat request gets the stored one back unchanged. Unless
-//! `--observe-any-slot`, it first checks `slot == nextSlot()` of the account.
+//! `hostSignature` is the account's sessionHost signing the EIP-712
+//! `ObserveRequest(address account,uint64 slot,uint32 step,bytes32 toolId,
+//! bytes32 inputHash)` (domain "GUARD Trace", version "1", chainId); the
+//! witness computes `toolId = keccak256(name)` and `inputHash =
+//! keccak256(source)` itself and, over --rpc at one block, checks the signer
+//! is `sessionPolicy().sessionHost` (unless the test-only
+//! `--observe-any-host`) and `slot == nextSlot()` (unless
+//! `--observe-any-slot`). `source` is `GET <url>#<json-pointer>*<scale>`;
+//! the witness fetches it only if the URL starts with a prefix given with
+//! `--observe-allow` (repeatable; nothing is allowed by default), takes the
+//! JSON number at the pointer, scales its literal decimal text exactly by the
+//! power of ten, truncates to int256 and signs the EIP-712 `ToolObservation`
+//! with its key. It signs at most one observation per `(chainId, account,
+//! slot, step, toolId, inputHash)`: each is appended to `--observe-log`
+//! (fsync'ed, default `<log>.observations`) before it is returned, and a
+//! repeat request gets the stored one back unchanged.
 //!
 //! Feeds withhold an ack's `requestSignature` (the notary's) until
 //! `max(startedAt, witnessedAt) + 30 s` (twice the skew: a witness whose
@@ -151,6 +158,11 @@ struct Args {
     /// nextSlot(), read over --rpc)
     #[arg(long)]
     observe_any_slot: bool,
+    /// Trace v1, TEST ONLY: accept an /observe hostSignature from any key
+    /// instead of only the account's sessionPolicy().sessionHost (anyone can
+    /// then spend a step's observation first and stall the slot)
+    #[arg(long)]
+    observe_any_host: bool,
 }
 
 /// Per-IP token buckets for POST /v1/witness, least recently seen first.
@@ -287,8 +299,10 @@ async fn main() -> Result<()> {
         chain_id,
         a.observe_allow.clone(),
     )?;
-    if !a.observe_any_slot {
-        obs = obs.with_slot_check(Arc::new(RpcChainView::new(&a.rpc)?));
+    obs = obs.with_chain(Arc::new(RpcChainView::new(&a.rpc)?), !a.observe_any_slot);
+    if a.observe_any_host {
+        warn!("/observe: --observe-any-host: any key may request observations (TEST ONLY)");
+        obs = obs.allow_any_host();
     }
     if a.observe_allow.is_empty() {
         info!("/observe: no --observe-allow prefix, every oracle source is refused");
