@@ -16,9 +16,8 @@
 //! between), and the response is read to EOF. The presentation discloses the
 //! whole request and, of the response ([`extract`]):
 //! - the status line;
-//! - the framing header lines (`Content-Length`, `Transfer-Encoding`,
-//!   `Content-Encoding`, whichever are present) and the `\r\n\r\n` that ends
-//!   the head; every other header stays committed but hidden;
+//! - every header line and the `\r\n\r\n` that ends the head (a hidden header
+//!   could be a framing header, or hide an earlier head end);
 //! - for a 2xx response: the whole body with the `json` extractor (a JSON
 //!   pointer can only be checked against the document's structure), only the
 //!   extracted bytes `[from, to)` with the `text` extractor (the whole body
@@ -322,7 +321,11 @@ pub fn extract(recv: &[u8], ex: &Extractor, max_result_bytes: usize) -> Extracte
     let Some(code) = status else {
         return fail(None, errors::NO_HEAD, ranges);
     };
-    ranges.push(head_end..head_end + 4);
+    // The whole head is disclosed (status line, every header line, the `\r\n\r\n`): with
+    // hidden header bytes a verifier could not rule out a hidden framing header or an earlier
+    // head end. Response headers of a cookie-less public GET carry nothing private, and the
+    // server's `Date` becomes readable too.
+    ranges.push(sl_end..head_end + 4);
     let (mut content_length, mut chunked, mut encoding) = (None, false, None);
     let mut at = sl_end + 2;
     while at < head_end {
@@ -335,12 +338,6 @@ pub fn extract(recv: &[u8], ex: &Extractor, max_result_bytes: usize) -> Extracte
                 "transfer-encoding" => chunked = v.eq_ignore_ascii_case("chunked"),
                 "content-encoding" => encoding = Some(v),
                 _ => {}
-            }
-            if matches!(
-                k.as_str(),
-                "content-length" | "transfer-encoding" | "content-encoding"
-            ) {
-                ranges.push(at..le + 2);
             }
         }
         at = le + 2;
@@ -564,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn json_extraction_discloses_status_framing_and_body() {
+    fn json_extraction_discloses_head_and_body() {
         let body = r#"{"ethereum": {"usd": 2500.12, "usd": 2501.50000}, "x": [1, {"a b": "s p"}]}"#;
         let r = resp(
             "200 OK",
@@ -580,7 +577,10 @@ mod tests {
         assert_eq!(e.status, Some(200));
         let d = disclosed(&r, &e.recv_ranges);
         assert!(d.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(!d.contains("secret") && !d.contains("application/json"));
+        // The whole head is disclosed, so no framing header or earlier head end can hide.
+        let head_len = r.len() - body.len();
+        assert_eq!(&d[..head_len], std::str::from_utf8(&r[..head_len]).unwrap());
+        assert!(d.contains("set-cookie: secret=1\r\ncontent-type: application/json\r\n"));
         assert!(d.contains(&format!("content-length: {}\r\n\r\n{body}", body.len())));
         let e = extract(&r, &Extractor::Json("/x/1".into()), 64);
         assert_eq!(e.text, r#"{"a b":"s p"}"#);

@@ -152,10 +152,11 @@ notary -> prover:  u32_be(len) || {"ok": true, <StepStart>} | {"ok": false, "err
 `GET <target> HTTP/1.1\r\nHost: <authority>\r\nAccept: application/json\r\nUser-Agent: guard-fetch/1\r\nConnection: close\r\n\r\n`,
 with the path and query exactly as in the URL (no normalisation; printable ASCII, no userinfo or fragment). The
 request capacity is the request's size, the response capacity `maxResponseBytes` (a larger response fails the
-session). Disclosed: the whole request; of the response, the status line, the framing headers
-(`content-length`, `transfer-encoding`, `content-encoding`) and the blank line, and for a 2xx response the body
-(`json`: the whole body, since a pointer cannot be checked against a partly hidden document; `text`: bytes
-`[from, to)`, or the whole body when chunked). Other headers (cookies) stay hidden.
+session). Disclosed: the whole request; of the response, the whole head (status line, every header line, the
+blank line), and for a 2xx response the body (`json`: the whole body, since a pointer cannot be checked against a
+partly hidden document; `text`: bytes `[from, to)`, or the whole body when chunked). The head is disclosed whole
+because a hidden header could be a framing header (`transfer-encoding`, `content-encoding`) or hide an earlier
+`\r\n\r\n`; the request carries no cookies, so response headers hold nothing private.
 
 Result texts: the extracted value (`json`: the raw value with whitespace outside strings removed; `text`: the
 bytes, UTF-8), or an error: `HTTP <code>`, `invalid JSON`, `JSON pointer not found`, `range out of bounds`,
