@@ -49,12 +49,28 @@
 //! and the live reads are waited for up to 500 ms when busy, then refused
 //! ("busy"); a replay of a counted request is answered from the log.
 //!
+//! Trace v1 oracle observations (guard `docs/TRACE.md` section 8):
+//!
+//!   POST /observe {"chainId", "account", "slot", "step", "name", "source"}
+//!        -> {"witness", "value", "observedAt", "signature"}
+//!
+//! `source` is `GET <url>#<json-pointer>*<scale>`; the witness fetches it
+//! only if the URL starts with a prefix given with `--observe-allow`
+//! (repeatable; nothing is allowed by default), takes the JSON number at the
+//! pointer, scales it by the power of ten, truncates to int256 and signs the
+//! EIP-712 `ToolObservation` with its key. It signs at most one observation
+//! per `(chainId, account, slot, step)`: each is appended to
+//! `--observe-log` (fsync'ed, default `<log>.observations`) before it is
+//! returned, and a repeat request gets the stored one back unchanged. Unless
+//! `--observe-any-slot`, it first checks `slot == nextSlot()` of the account.
+//!
 //! Feeds withhold an ack's `requestSignature` (the notary's) until
 //! `max(startedAt, witnessedAt) + 30 s` (twice the skew: a witness whose
 //! clock lags by up to 15 s still accepts the request until then): a failed
 //! attempt's request read off a feed cannot be replayed to the witnesses the
 //! notary missed (which would burn their count 1).
 
+use ai_passport::session_label::observe::{ObservationLog, ObserveRequest, Observer};
 use ai_passport::session_label::witness::{
     share_secret, Precheck, WitnessReply, MAX_REQUEST_BYTES, WITNESS_FEED_MAX, WITNESS_SLOT_WAIT,
 };
@@ -122,6 +138,19 @@ struct Args {
     /// served accounts can churn the policy cache.
     #[arg(long, conflicts_with = "notaries")]
     any_notary: bool,
+    /// Trace v1 `/observe`: a URL prefix the witness may fetch oracle sources
+    /// from (repeatable). Nothing is allowed by default. A prefix that does
+    /// not end in `/` must be followed by `/`, `?`, `#` or the end of the URL.
+    #[arg(long = "observe-allow", value_name = "URL_PREFIX")]
+    observe_allow: Vec<String>,
+    /// Trace v1: append-only log of signed observations (fsync'ed;
+    /// SAFETY-CRITICAL like --log). Default: `<log>.observations`
+    #[arg(long, env = "GUARD_WITNESS_OBSERVE_LOG")]
+    observe_log: Option<PathBuf>,
+    /// Trace v1: sign observations for any slot (default: only the account's
+    /// nextSlot(), read over --rpc)
+    #[arg(long)]
+    observe_any_slot: bool,
 }
 
 /// Per-IP token buckets for POST /v1/witness, least recently seen first.
@@ -191,6 +220,7 @@ impl RateLimit {
 #[derive(Clone)]
 struct St {
     w: Arc<Witness>,
+    obs: Arc<Observer>,
     slots: Arc<Semaphore>,
     refused: Arc<AtomicU64>,
     limit: Arc<RateLimit>,
@@ -245,8 +275,34 @@ async fn main() -> Result<()> {
     if !a.any_notary {
         w = w.with_notaries(notaries.iter().copied());
     }
+    let observe_log_path = a.observe_log.clone().unwrap_or_else(|| {
+        let mut p = a.log.clone().into_os_string();
+        p.push(".observations");
+        PathBuf::from(p)
+    });
+    let obs_log = Arc::new(ObservationLog::open(&observe_log_path, signer.address)?);
+    let mut obs = Observer::new(
+        obs_log.clone(),
+        signer.clone(),
+        chain_id,
+        a.observe_allow.clone(),
+    )?;
+    if !a.observe_any_slot {
+        obs = obs.with_slot_check(Arc::new(RpcChainView::new(&a.rpc)?));
+    }
+    if a.observe_allow.is_empty() {
+        info!("/observe: no --observe-allow prefix, every oracle source is refused");
+    } else {
+        info!(
+            "/observe: sources under {} (log {} with {} observation(s))",
+            a.observe_allow.join(", "),
+            observe_log_path.display(),
+            obs_log.len()
+        );
+    }
     let st = St {
         w: Arc::new(w),
+        obs: Arc::new(obs),
         slots: Arc::new(Semaphore::new(64)),
         refused: Arc::new(AtomicU64::new(0)),
         limit: Arc::new(RateLimit::new(
@@ -258,6 +314,8 @@ async fn main() -> Result<()> {
         .route("/v1/witness", post(witness).get(list))
         .route("/v1/witness/{chain_id}/{account}/{slot}", get(one))
         .route("/v1/stats", get(stats))
+        .route("/observe", post(observe))
+        .route("/v1/observe", post(observe))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -360,6 +418,47 @@ async fn witness(
     }
 }
 
+/// POST /observe (trace v1): the signed observation for the request's step
+/// (the stored one on a repeat).
+async fn observe(
+    State(st): State<St>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<ObserveRequest>,
+) -> Response {
+    if !st.limit.allow(peer.ip()) {
+        return bad(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many requests from this peer".into(),
+        );
+    }
+    match st.obs.observe(&req).await {
+        Ok(o) => {
+            info!(
+                "observed {}:{}:{} step {} {} = {} (at {})",
+                req.chain_id,
+                hex0x(&req.account),
+                req.slot,
+                req.step,
+                req.name,
+                o.value,
+                o.observed_at
+            );
+            Json(o).into_response()
+        }
+        Err(e) => {
+            st.refused.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                "refused observation {}:{}:{} step {}: {e:#}",
+                req.chain_id,
+                hex0x(&req.account),
+                req.slot,
+                req.step
+            );
+            bad(StatusCode::BAD_REQUEST, format!("{e:#}"))
+        }
+    }
+}
+
 /// GET /v1/witness?chainId=..&account=0x..[&limit=..]
 async fn list(State(st): State<St>, Query(q): Query<HashMap<String, String>>) -> Response {
     let Some(Ok(chain_id)) = q.get("chainId").map(|c| c.parse::<u64>()) else {
@@ -396,6 +495,8 @@ async fn stats(State(st): State<St>) -> Response {
         "witness": hex0x(&st.w.signer.address),
         "chainId": st.w.chain_id,
         "acks": st.w.log.len(),
+        "observations": st.obs.log.len(),
+        "observeAllow": st.obs.allowed(),
         "refused": st.refused.load(Ordering::Relaxed),
         "maxSkewSecs": ai_passport::session_label::witness::WITNESS_MAX_SKEW,
     }))
