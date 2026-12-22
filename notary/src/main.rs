@@ -241,11 +241,18 @@ struct Args {
     /// Connections the HTTP feeds (--session-feed and --receipt-feed
     /// together) hold at once; more are closed at once. A feed connection is
     /// closed after 15 s without traffic and after 60 s in all. The feeds'
-    /// places are their own: they never take the notary's (audit N7-B)
+    /// places are their own: they never take the notary's (audit N7-B).
+    /// LIMIT (audit N8-2): this / --feed-max-connections-per-ip addresses (16
+    /// by default) can fill them and keep watchers off the feed, so they
+    /// cannot report a withheld start: bind the feed to a private address
+    /// and serve it through a caching mirror (docs/guard-trading.md, "Public
+    /// feed")
     #[arg(long, env = "NOTARY_FEED_MAX_CONNECTIONS", default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..))]
     feed_max_connections: u32,
 
-    /// Feed connections one peer IP may hold at once
+    /// Feed connections one peer IP may hold at once (IPv6: per address).
+    /// Behind a mirror, the mirror is one IP: raise this to
+    /// --feed-max-connections
     #[arg(long, env = "NOTARY_FEED_MAX_CONNECTIONS_PER_IP", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
     feed_max_connections_per_ip: u32,
 

@@ -442,6 +442,44 @@ otherwise known to the host alone. Watchers poll the feed; an attester or
 user relying on "withholding is reportable" relies on the notary running the
 feed.
 
+**Limit (M1, audit N8-2): a few addresses can keep watchers off the feed.**
+The feeds hold at most `--feed-max-connections` connections (default 128),
+`--feed-max-connections-per-ip` per address (default 8), and a feed
+connection may stay open up to 60 s. So 16 addresses (17 in the audit's
+run), each holding 8 sockets and reopening them as they are closed, fill
+the feed: in the audit's run watchers read it 0 of 55 times. IPv6 addresses
+are counted one by one, not per /64, so one IPv6 host can do it alone.
+Hosts are not affected (the notary's own port has separate places), but a
+watcher that cannot fetch a slot's signed start cannot report a withheld
+outcome, and a withholding host gains from it. Do not rely on the
+notary's public feed port alone. **Run a mirror of the feed:**
+
+- Operator-run (recommended for any deployment that relies on
+  `reportAbort`): bind the feed to a private address only
+  (`--session-feed 127.0.0.1:7050`), so strangers cannot reach the
+  notary's feed at all, and put a caching HTTP mirror (a reverse proxy such
+  as nginx or Caddy, or a CDN) in front of it on the public address. The
+  mirror then is the feed's only client from one address, so raise
+  `--feed-max-connections-per-ip` to `--feed-max-connections` (or keep the
+  mirror's upstream pool at 8 or fewer). Serve the same paths
+  (`/sessions`, `/sessions/<chainId>/<account>/<slot>`, `/stats`) so
+  watchers and the agent's `session_feed` can point at it unchanged. A start
+  never changes once it is on the feed: cache a 200 of
+  `/sessions/<chainId>/<account>/<slot>` for long, a 404 for a few seconds
+  only. Give the mirror its own connection and rate limits; it can scale
+  out, the notary need not.
+- Watcher-side: a watcher can keep its own copy, polling
+  `GET /sessions?chainId=..&account=0x..&fromSlot=N` (page forward with
+  `fromSlot` = last slot + 1) every few seconds whenever it gets in, and
+  keep every start it sees. Each start carries the notary's signature, so a
+  copy from any source is as good as the notary's for `reportAbort`;
+  watchers may share their copies. This narrows the hole (a watcher needs
+  one read during the slot's grace) but does not close it against a
+  blockade that never stops; the operator's mirror does.
+
+Fixing it in the notary (separate places per feed, IPv6 counted per /64, a
+built-in mirror) is M2 work.
+
 - `ai-passport prove --guard-session <chainId>:<account>:<slot>` signs the
   request with the host key in `$GUARD_HOST_KEY` (`--guard-host-key-env` to
   name another variable) and sends the preamble (an error with the ephemeral
@@ -598,7 +636,9 @@ feed.
   `--feed-max-connections` (default 128) for both feeds together and
   `--feed-max-connections-per-ip` (default 8) per peer IP; one past that is
   closed at once. A feed connection is closed after 15 s without traffic
-  and after 60 s in all. At start the notary checks that its descriptor
+  and after 60 s in all. These places can be filled by about 16 addresses, which
+  keeps watchers off the feed (audit N8-2): see "Limit (M1)" under
+  "Public feed" above, and run a mirror. At start the notary checks that its descriptor
   limit holds `--max-connections`, 4 per listed account (reserved and
   waiting), the feeds' cap and 128 of its own; it raises the soft limit up
   to the hard one if needed, and refuses to start if the hard limit is too
