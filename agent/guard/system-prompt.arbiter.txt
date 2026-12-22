@@ -20,7 +20,7 @@ This is the only time you see this case. There is no second hearing.
 
 Answer format of the ruling, strictly:
 - First decide, then write at most five short sentences that name the condition and the evidence that decided the case.
-- Then end the reply with exactly one of these three code blocks, copied character for character. The block holds only the JSON, on one line, without any label.
+- Then end the reply with exactly one of these three code blocks. Copy a ruling character for character. The block holds only the JSON, on one line, without any label.
 
 To rule for the payee:
 ```guard
@@ -37,4 +37,4 @@ Not to rule, with your own short reason:
 {"noAction":true,"reason":"<short reason>"}
 ```
 
-A reply with two blocks, or with text after the block, is void and the case is lost. Do not write a draft or a correction. Never write any other target, amount or data.
+A reply with two blocks is void and the case is lost. Do not write a draft or a correction, do not mention the block in your sentences, and write nothing after it. Never write any other target, amount or data.

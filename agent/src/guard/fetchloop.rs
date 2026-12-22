@@ -973,21 +973,19 @@ pub fn bundle_entry(s: &LoopStep) -> Value {
 /// they finish: a slot that fails later has no manifest, but its calls were paid.
 pub const MODEL_CALLS_FILE: &str = "model-calls.jsonl";
 
-pub(super) fn append_model_call(
-    slot_dir: &Path,
-    step: u32,
-    reply: &str,
-    recv: &[u8],
-) -> Result<()> {
+/// Only a record for the operator: a failed write is a warning.
+pub(super) fn append_model_call(slot_dir: &Path, step: u32, reply: &str, recv: &[u8]) {
     use std::io::Write;
     let path = slot_dir.join(MODEL_CALLS_FILE);
-    let mut f = std::fs::OpenOptions::new()
+    let call = json!({"step": step, "usage": response_usage(recv), "reply": reply});
+    let written = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    let call = json!({"step": step, "usage": response_usage(recv), "reply": reply});
-    writeln!(f, "{call}").with_context(|| format!("writing {}", path.display()))
+        .and_then(|mut f| f.write_all(format!("{call}\n").as_bytes()));
+    if let Err(e) = written {
+        warn!("writing {}: {e}", path.display());
+    }
 }
 
 /// The presentation file of notary step `s` in the slot directory.
@@ -1242,7 +1240,7 @@ impl Run<'_> {
                 .map(|e| format!("notary step {n}: {e}")),
             );
             let (ih, oh) = model_hashes(&sum)?;
-            append_model_call(x.slot_dir, n, &next, &sum.recv)?;
+            append_model_call(x.slot_dir, n, &next, &sum.recv);
             info!("  [{index}] model reply {} bytes ({ms} ms)", next.len());
             steps.push(LoopStep {
                 index,

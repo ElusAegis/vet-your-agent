@@ -619,6 +619,9 @@ fn arbiter_reply(conv: &[String], cands: &[(&str, &str)]) -> String {
         [_] => return fetch_call(source_b, pointers.get(1).unwrap_or(&"/state")),
         [a, b, ..] => (a.as_deref(), b.as_deref()),
     };
+    if terms.contains(" 3: ") {
+        return no_ruling("no source covers the third condition");
+    }
     let on_time = a
         .and_then(|a| date_after(a, ""))
         .zip(date_after(terms, " by "))
@@ -828,6 +831,14 @@ mod tests {
         let data = |v| block(&reply(&[on_time, ("ok", v)]))["intent"]["data"].clone();
         assert_eq!(data("\"2.1.0\""), "0x01");
         assert_eq!(data("\"2.0.9\""), "0x02");
+        // A third condition has no source.
+        let mut conv = dispute(&[on_time, ("ok", "\"2.1.0\"")]);
+        conv[0] = conv[0].replace(
+            "Ship v1.2.0, green, by 2027-01-10.",
+            &format!("{terms} 3: audited."),
+        );
+        let r = guard_reply(SYSTEM, &conv, &GuardPolicy::Arbiter);
+        assert_eq!(block(&r)["noAction"], true);
     }
 
     #[test]
