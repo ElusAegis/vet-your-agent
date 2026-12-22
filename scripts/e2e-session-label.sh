@@ -106,6 +106,7 @@ NOTARY_TLS=(--tls-cert fullchain.pem --tls-key server.key)
 start_log_notary() {
   "$BIN_DIR/notary" --listen 127.0.0.1 --port "$NOTARY_PORT_LOG" --signing-key notary.key "${NOTARY_TLS[@]}" \
     --session-log sessions.jsonl --session-rpc "$RPC" --session-feed "127.0.0.1:$FEED_PORT" \
+    --allow-account "31337:$ACCOUNT" \
     --drand-url "$DRAND" --drand-chain drand-info.json --allow-test-beacon \
     >> notary-log.log 2>&1 & NOTARY_LOG_PID=$!; PIDS+=($NOTARY_LOG_PID)
   wait_port "$NOTARY_PORT_LOG"

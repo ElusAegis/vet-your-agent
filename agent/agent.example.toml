@@ -27,7 +27,8 @@ port = 7047
 signature = "secp256k1eth"  # secp256k1 | secp256k1eth (ecrecover-compatible; needed by GUARD)
 max_sent_kib = 64
 max_recv_kib = 64
-# GUARD session label v1.2: the notary (run with --session-log --session-rpc --drand-url) admits
+# GUARD session label v1.2: the notary (run with --session-log --session-rpc --drand-url, and
+# --allow-account <chainId>:<account> for this account: M1 notaries serve listed accounts only) admits
 # only the first session per (chainId, account, slot), for the account's sessionHost and its
 # current slot, takes the latest drand round and a nonce, signs a SessionStart
 # (manifest.sessionStart) and hands out the TLS client random the prover must use. The host key

@@ -4,7 +4,8 @@
 //! verifier-as-notary from `ai_passport::notary` behind a TCP (optionally TLS)
 //! listener. Use it with `ai-passport prove --notary-type remote_non_tls`
 //! (or `remote` when `--tls-cert/--tls-key` are given). With `--session-log`
-//! (GUARD session label) TLS is required.
+//! (GUARD session label) TLS is required, and the notary serves only the
+//! accounts its operator lists (`--allow-accounts`, `--allow-account`; M1).
 
 use ai_passport::notary::{
     notarize, notarize_guard, root_store, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS,
@@ -12,11 +13,14 @@ use ai_passport::notary::{
 };
 use ai_passport::session_label::{
     parse_address, Admission, ChainInfo, ChainView, DrandClient, RpcChainView, SessionLabel,
-    SessionLog, SessionSigner, WitnessClient, FEED_MAX_LIMIT,
+    SessionLog, SessionSigner, WitnessClient, FEED_MAX_LIMIT, MAX_EXPIRY_AHEAD,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use k256::{pkcs8::DecodePrivateKey, SecretKey};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::Instant;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -25,8 +29,8 @@ use tracing::{error, info, warn};
 
 mod doors;
 mod peek;
-use ai_passport::session_label::GuardAdmitted;
-use doors::{Closed, Doors, Pending, Seat};
+use doors::{Account, Closed, Doors, Pass};
+use peek::Request;
 
 /// TLSNotary's public test fixture key, only with `--insecure-test-key`.
 const TEST_KEY_PEM: &str = include_str!("../notary/notary.key");
@@ -194,9 +198,12 @@ struct Args {
     #[arg(long, requires = "drand_url")]
     allow_test_beacon: bool,
 
-    /// Connections served at once (TLS handshake, GRD1 admission and
-    /// notarization); a connection accepted while all are taken is closed
-    /// at once
+    /// Connections served at once on the shared part (TLS handshake, GUARD
+    /// admission and notarization), open to anyone; a connection accepted
+    /// while it is full is closed at once, unless it comes from the address
+    /// of a listed account's host. With --session-log each listed account
+    /// has 2 reserved connections more, and 2 places for its host's
+    /// connections that wait to identify while the shared part is full
     #[arg(long, env = "NOTARY_MAX_CONNECTIONS", default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..))]
     max_connections: u32,
 
@@ -206,23 +213,30 @@ struct Args {
     #[arg(long, env = "NOTARY_HANDSHAKE_TIMEOUT_MS", default_value_t = 10_000)]
     handshake_timeout_ms: u64,
 
-    /// Of --max-connections, how many are reserve tokens: each admitted
-    /// GUARD slot holds one until it ends (its step gap or 300 s pass), so
-    /// its next step is never shut out by strangers' sockets; with none
-    /// free, new slots are refused. The others are shared by everyone
-    #[arg(long, env = "NOTARY_RESERVED_CONNECTIONS", default_value_t = 32)]
-    reserved_connections: u32,
-
-    /// Reserve tokens one network (an IPv4 address, an IPv6 /64) may take
-    /// for new slots; a token counts there until its slot ends, also after it
-    /// moves to the account's next slot. More new slots from it are refused
-    /// (nothing consumed). Hosts behind one NAT or proxy share it
-    #[arg(long, env = "NOTARY_RESERVED_CONNECTIONS_PER_IP", default_value_t = doors::DEFAULT_TOKENS_PER_NET as u32, value_parser = clap::value_parser!(u32).range(1..))]
-    reserved_connections_per_ip: u32,
-
-    /// Connections one peer IP may hold at once; more are closed at once
+    /// Connections one peer IP may hold at once on the shared part
     #[arg(long, env = "NOTARY_MAX_CONNECTIONS_PER_IP", default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..))]
     max_connections_per_ip: u32,
+
+    /// The GuardAccounts this notary serves (M1: an operator-run guest
+    /// list): a file with one `chainId:0xaccount` per line (`#` comments and
+    /// blank lines allowed). A GUARD request for any other account is
+    /// refused before anything is logged or reserved, also when it is well
+    /// signed. An empty or missing list refuses every account. Read once at
+    /// start; each listed account gets 2 reserved connections
+    #[arg(long, env = "NOTARY_ALLOW_ACCOUNTS", requires = "session_log")]
+    allow_accounts: Option<PathBuf>,
+
+    /// One more account to serve, as `chainId:0xaccount` (repeatable; adds to
+    /// --allow-accounts)
+    #[arg(long = "allow-account", requires = "session_log")]
+    allow_account: Vec<String>,
+
+    /// DEMOS AND TESTS ONLY: serve every account, listed or not. Unlisted
+    /// accounts share the shared part and have no reserved connections, so
+    /// strangers' sockets can shut out their running slots' next steps (the
+    /// open-notary reserve is M2 work)
+    #[arg(long, requires = "session_log")]
+    open_to_all_accounts_insecure: bool,
 
     /// Session label v1.5: refuse step s more than this many seconds after
     /// step s-1 was admitted (step 0: startedAt), so the host cannot pick
@@ -449,6 +463,15 @@ async fn main() -> Result<()> {
         _ => None,
     };
 
+    // M1: the accounts this notary serves (and reserves connections for).
+    let accounts = match &guard {
+        Some(adm) => Arc::new(Accounts::from_args(&args, adm.chain_id)?),
+        None => Arc::new(Accounts::default()),
+    };
+    let hosts = Arc::new(Hosts::new(Duration::from_millis(
+        args.session_policy_ttl_ms,
+    )));
+
     if let (Some(addr), Some(adm)) = (&args.session_feed, &guard) {
         let listener = TcpListener::bind(addr)
             .await
@@ -493,24 +516,17 @@ async fn main() -> Result<()> {
     // The only admission point for GUARD slots: nothing a client does may
     // end this loop. Accept errors (EMFILE, ECONNABORTED, ...) are logged and
     // retried after a pause; connections past --max-connections (or past
-    // --max-connections-per-ip for one IP) are closed at once, and
-    // --reserved-connections of them are reserve tokens, one per running
-    // slot (`doors`, audit B5 and recheck R4); a TLS handshake or GUARD
-    // preamble slower than --handshake-timeout-ms is dropped.
-    let reserved = args.reserved_connections.min(args.max_connections / 2);
-    if reserved < args.reserved_connections {
-        warn!(
-            "--reserved-connections {} lowered to {reserved} (half of --max-connections {})",
-            args.reserved_connections, args.max_connections
-        );
-    }
+    // --max-connections-per-ip for one IP) are closed at once, unless they
+    // come from a listed account's host's address and one of its waiting
+    // places is free; each listed account's verified host has 2 reserved
+    // connections (`doors`); a TLS handshake or GUARD preamble slower than
+    // --handshake-timeout-ms is dropped.
     let doors = Doors::new(
         args.max_connections as usize,
-        reserved as usize,
         args.max_connections_per_ip as usize,
-        args.reserved_connections_per_ip as usize,
-        Some(Duration::from_secs(args.max_step_gap_secs)).filter(|g| !g.is_zero()),
+        accounts.listed.iter().copied(),
     );
+    let reserved = doors.reserved_total();
     let handshake_timeout = Duration::from_millis(args.handshake_timeout_ms);
     loop {
         let (tcp, peer) = match listener.accept().await {
@@ -524,11 +540,11 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
-        let permit = match doors.enter(peer.ip()) {
+        let pass = match doors.enter(peer.ip()) {
             Ok(p) => p,
-            Err(Closed::Full | Closed::NetTokens) => {
+            Err(Closed::Full | Closed::NoReserve) => {
                 warn!(
-                    "connection limit ({}, {reserved} reserved for running slots) reached: closing {peer}",
+                    "connection limit ({} shared, {reserved} reserved for listed accounts) reached: closing {peer}",
                     args.max_connections
                 );
                 drop(tcp);
@@ -543,8 +559,8 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
-        if permit.reserved {
-            info!("{peer} takes a connection reserved for running slots");
+        if pass.waiting() {
+            info!("{peer} waits on a listed account's place (the shared part is full)");
         }
         if let Err(e) = tcp.set_nodelay(true) {
             warn!("set_nodelay for {peer}: {e}");
@@ -552,12 +568,9 @@ async fn main() -> Result<()> {
         let policy = policy.clone();
         let acceptor = acceptor.clone();
         let guard = guard.clone();
-        let doors = doors.clone();
+        let accounts = accounts.clone();
+        let hosts = hosts.clone();
         tokio::spawn(async move {
-            let on_reserve = permit.reserved;
-            let seat = permit.seat.clone();
-            let _permit = permit;
-            let ip = peer.ip();
             info!("notarization started for {peer}");
             let peer = peer.to_string();
             let conn = Conn {
@@ -565,12 +578,11 @@ async fn main() -> Result<()> {
                 guard: guard.as_ref(),
                 peer: &peer,
                 timeout: handshake_timeout,
-                doors: &doors,
-                ip,
-                on_reserve,
-                seat: seat.clone(),
+                accounts: &accounts,
+                hosts: &hosts,
+                pass,
             };
-            let work = async move {
+            let res = async move {
                 match acceptor {
                     Some(acceptor) => {
                         match tokio::time::timeout(handshake_timeout, acceptor.accept(tcp)).await {
@@ -584,18 +596,8 @@ async fn main() -> Result<()> {
                     }
                     None => conn.run(tcp).await,
                 }
-            };
-            // On a reserve token: a newer connection from the same address
-            // replaces this one until it is admitted (audit recheck 3, O-2).
-            let res = match seat {
-                Some(seat) => tokio::select! {
-                    r = work => r,
-                    _ = seat.kicked() => Err(anyhow::anyhow!(
-                        "replaced on its reserve token by a newer connection from {ip} before admission"
-                    )),
-                },
-                None => work.await,
-            };
+            }
+            .await;
             match res {
                 Ok(()) => info!("notarization finished for {peer}"),
                 Err(e) => error!("notarization failed for {peer}: {e:#}"),
@@ -610,101 +612,235 @@ struct Conn<'a> {
     guard: Option<&'a Arc<Admission>>,
     peer: &'a str,
     timeout: Duration,
-    doors: &'a Arc<Doors>,
-    ip: std::net::IpAddr,
-    /// The connection entered on a running slot's reserve token.
-    on_reserve: bool,
-    /// Its place on that token, marked on admission.
-    seat: Option<Arc<Seat>>,
+    accounts: &'a Accounts,
+    hosts: &'a Hosts,
+    /// Its place (shared, waiting or reserved), held until it ends.
+    pass: Pass,
 }
 
 impl Conn<'_> {
-    /// With `--session-log`, a new slot (`GRD1`) takes a reserve token before
-    /// it is admitted, or is refused (`doors`, audit recheck R4); a later
-    /// step (`GRD5`) keeps its slot's token alive.
+    /// With `--session-log`: the request's account must be listed (else it
+    /// is refused before admission: nothing logged, nothing reserved); a
+    /// request verified as signed by a listed account's session host moves
+    /// to the account's reserve before it is admitted ([`Pass::identify`];
+    /// nothing moves it afterwards, so an admitted step gets its reply). A
+    /// connection on a waiting place that does not get there is refused.
     async fn run<T>(self, mut io: T) -> Result<()>
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
     {
-        if self.guard.is_none() {
-            return serve(
-                io.compat(),
-                self.policy,
-                None,
-                self.peer,
-                self.timeout,
-                |_| (),
-            )
-            .await;
-        }
+        let Some(adm) = self.guard else {
+            return serve(io.compat(), self.policy, None, self.peer, self.timeout).await;
+        };
+        let mut pass = self.pass;
         let pre = peek::read(&mut io, self.timeout).await?;
-        let mut pending: Option<Pending> = None;
-        // A new slot whose request fails the cheap checks takes no token: the
-        // admission refuses it as before (audit recheck 3, O-1).
-        let cheap_ok = match &pre.session {
-            Some(Some(r)) => cheap_checks(self.guard.expect("checked above"), r),
-            _ => false,
-        };
-        if let Some(request) = &pre.session {
-            let refusal = if self.on_reserve {
-                Some("the notary is full: a new slot may not use a connection reserved for running slots")
-            } else if let (true, Some(r)) = (cheap_ok, request) {
-                match self.doors.hold(self.ip, &r.label().to_string()) {
-                    Ok(p) => {
-                        pending = Some(p);
-                        None
+        let refusal = match &pre.request {
+            // Not a GUARD request: the admission refuses it, logging nothing.
+            None if !pass.waiting() => None,
+            None => Some("a connection on a listed account's waiting place must send its host's GRD1 or GRD5 request".to_string()),
+            Some(r) => {
+                let account = r.account();
+                if !self.accounts.serves(&account) {
+                    Some(format!(
+                        "account {}:0x{} is not served by this notary (it serves only the accounts its operator lists)",
+                        account.0,
+                        to_hex(&account.1)
+                    ))
+                } else if verified(adm, self.hosts, r).await {
+                    match pass.identify(&account) {
+                        Ok(()) => {
+                            if pass.reserved() {
+                                info!(
+                                    "{} takes a reserved connection of {}:0x{}",
+                                    self.peer,
+                                    account.0,
+                                    to_hex(&account.1)
+                                );
+                            }
+                            None
+                        }
+                        Err(_) => Some(
+                            "the account's reserved connections are all in use; retry".to_string(),
+                        ),
                     }
-                    Err(Closed::NetTokens) => Some(
-                        "the notary is full for this address: it holds its share of the connections reserved for running slots",
-                    ),
-                    Err(_) => {
-                        Some("the notary is full: no reserved connection is left for a new slot")
-                    }
+                } else if pass.waiting() {
+                    Some("a connection on a listed account's waiting place needs a request verified as its host's; retry".to_string())
+                } else {
+                    // Unverified (a stranger's key, a bad signature, a chain
+                    // read that failed): on the shared part the admission
+                    // decides, and refuses it with its reason.
+                    None
                 }
-            } else {
-                None
-            };
-            if let Some(why) = refusal {
-                warn!("{why}: refusing {}", self.peer);
-                peek::refuse_session(&mut io, why).await.ok();
-                anyhow::bail!("{why}");
-            }
-        }
-        let (doors, ip) = (self.doors.clone(), self.ip);
-        let seat = self.seat.clone();
-        let on_admitted = move |a: &GuardAdmitted| {
-            if seat.as_ref().is_some_and(|s| !s.admit()) {
-                warn!("admitted on a reserve token just after a newer connection replaced it");
-            }
-            let label = a.start.started.label.to_string();
-            match (&a.step, pending) {
-                (None, Some(p)) => p.bind(label),
-                (Some(s), _) => doors.stepped(ip, &label, s.step),
-                (None, None) => {}
             }
         };
-        serve(
+        if let Some(why) = refusal {
+            warn!("{why}: refusing {}", self.peer);
+            peek::refuse_session(&mut io, &why).await.ok();
+            anyhow::bail!("{why}");
+        }
+        let res = serve(
             peek::Prefixed::new(pre.bytes, io).compat(),
             self.policy,
-            self.guard,
+            Some(adm),
             self.peer,
             self.timeout,
-            on_admitted,
         )
-        .await
+        .await;
+        drop(pass);
+        res
     }
 }
 
-/// The checks of a `GRD1` request that need no chain read (the admission
-/// repeats them): this notary's chain, the expiry, the host's signature, a
-/// label not yet started. A request that fails them takes no reserve token.
-fn cheap_checks(adm: &Admission, r: &ai_passport::session_label::SessionRequest) -> bool {
+/// Whether `r` is signed by its account's session host, as far as the
+/// notary can tell before admitting it: this notary's chain, the expiry
+/// window, the signature, and the host: `sessionPolicy()` read from chain
+/// for a new slot (`GRD1`), the host of the slot's logged start for a later
+/// step (`GRD5`). The admission checks all of it again.
+async fn verified(adm: &Admission, hosts: &Hosts, r: &Request) -> bool {
     let now = ai_passport::session_label::unix_now();
-    r.chain_id == adm.chain_id
-        && r.expiry >= now
-        && r.expiry <= now + ai_passport::session_label::MAX_EXPIRY_AHEAD
-        && r.verify_signature().is_ok()
-        && adm.log.started_at(&r.label()).is_none()
+    let fresh = |chain_id: u64, expiry: u64| {
+        chain_id == adm.chain_id && expiry >= now && expiry <= now + MAX_EXPIRY_AHEAD
+    };
+    match r {
+        Request::Session(r) => {
+            fresh(r.chain_id, r.expiry)
+                && r.verify_signature().is_ok()
+                && hosts.session_host(adm.chain.as_ref(), &r.account).await == Some(Some(r.host))
+        }
+        Request::Step(r) => {
+            fresh(r.chain_id, r.expiry)
+                && r.verify_signature().is_ok()
+                && adm
+                    .log
+                    .get(&r.label())
+                    .is_some_and(|s| s.started.host == r.host)
+        }
+    }
+}
+
+/// The accounts this notary serves (M1).
+#[derive(Default)]
+struct Accounts {
+    listed: HashSet<Account>,
+    /// `--open-to-all-accounts-insecure`.
+    open: bool,
+}
+
+impl Accounts {
+    fn serves(&self, a: &Account) -> bool {
+        self.open || self.listed.contains(a)
+    }
+
+    fn from_args(args: &Args, chain_id: u64) -> Result<Self> {
+        let mut entries: Vec<(String, String)> = Vec::new();
+        if let Some(path) = &args.allow_accounts {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("--allow-accounts {}", path.display()))?;
+            for (i, line) in text.lines().enumerate() {
+                let line = line.split('#').next().unwrap_or("").trim();
+                if !line.is_empty() {
+                    entries.push((format!("{}:{}", path.display(), i + 1), line.to_string()));
+                }
+            }
+        }
+        for a in &args.allow_account {
+            entries.push(("--allow-account".into(), a.trim().to_string()));
+        }
+        let mut listed = HashSet::new();
+        for (at, e) in entries {
+            let a = parse_account(&e).with_context(|| format!("{at}: {e:?}"))?;
+            if a.0 != chain_id {
+                warn!(
+                    "{at}: {e} is for chain {}, this notary's chain is {chain_id}: it is never served",
+                    a.0
+                );
+                continue;
+            }
+            listed.insert(a);
+        }
+        let open = args.open_to_all_accounts_insecure;
+        if open {
+            for _ in 0..3 {
+                warn!(
+                    "!!! --open-to-all-accounts-insecure: serving EVERY account. Unlisted accounts have no \
+                     reserved connections: strangers' sockets can shut out their running slots' next steps. \
+                     DEMOS AND TESTS ONLY !!!"
+                );
+            }
+        } else if listed.is_empty() {
+            for _ in 0..3 {
+                warn!(
+                    "!!! no account is listed (--allow-accounts / --allow-account): every GUARD session is \
+                     refused !!!"
+                );
+            }
+        }
+        info!(
+            "serving {} listed account(s){}, {} reserved connections each",
+            listed.len(),
+            if open {
+                " and every other account"
+            } else {
+                " only"
+            },
+            doors::RESERVE_PER_ACCOUNT
+        );
+        Ok(Self { listed, open })
+    }
+}
+
+/// `chainId:0xaccount`.
+fn parse_account(s: &str) -> Result<Account> {
+    let (c, a) = s.split_once(':').context("expected chainId:0xaccount")?;
+    let chain_id = c.trim().parse::<u64>().context("chainId")?;
+    Ok((chain_id, parse_address(a.trim())?))
+}
+
+/// Listed accounts' session hosts read from chain (cached for
+/// `--session-policy-ttl-ms`; only listed accounts are looked up, so the
+/// cache is bounded by the list).
+struct Hosts {
+    ttl: Duration,
+    /// Account -> (read at, its session host or `None`: not a GuardAccount).
+    cache: Mutex<HashMap<[u8; 20], HostEntry>>,
+}
+
+type HostEntry = (Instant, Option<[u8; 20]>);
+
+impl Hosts {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `Some(host)`, `Some(None)` for "not a GuardAccount", `None` when the
+    /// chain could not be read.
+    async fn session_host(
+        &self,
+        chain: &dyn ChainView,
+        account: &[u8; 20],
+    ) -> Option<Option<[u8; 20]>> {
+        if let Some((at, h)) = self.cache.lock().unwrap().get(account) {
+            if at.elapsed() < self.ttl {
+                return Some(*h);
+            }
+        }
+        let block = chain.block_number().await.ok()?;
+        let host = chain
+            .session_policy(account, block)
+            .await
+            .ok()?
+            .map(|p| p.session_host);
+        if !self.ttl.is_zero() {
+            self.cache
+                .lock()
+                .unwrap()
+                .insert(*account, (Instant::now(), host));
+        }
+        Some(host)
+    }
 }
 
 /// With `--session-log`, admit the GRD1 label first (its start, drand round
@@ -722,7 +858,6 @@ async fn serve<S: ai_passport::notary::NotaryIo>(
     guard: Option<&Arc<Admission>>,
     peer: &str,
     preamble_timeout: Duration,
-    on_admitted: impl FnOnce(&GuardAdmitted),
 ) -> Result<()> {
     if guard.is_none() {
         let cache = policy.replay_cache.as_deref();
@@ -754,9 +889,6 @@ async fn serve<S: ai_passport::notary::NotaryIo>(
     // --handshake-timeout-ms). GRD1: step 0 (v1.3); GRD5: a later step of
     // an admitted slot (v1.5).
     let admitted = adm.serve_guard(&mut io, peer).await?;
-    // Step 0: the slot keeps its reserve token until it ends; a later step
-    // keeps it alive.
-    on_admitted(&admitted);
     let e = admitted.start.checked_entropy()?;
     match &admitted.step {
         None => info!(

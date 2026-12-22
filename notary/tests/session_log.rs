@@ -248,6 +248,11 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// The demo flag that opens the notary to every account.
+const OPEN: &str = "--open-to-all-accounts-insecure";
+/// For `spawn_notary_with`: start the notary with no allow-list at all.
+const NO_LIST: &str = "--test-no-allow-list";
+
 fn spawn_notary(log: &Path, out: &Path, rpc: &str, drand: &Drand) -> (Child, u16, u16) {
     spawn_notary_with(log, out, rpc, drand, &[])
 }
@@ -260,8 +265,19 @@ fn spawn_notary_with(
     extra: &[&str],
 ) -> (Child, u16, u16) {
     let (port, feed) = (free_port(), free_port());
+    // M1: the notary serves listed accounts only; ACCOUNT unless the test
+    // sets the list itself (or passes NO_LIST: no list at all).
+    let own_list = extra
+        .iter()
+        .any(|a| a.starts_with("--allow-account") || *a == OPEN || *a == NO_LIST);
+    let allow = format!("31337:{ACCOUNT}");
     let child = Command::new(env!("CARGO_BIN_EXE_notary"))
-        .args(extra)
+        .args(extra.iter().filter(|a| **a != NO_LIST))
+        .args(if own_list {
+            vec![]
+        } else {
+            vec!["--allow-account", allow.as_str()]
+        })
         .args(["--drand-url", &drand.url])
         .arg("--drand-chain")
         .arg(&drand.info)
@@ -540,7 +556,7 @@ async fn fifty_simultaneous_provers_one_admitted() {
         &dir.join("sessions.jsonl"),
         &dir.join("notary.log"),
         &rpc.url,
-        &["--reserved-connections", "64"],
+        &[],
     )
     .await;
     let req = request(&host(), 42);
@@ -942,14 +958,7 @@ async fn idle_connections_do_not_block_a_later_admission() {
         &dir.join("s.jsonl"),
         &dir.join("notary.out"),
         &rpc.url,
-        &[
-            "--max-connections",
-            "3",
-            "--reserved-connections",
-            "0",
-            "--handshake-timeout-ms",
-            "1500",
-        ],
+        &["--max-connections", "3", "--handshake-timeout-ms", "1500"],
     )
     .await;
     // Let the readiness probe's connection go.
@@ -983,15 +992,16 @@ async fn idle_connections_do_not_block_a_later_admission() {
     assert_eq!(st.label(), label(1));
     let err = std::fs::read_to_string(dir.join("notary.err")).unwrap_or_default()
         + &std::fs::read_to_string(dir.join("notary.out")).unwrap_or_default();
-    assert!(err.contains("connection limit (3, 0 reserved"), "{err}");
+    assert!(
+        err.contains("connection limit (3 shared, 2 reserved for listed accounts)"),
+        "{err}"
+    );
     drop(n);
     std::fs::remove_dir_all(&dir).ok();
 }
 
-const B5_FLAGS: [&str; 8] = [
+const B5_FLAGS: [&str; 6] = [
     "--max-connections",
-    "8",
-    "--reserved-connections",
     "4",
     "--max-connections-per-ip",
     "2",
@@ -1054,8 +1064,9 @@ async fn idle_strangers_do_not_block_a_started_slot() {
         }
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    // At most two per IP and four in all (the general part; the host's
-    // step-0 connection may still hold one): the rest were closed.
+    // At most two per IP and four in all (the shared part; the host's
+    // step-0 connection moved to its account's reserve): the rest were
+    // closed.
     let mut open = 0;
     for t in &mut idle {
         if !closed_within(t, Duration::from_millis(300)).await {
@@ -1063,17 +1074,23 @@ async fn idle_strangers_do_not_block_a_started_slot() {
         }
     }
     assert!((3..=4).contains(&open), "{open} stranger sockets open");
-    // A stranger on a fifth IP cannot use the reserve.
+    // A stranger on a fifth IP has no place: it is nobody's verified host.
     let mut s5 = connect_from("127.0.0.6", n.port).await.unwrap();
     assert!(closed_within(&mut s5, Duration::from_millis(700)).await);
     // The host's step still reaches admission (refused only because step 0
-    // has no attestation in this test, not closed at the door).
+    // has no attestation in this test, not closed at the door): from its
+    // address it waits on its account's place, then takes a reserved
+    // connection.
     let a = step_answer(n.port, 1, &start).await;
     assert!(a.contains("not attested"), "{a}");
     let log = std::fs::read_to_string(dir.join("notary.err")).unwrap_or_default()
         + &std::fs::read_to_string(dir.join("notary.out")).unwrap_or_default();
     assert!(log.contains("per-IP connection limit (2) reached"), "{log}");
-    assert!(log.contains("reserved for running slots"), "{log}");
+    assert!(log.contains("waits on a listed account's place"), "{log}");
+    assert!(
+        log.contains("takes a reserved connection of 31337:0x"),
+        "{log}"
+    );
     drop(idle);
     drop(n);
     std::fs::remove_dir_all(&dir).ok();
@@ -1372,8 +1389,11 @@ async fn witness_quorum_admission() {
     );
 }
 
-/// A contract the attacker deployed: sessionPolicy() names this notary and the attacker's own key.
-const EVIL: &str = "0x00000000000000000000000000000000000e0e11";
+/// The stranger's key: the mock chain's `sessionPolicy()` of its own
+/// contracts (`evil_label`) names it as their host.
+fn evil() -> SessionSigner {
+    SessionSigner::new(&[0x66; 32]).unwrap()
+}
 
 async fn victim_retries(port: u16, start: &SessionStart) -> Vec<String> {
     let mut v = vec![];
@@ -1384,67 +1404,6 @@ async fn victim_retries(port: u16, start: &SessionStart) -> Vec<String> {
     v
 }
 
-/// Audit recheck R4: a stranger with a slot of its own admitted, and 224 idle
-/// sockets from seven other addresses, cannot keep a running slot's next step
-/// out (default flags: 256 / 32 reserved / 32 per IP). A step that reaches
-/// admission is refused here for a missing attestation of step 0: it got in.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stranger_with_own_slot_cannot_take_the_reserve() {
-    let dir = tmp("poc-b5");
-    let rpc = mock_rpc(good_state(1)).await;
-    let n = start_notary_with(
-        &dir.join("s.jsonl"),
-        &dir.join("notary.out"),
-        &rpc.url,
-        &["--max-connections-per-ip", "32"],
-    )
-    .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let start = start_with(n.port, &request(&host(), 1)).await.unwrap();
-    println!(
-        "control, no attack: {}",
-        step_answer(n.port, 1, &start).await
-    );
-    // attacker: one admission for its own contract from 127.0.0.9
-    let evil = SessionSigner::new(&[0x66; 32]).unwrap();
-    let l: SessionLabel = format!("31337:{EVIL}:1").parse().unwrap();
-    let r = evil
-        .sign_request(&l, ai_passport::session_label::unix_now() + 120)
-        .unwrap();
-    let tcp = connect_from("127.0.0.9", n.port).await.unwrap();
-    request_session_start(&mut tcp.compat(), &r)
-        .await
-        .expect("attacker admitted");
-    let mut idle = Vec::new();
-    for last in 2..=8 {
-        for _ in 0..32 {
-            idle.push(
-                connect_from(&format!("127.0.0.{last}"), n.port)
-                    .await
-                    .unwrap(),
-            );
-        }
-    }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    println!(
-        "224 strangers' sockets, reserve untouched: {}",
-        step_answer(n.port, 1, &start).await
-    );
-    for _ in 0..32 {
-        idle.push(connect_from("127.0.0.9", n.port).await.unwrap());
-    }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    for a in victim_retries(n.port, &start).await {
-        assert!(
-            a.contains("previous step not attested"),
-            "victim's step kept out: {a}"
-        );
-    }
-    drop(idle);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    println!("attack over: {}", step_answer(n.port, 1, &start).await);
-}
-
 /// The stranger's own contracts: `sessionPolicy()` names this notary and the
 /// stranger's key, and needs no witness quorum.
 fn evil_label(account: u8, slot: u64) -> SessionLabel {
@@ -1453,14 +1412,23 @@ fn evil_label(account: u8, slot: u64) -> SessionLabel {
         .unwrap()
 }
 
-/// Asks the notary to start `label` for the stranger from 127.0.0.9.
-async fn evil_start(port: u16, l: &SessionLabel) -> anyhow::Result<SessionStart> {
-    let evil = SessionSigner::new(&[0x66; 32]).unwrap();
-    let r = evil
+/// `l` signed by `s` (as its host), sent from `ip`.
+async fn start_from(
+    ip: &str,
+    port: u16,
+    s: &SessionSigner,
+    l: &SessionLabel,
+) -> anyhow::Result<SessionStart> {
+    let r = s
         .sign_request(l, ai_passport::session_label::unix_now() + 120)
         .unwrap();
-    let tcp = connect_from("127.0.0.9", port).await?;
+    let tcp = connect_from(ip, port).await?;
     request_session_start(&mut tcp.compat(), &r).await
+}
+
+/// Asks the notary to start `label` for the stranger from 127.0.0.9.
+async fn evil_start(port: u16, l: &SessionLabel) -> anyhow::Result<SessionStart> {
+    start_from("127.0.0.9", port, &evil(), l).await
 }
 
 /// Fills the shared part (224 sockets from seven addresses), then opens 32
@@ -1484,50 +1452,74 @@ async fn flood(port: u16) -> Vec<TcpStream> {
     idle
 }
 
-/// Audit recheck 2 (round 3), R4: the stranger deploys its own contracts (no
-/// witness policy: no quorum) and gets slots admitted, each taking a reserve
-/// token; it can take every *free* token (then new slots are refused), never
-/// the running slot's: the victim's next step still gets in.
+fn notary_output(dir: &Path, name: &str) -> String {
+    std::fs::read_to_string(dir.join(name)).unwrap_or_default()
+        + &std::fs::read_to_string(dir.join(name).with_extension("err")).unwrap_or_default()
+}
+
+/// M1: a well-signed request for an account the operator did not list is
+/// refused before anything is logged (replaces the open-notary tests in
+/// which the stranger's own contracts took reserve tokens: recheck R4, 3,
+/// round 4 `r4_one_ip_refuses_every_new_slot_for_good`, and F2's two
+/// addresses, `r5_two_addresses_take_all_tokens`). The control: an open demo
+/// notary admits the same requests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r3_sixteen_self_made_slots_take_the_reserve() {
-    let dir = tmp("poc-r3");
+async fn an_unlisted_account_is_refused_before_anything_is_logged() {
+    let dir = tmp("unlisted");
     let rpc = mock_rpc(good_state(1)).await;
+    let log = dir.join("s.jsonl");
     let n = start_notary_with(
-        &dir.join("s.jsonl"),
+        &log,
         &dir.join("notary.out"),
         &rpc.url,
-        // A stranger with many addresses (audit recheck 3, O-1: one address
-        // holds 4 tokens by default).
-        &[
-            "--max-connections-per-ip",
-            "32",
-            "--reserved-connections-per-ip",
-            "32",
-        ],
+        &["--max-connections-per-ip", "32"],
     )
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let start = start_with(n.port, &request(&host(), 1)).await.unwrap();
+    // 16 of the stranger's contracts, each from two addresses.
     for i in 0..16u8 {
-        evil_start(n.port, &evil_label(i, 1))
-            .await
-            .expect("a slot with a free token is admitted");
-    }
-    // Beyond the 16 of the audit: of 32 tokens the victim holds one, so 15
-    // more are admitted and then new slots are refused before admission.
-    let mut refused = vec![];
-    for i in 16..40u8 {
-        if let Err(e) = evil_start(n.port, &evil_label(i, 1)).await {
-            refused.push(format!("{e:#}"));
+        for from in ["127.0.0.9", "127.0.0.10"] {
+            let e = start_from(from, n.port, &evil(), &evil_label(i, 1))
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{e:#}").contains("is not served by this notary"),
+                "{e:#}"
+            );
         }
     }
-    assert_eq!(refused.len(), 40 - 31, "{refused:?}");
+    // A step for an unlisted account: refused the same way.
+    let st = ai_passport::session_label::StepRequest::sign(
+        &evil(),
+        &evil_label(0, 1),
+        1,
+        [0xa0; 32],
+        ai_passport::session_label::unix_now() + 120,
+    )
+    .unwrap();
+    let tcp = connect_from("127.0.0.9", n.port).await.unwrap();
+    let e = ai_passport::session_label::step::request_step_start(&mut tcp.compat(), &st, &start)
+        .await
+        .unwrap_err();
     assert!(
-        refused
-            .iter()
-            .all(|e| e.contains("no reserved connection is left")),
-        "{refused:?}"
+        format!("{e:#}").contains("is not served by this notary"),
+        "{e:#}"
     );
+    // Nothing logged for them; the listed account's start only.
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(!text.contains("e0e"), "{text}");
+    let stats: serde_json::Value = http()
+        .get(format!("http://127.0.0.1:{}/stats", n.feed))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["starts"], 1, "{stats}");
+    // The listed account's next step still gets in under the flood.
     let idle = flood(n.port).await;
     for a in victim_retries(n.port, &start).await {
         assert!(
@@ -1536,19 +1528,240 @@ async fn r3_sixteen_self_made_slots_take_the_reserve() {
         );
     }
     drop(idle);
-    let out = std::fs::read_to_string(dir.join("notary.out")).unwrap();
-    // The stranger's 32 sockets took its own 31 tokens, no more; the victim's
-    // steps took its one.
-    let taken = out.matches("takes a connection reserved").count();
-    assert!((32..=35).contains(&taken), "{taken} reserved connections");
+    drop(n);
+    // Control: open to all (demo flag), the same request is admitted.
+    let dir2 = tmp("unlisted-open");
+    let n = start_notary_with(
+        &dir2.join("s.jsonl"),
+        &dir2.join("notary.out"),
+        &rpc.url,
+        &[OPEN],
+    )
+    .await;
+    evil_start(n.port, &evil_label(0, 1))
+        .await
+        .expect("admitted by an open notary");
+    let out = notary_output(&dir2, "notary.out");
+    assert!(out.contains("--open-to-all-accounts-insecure"), "{out}");
+    drop(n);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&dir2).ok();
+}
+
+/// M1: with an empty list file, or no list at all, every account is
+/// refused (nothing logged); the list file takes comments; a bad line stops
+/// the notary at start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_or_missing_list_refuses_every_account() {
+    let dir = tmp("empty-list");
+    let rpc = mock_rpc(good_state(1)).await;
+    let empty = dir.join("empty.txt");
+    std::fs::write(&empty, "# nobody yet\n\n").unwrap();
+    let empty = empty.to_str().unwrap().to_string();
+    for (name, extra) in [
+        ("empty", vec!["--allow-accounts", empty.as_str()]),
+        ("missing", vec![NO_LIST]),
+    ] {
+        let log = dir.join(format!("{name}.jsonl"));
+        let out = format!("{name}.out");
+        let n = start_notary_with(&log, &dir.join(&out), &rpc.url, &extra).await;
+        let e = start_with(n.port, &request(&host(), 1)).await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("is not served by this notary"),
+            "{name}: {e:#}"
+        );
+        drop(n);
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(text.lines().count(), 0, "{name}: {text}");
+        assert!(
+            notary_output(&dir, &out).contains("no account is listed"),
+            "{name}"
+        );
+    }
+    // A list with comments and the account: admitted.
+    let list = dir.join("list.txt");
+    std::fs::write(
+        &list,
+        format!("# GUARD accounts\n31337:{ACCOUNT}  # the demo account\n\n1:{ACCOUNT}\n"),
+    )
+    .unwrap();
+    let n = start_notary_with(
+        &dir.join("listed.jsonl"),
+        &dir.join("listed.out"),
+        &rpc.url,
+        &["--allow-accounts", list.to_str().unwrap()],
+    )
+    .await;
+    start_with(n.port, &request(&host(), 1))
+        .await
+        .expect("listed: admitted");
+    drop(n);
+    let out = notary_output(&dir, "listed.out");
+    assert!(out.contains("is for chain 1"), "{out}");
+    assert!(out.contains("serving 1 listed account(s) only"), "{out}");
+    // A bad line: the notary does not start.
+    std::fs::write(&list, "31337:not-an-address\n").unwrap();
+    let drand = spawn_drand(&dir, 3);
+    let (mut child, _, _) = spawn_notary_with(
+        &dir.join("bad.jsonl"),
+        &dir.join("bad.out"),
+        &rpc.url,
+        &drand,
+        &["--allow-accounts", list.to_str().unwrap()],
+    );
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.success());
+    let out = notary_output(&dir, "bad.out");
+    assert!(
+        out.contains("--allow-accounts") || out.contains("list.txt"),
+        "{out}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Recheck 4, F1 (was `r5_victim_starts_without_a_token_and_is_shut_out`):
+/// the stranger sends the victim's public label under its own key, from 16
+/// connections at once, while the victim starts its slot. Before, such
+/// requests made the victim's start skip its capacity check, and its next
+/// step was shut out (6 of 8 trials). Now they are never verified, so they
+/// never touch the victim's reserve (the admission refuses them): the victim
+/// is admitted and its next step gets in under the flood, every trial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_a_stranger_with_the_victims_label_cannot_touch_its_reserve() {
+    for trial in 0..3 {
+        let dir = tmp(&format!("r5-strip{trial}"));
+        let rpc = mock_rpc(good_state(1)).await;
+        let n = start_notary_with(
+            &dir.join("s.jsonl"),
+            &dir.join("n.out"),
+            &rpc.url,
+            &["--max-connections-per-ip", "32"],
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let port = n.port;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut js = vec![];
+        for _ in 0..16 {
+            let stop = stop.clone();
+            js.push(tokio::spawn(async move {
+                let mut refused = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Err(e) = start_from("127.0.0.18", port, &evil(), &label(1)).await {
+                        if format!("{e:#}").contains("is not the account's sessionHost") {
+                            refused += 1;
+                        }
+                    }
+                }
+                refused
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = start_with(port, &request(&host(), 1))
+            .await
+            .expect("the victim's slot is admitted");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut refused = 0;
+        for j in js {
+            refused += j.await.unwrap();
+        }
+        assert!(refused > 0, "the stranger's requests reached the admission");
+        let idle = flood(port).await;
+        // The stranger's address is nobody's home: closed at the door.
+        let mut s = connect_from("127.0.0.18", port).await.unwrap();
+        assert!(closed_within(&mut s, Duration::from_millis(700)).await);
+        let a = victim_retries(port, &start).await;
+        for x in &a {
+            assert!(
+                x.contains("previous step not attested"),
+                "trial {trial}: {a:?}"
+            );
+        }
+        drop(idle);
+        let out = notary_output(&dir, "n.out");
+        assert!(
+            !out.lines()
+                .any(|l| l.contains("127.0.0.18:") && l.contains("takes a reserved")),
+            "{out}"
+        );
+        drop(n);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Recheck 4, F2 and F3 (were `r3_sixteen_self_made_slots_take_the_reserve`,
+/// `r3_one_contract_many_slots`, `r5_two_addresses_take_all_tokens`,
+/// `r5_incumbent_is_expelled_for_good`): even a LISTED account run by a
+/// stranger (40 of them, slots from four addresses, its idle sockets on its
+/// own waiting places) cannot use up another listed account's reserve. The
+/// victim's next step and its next slot get in under the flood.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_one_listed_account_cannot_drain_another() {
+    let dir = tmp("drain");
+    let rpc = mock_rpc(good_state(1)).await;
+    let list = dir.join("list.txt");
+    let mut text = format!("31337:{ACCOUNT}\n");
+    for i in 0..40u8 {
+        text.push_str(&format!(
+            "{}\n",
+            evil_label(i, 1).to_string().rsplit_once(':').unwrap().0
+        ));
+    }
+    std::fs::write(&list, text).unwrap();
+    let n = start_notary_with(
+        &dir.join("s.jsonl"),
+        &dir.join("notary.out"),
+        &rpc.url,
+        &[
+            "--max-connections-per-ip",
+            "32",
+            "--allow-accounts",
+            list.to_str().unwrap(),
+        ],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let start = start_with(n.port, &request(&host(), 1)).await.unwrap();
+    for i in 0..40u8 {
+        let from = format!("127.0.0.{}", 9 + i % 4);
+        start_from(&from, n.port, &evil(), &evil_label(i, 1))
+            .await
+            .expect("a listed account's slot is admitted");
+    }
+    let idle = flood(n.port).await;
+    for a in victim_retries(n.port, &start).await {
+        assert!(
+            a.contains("previous step not attested"),
+            "victim's step kept out: {a}"
+        );
+    }
+    // The victim's next slot, under the same flood.
+    rpc.state.lock().unwrap().next_slot = 2;
+    let r = request(&host(), 2);
+    let tcp = connect_from("127.0.0.1", n.port).await.unwrap();
+    request_session_start(&mut tcp.compat(), &r)
+        .await
+        .expect("the victim's next slot is admitted");
+    drop(idle);
+    let out = notary_output(&dir, "notary.out");
+    let victim = format!(
+        "takes a reserved connection of 31337:{}",
+        ACCOUNT.to_lowercase()
+    );
+    assert!(out.matches(&victim).count() >= 5, "{out}");
+    assert!(out.contains("serving 41 listed account(s) only"), "{out}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Audit recheck 2 (round 3), known limit: a host whose IP changes mid-slot
-/// has no reserve from the new address until one of its steps is admitted
-/// there (the token then moves; `doors` unit test
-/// `a_step_from_a_new_ip_moves_the_token`). With the shared part full, the
-/// step is closed at the door.
+/// has no waiting place at the new address until one of its requests is
+/// verified there (on the shared part; `doors` unit test
+/// `the_last_addresses_of_the_host_are_its_homes`). With the shared part
+/// full, the step is closed at the door.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r3_victim_ip_change() {
     let dir = tmp("poc-r3ip");
@@ -1564,115 +1777,18 @@ async fn r3_victim_ip_change() {
     let start = request_session_start(&mut tcp.compat(), &request(&host(), 1))
         .await
         .unwrap();
-    let mut idle = Vec::new();
-    for last in 2..=8 {
-        for _ in 0..32 {
-            idle.push(
-                connect_from(&format!("127.0.0.{last}"), n.port)
-                    .await
-                    .unwrap(),
-            );
-        }
-    }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let idle = flood(n.port).await;
     let a = step_answer(n.port, 1, &start).await;
     assert!(!a.contains("not attested"), "the step got in: {a}");
     drop(idle);
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Audit recheck 2 (round 3), R4: ONE contract whose nextSlot() grows gives
-/// the stranger as many slots as it likes, but an account holds one token:
-/// each new slot takes over its predecessor's (closed on chain), so the
-/// stranger's 32 sockets get one reserved connection, and the victim's step
-/// gets in.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r3_one_contract_many_slots() {
-    let dir = tmp("poc-r3one");
-    let rpc = mock_rpc(good_state(1)).await;
-    let n = start_notary_with(
-        &dir.join("s.jsonl"),
-        &dir.join("notary.out"),
-        &rpc.url,
-        &["--max-connections-per-ip", "32"],
-    )
-    .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let start = start_with(n.port, &request(&host(), 1)).await.unwrap();
-    for i in 0..16u64 {
-        rpc.state.lock().unwrap().next_slot = 100 + i;
-        evil_start(n.port, &evil_label(1, 100 + i))
-            .await
-            .expect("attacker admitted");
-    }
-    let idle = flood(n.port).await;
-    for a in victim_retries(n.port, &start).await {
-        assert!(
-            a.contains("previous step not attested"),
-            "victim's step kept out: {a}"
-        );
-    }
-    drop(idle);
-    let out = std::fs::read_to_string(dir.join("notary.out")).unwrap();
-    // One for the stranger's account, one per victim try.
-    let taken = out.matches("takes a connection reserved").count();
-    assert!((2..=5).contains(&taken), "{taken} reserved connections");
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-/// Audit recheck 3, O-1 (was round 4's PoC, which printed the attack): ONE
-/// address, 32 contracts whose nextSlot() grows by itself, no idle socket
-/// held. Before the fix every free token was taken once and then renewed by
-/// each contract's next slot, so 24 of 24 honest new slots were refused. Now
-/// one address holds `--reserved-connections-per-ip` (default 4) tokens, so
-/// an honest new slot from another address is admitted every round.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r4_one_ip_refuses_every_new_slot_for_good() {
-    let dir = tmp("poc-r4");
-    let rpc = mock_rpc(good_state(1)).await;
-    let n = start_notary_with(
-        &dir.join("s.jsonl"),
-        &dir.join("notary.out"),
-        &rpc.url,
-        &["--max-connections-per-ip", "32", "--max-step-gap-secs", "3"],
-    )
-    .await;
-    let t0 = Instant::now();
-    let (mut admitted, mut stranger) = (0, 0);
-    let mut refusals = vec![];
-    for round in 0..8u64 {
-        rpc.state.lock().unwrap().next_slot = 1 + round;
-        for i in 0..32u8 {
-            match evil_start(n.port, &evil_label(i, 1 + round)).await {
-                Ok(_) => stranger += 1,
-                Err(e) => println!("  stranger refused: {e:#}"),
-            }
-        }
-        // Its own nextSlot, the account's own host, no socket held by anyone
-        // else: the first try of each round is admitted (a second one is
-        // refused, the label already started).
-        match start_with(n.port, &request(&host(), 1 + round)).await {
-            Ok(_) => {
-                admitted += 1;
-                println!("t={:?} honest slot ADMITTED", t0.elapsed());
-            }
-            Err(e) => refusals.push(format!("round {round}: {e:#}")),
-        }
-        tokio::time::sleep(Duration::from_millis(2700)).await;
-    }
-    println!("honest new slots admitted {admitted}/8; stranger admissions {stranger}");
-    assert_eq!(admitted, 8, "honest new slots refused: {refusals:?}");
-    // The stranger's address holds 4 tokens: 4 slots a round at most.
-    assert!(stranger <= 4 * 8, "{stranger} stranger admissions");
-    std::fs::remove_dir_all(&dir).ok();
-}
-
 /// Audit recheck 3, O-2 (was round 4's PoC): a silently lost connection of
-/// the host's own (accepted, then nothing: a dropped network path) held the
-/// slot's one token, so with the shared part full all four retries were
-/// closed at the door. Now a retry replaces a connection on the token that
-/// has waited half a second without being admitted: every retry after the
-/// first (sent 100 ms after the stuck one) gets in.
+/// the host's own (accepted, then nothing) held the slot's one token, so
+/// with the shared part full all four retries were closed at the door. Now
+/// it holds one of the account's two waiting places, never a reserved
+/// connection, and every retry gets in (no connection is replaced: F4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r4_one_stuck_connection_blocks_the_retries() {
     let dir = tmp("poc-r4s");
@@ -1691,9 +1807,6 @@ async fn r4_one_stuck_connection_blocks_the_retries() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let answers = victim_retries(n.port, &start).await;
     for a in &answers {
-        println!("retry with one stuck connection: {a}");
-    }
-    for a in &answers[1..] {
         assert!(
             a.contains("previous step not attested"),
             "retry kept out by a stuck connection: {answers:?}"
@@ -1701,5 +1814,99 @@ async fn r4_one_stuck_connection_blocks_the_retries() {
     }
     drop(stuck);
     drop(idle);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Recheck 4, F4 (was `r5_kick_during_admission_burns_the_step`, which needed
+/// a hook in the notary): a connection from the host's own address at the
+/// moment its step is admitted replaced the step's connection after the step
+/// was logged, so the step was used up with no reply (8 of 24). Now the
+/// step's connection takes its reserved place before admission and nothing
+/// replaces it: every step that is logged gets its reply. Step 0's
+/// attestation is written to the log while the notary is stopped, so that
+/// step 1 can really be admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_an_admitted_step_always_gets_its_reply() {
+    const SLOTS: u64 = 4;
+    let dir = tmp("r5-kick");
+    let rpc = mock_rpc(good_state(1)).await;
+    let logp = dir.join("s.jsonl");
+    let flags = ["--max-connections-per-ip", "32", "--max-step-gap-secs", "0"];
+    let n = start_notary_with(&logp, &dir.join("n1.out"), &rpc.url, &flags).await;
+    let mut starts = vec![];
+    for slot in 1..=SLOTS {
+        rpc.state.lock().unwrap().next_slot = slot;
+        starts.push(start_with(n.port, &request(&host(), slot)).await.unwrap());
+    }
+    drop(n);
+    {
+        let log = SessionLog::open(&logp, notary_addr()).unwrap();
+        for slot in 1..=SLOTS {
+            log.record_attestation(&label(slot), 0, &[0xa0; 32])
+                .unwrap();
+        }
+    }
+    let n = start_notary_with(&logp, &dir.join("n2.out"), &rpc.url, &flags).await;
+    let port = n.port;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The restarted notary learns the host's address from a verified
+    // request (an already started slot: refused, nothing consumed).
+    let e = start_with(port, &request(&host(), SLOTS))
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains(ALREADY_STARTED), "{e:#}");
+    let (mut ok, mut burnt, mut out) = (0, 0, 0);
+    for (i, start) in starts.iter().enumerate() {
+        let slot = i as u64 + 1;
+        let idle = flood(port).await;
+        let step = ai_passport::session_label::StepRequest::sign(
+            &host(),
+            &label(slot),
+            1,
+            [0xa0; 32],
+            ai_passport::session_label::unix_now() + 120,
+        )
+        .unwrap();
+        let v = connect_from("127.0.0.1", port).await.unwrap();
+        // Connections from the same address right after the step's, as the
+        // step is admitted.
+        let kicker = tokio::spawn(async move {
+            let mut cs = vec![];
+            for _ in 0..8 {
+                if let Ok(c) = connect_from("127.0.0.1", port).await {
+                    cs.push(c);
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(cs);
+        });
+        let r = ai_passport::session_label::step::request_step_start(&mut v.compat(), &step, start)
+            .await;
+        kicker.await.unwrap();
+        let logged = std::fs::read_to_string(&logp).unwrap().lines().any(|l| {
+            l.contains("\"kind\":\"step\"")
+                && l.contains(&format!("\"slot\":{slot}"))
+                && l.contains("\"step\":1")
+        });
+        match (&r, logged) {
+            (Ok(_), true) => ok += 1,
+            (Err(e), true) => {
+                burnt += 1;
+                println!("slot {slot}: step logged, host got {e:#}");
+            }
+            (Err(e), false) => {
+                out += 1;
+                println!("slot {slot}: not admitted: {e:#}");
+            }
+            (Ok(_), false) => panic!("admitted but not logged"),
+        }
+        drop(idle);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    println!("admitted with a reply {ok}, logged without one {burnt}, not admitted {out}");
+    assert_eq!(burnt, 0);
+    assert_eq!(ok, SLOTS as usize);
+    drop(n);
     std::fs::remove_dir_all(&dir).ok();
 }

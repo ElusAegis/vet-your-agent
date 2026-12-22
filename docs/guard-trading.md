@@ -362,9 +362,12 @@ call per slot can be proven at all.
 ## Session label v1.1 (notary and prover side)
 
 "First started session counts": a notary run with `notary --session-log <PATH>
---session-rpc <URL> --tls-cert <PEM> --tls-key <PEM>` admits at most one
-MPC-TLS session per `(chainId, account, slot)`, only for the account's host,
-and only for its current slot.
+--session-rpc <URL> --tls-cert <PEM> --tls-key <PEM> --allow-accounts <FILE>`
+admits at most one MPC-TLS session per `(chainId, account, slot)`, only for
+the account's host, and only for its current slot. In M1 it serves only the
+accounts its operator lists (`--allow-accounts`, `--allow-account`; see
+"Accounts served (M1)" below): any other account is refused first, before
+the checks below.
 
 **TLS to the notary is required.** Over plaintext an on-path attacker can
 forward the host's signed SessionRequest to the notary first, run its own
@@ -507,39 +510,51 @@ feed.
   through its /64 to get a fresh cap per address. It limits accidental
   overload, not a determined attacker; the global bounds are the RPC pools
   above and the connection cap below.
+- **Accounts served (M1).** The notary serves only the GuardAccounts its
+  operator lists: `--allow-accounts FILE` (one `chainId:0xaccount` per line,
+  `#` comments) and/or repeated `--allow-account chainId:0xaccount`. A GUARD
+  request (`GRD1` or `GRD5`) for any other account is refused ("is not served
+  by this notary") before it is admitted, logged or given a reserved
+  connection, also when it is well signed; it is not counted in the feed's
+  `/stats` `refused`. An empty or missing list refuses every account (the
+  notary logs a warning at start). `--open-to-all-accounts-insecure` serves
+  every account, for demos and tests only: unlisted accounts then share the
+  shared part and have no reserve. A notary open to everyone that still
+  keeps strangers from shutting out a running slot's next step is M2 work:
+  four designs of an open reserve each opened a new attack (audit rechecks
+  R4, 3 and 4: F1 to F4).
 - **Connections.** The accept loop never exits on a client's account: accept
   errors (e.g. EMFILE when out of file descriptors) are logged and retried
-  after 100 ms, a failed `set_nodelay` is only logged. At most
-  `--max-connections` (default 256) connections are served at once; one
-  accepted past that is closed immediately. The TLS handshake and the GRD1
-  preamble read each have `--handshake-timeout-ms` (default 10 s), so idle
-  connections are dropped and free their slot. One peer IP holds at most
-  `--max-connections-per-ip` (default 32), and `--reserved-connections`
-  (default 32, at most half) are reserve tokens: a new slot takes one before
-  it is admitted (refused, nothing consumed, when none is left) and holds it
-  until no further step can be admitted (last admission + the step gap, at
-  most 300 s, or the account's next slot). Its later steps enter on that
-  token when the shared part is full, so neither idle sockets nor a
-  stranger's self-made slots can shut a running slot's next step out
-  (audit B5, recheck R4). A request takes a token only after the checks that
-  need no chain read pass (chain id, expiry, the host's signature, a label
-  not yet started). One network (an IPv4 address, an IPv6 /64) holds at most
-  `--reserved-connections-per-ip` tokens (default 4), counted there for as
-  long as each is held, also after it moves to the account's next slot, so
-  one address with many cheap contracts cannot take every token (recheck 3,
-  O-1). Once a new slot has been refused for want of a token, an account
-  whose token has passed from slot to slot for 300 s takes a fresh one for
-  its next slot, like everyone else (its running slot keeps the old one
-  until it ends). One connection at a time enters on a token, but a newer
-  one from the same address replaces one that has waited 0.5 s without
-  being admitted, so a hung attempt does not shut out the host's retries
-  (O-2). Limits: an IP change until one step is admitted from the new
-  address; a notary restart; hosts behind one NAT or proxy share its tokens
-  (raise the cap); a stranger with many networks (a /48 is 65,536 /64s) can
-  still take every free token and refuse new slots (not steps), and under
-  that an honest host's next slot may wait until its old token ends; a
-  stranger on the host's own address can close the host's not-yet-admitted
-  connection on the token (the retry closes it back). The prover retries a
+  after 100 ms, a failed `set_nodelay` is only logged. The shared part holds
+  `--max-connections` (default 256) connections, at most
+  `--max-connections-per-ip` (default 32) per peer IP; one accepted past that
+  is closed immediately, unless it comes from an address a listed account's
+  host used last (below). The TLS handshake and the GUARD preamble read each
+  have `--handshake-timeout-ms` (default 10 s), so idle connections are
+  dropped and free their place. Each listed account has 2 reserved
+  connections (a step and one retry or replacement), sized from the list at
+  start. A connection takes one only when its request is verified as signed
+  by the account's session host (a `GRD1` against `sessionPolicy()` read
+  from chain, cached like the admission's; a `GRD5` against the host of the
+  slot's logged start), before the request is admitted; it keeps it until it
+  ends, and nothing replaces or closes it (F4: an admitted step always gets
+  its reply). A request carrying a listed account's label under another key
+  is never verified, so it never touches that account's reserve (the
+  admission refuses it; F1), and one account's reserve is never another's
+  (F2, F3). While the shared part (or the address's share of it) is full, a
+  connection from one of the last 2 addresses the account's verified host
+  used takes one of the account's 2 waiting places; it must identify as a
+  listed account's host and move to that account's reserve, or it is
+  refused before admission ("retry"). Sockets that never identify hold the
+  shared part or a waiting place until their handshake timeout, never a
+  reserved connection. Remaining limits (M1): a host whose IP changes has no
+  waiting place at the new address until one of its requests is verified
+  there on the shared part; a notary restart forgets the hosts' addresses;
+  a neighbour on the host's own address (a NAT, a proxy), or the host's own
+  stuck connections, can hold its 2 waiting places while the shared part is
+  full, and listed accounts behind one address share theirs; a listed
+  account can use the shared part like anyone, so the operator vets the
+  list. The prover retries a
   step whose connection fails before
   the notary answers (4 attempts, 1/2/4 s apart); nothing was consumed.
   Raise the process's file-descriptor limit above `--max-connections` plus
@@ -569,7 +584,8 @@ feed.
   session_log -- --nocapture` (real binary with a mock JSON-RPC chain: feed,
   flock, refusals, latency; eth_call latency against anvil when installed),
   `scripts/e2e-session-label.sh` (anvil + full notarisations, GUARD agent,
-  timings).
+  timings). The reserve: `cargo test -p notary` (`doors` unit tests, and in
+  `session_log` the allow-list, F1 to F4 and flood tests).
 
 ## Session label v1.2: drand and the notary's entropy in the TLS handshake
 
