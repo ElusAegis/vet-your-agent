@@ -25,6 +25,10 @@ const MAX_RECV: usize = 4 * 1024;
 const MUX_DEFAULT_STREAMS: usize = 512;
 /// Silence after which the relay takes the prover to be waiting for a reply.
 const PROVER_IDLE: Duration = Duration::from_secs(1);
+/// The same while the relay holds newly opened streams. The prover computes
+/// between two batches of streams, which takes over 0.5 s on a busy machine,
+/// and a proof delivered in pieces never becomes a backlog.
+const PROVER_IDLE_IN_PROOF: Duration = Duration::from_secs(10);
 const PIPE: usize = 1 << 26;
 
 fn policy(max_streams: usize) -> NotaryPolicy {
@@ -63,23 +67,70 @@ fn full_exchange() -> Result<Exchange> {
     })
 }
 
+/// Counts the streams opened in the bytes of a mux connection.
+#[derive(Default)]
+struct OpenedStreams {
+    header: Vec<u8>,
+    /// Bytes left of the current frame's body.
+    body: usize,
+    count: usize,
+}
+
+impl OpenedStreams {
+    /// Frame header of tlsn-mux: tag, flags, length (4 bytes), stream id (8).
+    const HEADER: usize = 14;
+    const DATA: u8 = 0;
+    const SYN: u8 = 0x04;
+
+    fn read(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let skipped = self.body.min(bytes.len());
+            self.body -= skipped;
+            bytes = &bytes[skipped..];
+            let taken = (Self::HEADER - self.header.len()).min(bytes.len());
+            self.header.extend(&bytes[..taken]);
+            bytes = &bytes[taken..];
+            if self.header.len() < Self::HEADER {
+                continue;
+            }
+            // Only data frames have a body, and only they open streams.
+            if self.header[0] == Self::DATA {
+                let length = self.header[2..6].try_into().expect("4 bytes");
+                self.body = u32::from_be_bytes(length) as usize;
+                self.count += usize::from(self.header[1] & Self::SYN != 0);
+            }
+            self.header.clear();
+        }
+    }
+}
+
 /// Forwards the prover's bytes to the notary. While `hold` is set, it holds
-/// them back until the prover falls silent, then delivers them at once.
+/// them back until the prover falls silent, then delivers them at once. Returns
+/// the most streams opened by one such delivery.
 async fn relay(
     mut prover: ReadHalf<DuplexStream>,
     mut notary: WriteHalf<DuplexStream>,
     hold: Arc<AtomicBool>,
-) {
+) -> usize {
     let mut held = Vec::new();
+    let mut opened = OpenedStreams::default();
+    let mut backlog = 0;
     loop {
-        let read = tokio::time::timeout(PROVER_IDLE, prover.read_buf(&mut held)).await;
+        let idle = match opened.count {
+            0 => PROVER_IDLE,
+            _ => PROVER_IDLE_IN_PROOF,
+        };
+        let before = held.len();
+        let read = tokio::time::timeout(idle, prover.read_buf(&mut held)).await;
+        opened.read(&held[before..]);
         let ended = matches!(read, Ok(Ok(0) | Err(_)));
         if read.is_ok() && !ended && hold.load(Ordering::Relaxed) {
             continue;
         }
+        backlog = backlog.max(std::mem::take(&mut opened.count));
         if notary.write_all(&held).await.is_err() || ended {
             let _ = notary.shutdown().await;
-            return;
+            return backlog;
         }
         held.clear();
     }
@@ -87,14 +138,14 @@ async fn relay(
 
 /// Runs a full session whose proof reaches the notary in bursts, so the notary
 /// holds the largest possible backlog of streams. Returns the prover's and the
-/// notary's result.
+/// notary's result, and checks that the backlog exceeds the mux default.
 async fn session_with_backlog(max_streams: usize) -> (Result<()>, Result<()>) {
     let (prover_io, prover_end) = tokio::io::duplex(PIPE);
     let (notary_end, notary_io) = tokio::io::duplex(PIPE);
     let (prover_read, mut prover_write) = tokio::io::split(prover_end);
     let (mut notary_read, notary_write) = tokio::io::split(notary_end);
     let hold = Arc::new(AtomicBool::new(false));
-    tokio::spawn(relay(prover_read, notary_write, hold.clone()));
+    let relay = tokio::spawn(relay(prover_read, notary_write, hold.clone()));
     tokio::spawn(async move {
         let _ = tokio::io::copy(&mut notary_read, &mut prover_write).await;
         let _ = prover_write.shutdown().await;
@@ -112,7 +163,13 @@ async fn session_with_backlog(max_streams: usize) -> (Result<()>, Result<()>) {
         Ok(())
     };
     let prover = within(600, prover).await.and_then(|result| result);
-    (prover, notary_result(notary, 10).await)
+    let notary = notary_result(notary, 10).await;
+    let backlog = within(20, relay).await.expect("the relay hangs").unwrap();
+    assert!(
+        backlog > MUX_DEFAULT_STREAMS,
+        "the notary got at most {backlog} streams at once; prover: {prover:?}, notary: {notary:?}"
+    );
+    (prover, notary)
 }
 
 async fn within<T>(secs: u64, work: impl std::future::Future<Output = T>) -> Result<T> {
