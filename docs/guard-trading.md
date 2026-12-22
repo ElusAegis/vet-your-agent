@@ -253,7 +253,8 @@ blocks ago | hours ago | price | change to now
 - The pool's `token0()` and `token1()` must be the configured `base` and
   `quote`, in either order. The assets' configured `decimals` scale the price.
 - `[market]` needs `mode = "guard"` and `guard.rpc_url`. It refuses the
-  `coingecko` tool, which is a second price source.
+  `coingecko` tool, which is a second price source. It also refuses
+  an AID with a `trace` section, because the proven trace is the only data there.
 - **On a fork**, pass `--market-block <N>` (env `GUARD_MARKET_BLOCK`) with the
   historical block. Local blocks on top of the fork would shift every look-back.
 - **In a backtest**, set `[tools] enabled = ["portfolio"]`. `polymarket` returns
