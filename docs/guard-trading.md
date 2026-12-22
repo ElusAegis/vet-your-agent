@@ -512,7 +512,21 @@ feed.
   above and the connection cap below.
 - **Accounts served (M1).** The notary serves only the GuardAccounts its
   operator lists: `--allow-accounts FILE` (one `chainId:0xaccount` per line,
-  `#` comments) and/or repeated `--allow-account chainId:0xaccount`. A GUARD
+  `#` comments) and/or repeated `--allow-account chainId:0xaccount`. Each
+  entry may name its host's address: `chainId:0xaccount host=IP` in the file
+  (`host=` may repeat) or `chainId:0xaccount@IP` in either place; for
+  example `31337:0x00000000000000000000000000000000000A11CE host=203.0.113.7`.
+  **List the host's address whenever it is known** (audit N7-A and the
+  restart finding): a listed address is the account's home from start, also
+  right after a restart, and no request, replayed or not, adds or replaces
+  one; the account's reserved and waiting places go only to connections from
+  it, and a new slot (`GRD1`) from any other address is refused before
+  admission ("accepted only from the host address its operator listed"; a
+  later step from elsewhere is served on the shared part only). An entry
+  without an address works as before: the address is learned from the host's
+  verified requests, forgotten on restart, and whoever replays a host's signed
+  request from two other addresses can make the notary forget the real one.
+  A GUARD
   request (`GRD1` or `GRD5`) for any other account is refused ("is not served
   by this notary") before it is admitted, logged or given a reserved
   connection, also when it is well signed; it is not counted in the feed's
@@ -535,7 +549,8 @@ feed.
   connections (a step and one retry or replacement), sized from the list at
   start. A connection takes one only when its request is verified as signed
   by the account's session host (a `GRD1` against `sessionPolicy()` read
-  from chain, cached like the admission's; a `GRD5` against the host of the
+  from chain through the admission's own policy read: the same cache, RPC
+  pool and per-peer cap, audit N7-C; a `GRD5` against the host of the
   slot's logged start), before the request is admitted; it keeps it until it
   ends, and nothing replaces or closes it (F4: an admitted step always gets
   its reply). A request carrying a listed account's label under another key
@@ -547,9 +562,16 @@ feed.
   listed account's host and move to that account's reserve, or it is
   refused before admission ("retry"). Sockets that never identify hold the
   shared part or a waiting place until their handshake timeout, never a
-  reserved connection. Remaining limits (M1): a host whose IP changes has no
-  waiting place at the new address until one of its requests is verified
-  there on the shared part; a notary restart forgets the hosts' addresses;
+  reserved connection. A verified new slot (`GRD1`) of a listed account
+  whose 2 reserved connections are both held (hung sessions of earlier
+  slots, up to `--session-timeout-secs`) is refused before admission ("both
+  of its reserved connections are held"; nothing logged, retry), so no slot
+  starts that could not take its next step (audit N7-D). With a listed host
+  address (above) only that address is a home. Remaining limits (M1): a host
+  whose IP changes has no waiting place at the new address until one of its
+  requests is verified there on the shared part (with a listed address: until
+  the operator updates the list and restarts); without a listed address a
+  notary restart forgets the hosts' addresses;
   a neighbour on the host's own address (a NAT, a proxy), or the host's own
   stuck connections, can hold its 2 waiting places while the shared part is
   full, and listed accounts behind one address share theirs; a listed
