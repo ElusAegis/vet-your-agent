@@ -16,6 +16,8 @@
 //!   `no-action` or `candidate:<id>`
 //! - `MODEL_SERVER_CHUNKED` (optional): `1` answers completions with
 //!   `transfer-encoding: chunked`, at least 3 chunks per body
+//! - `MODEL_SERVER_THINKING` (optional): `1` starts each `/v1/messages` reply
+//!   with an empty `thinking` block, as models that think by default do
 //!
 //! Routes: `GET /v1/models`, `POST /v1/chat/completions` (OpenAI shape) and
 //! `POST /v1/messages` (Anthropic Messages shape; accepts `x-api-key`).
@@ -67,6 +69,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         models: Arc::new(demo_models()),
         guard_policy: config.guard_policy.clone(),
+        thinking: config.thinking,
     };
 
     // CORS for local dev (allows any origin; tighten later if needed)

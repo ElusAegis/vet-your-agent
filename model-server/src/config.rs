@@ -16,6 +16,8 @@ pub struct Config {
     pub guard_policy: GuardPolicy,
     /// Answer the completion routes with chunked bodies.
     pub chunked: bool,
+    /// Start each `/v1/messages` reply with an empty `thinking` block.
+    pub thinking: bool,
 }
 
 impl Config {
@@ -29,6 +31,7 @@ impl Config {
     /// - `MODEL_API_PORT`: Port to bind to (default: 3000)
     /// - `MODEL_API_KEY`: API key for authentication (if set, enables auth)
     /// - `MODEL_SERVER_CHUNKED`: `1` answers completions with chunked bodies
+    /// - `MODEL_SERVER_THINKING`: `1` starts Messages replies with a thinking block
     pub fn from_env() -> anyhow::Result<Self> {
         dotenvy::dotenv().ok();
 
@@ -53,6 +56,7 @@ impl Config {
 
         Ok(Self {
             chunked,
+            thinking: env::var("MODEL_SERVER_THINKING").is_ok_and(|v| v == "1"),
             guard_policy,
             bind_addr,
             api_key,

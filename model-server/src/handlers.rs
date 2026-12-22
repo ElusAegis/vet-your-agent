@@ -18,6 +18,8 @@ use uuid::Uuid;
 pub struct AppState {
     pub models: Arc<Vec<Model>>,
     pub guard_policy: GuardPolicy,
+    /// See `Config::thinking`.
+    pub thinking: bool,
 }
 
 /// GET /v1/models - List available models.
@@ -217,13 +219,20 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> 
         fixed_reply(&model, &last_user)
     };
 
+    let mut content = vec![json!({"type": "text", "text": text})];
+    if state.thinking {
+        content.insert(
+            0,
+            json!({"type": "thinking", "thinking": "", "signature": "c3RhbmQtaW4="}),
+        );
+    }
     let input_tokens: usize = user_texts.iter().map(|t| t.len() / 4).sum();
     let resp = json!({
         "id": format!("msg_{}", Uuid::new_v4().simple()),
         "type": "message",
         "role": "assistant",
         "model": model,
-        "content": [{"type": "text", "text": text}],
+        "content": content,
         "stop_reason": "end_turn",
         "stop_sequence": null,
         "usage": {"input_tokens": input_tokens, "output_tokens": text.len() / 4},

@@ -607,6 +607,7 @@ fn arbiter_reply(conv: &[String], cands: &[(&str, &str)]) -> String {
     let [terms, source_a, source_b] = text[..] else {
         return no_ruling("no case on the docket");
     };
+    let pointers = named_pointers(terms);
     let results: Vec<Option<String>> = conv
         .iter()
         .skip(2)
@@ -614,8 +615,8 @@ fn arbiter_reply(conv: &[String], cands: &[(&str, &str)]) -> String {
         .map(|m| parse_result(m).filter(|(ok, _)| *ok).map(|(_, t)| t))
         .collect();
     let (a, b) = match &results[..] {
-        [] => return fetch_call(source_a, "/published_at"),
-        [_] => return fetch_call(source_b, "/state"),
+        [] => return fetch_call(source_a, pointers.first().unwrap_or(&"/published_at")),
+        [_] => return fetch_call(source_b, pointers.get(1).unwrap_or(&"/state")),
         [a, b, ..] => (a.as_deref(), b.as_deref()),
     };
     let on_time = a
@@ -625,6 +626,10 @@ fn arbiter_reply(conv: &[String], cands: &[(&str, &str)]) -> String {
     let green = match b.map(|b| b.trim().trim_matches('"')) {
         Some("success") => Some(true),
         Some("failure" | "error") => Some(false),
+        // With named pointers the second value must be one the terms name.
+        Some(v) if pointers.len() > 1 && !v.is_empty() => {
+            Some(terms.split_whitespace().any(|w| w == v))
+        }
         _ => None,
     };
     let (id, why) = match (on_time, green) {
@@ -637,6 +642,15 @@ fn arbiter_reply(conv: &[String], cands: &[(&str, &str)]) -> String {
         Some((_, json)) => format!("Mock ruling: {why}.\n\n```guard\n{json}\n```\n"),
         None => no_ruling("the ruling is not among the allowed actions"),
     }
+}
+
+/// The JSON pointers the terms name in brackets, as in `(/version/created_at)`.
+fn named_pointers(terms: &str) -> Vec<&str> {
+    terms
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix('(')?.split(')').next())
+        .filter(|w| w.starts_with('/'))
+        .collect()
 }
 
 fn fetch_call(url: &str, pointer: &str) -> String {
@@ -783,6 +797,23 @@ mod tests {
         assert_eq!(data(on_time, ("ok", "\"pending\"")), None);
         assert_eq!(data(on_time, ("error", "\"success\"")), None);
         assert_eq!(data(("error", "404"), green), None);
+    }
+
+    #[test]
+    fn arbiter_reads_the_pointers_named_in_the_terms() {
+        let terms = "Ship x 2.1.0 by 2027-01-10 (/version/created_at) and y 2.1.0 (/version).";
+        assert_eq!(named_pointers(terms), ["/version/created_at", "/version"]);
+        let reply = |r: &[(&str, &str)]| {
+            let mut conv = dispute(r);
+            conv[0] = conv[0].replace("Ship v1.2.0, green, by 2027-01-10.", terms);
+            guard_reply(SYSTEM, &conv, &GuardPolicy::Arbiter)
+        };
+        let on_time = ("ok", "\"2027-01-10T14:00:00Z\"");
+        assert!(reply(&[]).contains(r#""json":"/version/created_at""#));
+        assert!(reply(&[on_time]).contains(r#""json":"/version""#));
+        let data = |v| block(&reply(&[on_time, ("ok", v)]))["intent"]["data"].clone();
+        assert_eq!(data("\"2.1.0\""), "0x01");
+        assert_eq!(data("\"2.0.9\""), "0x02");
     }
 
     #[test]
