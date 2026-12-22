@@ -12,8 +12,8 @@ use ai_passport::notary::{
     DEFAULT_SESSION_TIMEOUT, MAX_STREAMS_LIMIT,
 };
 use ai_passport::session_label::{
-    parse_address, Admission, ChainInfo, ChainView, DrandClient, RpcChainView, SessionLabel,
-    SessionLog, SessionSigner, WitnessClient, FEED_MAX_LIMIT, MAX_EXPIRY_AHEAD,
+    parse_address, Admission, ChainInfo, ChainView, DrandClient, Refusal, RpcChainView,
+    SessionLabel, SessionLog, SessionSigner, WitnessClient, FEED_MAX_LIMIT, MAX_EXPIRY_AHEAD,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
@@ -686,45 +686,58 @@ impl Conn<'_> {
                         account.0,
                         to_hex(&account.1)
                     ))
-                } else if verified(adm, self.peer, r).await {
-                    let new_slot = matches!(r, Request::Session(_));
-                    match pass.identify(&account, new_slot) {
-                        Ok(()) => {
-                            if pass.reserved() {
-                                info!(
-                                    "{} takes a reserved connection of {}:0x{}",
-                                    self.peer,
-                                    account.0,
-                                    to_hex(&account.1)
-                                );
-                            }
-                            None
-                        }
-                        // A new slot whose label is already started: the
-                        // admission refuses it ("already started"), as before.
-                        Err(_) if new_slot && started(adm, r) => None,
-                        Err(Closed::NotHome) => Some(format!(
-                            "a new slot of {}:0x{} is accepted only from the host address its operator listed",
-                            account.0,
-                            to_hex(&account.1)
-                        )),
-                        Err(_) if new_slot => Some(format!(
-                            "a new slot of {}:0x{} is refused: both of its reserved connections are held by \
-                             running sessions (no place for its next steps); retry when one ends",
-                            account.0,
-                            to_hex(&account.1)
-                        )),
-                        Err(_) => Some(
-                            "the account's reserved connections are all in use; retry".to_string(),
-                        ),
-                    }
-                } else if pass.waiting() {
-                    Some("a connection on a listed account's waiting place needs a request verified as its host's; retry".to_string())
                 } else {
-                    // Unverified (a stranger's key, a bad signature, a chain
-                    // read that failed): on the shared part the admission
-                    // decides, and refuses it with its reason.
-                    None
+                    let new_slot = matches!(r, Request::Session(_));
+                    // A new slot's address and full-reserve checks need no
+                    // chain read: they run first, whatever the read then
+                    // gives (audit N8-1).
+                    let first = if new_slot {
+                        pass.may_start(&account)
+                    } else {
+                        Ok(())
+                    };
+                    match first {
+                        Err(why) => refuse_new_slot(adm, r, &account, why),
+                        Ok(()) => match verified(adm, self.peer, r).await {
+                            Verdict::Host => match pass.identify(&account, new_slot) {
+                                Ok(()) => {
+                                    if pass.reserved() {
+                                        info!(
+                                            "{} takes a reserved connection of {}:0x{}",
+                                            self.peer,
+                                            account.0,
+                                            to_hex(&account.1)
+                                        );
+                                    }
+                                    None
+                                }
+                                Err(why) if new_slot => refuse_new_slot(adm, r, &account, why),
+                                Err(_) => Some(
+                                    "the account's reserved connections are all in use; retry"
+                                        .to_string(),
+                                ),
+                            },
+                            // The chain read failed (the RPC, the policy
+                            // pool, or this address's own admissions in
+                            // progress, which a stranger controls): refused,
+                            // never sent on to the shared part, where the
+                            // checks above would not be made again (N8-1).
+                            Verdict::Unknown(e) => Some(format!(
+                                "the session policy of {}:0x{} could not be read from chain ({e}); retry",
+                                account.0,
+                                to_hex(&account.1)
+                            )),
+                            Verdict::NotHost if pass.waiting() => Some(
+                                "a connection on a listed account's waiting place needs a request verified as its host's; retry"
+                                    .to_string(),
+                            ),
+                            // Not its host's (a stranger's key, a bad
+                            // signature, expired): on the shared part the
+                            // admission decides, and refuses it with its
+                            // reason.
+                            Verdict::NotHost => None,
+                        },
+                    }
                 }
             }
         };
@@ -754,32 +767,68 @@ fn started(adm: &Admission, r: &Request) -> bool {
     }
 }
 
+/// A new slot that may not start here (`why`, from the doors): refused
+/// before admission, unless its label is already started, which the
+/// admission refuses itself ("already started").
+fn refuse_new_slot(adm: &Admission, r: &Request, account: &Account, why: Closed) -> Option<String> {
+    match why {
+        _ if started(adm, r) => None,
+        Closed::NotHome => Some(format!(
+            "a new slot of {}:0x{} is accepted only from the host address its operator listed",
+            account.0,
+            to_hex(&account.1)
+        )),
+        _ => Some(format!(
+            "a new slot of {}:0x{} is refused: both of its reserved connections are held by \
+             running sessions (no place for its next steps); retry when one ends",
+            account.0,
+            to_hex(&account.1)
+        )),
+    }
+}
+
+/// What the notary can tell of a request before admitting it.
+enum Verdict {
+    /// Signed by its account's session host.
+    Host,
+    /// Not (or not fresh, or not for this notary's chain).
+    NotHost,
+    /// The chain read that would tell failed.
+    Unknown(Refusal),
+}
+
 /// Whether `r` is signed by its account's session host, as far as the
 /// notary can tell before admitting it: this notary's chain, the expiry
 /// window, the signature, and the host: `sessionPolicy()` read from chain
 /// for a new slot (`GRD1`; under admission's own bounds on chain reads:
 /// per peer, the policy pool and its cache, audit N7-C), the host of the
-/// slot's logged start for a later step (`GRD5`). The admission checks all
-/// of it again.
-async fn verified(adm: &Admission, peer: &str, r: &Request) -> bool {
+/// slot's logged start for a later step (`GRD5`). A failed chain read is
+/// [`Verdict::Unknown`], never "not the host" (audit N8-1). The admission
+/// checks all of it again.
+async fn verified(adm: &Admission, peer: &str, r: &Request) -> Verdict {
     let now = ai_passport::session_label::unix_now();
     let fresh = |chain_id: u64, expiry: u64| {
         chain_id == adm.chain_id && expiry >= now && expiry <= now + MAX_EXPIRY_AHEAD
     };
+    let host = |yes: bool| if yes { Verdict::Host } else { Verdict::NotHost };
     match r {
         Request::Session(r) => {
-            fresh(r.chain_id, r.expiry)
-                && r.verify_signature().is_ok()
-                && adm.session_host(&r.account, peer).await.ok() == Some(Some(r.host))
+            if !fresh(r.chain_id, r.expiry) || r.verify_signature().is_err() {
+                return Verdict::NotHost;
+            }
+            match adm.session_host(&r.account, peer).await {
+                Ok(h) => host(h == Some(r.host)),
+                Err(e) => Verdict::Unknown(e),
+            }
         }
-        Request::Step(r) => {
+        Request::Step(r) => host(
             fresh(r.chain_id, r.expiry)
                 && r.verify_signature().is_ok()
                 && adm
                     .log
                     .get(&r.label())
-                    .is_some_and(|s| s.started.host == r.host)
-        }
+                    .is_some_and(|s| s.started.host == r.host),
+        ),
     }
 }
 

@@ -52,6 +52,12 @@
 //! earlier slots) is refused before admission, so no slot is started that
 //! could not take its next step.
 //!
+//! Both checks on a new slot run before the chain read that verifies the
+//! request ([`Pass::may_start`]), and a `GRD1` of a listed account whose
+//! chain read fails (the RPC, the policy pool, or the peer's own admissions
+//! in progress, which a stranger controls) is refused with "retry" instead
+//! of falling back to the shared part (audit N8-1).
+//!
 //! Known limits (M1):
 //! - a host whose IP changes has no waiting place at the new address until
 //!   one of its requests is verified there (on the shared part); with a
@@ -158,6 +164,30 @@ impl Pass {
     /// In a waiting place: it must identify as a listed account's host.
     pub fn waiting(&self) -> bool {
         matches!(self.place, Place::Waiting(_))
+    }
+
+    /// Whether a new slot (`GRD1`) of `account` may start on this
+    /// connection, checked from the account's places alone, before (and
+    /// whatever the outcome of) the chain read that verifies the request
+    /// (audit N8-1): a listed account whose host's address is listed refuses
+    /// one from any other address ([`Closed::NotHome`]), and one whose
+    /// reserved places are all held refuses it ([`Closed::NoReserve`]).
+    /// [`Pass::identify`] checks both again once the request is verified,
+    /// and takes the place.
+    pub fn may_start(&self, account: &Account) -> Result<(), Closed> {
+        let Some(l) = self.doors.listed.get(account) else {
+            return Ok(());
+        };
+        if l.fixed && !l.homes.lock().unwrap().contains(&self.ip) {
+            return Err(match self.place {
+                Place::Waiting(_) => Closed::NoReserve,
+                _ => Closed::NotHome,
+            });
+        }
+        if !self.reserved() && l.reserve.available_permits() == 0 {
+            return Err(Closed::NoReserve);
+        }
+        Ok(())
     }
 
     /// The connection's request was verified as signed by `account`'s
@@ -529,6 +559,36 @@ mod tests {
         retry.identify(&acct(1), false).unwrap();
         assert!(retry.reserved());
         drop(step);
+    }
+
+    /// N8-1: a new slot's address and full-reserve checks need no chain
+    /// read and change nothing: from a stranger's address of an account
+    /// whose host's address is listed, or with both reserved places held,
+    /// it is refused before the request is verified.
+    #[test]
+    fn a_new_slot_is_checked_before_its_request_is_verified() {
+        let home = ip(0, 1);
+        let d = Doors::new(8, 100, vec![(acct(1), vec![home]), (acct(2), vec![])]);
+        let stranger = d.enter(ip(0, 66)).unwrap();
+        assert_eq!(stranger.may_start(&acct(1)), Err(Closed::NotHome));
+        // Learned homes, an unlisted account: any address may try.
+        assert_eq!(stranger.may_start(&acct(2)), Ok(()));
+        assert_eq!(stranger.may_start(&acct(9)), Ok(()));
+        let p = d.enter(home).unwrap();
+        assert_eq!(p.may_start(&acct(1)), Ok(()));
+        let hung: Vec<_> = (0..RESERVE_PER_ACCOUNT)
+            .map(|_| {
+                let mut p = d.enter(home).unwrap();
+                p.identify(&acct(1), true).unwrap();
+                p
+            })
+            .collect();
+        assert_eq!(p.may_start(&acct(1)), Err(Closed::NoReserve));
+        // A connection already on the reserve is not refused for it.
+        assert_eq!(hung[0].may_start(&acct(1)), Ok(()));
+        assert_eq!(stranger.may_start(&acct(1)), Err(Closed::NotHome));
+        drop(hung);
+        assert_eq!(p.may_start(&acct(1)), Ok(()));
     }
 
     /// A waiting place at one account's listed address cannot be used for

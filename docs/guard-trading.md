@@ -573,7 +573,14 @@ feed.
   slots, up to `--session-timeout-secs`) is refused before admission ("both
   of its reserved connections are held"; nothing logged, retry), so no slot
   starts that could not take its next step (audit N7-D). With a listed host
-  address (above) only that address is a home. Remaining limits (M1): a host
+  address (above) only that address is a home. Both checks (the listed
+  address and the full reserve) need no chain read and run before the
+  `sessionPolicy()` read that verifies a `GRD1`; if that read fails (an RPC
+  error, the policy pool busy, or too many admissions in progress from the
+  peer's own address, which a stranger controls), the request is refused
+  ("could not be read from chain ...; retry"; nothing logged) instead of
+  going on to the shared part, where those checks were skipped before
+  (audit N8-1). Remaining limits (M1): a host
   whose IP changes has no waiting place at the new address until one of its
   requests is verified there on the shared part (with a listed address: until
   the operator updates the list and restarts); without a listed address a

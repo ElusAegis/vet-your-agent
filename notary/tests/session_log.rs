@@ -15,6 +15,7 @@ use ai_passport::session_label::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -49,6 +50,8 @@ struct MockRpc {
     state: Arc<Mutex<AccountState>>,
     /// witnessPolicy(): (witnesses, threshold); empty: the call returns no data.
     witnesses: Arc<Mutex<(Vec<[u8; 20]>, u8)>>,
+    /// The next this many sessionPolicy() calls fail (an RPC error).
+    fail_policy: Arc<AtomicU64>,
 }
 
 async fn mock_rpc(state: AccountState) -> MockRpc {
@@ -56,13 +59,16 @@ async fn mock_rpc(state: AccountState) -> MockRpc {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let state = Arc::new(Mutex::new(state));
     let witnesses = Arc::new(Mutex::new((Vec::new(), 0u8)));
+    let fail_policy = Arc::new(AtomicU64::new(0));
     let st = state.clone();
     let wt = witnesses.clone();
+    let fp = fail_policy.clone();
     tokio::spawn(async move {
         loop {
             let (mut tcp, _) = listener.accept().await.unwrap();
             let st = st.clone();
             let wt = wt.clone();
+            let fp = fp.clone();
             tokio::spawn(async move {
                 // keep-alive: serve requests until the client closes
                 let mut buf = Vec::new();
@@ -70,7 +76,18 @@ async fn mock_rpc(state: AccountState) -> MockRpc {
                     let Some(body) = read_http_body(&mut tcp, &mut buf).await else {
                         return;
                     };
-                    let resp = answer(&body, &st.lock().unwrap(), &wt.lock().unwrap());
+                    let policy = String::from_utf8_lossy(&body)
+                        .contains(&hex::encode(selector(SESSION_POLICY_SIG)));
+                    let resp = if policy
+                        && fp
+                            .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                            .is_ok()
+                    {
+                        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}"#
+                            .to_string()
+                    } else {
+                        answer(&body, &st.lock().unwrap(), &wt.lock().unwrap())
+                    };
                     let out = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{resp}",
                         resp.len()
@@ -86,6 +103,7 @@ async fn mock_rpc(state: AccountState) -> MockRpc {
         url,
         state,
         witnesses,
+        fail_policy,
     }
 }
 
@@ -2099,6 +2117,87 @@ async fn n7_feed_sockets_do_not_starve_hosts() {
         "N7-B: 1100 idle feed sockets, notary limit 1024 ({}), notary fds {fds:?}; host's 4 attempts answered in {took:?} (cloud x86)",
         if limited { "prlimit" } else { "prlimit unavailable: own limit" }
     );
+    drop(n);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Audit N8-1: a failed first chain read (here an RPC error; a stranger can
+/// cause one by keeping its own address's admissions busy) no longer sends a
+/// new slot on to the shared part, past the notary's checks. With the
+/// host's address listed, the host's captured, unused GRD1 sent by a
+/// stranger is refused for its address whatever the read gives; the host's
+/// own is refused with "retry", nothing logged and the slot not used, and
+/// gets in at the next attempt. With both reserved places held, a new slot
+/// is refused for that whatever the read gives. Before: "ADMITTED" in each
+/// case (auditor's `n8_nothome_bypass_rpc_error`,
+/// `n8_new_slot_refusal_bypass_and_harm`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n8_a_failed_chain_read_does_not_skip_the_new_slot_checks() {
+    let dir = tmp("n8-read-fails");
+    let rpc = mock_rpc(good_state(1)).await;
+    let logp = dir.join("s.jsonl");
+    let listed = format!("--allow-account=31337:{ACCOUNT}@127.0.0.1");
+    let n = start_notary_with(
+        &logp,
+        &dir.join("a.out"),
+        &rpc.url,
+        &["--max-connections-per-ip", "32", listed.as_str()],
+    )
+    .await;
+    let captured = request(&host(), 1);
+    let send = |ip: &'static str| {
+        let (c, p) = (captured.clone(), n.port);
+        async move {
+            let tcp = connect_from(ip, p).await.unwrap();
+            request_session_start(&mut tcp.compat(), &c).await
+        }
+    };
+    let lines = || {
+        std::fs::read_to_string(&logp)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    for fail in [0, 1] {
+        rpc.fail_policy.store(fail, SeqCst);
+        let e = send("127.0.0.66").await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("only from the host address its operator listed"),
+            "stranger, {fail} failed read(s): {e:#}"
+        );
+    }
+    assert_eq!(lines(), 0);
+    rpc.fail_policy.store(1, SeqCst);
+    let e = send("127.0.0.1").await.unwrap_err();
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("could not be read from chain") && e.contains("retry"),
+        "{e}"
+    );
+    assert_eq!(lines(), 0, "a refused read logged a start");
+    send("127.0.0.1").await.expect("the host's retry gets in");
+    assert_eq!(lines(), 1);
+    // N7-D the same way: both reserved places held by hung sessions.
+    let mut hung = vec![];
+    for slot in 2..=3 {
+        rpc.state.lock().unwrap().next_slot = slot;
+        let mut c = connect_from("127.0.0.1", n.port).await.unwrap().compat();
+        request_session_start(&mut c, &request(&host(), slot))
+            .await
+            .unwrap();
+        hung.push(c);
+    }
+    rpc.state.lock().unwrap().next_slot = 4;
+    for fail in [0, 1] {
+        rpc.fail_policy.store(fail, SeqCst);
+        let e = start_with(n.port, &request(&host(), 4)).await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains(NEW_SLOT_NO_RESERVE),
+            "{fail} failed read(s): {e:#}"
+        );
+    }
+    assert_eq!(lines(), 3);
+    drop(hung);
     drop(n);
     std::fs::remove_dir_all(&dir).ok();
 }
