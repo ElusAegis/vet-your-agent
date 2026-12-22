@@ -148,10 +148,41 @@ pub fn plan_window(
 /// Time the slot's sessions may take before proving starts (slot proof mode).
 pub const SESSION_BUDGET_SECS: u64 = 120;
 
+/// The least `[guard] zk_proving_secs` the agent takes (audit A1, recheck 2):
+/// no SP1 proof of a slot takes less, and a value of 0 or 1 would let the
+/// window check pass for any window.
+pub const MIN_ZK_PROVING_SECS: u64 = 60;
+
+/// `[guard] zk_proving_secs`, if set, is at least [`MIN_ZK_PROVING_SECS`].
+pub fn check_zk_proving_secs(zk_proving_secs: Option<u64>) -> Result<()> {
+    match zk_proving_secs {
+        Some(p) if p < MIN_ZK_PROVING_SECS => bail!(
+            "[guard] zk_proving_secs = {p}: below the floor of {MIN_ZK_PROVING_SECS}s; set the proving time of the \
+             machine that proves (audit A1)"
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Slot proof mode (audit A1): the window from `now` to `deadline` must hold
-/// the sessions and two proofs (one retry), or the proof lands too late.
-pub fn check_proving_room(now: u64, deadline: u64, zk_proving_secs: Option<u64>) -> Result<()> {
+/// the sessions and two proofs (one retry), or the proof lands too late. An
+/// account whose verifier is a `ZkSlotVerifier` (`zk_slot`) needs
+/// `zk_proving_secs`, traced or not: fail closed.
+pub fn check_proving_room(
+    now: u64,
+    deadline: u64,
+    zk_slot: bool,
+    zk_proving_secs: Option<u64>,
+) -> Result<()> {
+    check_zk_proving_secs(zk_proving_secs)?;
     let Some(p) = zk_proving_secs else {
+        if zk_slot {
+            bail!(
+                "the account's verifier is a ZkSlotVerifier, so the slot needs an SP1 proof before its deadline; \
+                 set [guard] zk_proving_secs (at least {MIN_ZK_PROVING_SECS}) to the proving time of the machine \
+                 that proves (no session opened)"
+            );
+        }
         return Ok(());
     };
     let need = SESSION_BUDGET_SECS + 2 * p;
@@ -353,12 +384,28 @@ mod tests {
 
     #[test]
     fn proving_room() {
-        assert!(check_proving_room(0, 10, None).is_ok());
-        assert!(check_proving_room(0, 120 + 1800, Some(900)).is_ok());
-        let e = check_proving_room(100, 1000, Some(900))
+        assert!(check_proving_room(0, 10, false, None).is_ok());
+        assert!(check_proving_room(0, 120 + 1800, false, Some(900)).is_ok());
+        assert!(check_proving_room(0, 120 + 1800, true, Some(900)).is_ok());
+        let e = check_proving_room(100, 1000, true, Some(900))
             .unwrap_err()
             .to_string();
         assert!(e.contains("needs 1920s"), "{e}");
+    }
+
+    /// Audit A1 (recheck 2): a ZkSlotVerifier account needs zk_proving_secs,
+    /// traced or not, and 0 or 1 is no proving time.
+    #[test]
+    fn proving_room_fails_closed() {
+        let e = check_proving_room(0, 100_000, true, None).unwrap_err();
+        assert!(e.to_string().contains("ZkSlotVerifier"), "{e}");
+        for tiny in [0, 1, MIN_ZK_PROVING_SECS - 1] {
+            let e = check_proving_room(0, 100_000, false, Some(tiny)).unwrap_err();
+            assert!(e.to_string().contains("below the floor"), "{e}");
+            assert!(check_zk_proving_secs(Some(tiny)).is_err());
+        }
+        assert!(check_zk_proving_secs(Some(MIN_ZK_PROVING_SECS)).is_ok());
+        assert!(check_zk_proving_secs(None).is_ok());
     }
 
     #[test]

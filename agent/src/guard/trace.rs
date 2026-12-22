@@ -1120,6 +1120,38 @@ pub async fn read_config(
     decode_zk_slot_config(&b).context("ZkSlotVerifier.config(account, aidHash)")
 }
 
+/// Whether `account`'s evidence verifier (`GuardAccount.config().verifier`,
+/// word 3) is a `ZkSlotVerifier`: it answers `config(account, aidHash)` with
+/// the 12 words of its config. A verifier without that function reverts
+/// (the node answers an RPC error): not one. Any other failure is an error,
+/// so the caller fails closed (audit A1, recheck 2).
+pub async fn account_uses_zk_slot(
+    url: &str,
+    account: &Address,
+    aid_hash: &[u8; 32],
+    block: u64,
+) -> Result<bool> {
+    let cfg = eth_call_at(url, account, &call_data("config()", &[]), block)
+        .await
+        .context("GuardAccount.config()")?;
+    let verifier = addr_of(&word_at(&cfg, 3)?).context("GuardAccount.config().verifier")?;
+    let zk = eth_call_at(
+        url,
+        &verifier,
+        &call_data("config(address,bytes32)", &[account.word(), *aid_hash]),
+        block,
+    )
+    .await;
+    match zk {
+        Ok(b) => Ok(decode_zk_slot_config(&b).is_ok()),
+        Err(e) if format!("{e:#}").contains("RPC error") => Ok(false),
+        Err(e) => Err(e.context(format!(
+            "is {} a ZkSlotVerifier? config(account, aidHash)",
+            verifier.to_hex()
+        ))),
+    }
+}
+
 pub async fn read_memory_root(
     url: &str,
     verifier: &Address,
@@ -2181,6 +2213,68 @@ mod tests {
         );
         let other = read_config(&node, &verifier, &account, &[0; 32], 1).await;
         assert!(format!("{:#}", other.unwrap_err()).contains("ZkSlotVerifier.config"));
+    }
+
+    /// Audit A1 (recheck 2): the agent reads the account's own verifier, traced
+    /// or not, and asks it for a ZkSlotVerifier config.
+    #[tokio::test]
+    async fn account_uses_zk_slot_reads_the_accounts_verifier() {
+        let (account, zk, other, aid_hash) = (
+            Address([0xaa; 20]),
+            Address([0x2c; 20]),
+            Address([0x3d; 20]),
+            [0x1d; 32],
+        );
+        let account_config = |verifier: Address| {
+            let mut w = vec![
+                Address([0x51; 20]).word(),
+                [0; 32],
+                aid_hash,
+                verifier.word(),
+            ];
+            w.extend([[0u8; 32]; 5]);
+            ret_words(&w)
+        };
+        let mut zk_cfg = vec![
+            Address([0x51; 20]).word(),
+            [1; 32],
+            [2; 32],
+            Address([3; 20]).word(),
+            [9; 32],
+        ];
+        for x in [120u128, 900, 240, 86400, 0, 1024, 1] {
+            zk_cfg.push(u128_word(x));
+        }
+        let zk_call = hex0x(&call_data(
+            "config(address,bytes32)",
+            &[account.word(), aid_hash],
+        ));
+        let calls: Calls = Arc::default();
+        calls.lock().unwrap().insert(
+            (account.to_hex(), hex0x(&call_data("config()", &[]))),
+            account_config(zk),
+        );
+        calls
+            .lock()
+            .unwrap()
+            .insert((zk.to_hex(), zk_call), ret_words(&zk_cfg));
+        let node = fake_node(calls.clone(), json!([]), Arc::default()).await;
+        assert!(account_uses_zk_slot(&node, &account, &aid_hash, 1)
+            .await
+            .unwrap());
+        // A verifier without config(address, bytes32) reverts: not a ZkSlotVerifier.
+        calls.lock().unwrap().insert(
+            (account.to_hex(), hex0x(&call_data("config()", &[]))),
+            account_config(other),
+        );
+        assert!(!account_uses_zk_slot(&node, &account, &aid_hash, 1)
+            .await
+            .unwrap());
+        // No config() from the account: an error, so the slot does not run.
+        let stranger = Address([0x77; 20]);
+        assert!(account_uses_zk_slot(&node, &stranger, &aid_hash, 1)
+            .await
+            .is_err());
     }
 
     #[test]

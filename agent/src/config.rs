@@ -194,7 +194,9 @@ pub struct GuardSection {
     /// Slot proof (SP1) mode: the time one proof takes on the proving machine.
     /// When set, the agent refuses a decision window shorter than
     /// [`crate::guard::context::SESSION_BUDGET_SECS`] + 2 x this, so the proof can
-    /// land before the deadline even after one retry (audit A1).
+    /// land before the deadline even after one retry (audit A1). Required, and at
+    /// least [`crate::guard::context::MIN_ZK_PROVING_SECS`], when the account's
+    /// verifier is a `ZkSlotVerifier`, traced or not; a smaller value is refused.
     pub zk_proving_secs: Option<u64>,
     pub gas_limit: Option<u64>,
     /// Trade sizes offered to the model, in basis points of the input balance

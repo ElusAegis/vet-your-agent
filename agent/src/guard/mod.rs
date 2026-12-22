@@ -711,7 +711,19 @@ impl Run<'_> {
                 (block, not_before, deadline)
             }
         };
-        crate::guard::context::check_proving_room(now(), deadline, g.zk_proving_secs)
+        // Audit A1 (recheck 2): whether the account proves its slots with SP1,
+        // from the account itself, traced or not.
+        let zk_slot = match &g.rpc_url {
+            Some(url) => {
+                let account = Address::parse(required(&g.account, "account")?)?;
+                trace::account_uses_zk_slot(url, &account, &self.aid.hash, block.number)
+                    .await
+                    .with_context(|| format!("slot {slot}: the account's verifier"))?
+            }
+            // Offline block: no chain to read; a traced slot is checked below.
+            None => false,
+        };
+        crate::guard::context::check_proving_room(now(), deadline, zk_slot, g.zk_proving_secs)
             .with_context(|| format!("slot {slot}"))?;
         let mut ctx = GuardContext::new(
             *required(&g.chain_id, "chain_id")?,

@@ -220,6 +220,8 @@ impl Settings {
         if !args.fetch_resolve.is_empty() {
             guard.fetch_resolve = Some(args.fetch_resolve.clone());
         }
+        // Audit A1 (recheck 2): no proof takes 0 or 1 s.
+        crate::guard::context::check_zk_proving_secs(guard.zk_proving_secs)?;
         let guard_rpc = guard.rpc_url.clone();
         if args.block_number.is_some() {
             guard.block_number = args.block_number;
@@ -400,6 +402,16 @@ mod tests {
                 assert_eq!(*port, DEFAULT_PROXY_PORT);
             }
             _ => panic!("expected proxy tool mode"),
+        }
+    }
+
+    /// Audit A1 (recheck 2): a zk_proving_secs below the floor is refused.
+    #[test]
+    fn zk_proving_secs_has_a_floor() {
+        for (v, ok) in [(0, false), (1, false), (59, false), (60, true), (900, true)] {
+            let file = AgentConfig::parse(&format!("[guard]\nzk_proving_secs = {v}\n")).unwrap();
+            let r = Settings::resolve(&AgentArgs::default(), &file, None);
+            assert_eq!(r.is_ok(), ok, "{v}");
         }
     }
 
