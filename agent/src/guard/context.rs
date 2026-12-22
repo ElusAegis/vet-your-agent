@@ -145,6 +145,25 @@ pub fn plan_window(
     Ok((ts, deadline))
 }
 
+/// Time the slot's sessions may take before proving starts (slot proof mode).
+pub const SESSION_BUDGET_SECS: u64 = 120;
+
+/// Slot proof mode (audit A1): the window from `now` to `deadline` must hold
+/// the sessions and two proofs (one retry), or the proof lands too late.
+pub fn check_proving_room(now: u64, deadline: u64, zk_proving_secs: Option<u64>) -> Result<()> {
+    let Some(p) = zk_proving_secs else {
+        return Ok(());
+    };
+    let need = SESSION_BUDGET_SECS + 2 * p;
+    let left = deadline.saturating_sub(now);
+    if left < need {
+        bail!(
+            "decision window has {left}s left, the slot proof needs {need}s ({SESSION_BUDGET_SECS}s of sessions + 2 x zk_proving_secs {p}s); raise aid.freshness.maxDecisionAgeSecs / validity_secs or the pinned window"
+        );
+    }
+    Ok(())
+}
+
 /// Check the notarised session time `t` against the window (spec v1.1
 /// rule 5); returns the violated rules.
 pub fn check_session_time(ctx: &GuardContext, t: u64, f: &AidFreshness) -> Vec<String> {
@@ -330,6 +349,14 @@ mod tests {
             max_staleness_secs: 120,
             max_decision_age_secs: 600,
         }
+    }
+
+    #[test]
+    fn proving_room() {
+        assert!(check_proving_room(0, 10, None).is_ok());
+        assert!(check_proving_room(0, 120 + 1800, Some(900)).is_ok());
+        let e = check_proving_room(100, 1000, Some(900)).unwrap_err().to_string();
+        assert!(e.contains("needs 1920s"), "{e}");
     }
 
     #[test]

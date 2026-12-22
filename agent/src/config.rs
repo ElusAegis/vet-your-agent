@@ -191,6 +191,11 @@ pub struct GuardSection {
     pub slot: Option<u64>,
     /// deadline = now + min(validity_secs, aid.freshness.maxDecisionAgeSecs)
     pub validity_secs: Option<u64>,
+    /// Slot proof (SP1) mode: the time one proof takes on the proving machine.
+    /// When set, the agent refuses a decision window shorter than
+    /// [`crate::guard::context::SESSION_BUDGET_SECS`] + 2 x this, so the proof can
+    /// land before the deadline even after one retry (audit A1).
+    pub zk_proving_secs: Option<u64>,
     pub gas_limit: Option<u64>,
     /// Trade sizes offered to the model, in basis points of the input balance
     pub fractions_bps: Option<Vec<u32>>,

@@ -711,6 +711,8 @@ impl Run<'_> {
                 (block, not_before, deadline)
             }
         };
+        crate::guard::context::check_proving_room(now(), deadline, g.zk_proving_secs)
+            .with_context(|| format!("slot {slot}"))?;
         let mut ctx = GuardContext::new(
             *required(&g.chain_id, "chain_id")?,
             required(&g.account, "account")?,
