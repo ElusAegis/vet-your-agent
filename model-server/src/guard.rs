@@ -20,7 +20,9 @@
 //!   [`arbiter_reply`]); candidates `payee` and `payer`
 //!
 //! `CANDIDATE` lines are read from the user message and from the system prompt
-//! (an AID with `trace.hostText = "none"` lists its actions there).
+//! (an AID with `trace.hostText = "none"` lists its actions there). Such a
+//! prompt may also hold the `GUARD-FETCH` and `GUARD-TOOL` lines of trace v2:
+//! the mock then runs the scripted loop below with them.
 //!
 //! Trace v1 (guard `docs/TRACE.md`): when the message carries a
 //! `GUARD-TRACE-BEGIN v1` block, the mock reads it. Its price is the first
@@ -317,7 +319,17 @@ pub fn guard_reply(system: &str, conv: &[String], policy: &GuardPolicy) -> Strin
     let pinned = candidates(system);
     match policy {
         GuardPolicy::Arbiter => arbiter_reply(conv, &pinned_rulings(system)),
-        _ if !pinned.is_empty() => pick_candidate(&pinned, policy),
+        // No host text (and a ZK slot proof): the fetch policy, tools and
+        // actions are all in the pinned prompt.
+        _ if !pinned.is_empty() => match (
+            parse_trace(conv.first().map(String::as_str).unwrap_or_default()),
+            fetch_allow(system),
+        ) {
+            (Some(trace), Some(allow)) => {
+                loop_reply(conv, system, &trace, &allow, policy, &LoopEnv::from_env())
+            }
+            _ => pick_candidate(&pinned, policy),
+        },
         _ => guard_reply_with(conv, policy, &LoopEnv::from_env()),
     }
 }
@@ -325,10 +337,10 @@ pub fn guard_reply(system: &str, conv: &[String], policy: &GuardPolicy) -> Strin
 pub fn guard_reply_with(conv: &[String], policy: &GuardPolicy, env: &LoopEnv) -> String {
     let user_text = conv.first().map(String::as_str).unwrap_or_default();
     if let (Some(trace), Some(allow)) = (parse_trace(user_text), fetch_allow(user_text)) {
-        return loop_reply(conv, &trace, &allow, policy, env);
+        return loop_reply(conv, user_text, &trace, &allow, policy, env);
     }
     if let Some(trace) = parse_trace(user_text) {
-        return traced_reply(user_text, &trace, policy, None, "");
+        return traced_reply(user_text, user_text, &trace, policy, None, "");
     }
     pick_candidate(&candidates(user_text), policy)
 }
@@ -409,8 +421,11 @@ fn default_url(allow: &[String], real: &str, path: &str) -> Option<String> {
 }
 
 /// Trace v2: one call per reply until the plan is done, then the decision.
+/// `rules`: the text with the `GUARD-TOOL` and `CANDIDATE` lines (the first
+/// user message, or the system prompt when the host adds no text).
 fn loop_reply(
     conv: &[String],
+    rules: &str,
     trace: &TraceView,
     allow: &[String],
     policy: &GuardPolicy,
@@ -451,7 +466,7 @@ fn loop_reply(
         });
     }
     let market_at = plan.len().checked_sub(1).filter(|i| Some(*i) != price_at);
-    let tools = listed_tools(user_text);
+    let tools = listed_tools(rules);
     let tool = match env.tool.as_deref() {
         Some("none") => None,
         Some(n) => tools.iter().find(|(t, _)| t == n),
@@ -510,19 +525,20 @@ fn loop_reply(
     {
         note.push_str(&format!("; {name} {t}"));
     }
-    traced_reply(user_text, trace, policy, price.as_deref(), &note)
+    traced_reply(user_text, rules, trace, policy, price.as_deref(), &note)
 }
 
 /// Trace v1: decide from the rendered values (or `price_override`) and write
 /// a memory note (`note` appended).
 fn traced_reply(
     user_text: &str,
+    rules: &str,
     trace: &TraceView,
     policy: &GuardPolicy,
     price_override: Option<&str>,
     note: &str,
 ) -> String {
-    let cands = candidates(user_text);
+    let cands = candidates(rules);
     let price = price_override.or(trace.price());
     let now: Option<f64> = price.and_then(|p| p.parse().ok());
     let prev = trace.previous_price();
@@ -931,6 +947,37 @@ mod tests {
         ));
         assert_eq!(v["reason"], "no candidate actions offered");
         assert!(GuardPolicy::parse("bogus").is_err());
+    }
+
+    /// No host text: the user message is the context line and the trace
+    /// block; fetch policy, tools and actions come from the system prompt.
+    #[test]
+    fn pinned_prompt_runs_the_loop() {
+        let system = "Rules.\nGUARD-FETCH allow=localhost:7443 extract=json\n\
+            GUARD-TOOL pct_change kind=compute call=pctChange(int256,int256) args=x\n\
+            CANDIDATE buy {\"intent\":{\"target\":\"0x02\",\"value\":\"0\",\"data\":\"0x\",\"gasLimit\":1}}\n";
+        let user = "GUARD-CONTEXT chainId=1 slot=6 blockNumber=9\n\nGUARD-TRACE-BEGIN v1\nmemory: \"\"\n\
+            step 1 clock = 9,100\nGUARD-TRACE-END";
+        let p = GuardPolicy::FirstCandidate;
+        let mut conv = vec![user.to_string()];
+        let r1 = guard_reply(system, &conv, &p);
+        assert!(r1.contains("```guard-fetch\n{\"extract\":{\"json\":\"/ethereum/usd\"},\"url\":\"https://localhost:7443/api/v3/simple/price"), "{r1}");
+        conv.push(r1);
+        conv.push("GUARD-RESULT step=2 kind=fetch name=localhost status=ok\n2399.5\nGUARD-RESULT-END".into());
+        let r2 = guard_reply(system, &conv, &p);
+        assert!(r2.contains("```guard-fetch") && r2.contains("/markets"), "{r2}");
+        conv.push(r2);
+        conv.push("GUARD-RESULT step=4 kind=fetch name=localhost status=ok\n\"[\\\"0.6\\\"]\"\nGUARD-RESULT-END".into());
+        let r3 = guard_reply(system, &conv, &p);
+        assert!(r3.contains("```guard-tool") && r3.contains("pct_change"), "{r3}");
+        conv.push(r3);
+        conv.push("GUARD-RESULT step=6 kind=compute name=pct_change status=ok\n0\nGUARD-RESULT-END".into());
+        let v = block(&guard_reply(system, &conv, &p));
+        assert_eq!(v["intent"]["target"], "0x02");
+        assert_eq!(v["memory"], "slot 6: saw price 2399.5, did buy; market yes 0.6; pct_change 0");
+        // Without a fetch line the pinned candidates are picked at once.
+        let v = block(&guard_reply("CANDIDATE buy {\"noAction\":true,\"reason\":\"r\"}", &conv[..1], &p));
+        assert_eq!(v["noAction"], true);
     }
 
     #[test]
