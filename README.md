@@ -303,7 +303,8 @@ Two modes:
   CoinGecko prices and Polymarket markets, asks the model for JSON trades and
   applies them to a simulated portfolio.
 - **`guard`**: one decision per slot, emitted as a **GUARD action envelope**
-  (spec v1.1) for the [GUARD](https://github.com/ElusAegis/guard) attester:
+  (spec v1.1) for [GUARD](https://github.com/ElusAegis/guard) (checked by its SP1 slot proof; the attester was
+  removed on 22 Dec 2026):
   the `GUARD-CONTEXT` line (chain, account, slot from the account's
   `nextSlot()`, window within the AID's freshness bounds, `blockNumber` and
   `inputCommitment` of a recent block), the AID's exact system prompt, model,

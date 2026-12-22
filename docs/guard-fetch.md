@@ -1,5 +1,9 @@
 # GUARD trace v2 in the agent: proven fetches, multi-step slots, local tools
 
+> **Attester removed (22 Dec 2026).** The GUARD repository's `guard-attester` is gone; its SP1 slot proof
+> (`ZkSlotVerifier`, guard `docs/ZK-SLOT.md`, `scripts/demo-zk.sh`) is the main check. "Attester" below means a
+> Profile A/B validator.
+
 Trace v2 (normative spec: guard `docs/FETCH.md`) keeps trace v1's prefix (memory, `chain.read`, `oracle`; see
 `guard-trace.md`) and adds a **loop**: the model asks for data, the agent gets it in a provable way, and the
 conversation continues until a reply carries the ```` ```guard ```` decision.
@@ -25,8 +29,8 @@ the outcome commits to every step and to the memory it writes.
 
 ```bash
 cargo build --release -p agent -p notary -p model-server -p ai-passport
-(cd ../guard && forge build && cd attester && cargo build --release)   # contracts + the independent attester
-scripts/e2e-guard-fetch.sh            # NO_ZK=1 without nargo/bb, NO_ATTESTER=1 without the attester
+(cd ../guard && forge build)          # contracts
+scripts/e2e-guard-fetch.sh            # NO_ZK=1 without nargo/bb
 ```
 
 It starts anvil (a stand-in GuardAccount, the guard repo's `TraceVerifier`, `GuardMath` and `SmaVerifier`),
@@ -38,8 +42,8 @@ drand-local, a notary with `--session-log` over TLS, the stand-in model server a
 - the account stores slot 100's memory (`setMemory`, standing in for the outcome landing);
 - slot 101: lower price, the market fetch goes to a host the AID does not allow (a `status=error` step with no
   session), `zk sma` with a real Noir proof (verified with `SmaVerifier.verify` on anvil), decision from memory;
-- `guard-attester attest --offline --trace-bundle ..` accepts both slots and derives the same `traceRoot` and
-  `inputCommitment`; a second run of slot 100 is refused by the notary.
+- a second run of slot 100 is refused by the notary. (The guard-attester cross-check of both slots was removed with
+  the attester on 22 Dec 2026; guard's `scripts/demo-zk.sh` checks such slots with the SP1 slot program.)
 
 By hand, an agent run is the trace v1 command plus the AID's `fetch` section and, for `zk` tools, the prover:
 

@@ -1,5 +1,9 @@
 # GUARD trace v1 in the agent
 
+> **Attester removed (22 Dec 2026).** The GUARD repository's `guard-attester` is gone; its SP1 slot proof
+> (`ZkSlotVerifier`, guard `docs/ZK-SLOT.md`, `scripts/demo-zk.sh`) is the main check. "Attester" below means a
+> Profile A/B validator.
+
 Trace v1 (guard `docs/TRACE.md`) replaces the host-supplied market data of a
 GUARD slot by a fixed, hash-chained **tool plan** from the AID, and gives the
 agent a **memory** whose root lives on chain. The agent side is

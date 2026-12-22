@@ -1,5 +1,9 @@
 # VeriTrade in GUARD mode
 
+> **Attester removed (22 Dec 2026).** The GUARD repository's `guard-attester` is gone; its SP1 slot proof
+> (`ZkSlotVerifier`, guard `docs/ZK-SLOT.md`, `scripts/demo-zk.sh`) is the main check. "Attester" below means a
+> Profile A/B validator.
+
 The sample agent (`agent/`) can run as the trading agent of the VET paper's
 VeriTrade case study: once per *slot* it makes one authenticated portfolio
 decision, proven with a TLSNotary Web Proof of the model call, and emits it as
