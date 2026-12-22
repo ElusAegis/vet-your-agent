@@ -504,8 +504,15 @@ feed.
   `--max-connections` (default 256) connections are served at once; one
   accepted past that is closed immediately. The TLS handshake and the GRD1
   preamble read each have `--handshake-timeout-ms` (default 10 s), so idle
-  connections are dropped and free their slot. Raise the process's
-  file-descriptor limit above `--max-connections` plus the feed's 64.
+  connections are dropped and free their slot. One peer IP holds at most
+  `--max-connections-per-ip` (default 32), and `--reserved-connections`
+  (default 32, at most half) of the slots are kept for peer IPs that had a
+  GUARD label or step admitted in the last 300 s, so strangers reconnecting
+  idle sockets from many addresses cannot shut a running slot's next step
+  out (audit B5). The prover retries a step whose connection fails before
+  the notary answers (4 attempts, 1/2/4 s apart); nothing was consumed.
+  Raise the process's file-descriptor limit above `--max-connections` plus
+  the feed's 64.
   An admitted session that takes longer than `--session-timeout-secs`
   (default 900) fails and frees its connection. A session also fails, and
   frees its connection, as soon as the prover's connection is lost. Either

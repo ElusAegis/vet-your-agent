@@ -146,6 +146,31 @@ async fn https_server(
     }
 }
 
+/// A door in front of the notary: closes the first `drop_first` connections
+/// at once (a full notary), then forwards. Returns its port.
+async fn flaky_door(notary_port: u16, drop_first: usize) -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut n = 0;
+        loop {
+            let (mut c, _) = l.accept().await.unwrap();
+            n += 1;
+            if n <= drop_first {
+                drop(c);
+                continue;
+            }
+            tokio::spawn(async move {
+                let mut up = tokio::net::TcpStream::connect(("127.0.0.1", notary_port))
+                    .await
+                    .unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+            });
+        }
+    });
+    port
+}
+
 struct StaticChain(AccountState);
 
 #[async_trait::async_trait]
@@ -402,12 +427,37 @@ async fn fetch_steps_chain_through_mpc_tls() {
     assert_eq!(log.attestation(&label, 1), Some(o1.attestation_hash));
 
     // Step 2, the same part without full disclosure: the rest of the body stays hidden.
+    // Its first two connections are closed before the notary answers (audit B5): nothing
+    // is consumed, and the prover retries.
+    let mut nc2 = nc(Some(GuardStep {
+        step: 2,
+        prev_attestation: o1.attestation_hash,
+        start: start.clone(),
+    }));
+    // A door closed for every attempt: the step fails, unconsumed.
+    nc2.port = flaky_door(
+        h.notary_port,
+        ai_passport::setup::STEP_ADMIT_ATTEMPTS as usize,
+    )
+    .await;
+    let e = notarised_get(
+        &nc2,
+        &url,
+        &part,
+        256,
+        false,
+        &dir.join("step-2x.json"),
+        &dir.join("step-2x.full.json"),
+        connect,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("GRD5"), "{e:#}");
+    assert!(log.steps(&label).len() == 1, "step 2 not admitted");
+    nc2.port = flaky_door(h.notary_port, 2).await;
+    let t = std::time::Instant::now();
     let o2 = notarised_get(
-        &nc(Some(GuardStep {
-            step: 2,
-            prev_attestation: o1.attestation_hash,
-            start: start.clone(),
-        })),
+        &nc2,
         &url,
         &part,
         256,
@@ -419,6 +469,10 @@ async fn fetch_steps_chain_through_mpc_tls() {
     .await
     .unwrap();
     assert_eq!(o2.extracted.text, "2500.12");
+    assert!(
+        t.elapsed() >= std::time::Duration::from_secs(3),
+        "two retries: 1 s + 2 s"
+    );
     check_full(&o2);
     let body_at = o2.response_len - BODY.len();
     assert_eq!(
@@ -426,7 +480,8 @@ async fn fetch_steps_chain_through_mpc_tls() {
         [0..body_at, body_at + 21..body_at + 28]
     );
 
-    // Step 1 again: refused before any MPC.
+    // Step 1 again: refused before any MPC, and not retried (a refusal is final).
+    let t = std::time::Instant::now();
     let e = notarised_get(
         &nc(Some(step1)),
         &url,
@@ -440,6 +495,7 @@ async fn fetch_steps_chain_through_mpc_tls() {
     .await
     .unwrap_err();
     assert!(format!("{e:#}").contains("step already admitted"), "{e:#}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(1));
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -451,7 +507,8 @@ async fn fetch_steps_chain_through_mpc_tls() {
 async fn ordinary_responses_are_steps_not_aborts() {
     let l = |b: &str| format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{b}", b.len());
     // (name, answer, full, expected: Some((ok, text)) or None = refused)
-    let cases: Vec<(&str, String, bool, Option<(bool, &str)>)> = vec![
+    type Case = (&'static str, String, bool, Option<(bool, &'static str)>);
+    let cases: Vec<Case> = vec![
         (
             "gzip",
             "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 2\r\n\r\nxx".into(),

@@ -264,6 +264,11 @@ fn spawn_notary_with(
         .arg("--allow-test-beacon")
         // Tests fire many admissions from 127.0.0.1 at once.
         .args(["--session-peer-inflight", "1000"])
+        .args(if extra.contains(&"--max-connections-per-ip") {
+            &[][..]
+        } else {
+            &["--max-connections-per-ip", "1000"][..]
+        })
         .args(["--listen", "127.0.0.1", "--port", &port.to_string()])
         .arg("--insecure-test-key")
         .arg("--session-log")
@@ -929,7 +934,14 @@ async fn idle_connections_do_not_block_a_later_admission() {
         &dir.join("s.jsonl"),
         &dir.join("notary.out"),
         &rpc.url,
-        &["--max-connections", "3", "--handshake-timeout-ms", "1500"],
+        &[
+            "--max-connections",
+            "3",
+            "--reserved-connections",
+            "0",
+            "--handshake-timeout-ms",
+            "1500",
+        ],
     )
     .await;
     // Let the readiness probe's connection go.
@@ -963,7 +975,98 @@ async fn idle_connections_do_not_block_a_later_admission() {
     assert_eq!(st.label(), label(1));
     let err = std::fs::read_to_string(dir.join("notary.err")).unwrap_or_default()
         + &std::fs::read_to_string(dir.join("notary.out")).unwrap_or_default();
-    assert!(err.contains("connection limit (3) reached"), "{err}");
+    assert!(err.contains("connection limit (3, 0 reserved"), "{err}");
+    drop(n);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const B5_FLAGS: [&str; 8] = [
+    "--max-connections",
+    "8",
+    "--reserved-connections",
+    "4",
+    "--max-connections-per-ip",
+    "2",
+    "--handshake-timeout-ms",
+    "5000",
+];
+
+/// A TCP connection to the notary from source address `ip` (any 127/8
+/// address is local on Linux): another peer IP on one machine.
+async fn connect_from(ip: &str, port: u16) -> std::io::Result<TcpStream> {
+    let s = tokio::net::TcpSocket::new_v4()?;
+    s.bind(format!("{ip}:0").parse().unwrap())?;
+    s.connect(([127, 0, 0, 1], port).into()).await
+}
+
+/// A GRD5 step request for step 1 of `slot` from 127.0.0.1: the notary's
+/// answer (step 0 has no attestation here, so an admission check that is
+/// reached refuses with "previous step not attested"), or the error.
+async fn step_answer(port: u16, slot: u64, start: &SessionStart) -> String {
+    let req = ai_passport::session_label::StepRequest::sign(
+        &host(),
+        &label(slot),
+        1,
+        [0xa0; 32],
+        ai_passport::session_label::unix_now() + 120,
+    )
+    .unwrap();
+    let r = async {
+        let tcp = connect_from("127.0.0.1", port).await?;
+        ai_passport::session_label::step::request_step_start(&mut tcp.compat(), &req, start).await
+    }
+    .await;
+    match r {
+        Ok(_) => "admitted".into(),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+/// Audit B5: strangers holding idle sockets cannot keep a started slot's
+/// next step out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_strangers_do_not_block_a_started_slot() {
+    let dir = tmp("b5");
+    let rpc = mock_rpc(good_state(1)).await;
+    let n = start_notary_with(
+        &dir.join("s.jsonl"),
+        &dir.join("notary.out"),
+        &rpc.url,
+        &B5_FLAGS,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The host starts slot 1 from 127.0.0.1.
+    let start = start_with(n.port, &request(&host(), 1)).await.unwrap();
+    // Strangers on four other IPs open as many idle sockets as they can.
+    let mut idle = Vec::new();
+    for ip in ["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"] {
+        for _ in 0..8 {
+            idle.push(connect_from(ip, n.port).await.unwrap());
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // At most two per IP and four in all (the general part; the host's
+    // step-0 connection may still hold one): the rest were closed.
+    let mut open = 0;
+    for t in &mut idle {
+        if !closed_within(t, Duration::from_millis(300)).await {
+            open += 1;
+        }
+    }
+    assert!((3..=4).contains(&open), "{open} stranger sockets open");
+    // A stranger on a fifth IP cannot use the reserve.
+    let mut s5 = connect_from("127.0.0.6", n.port).await.unwrap();
+    assert!(closed_within(&mut s5, Duration::from_millis(700)).await);
+    // The host's step still reaches admission (refused only because step 0
+    // has no attestation in this test, not closed at the door).
+    let a = step_answer(n.port, 1, &start).await;
+    assert!(a.contains("not attested"), "{a}");
+    let log = std::fs::read_to_string(dir.join("notary.err")).unwrap_or_default()
+        + &std::fs::read_to_string(dir.join("notary.out")).unwrap_or_default();
+    assert!(log.contains("per-IP connection limit (2) reached"), "{log}");
+    assert!(log.contains("reserved for running slots"), "{log}");
+    drop(idle);
     drop(n);
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -5,13 +5,13 @@ use super::notary::{
 use super::roots::{extra_root_certs, root_store};
 use super::session_label::client_acks::ClientAckBundle;
 use super::session_label::drand::QUICKNET_PERIOD;
-use super::session_label::step::request_step_start;
+use super::session_label::step::{request_step_start, step_retryable, StepRetryable};
 use super::session_label::{
     hex0x, request_session_start, save_session_start, unix_now, SessionStart, StepRequest,
     StepStart, REQUEST_VALIDITY,
 };
 use super::BoxedNotaryIo;
-use crate::config::notary::{GuardSession, NotaryConfig, NotaryMode};
+use crate::config::notary::{GuardSession, GuardStep, NotaryConfig, NotaryMode};
 use anyhow::{Context, Result};
 use dialoguer::console::style;
 use hyper::client::conn::http1::SendRequest;
@@ -243,40 +243,56 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<Connected> {
             );
         }
     }
+    if let Some(g) = &nc.guard_session {
+        if matches!(nc.mode, NotaryMode::RemoteNonTLS) {
+            tracing::warn!(
+                "GUARD session {} over a PLAINTEXT notary connection (--allow-plaintext-notary): local tests only",
+                g.label
+            );
+        }
+        if let Some(st) = &g.step {
+            // v1.5: a later step of the admitted slot: GRD5, chained to the
+            // previous step's attestation. Saved (fsync'ed) as soon as
+            // admitted. A connection that fails before the notary answers
+            // (closed at a busy notary's door, say) consumed nothing: try
+            // again on a new one (audit B5).
+            let mut attempt = 1;
+            let (io, s) = loop {
+                match admit_step(nc, g, st).await {
+                    Ok(r) => break r,
+                    Err(e) if attempt < STEP_ADMIT_ATTEMPTS && step_retryable(&e) => {
+                        let wait = STEP_RETRY_BACKOFF * (1 << (attempt - 1));
+                        tracing::warn!(
+                            "GUARD step {} of {}: {e:#}; retrying in {} ms (attempt {}/{STEP_ADMIT_ATTEMPTS})",
+                            st.step,
+                            g.label,
+                            wait.as_millis(),
+                            attempt + 1
+                        );
+                        tokio::time::sleep(wait).await;
+                        attempt += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            info!(
+                "GUARD step {} of {} admitted (clientRandom {})",
+                s.step,
+                g.label,
+                hex0x(&s.client_random)
+            );
+            if let Some(dir) = &g.start_dir {
+                if let Err(e) = save_json_fsync(&dir.join(s.file_name()), &s) {
+                    tracing::warn!("saving the step start in {}: {e:#}", dir.display());
+                }
+            }
+            return Ok((io, Some(st.start.clone()), Some(s)));
+        }
+    }
     let mut io = connect_notary_io(nc).await?;
     let Some(g) = &nc.guard_session else {
         return Ok((io, None, None));
     };
-    if matches!(nc.mode, NotaryMode::RemoteNonTLS) {
-        tracing::warn!(
-            "GUARD session {} over a PLAINTEXT notary connection (--allow-plaintext-notary): local tests only",
-            g.label
-        );
-    }
-    if let Some(st) = &g.step {
-        // v1.5: a later step of the admitted slot: GRD5, chained to the
-        // previous step's attestation. Saved (fsync'ed) as soon as admitted.
-        let req = StepRequest::sign(
-            &g.host_key,
-            &g.label,
-            st.step,
-            st.prev_attestation,
-            unix_now() + REQUEST_VALIDITY,
-        )?;
-        let s = request_step_start(&mut io, &req, &st.start).await?;
-        info!(
-            "GUARD step {} of {} admitted (clientRandom {})",
-            s.step,
-            g.label,
-            hex0x(&s.client_random)
-        );
-        if let Some(dir) = &g.start_dir {
-            if let Err(e) = save_json_fsync(&dir.join(s.file_name()), &s) {
-                tracing::warn!("saving the step start in {}: {e:#}", dir.display());
-            }
-        }
-        return Ok((io, Some(st.start.clone()), Some(s)));
-    }
     // A chain anyone can sign rounds of proves nothing about time: refuse it
     // before the slot is requested (tests and demos opt in).
     if let Some(chain) = &g.drand_chain {
@@ -339,6 +355,32 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<Connected> {
         }
     }
     Ok((io, Some(start), None))
+}
+
+/// Attempts at a step's admission (audit B5), and the first wait between
+/// them (doubling: 1, 2, 4 s).
+pub const STEP_ADMIT_ATTEMPTS: u32 = 4;
+pub const STEP_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// One attempt at a step's admission on a new notary connection. A
+/// connection that cannot be made is retryable.
+async fn admit_step(
+    nc: &NotaryConfig,
+    g: &GuardSession,
+    st: &GuardStep,
+) -> Result<(BoxedNotaryIo, StepStart)> {
+    let mut io = connect_notary_io(nc)
+        .await
+        .map_err(|e| anyhow::Error::new(StepRetryable(format!("{e:#}"))))?;
+    let req = StepRequest::sign(
+        &g.host_key,
+        &g.label,
+        st.step,
+        st.prev_attestation,
+        unix_now() + REQUEST_VALIDITY,
+    )?;
+    let s = request_step_start(&mut io, &req, &st.start).await?;
+    Ok((io, s))
 }
 
 fn save_json_fsync<T: serde::Serialize>(path: &std::path::Path, v: &T) -> Result<()> {

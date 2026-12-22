@@ -33,7 +33,7 @@ use super::{
     addr_hex, hex0x, hex_bytes, keccak256, parse_signature, read_frame, recover, write_frame,
     SessionLabel, SessionSigner, SessionStart,
 };
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use futures::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,6 +61,13 @@ pub const STEP_PREV_NOT_ATTESTED: &str = "previous step not attested";
 pub const STEP_WRONG_PREV: &str = "wrong prevAttestation";
 pub const STEP_WRONG_HOST: &str = "host is not the slot's host";
 pub const STEP_TOO_MANY: &str = "too many steps for the slot";
+pub const STEP_TOO_LATE: &str = "step too late after the previous step";
+
+/// Default bound on `admittedAt(s) - admittedAt(s-1)` (`admittedAt(0)` =
+/// the slot's `startedAt`), enforced at the admission of step `s` (audit
+/// B10). The gap holds step `s-1`'s whole session (a model call's reply,
+/// a fetch's server answer) and the host's work between the two.
+pub const DEFAULT_MAX_STEP_GAP: u64 = 60;
 
 fn word_u64(v: u64) -> [u8; 32] {
     let mut w = [0u8; 32];
@@ -451,16 +458,39 @@ pub(crate) async fn reply_step_ok<S: AsyncWrite + Unpin>(io: &mut S, s: &StepSta
     write_frame(io, &serde_json::to_vec(&r)?).await
 }
 
+/// A step admission that may be retried on a new connection: the notary
+/// closed or reset the connection, or timed out, before it answered the
+/// `GRD5` preamble (closed at its door, say), or it refused with a "retry"
+/// reason. Nothing was consumed, except when the notary admitted the step
+/// and the reply was lost; a retry is then refused as already admitted, so
+/// retrying is safe either way.
+#[derive(Debug)]
+pub struct StepRetryable(pub String);
+
+impl std::fmt::Display for StepRetryable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StepRetryable {}
+
+/// Whether `e` is a [`StepRetryable`] (anywhere in its chain).
+pub fn step_retryable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<StepRetryable>())
+}
+
 /// Prover side: send the host-signed step request (`GRD5`) and wait (at
 /// most [`super::REPLY_TIMEOUT`]) for the notary's admission. Fails with the
 /// notary's error text when refused. Checks the notary's signature and the
-/// client random against `start` (the slot's step 0).
+/// client random against `start` (the slot's step 0). A failure before the
+/// notary's reply, or a "retry" refusal, is a [`StepRetryable`].
 pub async fn request_step_start<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,
     request: &StepRequest,
     start: &SessionStart,
 ) -> Result<StepStart> {
-    let fut = async {
+    let exchange = async {
         let json = serde_json::to_vec(request)?;
         let mut b = Vec::with_capacity(8 + json.len());
         b.extend_from_slice(STEP_MAGIC);
@@ -468,35 +498,44 @@ pub async fn request_step_start<S: AsyncRead + AsyncWrite + Unpin>(
         b.extend_from_slice(&json);
         io.write_all(&b).await.context("sending GRD5 preamble")?;
         io.flush().await?;
-        let reply: StepReply = serde_json::from_slice(
-            &read_frame(io)
-                .await
-                .context("reading the notary's GRD5 reply (does it speak session label v1.5?)")?,
-        )
-        .context("decoding the notary's GRD5 reply")?;
-        if !reply.ok {
-            bail!(
-                "notary refused step {} of {}: {}",
-                request.step,
-                request.label(),
-                reply.error.unwrap_or_else(|| "no reason given".into())
-            );
-        }
-        let s = reply.start.context("GRD5 reply without the step start")?;
-        anyhow::ensure!(
-            s.label == request.label()
-                && s.step == request.step
-                && s.prev_attestation == request.prev_attestation
-                && s.host == request.host,
-            "the notary's step start {s:?} does not match the request"
-        );
-        s.check_against(start)
-            .context("the notary's step start (session label v1.5)")?;
-        Ok(s)
+        read_frame(io)
+            .await
+            .context("reading the notary's GRD5 reply (does it speak session label v1.5?)")
     };
-    tokio::time::timeout(super::REPLY_TIMEOUT, fut)
-        .await
-        .map_err(|_| anyhow!("the notary did not answer the GRD5 preamble in time"))?
+    let frame = match tokio::time::timeout(super::REPLY_TIMEOUT, exchange).await {
+        Ok(Ok(f)) => f,
+        Ok(Err(e)) => return Err(anyhow::Error::new(StepRetryable(format!("{e:#}")))),
+        Err(_) => {
+            return Err(anyhow::Error::new(StepRetryable(
+                "the notary did not answer the GRD5 preamble in time".into(),
+            )))
+        }
+    };
+    let reply: StepReply =
+        serde_json::from_slice(&frame).context("decoding the notary's GRD5 reply")?;
+    if !reply.ok {
+        let reason = reply.error.unwrap_or_else(|| "no reason given".into());
+        let text = format!(
+            "notary refused step {} of {}: {reason}",
+            request.step,
+            request.label()
+        );
+        if reason.ends_with("retry") {
+            return Err(anyhow::Error::new(StepRetryable(text)));
+        }
+        bail!(text);
+    }
+    let s = reply.start.context("GRD5 reply without the step start")?;
+    anyhow::ensure!(
+        s.label == request.label()
+            && s.step == request.step
+            && s.prev_attestation == request.prev_attestation
+            && s.host == request.host,
+        "the notary's step start {s:?} does not match the request"
+    );
+    s.check_against(start)
+        .context("the notary's step start (session label v1.5)")?;
+    Ok(s)
 }
 
 #[cfg(test)]

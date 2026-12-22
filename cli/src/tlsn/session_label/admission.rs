@@ -165,6 +165,8 @@ pub struct Admission {
     peer_inflight: usize,
     admit_deadline: Duration,
     preamble_timeout: Duration,
+    /// Audit B10: `admittedAt(s) - admittedAt(s-1)` bound, s (None: none).
+    max_step_gap: Option<u64>,
     policy_ttl: Duration,
     policies: Mutex<HashMap<[u8; 20], PolicyEntry>>,
     /// Source of `startedAt` (read under the log's lock; v1.3: before the
@@ -200,6 +202,7 @@ impl Admission {
             peer_inflight: PEER_MAX_INFLIGHT,
             admit_deadline: ADMIT_DEADLINE,
             preamble_timeout: PREAMBLE_TIMEOUT,
+            max_step_gap: Some(super::step::DEFAULT_MAX_STEP_GAP),
             policy_ttl: POLICY_TTL,
             policies: Mutex::new(HashMap::new()),
             clock: unix_now,
@@ -245,6 +248,13 @@ impl Admission {
     /// Wait at most `d` for the GRD1 preamble (default [`PREAMBLE_TIMEOUT`]).
     pub fn with_preamble_timeout(mut self, d: Duration) -> Self {
         self.preamble_timeout = d;
+        self
+    }
+
+    /// Refuse a step admitted more than `secs` after the previous one
+    /// (default [`super::step::DEFAULT_MAX_STEP_GAP`]; None: no bound).
+    pub fn with_max_step_gap(mut self, secs: Option<u64>) -> Self {
+        self.max_step_gap = secs;
         self
     }
 
@@ -627,22 +637,25 @@ impl Admission {
         if let Err(e) = req.verify_signature() {
             return invalid(format!("bad StepRequest signature: {e:#}"));
         }
-        let (log, signer, req2, peer, clock) = (
+        let (log, signer, req2, peer, clock, max_gap) = (
             self.log.clone(),
             self.signer.clone(),
             req.clone(),
             peer.to_string(),
             self.clock,
+            self.max_step_gap,
         );
-        let res = tokio::task::spawn_blocking(move || log.admit_step(&req2, &peer, &signer, clock))
-            .await
-            .map_err(|e| Refusal::Internal(anyhow!("session log task: {e}")))
-            .and_then(|r| {
-                r.map_err(|e| match e {
-                    StepError::Refused(s) => Refusal::Invalid(s),
-                    StepError::Internal(e) => Refusal::Internal(e),
-                })
-            });
+        let res = tokio::task::spawn_blocking(move || {
+            log.admit_step_within(&req2, &peer, &signer, clock, max_gap)
+        })
+        .await
+        .map_err(|e| Refusal::Internal(anyhow!("session log task: {e}")))
+        .and_then(|r| {
+            r.map_err(|e| match e {
+                StepError::Refused(s) => Refusal::Invalid(s),
+                StepError::Internal(e) => Refusal::Internal(e),
+            })
+        });
         res.map_err(|r| self.refuse(r))
     }
 

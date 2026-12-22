@@ -40,8 +40,8 @@
 
 use super::step::{
     GuardAdmitted, StepRequest, StepStart, MAX_STEPS_PER_SLOT, STEP_ALREADY_ADMITTED,
-    STEP_NOT_STARTED, STEP_PREV_NOT_ATTESTED, STEP_SKIPPED, STEP_TOO_MANY, STEP_WRONG_HOST,
-    STEP_WRONG_PREV,
+    STEP_NOT_STARTED, STEP_PREV_NOT_ATTESTED, STEP_SKIPPED, STEP_TOO_LATE, STEP_TOO_MANY,
+    STEP_WRONG_HOST, STEP_WRONG_PREV,
 };
 use super::{
     hex0x, parse_address, parse_signature, recover, SessionLabel, SessionSigner, SessionStart,
@@ -638,6 +638,23 @@ impl SessionLog {
         signer: &SessionSigner,
         clock: impl FnOnce() -> u64,
     ) -> std::result::Result<GuardAdmitted, StepError> {
+        self.admit_step_within(req, peer, signer, clock, None)
+    }
+
+    /// As [`Self::admit_step`], refusing (writing nothing) a step admitted
+    /// more than `max_gap` seconds after the previous one: `admittedAt(s) -
+    /// admittedAt(s-1) <= max_gap`, with `admittedAt(0)` the slot's
+    /// `startedAt` (audit B10). Both times are in the attestations
+    /// (`guard.step.v1`, `guard.session.v2`), so an attester can check the
+    /// same bound. A refused step can never be admitted later: the slot ends.
+    pub fn admit_step_within(
+        &self,
+        req: &StepRequest,
+        peer: &str,
+        signer: &SessionSigner,
+        clock: impl FnOnce() -> u64,
+        max_gap: Option<u64>,
+    ) -> std::result::Result<GuardAdmitted, StepError> {
         let refuse = |s: String| Err(StepError::Refused(s));
         let mut w = self.writer.lock().unwrap_or_else(|p| p.into_inner());
         let label = req.label();
@@ -675,6 +692,20 @@ impl SessionLog {
             Ok(e) => e.client_random,
             Err(e) => return Err(StepError::Internal(e)),
         };
+        let admitted_at = clock();
+        if let Some(max) = max_gap {
+            let prev_at = match req.step {
+                1 => start.started.started_at,
+                s => self.steps(&label)[s as usize - 2].admitted_at,
+            };
+            let gap = admitted_at.saturating_sub(prev_at);
+            if gap > max {
+                return refuse(format!(
+                    "{STEP_TOO_LATE}: {gap} s after step {} (at most {max} s)",
+                    req.step - 1
+                ));
+            }
+        }
         let mut step = StepStart {
             label,
             step: req.step,
@@ -684,7 +715,7 @@ impl SessionLog {
                 req.step,
                 &req.prev_attestation,
             ),
-            admitted_at: clock(),
+            admitted_at,
             host: req.host,
             signature: String::new(),
         };
@@ -1261,6 +1292,43 @@ mod tests {
             Err(StepError::Refused(s)) => s,
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    /// Audit B10: step `s` is refused (writing nothing) more than `max_gap`
+    /// seconds after step `s-1`'s admission (step 0: `startedAt`); a later
+    /// attempt is later still, so the slot cannot go on.
+    #[test]
+    fn step_gap_is_bounded() {
+        let path = tmp_log("step-gap");
+        let s = signer();
+        let label = vector_label();
+        let (h0, h1) = ([0xa0; 32], [0xa1; 32]);
+        let log = SessionLog::open(&path, s.address).unwrap();
+        log.admit(&label, &HOST, "p", &s, || 100, &input()).unwrap();
+        log.record_attestation(&label, 0, &h0).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        let e = refused(log.admit_step_within(&step_req(1, h0, HOST), "p", &s, || 131, Some(30)));
+        assert!(
+            e.contains(STEP_TOO_LATE) && e.contains("31 s after step 0"),
+            "{e}"
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+        let a = log
+            .admit_step_within(&step_req(1, h0, HOST), "p", &s, || 130, Some(30))
+            .unwrap();
+        assert_eq!(a.step.unwrap().admitted_at, 130);
+        log.record_attestation(&label, 1, &h1).unwrap();
+        // Measured from step 1's admission, not from startedAt.
+        let e = refused(log.admit_step_within(&step_req(2, h1, HOST), "p", &s, || 161, Some(30)));
+        assert!(e.contains("31 s after step 1"), "{e}");
+        // A clock behind the previous admission is a gap of 0.
+        log.admit_step_within(&step_req(2, h1, HOST), "p", &s, || 120, Some(30))
+            .unwrap();
+        // No bound: `admit_step`.
+        log.record_attestation(&label, 2, &[0xa2; 32]).unwrap();
+        log.admit_step(&step_req(3, [0xa2; 32], HOST), "p", &s, || 10_000)
+            .unwrap();
+        std::fs::remove_file(&path).ok();
     }
 
     /// Session label v1.5: steps chain to the previous step's attestation,

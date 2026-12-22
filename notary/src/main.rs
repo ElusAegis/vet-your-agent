@@ -23,6 +23,9 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use tracing::{error, info, warn};
 
+mod doors;
+use doors::{Closed, Doors};
+
 /// TLSNotary's public test fixture key, only with `--insecure-test-key`.
 const TEST_KEY_PEM: &str = include_str!("../notary/notary.key");
 
@@ -200,6 +203,24 @@ struct Args {
     /// slow connections are closed after it
     #[arg(long, env = "NOTARY_HANDSHAKE_TIMEOUT_MS", default_value_t = 10_000)]
     handshake_timeout_ms: u64,
+
+    /// Of --max-connections, how many are kept for peer IPs that had a GUARD
+    /// label or step admitted in the last 300 s (a running slot's host, whose
+    /// next step must not be shut out by strangers' idle sockets); the
+    /// others are shared by everyone
+    #[arg(long, env = "NOTARY_RESERVED_CONNECTIONS", default_value_t = 32)]
+    reserved_connections: u32,
+
+    /// Connections one peer IP may hold at once; more are closed at once
+    #[arg(long, env = "NOTARY_MAX_CONNECTIONS_PER_IP", default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..))]
+    max_connections_per_ip: u32,
+
+    /// Session label v1.5: refuse step s more than this many seconds after
+    /// step s-1 was admitted (step 0: startedAt), so the host cannot pick
+    /// when each fetch runs within the whole slot age; 0: no bound. The gap
+    /// holds step s-1's whole session (a model reply, a server answer)
+    #[arg(long, env = "NOTARY_MAX_STEP_GAP_SECS", default_value_t = ai_passport::session_label::step::DEFAULT_MAX_STEP_GAP, requires = "session_log")]
+    max_step_gap_secs: u64,
 
     /// Session label v1.3: a witness this notary can ask, as
     /// 0xADDRESS=URL (repeatable; e.g. 0xab..=http://10.0.0.5:7060). For an
@@ -391,7 +412,8 @@ async fn main() -> Result<()> {
             )
             .with_policy_ttl(Duration::from_millis(args.session_policy_ttl_ms))
             .with_preamble_timeout(Duration::from_millis(args.handshake_timeout_ms))
-            .with_peer_inflight(args.session_peer_inflight);
+            .with_peer_inflight(args.session_peer_inflight)
+            .with_max_step_gap(Some(args.max_step_gap_secs).filter(|g| *g > 0));
             if !args.witnesses.is_empty() {
                 let mut eps = std::collections::HashMap::new();
                 for w in &args.witnesses {
@@ -461,10 +483,23 @@ async fn main() -> Result<()> {
 
     // The only admission point for GUARD slots: nothing a client does may
     // end this loop. Accept errors (EMFILE, ECONNABORTED, ...) are logged and
-    // retried after a pause; connections past --max-connections are closed at
-    // once; a TLS handshake or GRD1 preamble slower than
+    // retried after a pause; connections past --max-connections (or past
+    // --max-connections-per-ip for one IP) are closed at once, and
+    // --reserved-connections of them are only for running slots' hosts
+    // (`doors`, audit B5); a TLS handshake or GUARD preamble slower than
     // --handshake-timeout-ms is dropped.
-    let conns = Arc::new(tokio::sync::Semaphore::new(args.max_connections as usize));
+    let reserved = args.reserved_connections.min(args.max_connections / 2);
+    if reserved < args.reserved_connections {
+        warn!(
+            "--reserved-connections {} lowered to {reserved} (half of --max-connections {})",
+            args.reserved_connections, args.max_connections
+        );
+    }
+    let doors = Doors::new(
+        args.max_connections as usize,
+        reserved as usize,
+        args.max_connections_per_ip as usize,
+    );
     let handshake_timeout = Duration::from_millis(args.handshake_timeout_ms);
     loop {
         let (tcp, peer) = match listener.accept().await {
@@ -478,22 +513,38 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
-        let Ok(permit) = conns.clone().try_acquire_owned() else {
-            warn!(
-                "connection limit ({}) reached: closing {peer}",
-                args.max_connections
-            );
-            drop(tcp);
-            continue;
+        let permit = match doors.enter(peer.ip()) {
+            Ok(p) => p,
+            Err(Closed::Full) => {
+                warn!(
+                    "connection limit ({}, {reserved} reserved for running slots) reached: closing {peer}",
+                    args.max_connections
+                );
+                drop(tcp);
+                continue;
+            }
+            Err(Closed::PerIp) => {
+                warn!(
+                    "per-IP connection limit ({}) reached: closing {peer}",
+                    args.max_connections_per_ip
+                );
+                drop(tcp);
+                continue;
+            }
         };
+        if permit.reserved {
+            info!("{peer} takes a connection reserved for running slots");
+        }
         if let Err(e) = tcp.set_nodelay(true) {
             warn!("set_nodelay for {peer}: {e}");
         }
         let policy = policy.clone();
         let acceptor = acceptor.clone();
         let guard = guard.clone();
+        let doors = doors.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let ip = peer.ip();
             info!("notarization started for {peer}");
             let peer = peer.to_string();
             let res = match acceptor {
@@ -506,6 +557,7 @@ async fn main() -> Result<()> {
                                 guard.as_ref(),
                                 &peer,
                                 handshake_timeout,
+                                || doors.admitted(ip),
                             )
                             .await
                         }
@@ -523,6 +575,7 @@ async fn main() -> Result<()> {
                         guard.as_ref(),
                         &peer,
                         handshake_timeout,
+                        || doors.admitted(ip),
                     )
                     .await
                 }
@@ -550,6 +603,7 @@ async fn serve<S: ai_passport::notary::NotaryIo>(
     guard: Option<&Arc<Admission>>,
     peer: &str,
     preamble_timeout: Duration,
+    on_admitted: impl FnOnce(),
 ) -> Result<()> {
     if guard.is_none() {
         let cache = policy.replay_cache.as_deref();
@@ -581,6 +635,8 @@ async fn serve<S: ai_passport::notary::NotaryIo>(
     // --handshake-timeout-ms). GRD1: step 0 (v1.3); GRD5: a later step of
     // an admitted slot (v1.5).
     let admitted = adm.serve_guard(&mut io, peer).await?;
+    // This IP now runs a slot: its next steps may use reserved connections.
+    on_admitted();
     let e = admitted.start.checked_entropy()?;
     match &admitted.step {
         None => info!(

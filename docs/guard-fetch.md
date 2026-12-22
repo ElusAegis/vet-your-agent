@@ -137,7 +137,8 @@ notary -> prover:  u32_be(len) || {"ok": true, <StepStart>} | {"ok": false, "err
   `StepStart(uint256 chainId,address account,uint64 slot,uint32 step,bytes32 prevAttestation,bytes32 clientRandom,uint64 admittedAt)`.
 - Refusals (exact texts): `slot not started (step 0 not admitted)`, `step already admitted`, `step skipped`,
   `previous step not attested`, `wrong prevAttestation`, `host is not the slot's host`,
-  `too many steps for the slot`; and invalid requests (chain id, signature, `expiry` in the past or more than
+  `too many steps for the slot`, `step too late after the previous step: <g> s after step <s-1> (at most <m> s)`;
+  and invalid requests (chain id, signature, `expiry` in the past or more than
   the allowed window ahead).
 - `prevAttestation` = `keccak256(BCS(header))` of step `s-1`'s attestation (what the secp256k1eth signature is
   over; guard `TlsnAttestation.sol`). `client_random_s = sha256("GUARD-TLS-CR-STEP-v1" || client_random_0 ||
@@ -149,6 +150,31 @@ notary -> prover:  u32_be(len) || {"ok": true, <StepStart>} | {"ok": false, "err
   before the attestation is sent). Feed: `GET /sessions/{chainId}/{account}/{slot}/steps` →
   `{"steps": [StepStart..], "attestations": [{"step", "attestation"}..]}`.
 - The notary caps a slot at 64 steps; `maxSteps` and `--max-slot-age` are the attesters' bounds.
+- Step gap (audit B10): the notary refuses step `s` when `admittedAt(s) - admittedAt(s-1) > --max-step-gap-secs`
+  (default 60; 0 = no bound), with `admittedAt(0)` = `startedAt`. Both times are signed in the attestations
+  (`guard.step.v1`, `guard.session.v2`), so an attester can check the same bound; this repo's notary enforces it,
+  the wire formats are unchanged. A refused step can never be admitted later, so the slot ends.
+- A step whose notary connection fails before the notary answers (closed at a full notary's door, reset, timed
+  out) or that is refused with a `..., retry` reason is retried by the prover on a new connection (4 attempts,
+  1/2/4 s apart). Nothing was consumed; if the notary had admitted the step and the reply was lost, the retry is
+  refused as `step already admitted` and the slot ends as it would have.
+
+### Timing: what the host still chooses
+
+The host runs the agent, so it decides when each step starts, within these bounds:
+
+- **When the slot starts**: any time the account allows (`nextSlot`, the witnesses' and attesters' drand
+  freshness: `startedAt` is within a few seconds of a fresh drand round, and `finishedAt` of the last step within
+  `maxSlotAge`, default 240 s, of that round).
+- **Between steps**: up to `--max-step-gap-secs` (60 s) from one step's admission to the next one's. The gap also
+  holds the previous step's own session (the model's reply, the server's answer), so a host that delays a fetch
+  has at most about `60 s - (that session's time)` of free choice per step, and the total over the slot is still
+  bounded by `maxSlotAge`.
+- **What it can do with that freedom**: poll the URL itself (outside the notary) and delay a fetch until the value
+  suits it, within one gap; or abandon the slot (the slot is spent, `reportAbort`). It cannot choose the
+  fetched value directly, re-run a step, or reorder steps (each step is admitted once, chained to the previous
+  attestation). An attester that wants a tighter bound checks `admittedAt(s) - admittedAt(s-1)` itself, or a
+  smaller `maxSlotAge`; the fetch's `Date` header is disclosed (the whole head is) for a server-side time.
 
 ## Fetches
 
@@ -199,6 +225,12 @@ target?, data?, seen?, verifier?, publicInputs?, publicOutputs?, proof?, toolId,
   `step`; refused-fetch error texts are the attester's (`bad url`, not `invalid call`).
 - **StepRequest has two more fields than FETCH.md**: `host` (must be step 0's host) and `expiry` (bounds replay of
   a signed request). The notary signs a `StepStart` the prover saves, like v1.x starts.
+- **Fetch steps never parse HTTP in the prover's notarisation (audit B7)**: the commitments are `extract`'s
+  disclosed ranges and the gaps between them, over the whole request and the whole response, whatever the
+  response's framing (gzip, HTTP/1.0, a repeated `content-length`, chunk trailers, invalid JSON, no length).
+  Such a response is a step with the extractor's result (often `status=error`); with `"disclose": "full"` one
+  that is not a complete final answer (`check_complete`: no proven length, a status other than 200/404/410) is
+  refused after the TLS session. Model calls keep the strict parser.
 - **A notarised step that fails ends the slot**: an MPC session error (including a response over
   `maxResponseBytes`), a compute call that reverts, a zk prover failure, an unknown tool, malformed tool
   arguments, a reply without exactly one call or decision block. The attester has no error form for those
