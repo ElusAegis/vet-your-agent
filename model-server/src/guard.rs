@@ -956,27 +956,47 @@ mod tests {
         let system = "Rules.\nGUARD-FETCH allow=localhost:7443 extract=json\n\
             GUARD-TOOL pct_change kind=compute call=pctChange(int256,int256) args=x\n\
             CANDIDATE buy {\"intent\":{\"target\":\"0x02\",\"value\":\"0\",\"data\":\"0x\",\"gasLimit\":1}}\n";
-        let user = "GUARD-CONTEXT chainId=1 slot=6 blockNumber=9\n\nGUARD-TRACE-BEGIN v1\nmemory: \"\"\n\
+        let user =
+            "GUARD-CONTEXT chainId=1 slot=6 blockNumber=9\n\nGUARD-TRACE-BEGIN v1\nmemory: \"\"\n\
             step 1 clock = 9,100\nGUARD-TRACE-END";
         let p = GuardPolicy::FirstCandidate;
         let mut conv = vec![user.to_string()];
         let r1 = guard_reply(system, &conv, &p);
         assert!(r1.contains("```guard-fetch\n{\"extract\":{\"json\":\"/ethereum/usd\"},\"url\":\"https://localhost:7443/api/v3/simple/price"), "{r1}");
         conv.push(r1);
-        conv.push("GUARD-RESULT step=2 kind=fetch name=localhost status=ok\n2399.5\nGUARD-RESULT-END".into());
+        conv.push(
+            "GUARD-RESULT step=2 kind=fetch name=localhost status=ok\n2399.5\nGUARD-RESULT-END"
+                .into(),
+        );
         let r2 = guard_reply(system, &conv, &p);
-        assert!(r2.contains("```guard-fetch") && r2.contains("/markets"), "{r2}");
+        assert!(
+            r2.contains("```guard-fetch") && r2.contains("/markets"),
+            "{r2}"
+        );
         conv.push(r2);
         conv.push("GUARD-RESULT step=4 kind=fetch name=localhost status=ok\n\"[\\\"0.6\\\"]\"\nGUARD-RESULT-END".into());
         let r3 = guard_reply(system, &conv, &p);
-        assert!(r3.contains("```guard-tool") && r3.contains("pct_change"), "{r3}");
+        assert!(
+            r3.contains("```guard-tool") && r3.contains("pct_change"),
+            "{r3}"
+        );
         conv.push(r3);
-        conv.push("GUARD-RESULT step=6 kind=compute name=pct_change status=ok\n0\nGUARD-RESULT-END".into());
+        conv.push(
+            "GUARD-RESULT step=6 kind=compute name=pct_change status=ok\n0\nGUARD-RESULT-END"
+                .into(),
+        );
         let v = block(&guard_reply(system, &conv, &p));
         assert_eq!(v["intent"]["target"], "0x02");
-        assert_eq!(v["memory"], "slot 6: saw price 2399.5, did buy; market yes 0.6; pct_change 0");
+        assert_eq!(
+            v["memory"],
+            "slot 6: saw price 2399.5, did buy; market yes 0.6; pct_change 0"
+        );
         // Without a fetch line the pinned candidates are picked at once.
-        let v = block(&guard_reply("CANDIDATE buy {\"noAction\":true,\"reason\":\"r\"}", &conv[..1], &p));
+        let v = block(&guard_reply(
+            "CANDIDATE buy {\"noAction\":true,\"reason\":\"r\"}",
+            &conv[..1],
+            &p,
+        ));
         assert_eq!(v["noAction"], true);
     }
 

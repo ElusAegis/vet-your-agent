@@ -2147,21 +2147,35 @@ mod tests {
     async fn read_config_of_a_zk_slot_verifier() {
         let (account, verifier, aid_hash) = (Address([0xaa; 20]), Address([0x2c; 20]), [0x1d; 32]);
         let calls: Calls = Arc::default();
-        let mut cfg = vec![Address([0x51; 20]).word(), [1; 32], [2; 32], Address([3; 20]).word(), [9; 32]];
+        let mut cfg = vec![
+            Address([0x51; 20]).word(),
+            [1; 32],
+            [2; 32],
+            Address([3; 20]).word(),
+            [9; 32],
+        ];
         for x in [120u128, 900, 240, 86400, 0, 1024, 1] {
             cfg.push(u128_word(x));
         }
         calls.lock().unwrap().insert(
             (
                 verifier.to_hex(),
-                hex0x(&call_data("config(address,bytes32)", &[account.word(), aid_hash])),
+                hex0x(&call_data(
+                    "config(address,bytes32)",
+                    &[account.word(), aid_hash],
+                )),
             ),
             ret_words(&cfg),
         );
         let node = fake_node(calls, json!([]), Arc::default()).await;
-        let c = read_config(&node, &verifier, &account, &aid_hash, 1).await.unwrap();
+        let c = read_config(&node, &verifier, &account, &aid_hash, 1)
+            .await
+            .unwrap();
         assert!(c.zk_slot);
-        assert_eq!((c.inner, c.plan_hash, c.max_memory_bytes), (Address([0x51; 20]), [9; 32], 1024));
+        assert_eq!(
+            (c.inner, c.plan_hash, c.max_memory_bytes),
+            (Address([0x51; 20]), [9; 32], 1024)
+        );
         let other = read_config(&node, &verifier, &account, &[0; 32], 1).await;
         assert!(format!("{:#}", other.unwrap_err()).contains("ZkSlotVerifier.config"));
     }
@@ -2197,7 +2211,13 @@ mod tests {
         }
         let z = decode_zk_slot_config(&zk).unwrap();
         assert_eq!(
-            (z.inner, z.plan_hash, z.max_observation_age, z.max_memory_bytes, z.zk_slot),
+            (
+                z.inner,
+                z.plan_hash,
+                z.max_observation_age,
+                z.max_memory_bytes,
+                z.zk_slot
+            ),
             (Address([7; 20]), [5; 32], 300, 1024, true)
         );
         assert!(decode_zk_slot_config(&zk[..11 * 32]).is_err());

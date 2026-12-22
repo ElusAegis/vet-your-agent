@@ -355,7 +355,9 @@ mod tests {
     fn proving_room() {
         assert!(check_proving_room(0, 10, None).is_ok());
         assert!(check_proving_room(0, 120 + 1800, Some(900)).is_ok());
-        let e = check_proving_room(100, 1000, Some(900)).unwrap_err().to_string();
+        let e = check_proving_room(100, 1000, Some(900))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("needs 1920s"), "{e}");
     }
 
