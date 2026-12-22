@@ -506,10 +506,15 @@ feed.
   preamble read each have `--handshake-timeout-ms` (default 10 s), so idle
   connections are dropped and free their slot. One peer IP holds at most
   `--max-connections-per-ip` (default 32), and `--reserved-connections`
-  (default 32, at most half) of the slots are kept for peer IPs that had a
-  GUARD label or step admitted in the last 300 s, so strangers reconnecting
-  idle sockets from many addresses cannot shut a running slot's next step
-  out (audit B5). The prover retries a step whose connection fails before
+  (default 32, at most half) are reserve tokens: a new slot takes one before
+  it is admitted (refused, nothing consumed, when none is left) and holds it
+  until no further step can be admitted (last admission + the step gap, at
+  most 300 s, or the account's next slot). Its later steps enter on that
+  token when the shared part is full, so neither idle sockets nor a
+  stranger's self-made slots can shut a running slot's next step out
+  (audit B5, recheck R4). Limits: an IP change until one step is admitted
+  from the new address, a notary restart, IPv6 /64s count as many
+  addresses, and enough self-made slots can refuse new slots (not steps). The prover retries a step whose connection fails before
   the notary answers (4 attempts, 1/2/4 s apart); nothing was consumed.
   Raise the process's file-descriptor limit above `--max-connections` plus
   the feed's 64.

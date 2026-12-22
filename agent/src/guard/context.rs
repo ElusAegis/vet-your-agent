@@ -148,6 +148,10 @@ pub fn plan_window(
 /// Time the slot's sessions may take before proving starts (slot proof mode).
 pub const SESSION_BUDGET_SECS: u64 = 120;
 
+/// The account's retry window (guard `GuardSessionAbort.DELIVERY_RETRY_WINDOW`): evidence delivered later than this
+/// before the deadline does not excuse an abort (audit recheck C3-1), so the proof must land before it.
+pub const DELIVERY_RETRY_WINDOW_SECS: u64 = 300;
+
 /// The least `[guard] zk_proving_secs` the agent takes (audit A1, recheck 2):
 /// no SP1 proof of a slot takes less, and a value of 0 or 1 would let the
 /// window check pass for any window.
@@ -185,11 +189,11 @@ pub fn check_proving_room(
         }
         return Ok(());
     };
-    let need = SESSION_BUDGET_SECS + 2 * p;
+    let need = SESSION_BUDGET_SECS + 2 * p + DELIVERY_RETRY_WINDOW_SECS;
     let left = deadline.saturating_sub(now);
     if left < need {
         bail!(
-            "decision window has {left}s left, the slot proof needs {need}s ({SESSION_BUDGET_SECS}s of sessions + 2 x zk_proving_secs {p}s); raise aid.freshness.maxDecisionAgeSecs / validity_secs or the pinned window"
+            "decision window has {left}s left, the slot proof needs {need}s ({SESSION_BUDGET_SECS}s of sessions + 2 x zk_proving_secs {p}s + the {DELIVERY_RETRY_WINDOW_SECS}s retry window); raise aid.freshness.maxDecisionAgeSecs / validity_secs or the pinned window"
         );
     }
     Ok(())
@@ -385,12 +389,12 @@ mod tests {
     #[test]
     fn proving_room() {
         assert!(check_proving_room(0, 10, false, None).is_ok());
-        assert!(check_proving_room(0, 120 + 1800, false, Some(900)).is_ok());
-        assert!(check_proving_room(0, 120 + 1800, true, Some(900)).is_ok());
+        assert!(check_proving_room(0, 120 + 1800 + 300, false, Some(900)).is_ok());
+        assert!(check_proving_room(0, 120 + 1800 + 300, true, Some(900)).is_ok());
         let e = check_proving_room(100, 1000, true, Some(900))
             .unwrap_err()
             .to_string();
-        assert!(e.contains("needs 1920s"), "{e}");
+        assert!(e.contains("needs 2220s"), "{e}");
     }
 
     /// Audit A1 (recheck 2): a ZkSlotVerifier account needs zk_proving_secs,
