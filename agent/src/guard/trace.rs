@@ -1017,9 +1017,12 @@ fn addr_of(w: &[u8; 32]) -> Result<Address> {
     Ok(Address(w[12..].try_into().unwrap()))
 }
 
-/// `TraceVerifier.config(account)`.
+/// `TraceVerifier.config(account)`, or the same fields of
+/// `ZkSlotVerifier.config(account, aidHash)` (guard `docs/ZK-SLOT.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierConfig {
+    /// TraceVerifier: the inner verifier; ZkSlotVerifier: the SP1 verifier.
+    /// Zero: not configured.
     pub inner: Address,
     pub plan_hash: [u8; 32],
     pub max_observation_age: u64,
@@ -1027,6 +1030,8 @@ pub struct VerifierConfig {
     pub oracle_threshold: u8,
     pub oracle_size: u8,
     pub oracle_set_id: u64,
+    /// The verifier is a `ZkSlotVerifier`: no oracle set to read here.
+    pub zk_slot: bool,
 }
 
 pub fn decode_config(b: &[u8]) -> Result<VerifierConfig> {
@@ -1038,6 +1043,27 @@ pub fn decode_config(b: &[u8]) -> Result<VerifierConfig> {
         oracle_threshold: small(&word_at(b, 4)?, 8)? as u8,
         oracle_size: small(&word_at(b, 5)?, 8)? as u8,
         oracle_set_id: small(&word_at(b, 6)?, 64)?,
+        zk_slot: false,
+    })
+}
+
+/// `ZkSlotVerifier.config(account, aidHash)` return data: `(sp1Verifier,
+/// programVKey, policyHash, beacon, planHash, maxStalenessSecs,
+/// maxDecisionAgeSecs, maxSessionAge, abortGraceSlack, maxObservationAge,
+/// maxMemoryBytes, allowTestKeys)`.
+pub fn decode_zk_slot_config(b: &[u8]) -> Result<VerifierConfig> {
+    if b.len() != 12 * 32 {
+        bail!("ZkSlotVerifier.config: {} bytes, expected 384", b.len());
+    }
+    Ok(VerifierConfig {
+        inner: addr_of(&word_at(b, 0)?)?,
+        plan_hash: word_at(b, 4)?,
+        max_observation_age: small(&word_at(b, 9)?, 64)?,
+        max_memory_bytes: small(&word_at(b, 10)?, 32)? as u32,
+        oracle_threshold: 0,
+        oracle_size: 0,
+        oracle_set_id: 0,
+        zk_slot: true,
     })
 }
 
@@ -1058,21 +1084,40 @@ pub fn decode_oracle_set(b: &[u8]) -> Result<(Vec<Address>, u8)> {
     Ok((ws, k))
 }
 
+/// The account's configuration of `verifier`: a `TraceVerifier`
+/// (`config(account)`), else a `ZkSlotVerifier` (`config(account, aidHash)`,
+/// which has no `config(address)`, so the first call reverts).
 pub async fn read_config(
     url: &str,
     verifier: &Address,
     account: &Address,
+    aid_hash: &[u8; 32],
     block: u64,
 ) -> Result<VerifierConfig> {
-    let b = eth_call_at(
+    let trace = eth_call_at(
         url,
         verifier,
         &call_data("config(address)", &[account.word()]),
         block,
     )
+    .await;
+    let err = match trace {
+        Ok(b) => return decode_config(&b).context("TraceVerifier.config(account)"),
+        Err(e) => e,
+    };
+    let b = eth_call_at(
+        url,
+        verifier,
+        &call_data("config(address,bytes32)", &[account.word(), *aid_hash]),
+        block,
+    )
     .await
-    .context("TraceVerifier.config(account)")?;
-    decode_config(&b).context("TraceVerifier.config(account)")
+    .with_context(|| {
+        format!(
+            "neither TraceVerifier.config(account) ({err:#}) nor ZkSlotVerifier.config(account, aidHash)"
+        )
+    })?;
+    decode_zk_slot_config(&b).context("ZkSlotVerifier.config(account, aidHash)")
 }
 
 pub async fn read_memory_root(
@@ -1400,7 +1445,7 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
     let url = x.rpc_url;
     let t_start = std::time::Instant::now();
     let mut observe = std::time::Duration::ZERO;
-    let config = read_config(url, &x.verifier, &x.account, x.block).await?;
+    let config = read_config(url, &x.verifier, &x.account, &x.aid_hash, x.block).await?;
     if config.inner == Address([0; 20]) {
         bail!(
             "the account {} has not configured TraceVerifier {} (config(account).inner is zero)",
@@ -1449,6 +1494,11 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
                     .with_context(|| format!("step {} {} (chain.read)", s.index, s.name))?;
                 StepResult::ChainRead { seen }
             }
+            StepKind::Oracle(_) if config.zk_slot => bail!(
+                "step {} {}: the ZkSlotVerifier path does not take oracle steps from this agent (no oracleSet list to read)",
+                s.index,
+                s.name
+            ),
             StepKind::Oracle(o) => {
                 if oracle_set.is_none() {
                     oracle_set =
@@ -2092,6 +2142,30 @@ mod tests {
         .is_err());
     }
 
+    /// A verifier without `config(address)` is read as a `ZkSlotVerifier`.
+    #[tokio::test]
+    async fn read_config_of_a_zk_slot_verifier() {
+        let (account, verifier, aid_hash) = (Address([0xaa; 20]), Address([0x2c; 20]), [0x1d; 32]);
+        let calls: Calls = Arc::default();
+        let mut cfg = vec![Address([0x51; 20]).word(), [1; 32], [2; 32], Address([3; 20]).word(), [9; 32]];
+        for x in [120u128, 900, 240, 86400, 0, 1024, 1] {
+            cfg.push(u128_word(x));
+        }
+        calls.lock().unwrap().insert(
+            (
+                verifier.to_hex(),
+                hex0x(&call_data("config(address,bytes32)", &[account.word(), aid_hash])),
+            ),
+            ret_words(&cfg),
+        );
+        let node = fake_node(calls, json!([]), Arc::default()).await;
+        let c = read_config(&node, &verifier, &account, &aid_hash, 1).await.unwrap();
+        assert!(c.zk_slot);
+        assert_eq!((c.inner, c.plan_hash, c.max_memory_bytes), (Address([0x51; 20]), [9; 32], 1024));
+        let other = read_config(&node, &verifier, &account, &[0; 32], 1).await;
+        assert!(format!("{:#}", other.unwrap_err()).contains("ZkSlotVerifier.config"));
+    }
+
     #[test]
     fn abi_decoders() {
         let mut cfg = Vec::new();
@@ -2113,6 +2187,20 @@ mod tests {
             ),
             (Address([9; 20]), [3; 32], 600, 1024, 2, 3, 1)
         );
+        let mut zk = Vec::new();
+        zk.extend_from_slice(&Address([7; 20]).word());
+        for w in [[1u8; 32], [2; 32], Address([4; 20]).word(), [5; 32]] {
+            zk.extend_from_slice(&w);
+        }
+        for x in [120u128, 900, 240, 86400, 300, 1024, 1] {
+            zk.extend_from_slice(&u128_word(x));
+        }
+        let z = decode_zk_slot_config(&zk).unwrap();
+        assert_eq!(
+            (z.inner, z.plan_hash, z.max_observation_age, z.max_memory_bytes, z.zk_slot),
+            (Address([7; 20]), [5; 32], 300, 1024, true)
+        );
+        assert!(decode_zk_slot_config(&zk[..11 * 32]).is_err());
         let mut os = Vec::new();
         os.extend_from_slice(&u128_word(0x40));
         os.extend_from_slice(&u128_word(2));
