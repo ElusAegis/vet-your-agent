@@ -18,7 +18,8 @@ use ai_passport::session_label::{
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use k256::{pkcs8::DecodePrivateKey, SecretKey};
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -217,14 +218,21 @@ struct Args {
 
     /// The GuardAccounts this notary serves (M1: an operator-run guest
     /// list): a file with one `chainId:0xaccount` per line (`#` comments and
-    /// blank lines allowed). A GUARD request for any other account is
-    /// refused before anything is logged or reserved, also when it is well
-    /// signed. An empty or missing list refuses every account. Read once at
-    /// start; each listed account gets 2 reserved connections
+    /// blank lines allowed), optionally followed by its host's address:
+    /// `chainId:0xaccount host=IP` (or `chainId:0xaccount@IP`; `host=` may
+    /// repeat). A GUARD request for any other account is refused before
+    /// anything is logged or reserved, also when it is well signed. An empty
+    /// or missing list refuses every account. Read once at start; each listed
+    /// account gets 2 reserved connections. A listed host address is fixed:
+    /// the reserve goes only to connections from it, a new slot from any other
+    /// address is refused, and it holds from start (also after a restart).
+    /// Without one, the address is learned from the host's verified requests
+    /// (forgotten on restart; a replayed request can move it)
     #[arg(long, env = "NOTARY_ALLOW_ACCOUNTS", requires = "session_log")]
     allow_accounts: Option<PathBuf>,
 
-    /// One more account to serve, as `chainId:0xaccount` (repeatable; adds to
+    /// One more account to serve, as `chainId:0xaccount` or
+    /// `chainId:0xaccount@IP` with its host's address (repeatable; adds to
     /// --allow-accounts)
     #[arg(long = "allow-account", requires = "session_log")]
     allow_account: Vec<String>,
@@ -519,7 +527,7 @@ async fn main() -> Result<()> {
     let doors = Doors::new(
         args.max_connections as usize,
         args.max_connections_per_ip as usize,
-        accounts.listed.iter().copied(),
+        accounts.listed.iter().map(|(a, h)| (*a, h.clone())),
     );
     let reserved = doors.reserved_total();
     let handshake_timeout = Duration::from_millis(args.handshake_timeout_ms);
@@ -537,7 +545,7 @@ async fn main() -> Result<()> {
         };
         let pass = match doors.enter(peer.ip()) {
             Ok(p) => p,
-            Err(Closed::Full | Closed::NoReserve) => {
+            Err(Closed::Full | Closed::NoReserve | Closed::NotHome) => {
                 warn!(
                     "connection limit ({} shared, {reserved} reserved for listed accounts) reached: closing {peer}",
                     args.max_connections
@@ -639,7 +647,8 @@ impl Conn<'_> {
                         to_hex(&account.1)
                     ))
                 } else if verified(adm, self.peer, r).await {
-                    match pass.identify(&account) {
+                    let new_slot = matches!(r, Request::Session(_));
+                    match pass.identify(&account, new_slot) {
                         Ok(()) => {
                             if pass.reserved() {
                                 info!(
@@ -651,6 +660,20 @@ impl Conn<'_> {
                             }
                             None
                         }
+                        // A new slot whose label is already started: the
+                        // admission refuses it ("already started"), as before.
+                        Err(_) if new_slot && started(adm, r) => None,
+                        Err(Closed::NotHome) => Some(format!(
+                            "a new slot of {}:0x{} is accepted only from the host address its operator listed",
+                            account.0,
+                            to_hex(&account.1)
+                        )),
+                        Err(_) if new_slot => Some(format!(
+                            "a new slot of {}:0x{} is refused: both of its reserved connections are held by \
+                             running sessions (no place for its next steps); retry when one ends",
+                            account.0,
+                            to_hex(&account.1)
+                        )),
                         Err(_) => Some(
                             "the account's reserved connections are all in use; retry".to_string(),
                         ),
@@ -680,6 +703,14 @@ impl Conn<'_> {
         .await;
         drop(pass);
         res
+    }
+}
+
+/// A `GRD1` whose label is already in the log.
+fn started(adm: &Admission, r: &Request) -> bool {
+    match r {
+        Request::Session(r) => adm.log.get(&r.label()).is_some(),
+        Request::Step(_) => false,
     }
 }
 
@@ -715,14 +746,15 @@ async fn verified(adm: &Admission, peer: &str, r: &Request) -> bool {
 /// The accounts this notary serves (M1).
 #[derive(Default)]
 struct Accounts {
-    listed: HashSet<Account>,
+    /// With its host's listed addresses (empty: learned).
+    listed: HashMap<Account, Vec<IpAddr>>,
     /// `--open-to-all-accounts-insecure`.
     open: bool,
 }
 
 impl Accounts {
     fn serves(&self, a: &Account) -> bool {
-        self.open || self.listed.contains(a)
+        self.open || self.listed.contains_key(a)
     }
 
     fn from_args(args: &Args, chain_id: u64) -> Result<Self> {
@@ -740,9 +772,9 @@ impl Accounts {
         for a in &args.allow_account {
             entries.push(("--allow-account".into(), a.trim().to_string()));
         }
-        let mut listed = HashSet::new();
+        let mut listed: HashMap<Account, Vec<IpAddr>> = HashMap::new();
         for (at, e) in entries {
-            let a = parse_account(&e).with_context(|| format!("{at}: {e:?}"))?;
+            let (a, hosts) = parse_entry(&e).with_context(|| format!("{at}: {e:?}"))?;
             if a.0 != chain_id {
                 warn!(
                     "{at}: {e} is for chain {}, this notary's chain is {chain_id}: it is never served",
@@ -750,8 +782,14 @@ impl Accounts {
                 );
                 continue;
             }
-            listed.insert(a);
+            let h = listed.entry(a).or_default();
+            for ip in hosts {
+                if !h.contains(&ip) {
+                    h.push(ip);
+                }
+            }
         }
+        let fixed = listed.values().filter(|h| !h.is_empty()).count();
         let open = args.open_to_all_accounts_insecure;
         if open {
             for _ in 0..3 {
@@ -770,7 +808,8 @@ impl Accounts {
             }
         }
         info!(
-            "serving {} listed account(s){}, {} reserved connections each",
+            "serving {} listed account(s){}, {} reserved connections each; {fixed} with a listed host \
+             address (fixed; the others' are learned and forgotten on restart)",
             listed.len(),
             if open {
                 " and every other account"
@@ -781,6 +820,37 @@ impl Accounts {
         );
         Ok(Self { listed, open })
     }
+}
+
+/// An allow-list entry: `chainId:0xaccount`, optionally with its host's
+/// address as `chainId:0xaccount@IP` and/or `host=IP` after it (repeatable,
+/// separated by spaces): `31337:0xab..cd host=203.0.113.7`.
+fn parse_entry(s: &str) -> Result<(Account, Vec<IpAddr>)> {
+    let mut words = s.split_whitespace();
+    let first = words.next().context("expected chainId:0xaccount")?;
+    let (acct, at) = match first.split_once('@') {
+        Some((a, ip)) => (a, Some(ip)),
+        None => (first, None),
+    };
+    let account = parse_account(acct)?;
+    let mut hosts = Vec::new();
+    let mut add = |ip: &str| -> Result<()> {
+        let ip: IpAddr = ip
+            .parse()
+            .with_context(|| format!("host address {ip:?} (an IP address)"))?;
+        hosts.push(ip.to_canonical());
+        Ok(())
+    };
+    if let Some(ip) = at {
+        add(ip)?;
+    }
+    for w in words {
+        match w.strip_prefix("host=") {
+            Some(ip) => add(ip)?,
+            None => anyhow::bail!("unexpected {w:?} (expected host=IP)"),
+        }
+    }
+    Ok((account, hosts))
 }
 
 /// `chainId:0xaccount`.
@@ -1092,4 +1162,32 @@ fn tls_acceptor(cert: &PathBuf, key: &PathBuf) -> Result<TlsAcceptor> {
 
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "0x00000000000000000000000000000000000A11CE";
+
+    #[test]
+    fn allow_list_entries() {
+        let (a, h) = parse_entry(&format!("31337:{A}")).unwrap();
+        assert_eq!(a.0, 31337);
+        assert!(h.is_empty(), "the old form: learned");
+        let (_, h) = parse_entry(&format!("31337:{A} host=203.0.113.7")).unwrap();
+        assert_eq!(h, vec!["203.0.113.7".parse::<IpAddr>().unwrap()]);
+        let (_, h) = parse_entry(&format!("31337:{A}@10.0.0.5  host=2001:db8::1")).unwrap();
+        assert_eq!(h.len(), 2);
+        let (_, h) = parse_entry(&format!("31337:{A}@::ffff:10.0.0.5")).unwrap();
+        assert_eq!(h, vec!["10.0.0.5".parse::<IpAddr>().unwrap()]);
+        for bad in [
+            format!("31337:{A} host=example.com"),
+            format!("31337:{A}@"),
+            format!("31337:{A} 10.0.0.5"),
+            "31337:not-an-address host=10.0.0.5".to_string(),
+        ] {
+            assert!(parse_entry(&bad).is_err(), "{bad}");
+        }
+    }
 }

@@ -570,7 +570,13 @@ async fn fifty_simultaneous_provers_one_admitted() {
     for t in tasks {
         match t.await.unwrap() {
             Ok(_) => ok += 1,
-            Err(e) => assert!(format!("{e:#}").contains(ALREADY_STARTED), "{e:#}"),
+            // Or refused before admission while two others hold the
+            // account's reserved connections (audit N7-D).
+            Err(e) => assert!(
+                format!("{e:#}").contains(ALREADY_STARTED)
+                    || format!("{e:#}").contains(NEW_SLOT_NO_RESERVE),
+                "{e:#}"
+            ),
         }
     }
     assert_eq!(ok, 1);
@@ -1452,6 +1458,9 @@ async fn flood(port: u16) -> Vec<TcpStream> {
     idle
 }
 
+/// The notary's refusal of a new slot whose reserved places are held.
+const NEW_SLOT_NO_RESERVE: &str = "both of its reserved connections are held";
+
 fn notary_output(dir: &Path, name: &str) -> String {
     std::fs::read_to_string(dir.join(name)).unwrap_or_default()
         + &std::fs::read_to_string(dir.join(name).with_extension("err")).unwrap_or_default()
@@ -1916,6 +1925,114 @@ async fn r5_an_admitted_step_always_gets_its_reply() {
     println!("admitted with a reply {ok}, logged without one {burnt}, not admitted {out}");
     assert_eq!(burnt, 0);
     assert_eq!(ok, SLOTS as usize);
+    drop(n);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Audit N7-A and the restart finding: with the host's address listed
+/// (`--allow-account chainId:0xacct@IP`), the host's signed requests
+/// replayed from two other addresses neither take its reserve nor make the
+/// notary forget its address, and after a restart the host's next step gets
+/// in under a flood at once, before the notary has seen it again (the
+/// auditor's runs without a listed address: 0 of 4 in both cases).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n7_a_listed_host_address_survives_replays_and_restarts() {
+    let dir = tmp("n7-listed-host");
+    let rpc = mock_rpc(good_state(1)).await;
+    let logp = dir.join("s.jsonl");
+    let listed = format!("--allow-account=31337:{ACCOUNT}@127.0.0.1");
+    let flags = ["--max-connections-per-ip", "32", listed.as_str()];
+    let n = start_notary_with(&logp, &dir.join("a.out"), &rpc.url, &flags).await;
+    let captured = request(&host(), 1);
+    let start = start_with(n.port, &captured).await.unwrap();
+    // The replayer: the GRD1 and a GRD5 of the host, from two addresses.
+    for ip in ["127.0.0.21", "127.0.0.22"] {
+        let tcp = connect_from(ip, n.port).await.unwrap();
+        let e = request_session_start(&mut tcp.compat(), &captured)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains(ALREADY_STARTED), "{e:#}");
+        let r = ai_passport::session_label::StepRequest::sign(
+            &host(),
+            &label(1),
+            1,
+            [0xa0; 32],
+            ai_passport::session_label::unix_now() + 120,
+        )
+        .unwrap();
+        let tcp = connect_from(ip, n.port).await.unwrap();
+        let e = ai_passport::session_label::step::request_step_start(&mut tcp.compat(), &r, &start)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("not attested"), "{e:#}");
+    }
+    // A new slot from another address is refused before admission.
+    rpc.state.lock().unwrap().next_slot = 2;
+    let e = start_from("127.0.0.21", n.port, &host(), &label(2))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("only from the host address its operator listed"),
+        "{e:#}"
+    );
+    rpc.state.lock().unwrap().next_slot = 1;
+    let out = notary_output(&dir, "a.out");
+    for l in out.lines().filter(|l| l.contains("takes a reserved")) {
+        assert!(l.contains("127.0.0.1:"), "a replay took the reserve: {l}");
+    }
+    let idle = flood(n.port).await;
+    for a in victim_retries(n.port, &start).await {
+        assert!(a.contains("not attested"), "host's step kept out: {a}");
+    }
+    drop(idle);
+    drop(n);
+    // Restart: flood first, then the host's step, which gets in at once.
+    let n = start_notary_with(&logp, &dir.join("b.out"), &rpc.url, &flags).await;
+    let idle = flood(n.port).await;
+    let a = step_answer(n.port, 1, &start).await;
+    assert!(a.contains("not attested"), "after a restart: {a}");
+    let out = notary_output(&dir, "b.out");
+    assert!(out.contains("waits on a listed account's place"), "{out}");
+    assert!(out.contains("1 with a listed host address"), "{out}");
+    drop(idle);
+    drop(n);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Audit N7-D: while two hung sessions of the account hold both its
+/// reserved connections, its next slot is refused before admission
+/// (nothing logged, the slot not consumed), and starts once one ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n7_new_slot_refused_while_both_reserved_places_are_held() {
+    let dir = tmp("n7-full");
+    let rpc = mock_rpc(good_state(1)).await;
+    let logp = dir.join("s.jsonl");
+    let n = start_notary_with(
+        &logp,
+        &dir.join("a.out"),
+        &rpc.url,
+        &["--max-connections-per-ip", "32"],
+    )
+    .await;
+    let mut hung = vec![];
+    for slot in 1..=2 {
+        rpc.state.lock().unwrap().next_slot = slot;
+        let mut c = connect_from("127.0.0.1", n.port).await.unwrap().compat();
+        request_session_start(&mut c, &request(&host(), slot))
+            .await
+            .unwrap();
+        hung.push(c);
+    }
+    rpc.state.lock().unwrap().next_slot = 3;
+    let e = start_with(n.port, &request(&host(), 3)).await.unwrap_err();
+    assert!(format!("{e:#}").contains(NEW_SLOT_NO_RESERVE), "{e:#}");
+    assert_eq!(std::fs::read_to_string(&logp).unwrap().lines().count(), 2);
+    drop(hung.pop());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    start_with(n.port, &request(&host(), 3))
+        .await
+        .expect("a place is free again");
+    drop(hung);
     drop(n);
     std::fs::remove_dir_all(&dir).ok();
 }

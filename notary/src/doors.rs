@@ -36,16 +36,35 @@
 //!   reserve, is refused before admission. A socket that never identifies
 //!   holds a waiting place until its handshake timeout, never a reserved one.
 //!
+//! **Listed host addresses** (audit N7-A, restart): the operator may write
+//! the host's address(es) next to a listed account (`host=IP`, `@IP`;
+//! `main.rs`). Those are the account's homes from start and for good: no
+//! request, replayed or not, adds or replaces one, and the account's reserve
+//! and waiting places go only to connections from them. A new slot (`GRD1`)
+//! for such an account from any other address is refused before admission;
+//! a later step from elsewhere is served on the shared part only. Without a
+//! listed address the account's homes are learned as before (the last
+//! [`HOMES_PER_ACCOUNT`] addresses its verified host used), and forgotten on
+//! restart.
+//!
+//! **A new slot needs a reserved place** (audit N7-D): a verified `GRD1` of
+//! a listed account whose reserved places are all held (hung sessions of
+//! earlier slots) is refused before admission, so no slot is started that
+//! could not take its next step.
+//!
 //! Known limits (M1):
 //! - a host whose IP changes has no waiting place at the new address until
-//!   one of its requests is verified there (on the shared part);
+//!   one of its requests is verified there (on the shared part); with a
+//!   listed address, the operator must update the list and restart;
 //! - a neighbour on the host's own address (a NAT, a proxy) can hold the
 //!   account's waiting places with idle sockets, so the host's retries are
 //!   closed at the door while the shared part is full (the host's own stuck
 //!   connections count too); listed accounts behind one address share them;
-//! - with the shared part full of strangers' sockets, a listed host that has
-//!   not yet been seen since the notary started has no waiting place; the
-//!   notary forgets the addresses on restart;
+//! - without a listed address: with the shared part full of strangers'
+//!   sockets, a listed host that has not yet been seen since the notary
+//!   started has no waiting place (the notary forgets learned addresses on
+//!   restart), and whoever replays the host's signed request from other
+//!   addresses becomes its "last seen" homes (N7-A);
 //! - the operator vets the list: a listed account cannot touch another's
 //!   reserve, but it can use the shared part like anyone.
 //!
@@ -76,8 +95,11 @@ pub type Account = (u64, [u8; 20]);
 struct Listed {
     reserve: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
-    /// Addresses its verified host used, newest last.
+    /// Its host's addresses: the listed ones (`fixed`), else those its
+    /// verified host used last, newest last.
     homes: Mutex<VecDeque<IpAddr>>,
+    /// The operator listed the host's addresses: `homes` never changes.
+    fixed: bool,
 }
 
 pub struct Doors {
@@ -98,8 +120,12 @@ pub enum Closed {
     /// The shared part is full, and the peer has no waiting place.
     Full,
     /// A waiting connection: its account's reserved connections are in use,
-    /// or it is not a listed account's verified host.
+    /// or it is not a listed account's verified host. A new slot: its
+    /// account's reserved connections are all in use (N7-D).
     NoReserve,
+    /// A new slot of an account whose host's address is listed, from
+    /// another address (N7-A).
+    NotHome,
 }
 
 enum Place {
@@ -135,13 +161,16 @@ impl Pass {
     }
 
     /// The connection's request was verified as signed by `account`'s
-    /// session host. Call it before the request is admitted (nothing after
-    /// this moves the connection). A listed account: the address is
-    /// remembered as its host's, and the connection moves to the account's
-    /// reserve if a place is free; else a shared connection stays shared and
-    /// a waiting one is refused. An account that is not listed (an open demo
-    /// notary) stays where it is, unless it is waiting.
-    pub fn identify(&mut self, account: &Account) -> Result<(), Closed> {
+    /// session host; `new_slot`: it is a `GRD1`. Call it before the request
+    /// is admitted (nothing after this moves the connection). A listed
+    /// account, from one of its host's addresses (any address while they are
+    /// learned, and then it is remembered): the connection moves to the
+    /// account's reserve if a place is free. Otherwise a new slot is refused
+    /// ([`Closed::NoReserve`], [`Closed::NotHome`]), a waiting connection is
+    /// refused, and a later step on the shared part stays there. An account
+    /// that is not listed (an open demo notary) stays where it is, unless it
+    /// is waiting.
+    pub fn identify(&mut self, account: &Account, new_slot: bool) -> Result<(), Closed> {
         let Some(l) = self.doors.listed.get(account) else {
             return match self.place {
                 Place::Waiting(_) => Err(Closed::NoReserve),
@@ -150,10 +179,18 @@ impl Pass {
         };
         {
             let mut homes = l.homes.lock().unwrap();
-            homes.retain(|h| *h != self.ip);
-            homes.push_back(self.ip);
-            while homes.len() > HOMES_PER_ACCOUNT {
-                homes.pop_front();
+            if !l.fixed {
+                homes.retain(|h| *h != self.ip);
+                homes.push_back(self.ip);
+                while homes.len() > HOMES_PER_ACCOUNT {
+                    homes.pop_front();
+                }
+            } else if !homes.contains(&self.ip) {
+                return match self.place {
+                    Place::Waiting(_) => Err(Closed::NoReserve),
+                    _ if new_slot => Err(Closed::NotHome),
+                    _ => Ok(()),
+                };
             }
         }
         if self.reserved() {
@@ -167,7 +204,7 @@ impl Pass {
                 }
                 Ok(())
             }
-            Err(_) if self.waiting() => Err(Closed::NoReserve),
+            Err(_) if self.waiting() || new_slot => Err(Closed::NoReserve),
             Err(_) => Ok(()),
         }
     }
@@ -176,11 +213,12 @@ impl Pass {
 impl Doors {
     /// `shared` connections for anyone, at most `per_ip` of them per peer IP,
     /// and [`RESERVE_PER_ACCOUNT`] reserved plus [`WAITING_PER_ACCOUNT`]
-    /// waiting places for each of `listed`.
+    /// waiting places for each of `listed`, with its host's listed addresses
+    /// (none: learned).
     pub fn new(
         shared: usize,
         per_ip: usize,
-        listed: impl IntoIterator<Item = Account>,
+        listed: impl IntoIterator<Item = (Account, Vec<IpAddr>)>,
     ) -> Arc<Self> {
         Arc::new(Self {
             shared: Arc::new(Semaphore::new(shared)),
@@ -188,13 +226,16 @@ impl Doors {
             open: Mutex::new(HashMap::new()),
             listed: listed
                 .into_iter()
-                .map(|a| {
+                .map(|(a, hosts)| {
+                    let homes: VecDeque<IpAddr> =
+                        hosts.into_iter().map(|ip| ip.to_canonical()).collect();
                     (
                         a,
                         Listed {
                             reserve: Arc::new(Semaphore::new(RESERVE_PER_ACCOUNT)),
                             waiting: Arc::new(Semaphore::new(WAITING_PER_ACCOUNT)),
-                            homes: Mutex::new(VecDeque::new()),
+                            fixed: !homes.is_empty(),
+                            homes: Mutex::new(homes),
                         },
                     )
                 })
@@ -221,6 +262,8 @@ impl Doors {
     /// there is room for it, else a waiting place of a listed account whose
     /// host used `ip` last.
     pub fn enter(self: &Arc<Self>, ip: IpAddr) -> Result<Pass, Closed> {
+        // An IPv4 peer on a dual-stack listener is ::ffff:a.b.c.d.
+        let ip = ip.to_canonical();
         let pass = |place| Pass {
             doors: self.clone(),
             ip,
@@ -262,6 +305,11 @@ mod tests {
         (31337, [b; 20])
     }
 
+    /// Listed accounts with no listed host address.
+    fn learned<const N: usize>(a: [Account; N]) -> Vec<(Account, Vec<IpAddr>)> {
+        a.into_iter().map(|a| (a, vec![])).collect()
+    }
+
     /// The flood the audits used: the shared part full of idle sockets from
     /// addresses that are nobody's home.
     fn flood(d: &Arc<Doors>) -> Vec<Pass> {
@@ -277,7 +325,7 @@ mod tests {
 
     #[test]
     fn per_ip_cap_and_release() {
-        let d = Doors::new(10, 2, []);
+        let d = Doors::new(10, 2, learned([]));
         let a = d.enter(ip(0, 2)).unwrap();
         let _b = d.enter(ip(0, 2)).unwrap();
         assert_eq!(d.enter(ip(0, 2)).err(), Some(Closed::PerIp));
@@ -287,8 +335,8 @@ mod tests {
 
     #[test]
     fn the_reserve_is_sized_from_the_list() {
-        assert_eq!(Doors::new(256, 32, []).reserved_total(), 0);
-        let d = Doors::new(256, 32, [acct(1), acct(2), acct(3)]);
+        assert_eq!(Doors::new(256, 32, learned([])).reserved_total(), 0);
+        let d = Doors::new(256, 32, learned([acct(1), acct(2), acct(3)]));
         assert_eq!(d.reserved_total(), 3 * RESERVE_PER_ACCOUNT);
     }
 
@@ -296,7 +344,7 @@ mod tests {
     /// is none, and with one they get the shared part only.
     #[test]
     fn unidentified_sockets_take_the_shared_part_only() {
-        let d = Doors::new(8, 100, [acct(1)]);
+        let d = Doors::new(8, 100, learned([acct(1)]));
         let idle = flood(&d);
         assert_eq!(idle.len(), 8);
         assert_eq!(d.enter(ip(0, 1)).err(), Some(Closed::Full));
@@ -307,24 +355,24 @@ mod tests {
     /// waiting place and onto the second reserved connection.
     #[test]
     fn a_verified_host_gets_its_reserve_under_a_flood() {
-        let d = Doors::new(8, 100, [acct(1)]);
+        let d = Doors::new(8, 100, learned([acct(1)]));
         let mut step = d.enter(ip(0, 1)).unwrap();
-        step.identify(&acct(1)).unwrap();
+        step.identify(&acct(1), false).unwrap();
         assert!(step.reserved());
         let idle = flood(&d);
         assert_eq!(idle.len(), 8, "the shared place was freed");
         let mut retry = d.enter(ip(0, 1)).unwrap();
         assert!(retry.waiting());
-        retry.identify(&acct(1)).unwrap();
+        retry.identify(&acct(1), false).unwrap();
         assert!(retry.reserved());
         // Both reserved connections in use: a third waits, then is refused
         // (before admission), and its place is free again.
         let mut third = d.enter(ip(0, 1)).unwrap();
-        assert_eq!(third.identify(&acct(1)), Err(Closed::NoReserve));
+        assert_eq!(third.identify(&acct(1), false), Err(Closed::NoReserve));
         drop(third);
         drop(step);
         let mut again = d.enter(ip(0, 1)).unwrap();
-        again.identify(&acct(1)).unwrap();
+        again.identify(&acct(1), false).unwrap();
         assert!(again.reserved());
         drop(idle);
     }
@@ -334,9 +382,9 @@ mod tests {
     /// identified) has no waiting place and never reaches the reserve.
     #[test]
     fn a_stranger_never_reaches_a_listed_accounts_reserve() {
-        let d = Doors::new(8, 100, [acct(1)]);
+        let d = Doors::new(8, 100, learned([acct(1)]));
         let mut host = d.enter(ip(0, 1)).unwrap();
-        host.identify(&acct(1)).unwrap();
+        host.identify(&acct(1), false).unwrap();
         let idle = flood(&d);
         // The stranger's address: closed at the door, however often.
         for _ in 0..100 {
@@ -349,7 +397,7 @@ mod tests {
         assert!(!stranger.reserved());
         let _idle = flood(&d);
         let mut retry = d.enter(ip(0, 1)).unwrap();
-        retry.identify(&acct(1)).unwrap();
+        retry.identify(&acct(1), false).unwrap();
         assert!(retry.reserved());
         drop(stranger);
     }
@@ -360,11 +408,11 @@ mod tests {
     /// each other.
     #[test]
     fn one_listed_account_cannot_drain_another() {
-        let d = Doors::new(64, 100, [acct(1), acct(2), acct(3), acct(4)]);
+        let d = Doors::new(64, 100, learned([acct(1), acct(2), acct(3), acct(4)]));
         let mut greedy = vec![];
         for last in 1..=40 {
             let mut p = d.enter(ip(5, last)).unwrap();
-            p.identify(&acct(2)).unwrap();
+            p.identify(&acct(2), false).unwrap();
             greedy.push(p);
         }
         assert_eq!(
@@ -375,7 +423,7 @@ mod tests {
         // The greedy account's home addresses wait for its own reserve only.
         let mut w = d.enter(ip(5, 40)).unwrap();
         assert!(w.waiting());
-        assert_eq!(w.identify(&acct(2)), Err(Closed::NoReserve));
+        assert_eq!(w.identify(&acct(2), false), Err(Closed::NoReserve));
         // Account 1, and accounts 3 and 4 behind one address, run slot after
         // slot: each connection on its own reserve.
         assert_eq!(d.enter(ip(0, 1)).err(), Some(Closed::Full), "not seen yet");
@@ -387,11 +435,11 @@ mod tests {
                 (acct(4), ip(0, 7)),
             ] {
                 let mut p = d.enter(from).unwrap();
-                p.identify(&a).unwrap();
+                p.identify(&a, false).unwrap();
                 assert!(p.reserved(), "round {round}");
                 // The next step while this one runs.
                 let mut q = d.enter(from).unwrap();
-                q.identify(&a).unwrap();
+                q.identify(&a, false).unwrap();
                 assert!(q.reserved(), "round {round}");
             }
         }
@@ -402,9 +450,9 @@ mod tests {
     /// socket that never spoke a byte kicked the host's waiting step.
     #[test]
     fn nothing_from_the_same_address_displaces_an_identified_step() {
-        let d = Doors::new(2, 100, [acct(1)]);
+        let d = Doors::new(2, 100, learned([acct(1)]));
         let mut step = d.enter(ip(0, 1)).unwrap();
-        step.identify(&acct(1)).unwrap();
+        step.identify(&acct(1), false).unwrap();
         let _idle = flood(&d);
         let others: Vec<_> = std::iter::from_fn(|| d.enter(ip(0, 1)).ok()).collect();
         assert_eq!(others.len(), WAITING_PER_ACCOUNT);
@@ -416,9 +464,9 @@ mod tests {
     /// part only: it has no reserve and no waiting place.
     #[test]
     fn an_unlisted_account_has_no_reserve() {
-        let d = Doors::new(4, 100, [acct(1)]);
+        let d = Doors::new(4, 100, learned([acct(1)]));
         let mut p = d.enter(ip(0, 3)).unwrap();
-        p.identify(&acct(9)).unwrap();
+        p.identify(&acct(9), false).unwrap();
         assert!(!p.reserved());
         let _idle = flood(&d);
         assert_eq!(d.enter(ip(0, 3)).err(), Some(Closed::Full));
@@ -426,25 +474,114 @@ mod tests {
         // account is refused.
         drop(p);
         let mut h = d.enter(ip(0, 1)).unwrap();
-        h.identify(&acct(1)).unwrap();
+        h.identify(&acct(1), false).unwrap();
         let _more = flood(&d);
         let mut w = d.enter(ip(0, 1)).unwrap();
         assert!(w.waiting());
-        assert_eq!(w.identify(&acct(9)), Err(Closed::NoReserve));
+        assert_eq!(w.identify(&acct(9), false), Err(Closed::NoReserve));
     }
 
     /// A host's address is remembered (the last two): a third address takes
     /// the oldest one's place.
     #[test]
     fn the_last_addresses_of_the_host_are_its_homes() {
-        let d = Doors::new(3, 100, [acct(1)]);
+        let d = Doors::new(3, 100, learned([acct(1)]));
         for last in 1..=3 {
             let mut p = d.enter(ip(0, last)).unwrap();
-            p.identify(&acct(1)).unwrap();
+            p.identify(&acct(1), false).unwrap();
         }
         let _idle = flood(&d);
         assert_eq!(d.enter(ip(0, 1)).err(), Some(Closed::Full));
         assert!(d.enter(ip(0, 2)).unwrap().waiting());
         assert!(d.enter(ip(0, 3)).unwrap().waiting());
+    }
+
+    /// N7-A, restart: a listed host address is a home from start (a waiting
+    /// place under a flood before the host was ever seen), and requests
+    /// verified from other addresses (a replay) neither replace it nor take
+    /// the reserve; a new slot from elsewhere is refused.
+    #[test]
+    fn a_listed_host_address_is_fixed() {
+        let home = ip(0, 1);
+        let d = Doors::new(8, 100, vec![(acct(1), vec![home])]);
+        let idle = flood(&d);
+        // Never seen since start: it gets in on a waiting place.
+        let mut step = d.enter(home).unwrap();
+        assert!(step.waiting());
+        step.identify(&acct(1), false).unwrap();
+        assert!(step.reserved());
+        drop(idle);
+        // A replayer on two other addresses, on the shared part.
+        for last in [21, 22] {
+            let mut r = d.enter(ip(0, last)).unwrap();
+            r.identify(&acct(1), false).unwrap();
+            assert!(!r.reserved(), "a later step from elsewhere stays shared");
+            let mut r = d.enter(ip(0, last)).unwrap();
+            assert_eq!(r.identify(&acct(1), true), Err(Closed::NotHome));
+        }
+        // The homes did not move: under a flood the listed address still
+        // waits, the replayer's do not.
+        let _idle = flood(&d);
+        assert_eq!(d.enter(ip(0, 21)).err(), Some(Closed::Full));
+        assert_eq!(d.enter(ip(0, 22)).err(), Some(Closed::Full));
+        let mut retry = d.enter(home).unwrap();
+        assert!(retry.waiting());
+        retry.identify(&acct(1), false).unwrap();
+        assert!(retry.reserved());
+        drop(step);
+    }
+
+    /// A waiting place at one account's listed address cannot be used for
+    /// another listed account whose host is listed elsewhere.
+    #[test]
+    fn a_waiting_place_does_not_cross_listed_addresses() {
+        let d = Doors::new(
+            2,
+            100,
+            vec![(acct(1), vec![ip(0, 1)]), (acct(2), vec![ip(0, 2)])],
+        );
+        let _idle = flood(&d);
+        let mut w = d.enter(ip(0, 1)).unwrap();
+        assert!(w.waiting());
+        assert_eq!(w.identify(&acct(2), false), Err(Closed::NoReserve));
+    }
+
+    /// N7-D: with both reserved places held (hung sessions), a new slot is
+    /// refused, while a later step on the shared part is still served there.
+    #[test]
+    fn a_new_slot_needs_a_free_reserved_place() {
+        for hosts in [vec![], vec![ip(0, 1)]] {
+            let d = Doors::new(8, 100, vec![(acct(1), hosts)]);
+            let hung: Vec<_> = (0..RESERVE_PER_ACCOUNT)
+                .map(|_| {
+                    let mut p = d.enter(ip(0, 1)).unwrap();
+                    p.identify(&acct(1), true).unwrap();
+                    assert!(p.reserved());
+                    p
+                })
+                .collect();
+            let mut new = d.enter(ip(0, 1)).unwrap();
+            assert_eq!(new.identify(&acct(1), true), Err(Closed::NoReserve));
+            let mut step = d.enter(ip(0, 1)).unwrap();
+            step.identify(&acct(1), false).unwrap();
+            assert!(!step.reserved());
+            drop(hung);
+            let mut new = d.enter(ip(0, 1)).unwrap();
+            new.identify(&acct(1), true).unwrap();
+            assert!(new.reserved());
+        }
+    }
+
+    /// An IPv4 host seen through a dual-stack listener matches its listed
+    /// IPv4 address.
+    #[test]
+    fn a_mapped_ipv4_peer_matches_its_listed_address() {
+        let d = Doors::new(1, 100, vec![(acct(1), vec![ip(0, 1)])]);
+        let _idle = flood(&d);
+        let mapped = match ip(0, 1) {
+            IpAddr::V4(v4) => IpAddr::V6(v4.to_ipv6_mapped()),
+            v6 => v6,
+        };
+        assert!(d.enter(mapped).unwrap().waiting());
     }
 }
