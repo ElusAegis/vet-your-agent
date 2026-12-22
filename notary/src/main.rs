@@ -27,6 +27,7 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 use tracing::{error, info, warn};
 
 mod doors;
+mod feedgate;
 mod peek;
 use doors::{Account, Closed, Doors, Pass};
 use peek::Request;
@@ -236,6 +237,17 @@ struct Args {
     /// --allow-accounts)
     #[arg(long = "allow-account", requires = "session_log")]
     allow_account: Vec<String>,
+
+    /// Connections the HTTP feeds (--session-feed and --receipt-feed
+    /// together) hold at once; more are closed at once. A feed connection is
+    /// closed after 15 s without traffic and after 60 s in all. The feeds'
+    /// places are their own: they never take the notary's (audit N7-B)
+    #[arg(long, env = "NOTARY_FEED_MAX_CONNECTIONS", default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..))]
+    feed_max_connections: u32,
+
+    /// Feed connections one peer IP may hold at once
+    #[arg(long, env = "NOTARY_FEED_MAX_CONNECTIONS_PER_IP", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
+    feed_max_connections_per_ip: u32,
 
     /// DEMOS AND TESTS ONLY: serve every account, listed or not. Unlisted
     /// accounts share the shared part and have no reserved connections, so
@@ -475,12 +487,39 @@ async fn main() -> Result<()> {
         None => Arc::new(Accounts::default()),
     };
 
+    // Audit N7-B: the feeds' connections have their own cap (in all and per
+    // IP) and timeouts, and the descriptor limit must hold the notary's
+    // places, the feeds' and a margin, so no number of feed sockets can
+    // leave a host's connection without a descriptor.
+    let feeds = feedgate::FeedGate::new(
+        args.feed_max_connections as usize,
+        args.feed_max_connections_per_ip as usize,
+    );
+    let need = args.max_connections as u64
+        + (accounts.listed.len() * (doors::RESERVE_PER_ACCOUNT + doors::WAITING_PER_ACCOUNT))
+            as u64
+        + if args.session_feed.is_some() || args.receipt_feed.is_some() {
+            feeds.max() as u64
+        } else {
+            0
+        }
+        + feedgate::FD_MARGIN;
+    let nofile = feedgate::ensure_fd_budget(need)?;
+    info!(
+        "file descriptors: {need} needed ({} notary connections, {} feed connections, {} own), limit {nofile}",
+        args.max_connections as usize
+            + accounts.listed.len() * (doors::RESERVE_PER_ACCOUNT + doors::WAITING_PER_ACCOUNT),
+        feeds.max(),
+        feedgate::FD_MARGIN
+    );
+
     if let (Some(addr), Some(adm)) = (&args.session_feed, &guard) {
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("--session-feed {addr}"))?;
         info!("session feed on http://{}", listener.local_addr()?);
         let app = feed::router(adm.clone());
+        let listener = feedgate::FeedListener::new(listener, feeds.clone(), "session feed");
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 error!("session feed stopped: {e}");
@@ -494,6 +533,7 @@ async fn main() -> Result<()> {
             .with_context(|| format!("--receipt-feed {addr}"))?;
         info!("receipt feed on http://{}", listener.local_addr()?);
         let app = receipts::router(cache.clone());
+        let listener = feedgate::FeedListener::new(listener, feeds.clone(), "receipt feed");
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 error!("receipt feed stopped: {e}");

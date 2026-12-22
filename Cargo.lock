@@ -3462,6 +3462,7 @@ dependencies = [
  "dotenvy",
  "hex",
  "k256",
+ "libc",
  "rand 0.9.4",
  "reqwest",
  "rustls",

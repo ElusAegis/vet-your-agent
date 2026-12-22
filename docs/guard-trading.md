@@ -579,8 +579,17 @@ feed.
   list. The prover retries a
   step whose connection fails before
   the notary answers (4 attempts, 1/2/4 s apart); nothing was consumed.
-  Raise the process's file-descriptor limit above `--max-connections` plus
-  the feed's 64.
+  The HTTP feeds (`--session-feed`, `--receipt-feed`) have connection places
+  of their own (audit N7-B: before, 1,074 idle feed sockets used up the
+  notary's 1,024 descriptors and hosts got no answer): at most
+  `--feed-max-connections` (default 128) for both feeds together and
+  `--feed-max-connections-per-ip` (default 8) per peer IP; one past that is
+  closed at once. A feed connection is closed after 15 s without traffic
+  and after 60 s in all. At start the notary checks that its descriptor
+  limit holds `--max-connections`, 4 per listed account (reserved and
+  waiting), the feeds' cap and 128 of its own; it raises the soft limit up
+  to the hard one if needed, and refuses to start if the hard limit is too
+  low.
   An admitted session that takes longer than `--session-timeout-secs`
   (default 900) fails and frees its connection. A session also fails, and
   frees its connection, as soon as the prover's connection is lost. Either

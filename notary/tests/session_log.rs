@@ -2036,3 +2036,69 @@ async fn n7_new_slot_refused_while_both_reserved_places_are_held() {
     drop(n);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Audit N7-B: before, 1,074 idle sockets on the session feed from one
+/// address used up the notary's 1,024 file descriptors and a host's step got
+/// no answer for 25 s. Now the feeds hold at most `--feed-max-connections`
+/// (default 128), 8 per IP, on places of their own: with the notary's limit
+/// set to 1,024 and 1,100 idle feed sockets from 20 addresses, the notary
+/// holds far fewer descriptors than its limit, and the host's next step is
+/// answered at every attempt; the feed serves again once they are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n7_feed_sockets_do_not_starve_hosts() {
+    let dir = tmp("n7-feed-fd");
+    let rpc = mock_rpc(good_state(1)).await;
+    let n = start_notary_with(
+        &dir.join("s.jsonl"),
+        &dir.join("a.out"),
+        &rpc.url,
+        &["--max-connections-per-ip", "32"],
+    )
+    .await;
+    let pid = n.child.id().to_string();
+    let limited = Command::new("prlimit")
+        .args(["--pid", &pid, "--nofile=1024:1024"])
+        .status()
+        .is_ok_and(|s| s.success());
+    let start = start_with(n.port, &request(&host(), 1)).await.unwrap();
+    let mut idle = vec![];
+    for i in 0..1100 {
+        if let Ok(t) = connect_from(&format!("127.0.1.{}", 10 + i % 20), n.feed).await {
+            idle.push(t);
+        }
+    }
+    assert!(idle.len() > 1024, "{} feed sockets opened", idle.len());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).map(|d| d.count());
+    if let Ok(fds) = fds {
+        assert!(fds < 128 + 300, "notary holds {fds} descriptors");
+    }
+    let t0 = Instant::now();
+    for a in tokio::time::timeout(Duration::from_secs(25), victim_retries(n.port, &start))
+        .await
+        .expect("the host got no answer")
+    {
+        assert!(a.contains("not attested"), "host's step kept out: {a}");
+    }
+    let took = t0.elapsed();
+    let out = notary_output(&dir, "a.out");
+    assert!(!out.contains("accept failed"), "{out}");
+    assert!(out.contains("session feed connection limit (128 in all, 8 per IP)"));
+    drop(idle);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stats: serde_json::Value = http()
+        .get(format!("http://127.0.0.1:{}/stats", n.feed))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["starts"], 1, "{stats}");
+    println!(
+        "N7-B: 1100 idle feed sockets, notary limit 1024 ({}), notary fds {fds:?}; host's 4 attempts answered in {took:?} (cloud x86)",
+        if limited { "prlimit" } else { "prlimit unavailable: own limit" }
+    );
+    drop(n);
+    std::fs::remove_dir_all(&dir).ok();
+}
