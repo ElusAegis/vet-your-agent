@@ -1507,9 +1507,18 @@ async fn an_unlisted_account_is_refused_before_anything_is_logged() {
         "{e:#}"
     );
     // Nothing logged for them; the listed account's start only.
+    // (Matched on the parsed `account` field: a substring of the line can
+    // also occur in a random signature or nonce.)
     let text = std::fs::read_to_string(&log).unwrap();
     assert_eq!(text.lines().count(), 1, "{text}");
-    assert!(!text.contains("e0e"), "{text}");
+    let accounts: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            v["account"].as_str().unwrap().to_lowercase()
+        })
+        .collect();
+    assert_eq!(accounts, vec![ACCOUNT.to_lowercase()], "{text}");
     let stats: serde_json::Value = http()
         .get(format!("http://127.0.0.1:{}/stats", n.feed))
         .send()
