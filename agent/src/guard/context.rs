@@ -168,10 +168,13 @@ pub fn check_zk_proving_secs(zk_proving_secs: Option<u64>) -> Result<()> {
     }
 }
 
-/// Slot proof mode (audit A1): the window from `now` to `deadline` must hold
-/// the sessions and two proofs (one retry), or the proof lands too late. An
-/// account whose verifier is a `ZkSlotVerifier` (`zk_slot`) needs
-/// `zk_proving_secs`, traced or not: fail closed.
+/// Every slot (audit recheck 3, N4): the window from `now` to `deadline` must
+/// hold the sessions and then the account's retry window, or no failed
+/// delivery can ever be excused (evidence must land before the retry window
+/// opens), attester path included. Slot proof mode (audit A1): it must also
+/// hold two proofs (one retry), or the proof lands too late. An account whose
+/// verifier is a `ZkSlotVerifier` (`zk_slot`) needs `zk_proving_secs`, traced
+/// or not: fail closed.
 pub fn check_proving_room(
     now: u64,
     deadline: u64,
@@ -179,6 +182,16 @@ pub fn check_proving_room(
     zk_proving_secs: Option<u64>,
 ) -> Result<()> {
     check_zk_proving_secs(zk_proving_secs)?;
+    let left = deadline.saturating_sub(now);
+    let least = SESSION_BUDGET_SECS + DELIVERY_RETRY_WINDOW_SECS;
+    if left < least {
+        bail!(
+            "decision window has {left}s left, less than {least}s ({SESSION_BUDGET_SECS}s of sessions + the account's \
+             {DELIVERY_RETRY_WINDOW_SECS}s retry window): evidence could never be delivered before the retry window, \
+             so no failed delivery would be excused; raise aid.freshness.maxDecisionAgeSecs / validity_secs or the \
+             pinned window (no session opened)"
+        );
+    }
     let Some(p) = zk_proving_secs else {
         if zk_slot {
             bail!(
@@ -190,7 +203,6 @@ pub fn check_proving_room(
         return Ok(());
     };
     let need = SESSION_BUDGET_SECS + 2 * p + DELIVERY_RETRY_WINDOW_SECS;
-    let left = deadline.saturating_sub(now);
     if left < need {
         bail!(
             "decision window has {left}s left, the slot proof needs {need}s ({SESSION_BUDGET_SECS}s of sessions + 2 x zk_proving_secs {p}s + the {DELIVERY_RETRY_WINDOW_SECS}s retry window); raise aid.freshness.maxDecisionAgeSecs / validity_secs or the pinned window"
@@ -226,6 +238,41 @@ pub fn check_session_time(ctx: &GuardContext, t: u64, f: &AidFreshness) -> Vec<S
     v
 }
 
+/// The JSON-RPC `error` object a node answered.
+#[derive(Debug)]
+pub struct RpcError {
+    pub method: String,
+    pub error: Value,
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: RPC error {}", self.method, self.error)
+    }
+}
+
+impl std::error::Error for RpcError {}
+
+impl RpcError {
+    /// The call's execution reverted (EIP-1474 code 3, or a node's
+    /// "execution reverted" / "revert" message), as opposed to a node that
+    /// failed to answer (rate limit, timeout, missing state, ...).
+    pub fn is_revert(&self) -> bool {
+        let msg = self.error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        self.error["code"].as_i64() == Some(3) || msg.contains("revert")
+    }
+}
+
+/// Whether `e` is a node's answer that the call reverted.
+pub fn is_revert(e: &anyhow::Error) -> bool {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<RpcError>())
+        .is_some_and(RpcError::is_revert)
+}
+
 /// Minimal JSON-RPC call.
 pub async fn rpc(url: &str, method: &str, params: Value) -> Result<Value> {
     let resp: Value = reqwest::Client::new()
@@ -239,7 +286,11 @@ pub async fn rpc(url: &str, method: &str, params: Value) -> Result<Value> {
         .await
         .with_context(|| format!("{method}: invalid JSON response"))?;
     if let Some(err) = resp.get("error") {
-        bail!("{method}: RPC error {err}");
+        return Err(RpcError {
+            method: method.to_owned(),
+            error: err.clone(),
+        }
+        .into());
     }
     resp.get("result")
         .cloned()
@@ -388,7 +439,16 @@ mod tests {
 
     #[test]
     fn proving_room() {
-        assert!(check_proving_room(0, 10, false, None).is_ok());
+        // Audit recheck 3, N4: every path needs the sessions and the retry
+        // window, attester path (no proof) included.
+        assert!(check_proving_room(0, 120 + 300, false, None).is_ok());
+        for (now, deadline) in [(0, 10), (0, 299), (0, 419), (1000, 1300)] {
+            let e = check_proving_room(now, deadline, false, None).unwrap_err();
+            assert!(
+                format!("{e:#}").contains("no failed delivery would be excused"),
+                "{e:#}"
+            );
+        }
         assert!(check_proving_room(0, 120 + 1800 + 300, false, Some(900)).is_ok());
         assert!(check_proving_room(0, 120 + 1800 + 300, true, Some(900)).is_ok());
         let e = check_proving_room(100, 1000, true, Some(900))

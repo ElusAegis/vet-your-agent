@@ -31,6 +31,15 @@ room.
    block with `now - ts > maxStalenessSecs` or `ts > now + 30`; after proving
    it re-checks `ts <= t + 30`, `t - ts <= maxStalenessSecs`, `t <= deadline`
    and `deadline - t <= maxDecisionAgeSecs` against the presentation's time.
+   It opens no session unless `deadline - now` holds 120 s of sessions plus
+   the account's 300 s delivery retry window (420 s; with a pinned context
+   too): evidence delivered inside the retry window never excuses an abort,
+   so a shorter window would leave every failed delivery slashable (audit
+   recheck 3, N4). An account whose verifier is a `ZkSlotVerifier` also needs
+   `[guard] zk_proving_secs` (at least 60) and room for two proofs. Whether it
+   is one is read from the verifier: only a reverted `config(account,
+   aidHash)` means "no"; any other RPC error (a rate limit) stops the slot
+   (O-6).
 4. **Inputs.** Portfolio (simulated state file, or ERC-20 `balanceOf(account)`
    via RPC) and the enabled tools: `coingecko` prices (direct, or through the
    attestation/TEE proxy with `tools.attestation = "proxy"`), `polymarket`

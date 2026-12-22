@@ -1123,8 +1123,10 @@ pub async fn read_config(
 /// Whether `account`'s evidence verifier (`GuardAccount.config().verifier`,
 /// word 3) is a `ZkSlotVerifier`: it answers `config(account, aidHash)` with
 /// the 12 words of its config. A verifier without that function reverts
-/// (the node answers an RPC error): not one. Any other failure is an error,
-/// so the caller fails closed (audit A1, recheck 2).
+/// (the node answers that the execution reverted): not one. Any other
+/// failure, an RPC error that is not a revert (a rate limit, a node without
+/// the state) included, is an error, so the caller fails closed (audit A1,
+/// recheck 2; O-6, recheck 3).
 pub async fn account_uses_zk_slot(
     url: &str,
     account: &Address,
@@ -1144,7 +1146,7 @@ pub async fn account_uses_zk_slot(
     .await;
     match zk {
         Ok(b) => Ok(decode_zk_slot_config(&b).is_ok()),
-        Err(e) if format!("{e:#}").contains("RPC error") => Ok(false),
+        Err(e) if super::context::is_revert(&e) => Ok(false),
         Err(e) => Err(e.context(format!(
             "is {} a ZkSlotVerifier? config(account, aidHash)",
             verifier.to_hex()
@@ -2275,6 +2277,55 @@ mod tests {
         assert!(account_uses_zk_slot(&node, &stranger, &aid_hash, 1)
             .await
             .is_err());
+        // Audit recheck 3, O-6: a node that fails to answer the verifier's
+        // config (a rate limit) is not a "no": the slot does not run.
+        use axum::{routing::post, Json};
+        let account_cfg = account_config(zk);
+        let app = axum::Router::new().route(
+            "/",
+            post(move |Json(req): Json<Value>| {
+                let account_cfg = account_cfg.clone();
+                async move {
+                    if req["params"][0]["data"].as_str() == Some(&hex0x(&call_data("config()", &[]))) {
+                        return Json(json!({"jsonrpc": "2.0", "id": 1, "result": hex0x(&account_cfg)}));
+                    }
+                    Json(json!({"jsonrpc": "2.0", "id": 1,
+                        "error": {"code": -32005, "message": "daily request count exceeded, request rate limited"}}))
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let e = account_uses_zk_slot(&format!("http://{a}/"), &account, &aid_hash, 1)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("rate limited"), "{e:#}");
+        // The revert forms nodes answer with.
+        for (code, msg) in [
+            (3, "execution reverted"),
+            (-32000, "execution reverted"),
+            (-32603, "VM Exception while processing transaction: revert"),
+        ] {
+            let e: anyhow::Error = super::super::context::RpcError {
+                method: "eth_call".into(),
+                error: json!({"code": code, "message": msg}),
+            }
+            .into();
+            assert!(super::super::context::is_revert(&e.context("x")), "{msg}");
+        }
+        for (code, msg) in [
+            (-32005, "limit exceeded"),
+            (429, "Too Many Requests"),
+            (-32000, "header not found"),
+        ] {
+            let e: anyhow::Error = super::super::context::RpcError {
+                method: "eth_call".into(),
+                error: json!({"code": code, "message": msg}),
+            }
+            .into();
+            assert!(!super::super::context::is_revert(&e), "{msg}");
+        }
     }
 
     #[test]
