@@ -31,8 +31,8 @@ pub async fn notarise_session(
 
 /// As [`notarise_session`], committing exactly the given `sent` and `recv`
 /// ranges (SHA-256 plaintext hashes, keccak256 attestation hashes, as
-/// [`Disclosure::AllButAuthHeader`]): the proven fetch's selective
-/// disclosure.
+/// [`Disclosure::AllButAuthHeader`]), one commitment per range. Only
+/// committed bytes can be revealed later.
 pub async fn notarise_session_ranges(
     session: ProverSession,
     sent: Vec<std::ops::Range<usize>>,

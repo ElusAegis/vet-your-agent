@@ -1,8 +1,10 @@
-use super::disclosure::{full_disclosure_ranges, parse_transcript, Disclosure};
+use super::disclosure::{full_disclosure_ranges, parse_transcript, partition, Disclosure};
 use crate::providers::Provider;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tlsn::attestation::presentation::Presentation;
 use tlsn::attestation::{Attestation, CryptoProvider, Secrets};
@@ -48,6 +50,49 @@ pub fn save_ranges(
     sent: &[std::ops::Range<usize>],
     recv: &[std::ops::Range<usize>],
 ) -> Result<()> {
+    let json = ranges_json(attestation, secrets, sent, recv)?;
+    if let Some(d) = path.parent() {
+        ensure_dir(d)?;
+    }
+    fs::write(path, json).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Write the private presentation that opens every commitment to `path`
+/// (JSON, mode 0600). It holds the full request and the full page: never
+/// publish it. Every transcript byte must be committed.
+pub fn save_full(path: &Path, attestation: &Attestation, secrets: &Secrets) -> Result<()> {
+    let t = secrets.transcript();
+    let sent = partition(&[], t.sent().len());
+    let recv = partition(&[], t.received().len());
+    let json = ranges_json(attestation, secrets, &sent, &recv)?;
+    if let Some(d) = path.parent() {
+        ensure_dir(d)?;
+    }
+    write_private(path, json.as_bytes()).with_context(|| format!("writing {}", path.display()))
+}
+
+// --- helpers ---
+
+/// Write `data` to `path`, readable by the owner only.
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` applies only to a file that `open` creates.
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(data)
+}
+
+/// The JSON of a presentation revealing exactly `sent` and `recv`.
+fn ranges_json(
+    attestation: &Attestation,
+    secrets: &Secrets,
+    sent: &[std::ops::Range<usize>],
+    recv: &[std::ops::Range<usize>],
+) -> Result<String> {
     let mut b = secrets.transcript_proof_builder();
     for r in sent {
         b.reveal_sent(r)?;
@@ -56,15 +101,8 @@ pub fn save_ranges(
         b.reveal_recv(r)?;
     }
     let presentation = build_presentation(attestation, secrets, b.build()?)?;
-    if let Some(d) = path.parent() {
-        ensure_dir(d)?;
-    }
-    fs::write(path, serde_json::to_string_pretty(&presentation)?)
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    serde_json::to_string_pretty(&presentation).context("serialising the presentation")
 }
-
-// --- helpers ---
 
 fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Result<TranscriptProof> {
     let transcript = parse_transcript(secrets.transcript())?;

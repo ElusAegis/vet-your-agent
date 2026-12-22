@@ -31,8 +31,9 @@
 //! result too large) are results with `ok = false` and a fixed error text.
 
 use crate::config::notary::NotaryConfig;
+use crate::tlsn::disclosure::partition;
 use crate::tlsn::notarise::notarise_session_ranges;
-use crate::tlsn::save_proof::save_ranges;
+use crate::tlsn::save_proof::{save_full, save_ranges};
 use crate::tlsn::session_label::attestation_hash;
 use crate::tlsn::setup::setup_tls_via;
 use anyhow::{bail, Context, Result};
@@ -380,7 +381,7 @@ pub fn extract(recv: &[u8], ex: &Extractor, max_result_bytes: usize) -> Extracte
             (r, vec![whole_body])
         }
         Extractor::Text { from, to } => {
-            if *to > body.len() {
+            if from > to || *to > body.len() {
                 (Err(errors::OUT_OF_RANGE), vec![])
             } else {
                 let r = std::str::from_utf8(&body[*from..*to])
@@ -418,6 +419,9 @@ pub fn extract(recv: &[u8], ex: &Extractor, max_result_bytes: usize) -> Extracte
 pub struct FetchOutcome {
     /// The presentation file (JSON).
     pub presentation: PathBuf,
+    /// The private presentation file (JSON, mode 0600). It holds the full
+    /// page: never publish it.
+    pub full_presentation: PathBuf,
     /// The exact request bytes.
     pub request: Vec<u8>,
     /// The whole response (only `extracted.recv_ranges` are disclosed).
@@ -471,9 +475,13 @@ pub fn check_complete(recv: &[u8]) -> Result<()> {
 /// Run one notarised GET of `url` under `nc` (with a GUARD step label in
 /// `nc.guard_session`, if any): the request capacity is the request's size,
 /// the response capacity `nc.max_total_recv` (a larger response fails the
-/// session). Writes the presentation to `out`. `connect` overrides the TCP
-/// address (tests, local stand-ins); TLS always checks `url.host`. `full`: disclose the whole response and refuse one
-/// that is not complete ([`check_complete`]).
+/// session). The commitments partition the request and the whole response.
+/// Writes the presentation to `out`, and the private one that opens every
+/// commitment to `full_out` whatever `full` says (see [`save_full`]).
+/// `connect` overrides the TCP address (tests, local stand-ins); TLS always
+/// checks `url.host`. `full`: disclose the whole response in `out` too, and
+/// refuse one that is not complete ([`check_complete`]).
+#[allow(clippy::too_many_arguments)]
 pub async fn notarised_get(
     nc: &NotaryConfig,
     url: &FetchUrl,
@@ -481,6 +489,7 @@ pub async fn notarised_get(
     max_result_bytes: usize,
     full: bool,
     out: &Path,
+    full_out: &Path,
     connect: Option<(&str, u16)>,
 ) -> Result<FetchOutcome> {
     let t0 = std::time::Instant::now();
@@ -524,13 +533,21 @@ pub async fn notarised_get(
         extracted.recv_ranges = std::iter::once(0..response.len()).collect();
     }
     let sent: Vec<Range<usize>> = std::iter::once(0..request.len()).collect();
-    let (attestation, secrets) =
-        notarise_session_ranges(session, sent.clone(), extracted.recv_ranges.clone())
-            .await
-            .context("notarising the fetch")?;
+    let committed = partition(&extracted.recv_ranges, response.len());
+    let (attestation, secrets) = notarise_session_ranges(session, sent.clone(), committed)
+        .await
+        .context("notarising the fetch")?;
+    let notarised_len = secrets.transcript().received().len();
+    anyhow::ensure!(
+        notarised_len == response.len(),
+        "read {} response bytes, but the notarised transcript has {notarised_len}",
+        response.len()
+    );
     save_ranges(out, &attestation, &secrets, &sent, &extracted.recv_ranges)?;
+    save_full(full_out, &attestation, &secrets)?;
     Ok(FetchOutcome {
         presentation: out.to_path_buf(),
+        full_presentation: full_out.to_path_buf(),
         request,
         response_len: response.len(),
         attestation_hash: attestation_hash(&attestation)?,
@@ -697,6 +714,14 @@ mod tests {
             extract(&r, &Extractor::Text { from: 0, to: 99 }, 64).text,
             errors::OUT_OF_RANGE
         );
+    }
+
+    #[test]
+    fn reversed_text_range_is_an_error_result() {
+        let r = resp("200 OK", "", "hello world");
+        let e = extract(&r, &Extractor::Text { from: 5, to: 2 }, 64);
+        assert_eq!((e.ok, e.text.as_str()), (false, errors::OUT_OF_RANGE));
+        assert!(!disclosed(&r, &e.recv_ranges).contains("hello"));
     }
 
     #[test]
