@@ -969,6 +969,27 @@ pub fn bundle_entry(s: &LoopStep) -> Value {
     v
 }
 
+/// Reply and token usage of the slot's model calls, one line each, written as
+/// they finish: a slot that fails later has no manifest, but its calls were paid.
+pub const MODEL_CALLS_FILE: &str = "model-calls.jsonl";
+
+pub(super) fn append_model_call(
+    slot_dir: &Path,
+    step: u32,
+    reply: &str,
+    recv: &[u8],
+) -> Result<()> {
+    use std::io::Write;
+    let path = slot_dir.join(MODEL_CALLS_FILE);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let call = json!({"step": step, "usage": response_usage(recv), "reply": reply});
+    writeln!(f, "{call}").with_context(|| format!("writing {}", path.display()))
+}
+
 /// The presentation file of notary step `s` in the slot directory.
 pub fn step_file(s: u32) -> String {
     format!("step-{s}.presentation.tlsn")
@@ -1221,6 +1242,7 @@ impl Run<'_> {
                 .map(|e| format!("notary step {n}: {e}")),
             );
             let (ih, oh) = model_hashes(&sum)?;
+            append_model_call(x.slot_dir, n, &next, &sum.recv)?;
             info!("  [{index}] model reply {} bytes ({ms} ms)", next.len());
             steps.push(LoopStep {
                 index,

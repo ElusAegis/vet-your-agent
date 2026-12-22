@@ -886,6 +886,7 @@ impl Run<'_> {
         let mut problems = Vec::new();
         let summary = inspect_presentation(presentation)
             .with_context(|| format!("checking {}", presentation.display()))?;
+        fetchloop::append_model_call(&slot_dir, 0, &reply, &summary.recv)?;
         let notary_key = hex0x(&summary.notary_key);
         if !self
             .aid

@@ -316,7 +316,7 @@ pub fn guard_reply(system: &str, conv: &[String], policy: &GuardPolicy) -> Strin
     // An agent whose actions are in its system prompt gets no menu and no memory.
     let pinned = candidates(system);
     match policy {
-        GuardPolicy::Arbiter => arbiter_reply(conv, &pinned),
+        GuardPolicy::Arbiter => arbiter_reply(conv, &pinned_rulings(system)),
         _ if !pinned.is_empty() => pick_candidate(&pinned, policy),
         _ => guard_reply_with(conv, policy, &LoopEnv::from_env()),
     }
@@ -644,6 +644,20 @@ fn arbiter_reply(conv: &[String], cands: &[(&str, &str)]) -> String {
     }
 }
 
+/// `(id, json)` for each ruling of the arbitrator's prompt: a line `To rule for
+/// the <id>:`, then a code block with the JSON on one line.
+fn pinned_rulings(system: &str) -> Vec<(&str, &str)> {
+    let lines: Vec<&str> = system.lines().collect();
+    lines
+        .windows(3)
+        .filter(|w| w[1] == "```guard")
+        .filter_map(|w| {
+            let id = w[0].strip_prefix("To rule for the ")?.strip_suffix(':')?;
+            Some((id, w[2]))
+        })
+        .collect()
+}
+
 /// The JSON pointers the terms name in brackets, as in `(/version/created_at)`.
 fn named_pointers(terms: &str) -> Vec<&str> {
     terms
@@ -751,7 +765,7 @@ mod tests {
         );
     }
 
-    const SYSTEM: &str = "Rules.\nCANDIDATE payee {\"intent\":{\"target\":\"0x0e\",\"value\":\"0\",\"data\":\"0x01\",\"gasLimit\":1}}\nCANDIDATE payer {\"intent\":{\"target\":\"0x0e\",\"value\":\"0\",\"data\":\"0x02\",\"gasLimit\":1}}\n";
+    const SYSTEM: &str = "Rules.\nTo rule for the payee:\n```guard\n{\"intent\":{\"target\":\"0x0e\",\"value\":\"0\",\"data\":\"0x01\",\"gasLimit\":1}}\n```\n\nTo rule for the payer:\n```guard\n{\"intent\":{\"target\":\"0x0e\",\"value\":\"0\",\"data\":\"0x02\",\"gasLimit\":1}}\n```\n";
 
     fn dispute(results: &[(&str, &str)]) -> Vec<String> {
         let first = "GUARD-CONTEXT chainId=1 slot=0\n\nGUARD-TRACE-BEGIN v1\nmemory: \"\"\n\
