@@ -1476,6 +1476,83 @@ pub struct PreparedTrace {
     pub zk_slot: bool,
 }
 
+/// Reads that the contract lets grow in an action (the account's own `balanceOf`, or bit 15 of `toleranceBps`): in a
+/// "no action" a rise past 1% voids the outcome unless the account set a dust allowance for the target on its
+/// verifier (audit recheck C5-1).
+pub fn rising_read_targets(plan: &TracePlan, account: &Address) -> Vec<Address> {
+    let mut own = vec![0x70, 0xa0, 0x82, 0x31];
+    own.extend_from_slice(&account.word());
+    let mut out: Vec<Address> = Vec::new();
+    for step in &plan.steps {
+        if let StepKind::ChainRead(r) = &step.kind {
+            if (r.data == own || r.tolerance_bps & 0x8000 != 0) && !out.contains(&r.target) {
+                out.push(r.target);
+            }
+        }
+    }
+    out
+}
+
+/// Audit recheck C5-1: with an abort penalty, one unit of dust sent by a stranger to a read the slot shows voids an
+/// honest "no action" and pays the stranger the reward, unless the account set a dust allowance (worth more than the
+/// reward) for that target. Refuse to open the slot while any allowance is 0. The agent cannot price tokens, so
+/// "worth more than the reward" stays the owner's to check; the values are logged.
+async fn check_dust_allowances(
+    plan: &TracePlan,
+    rpc_url: &str,
+    account: &Address,
+    verifier: &Address,
+    block: u64,
+    slot: u64,
+) -> Result<()> {
+    let targets = rising_read_targets(plan, account);
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let policy = eth_call_at(rpc_url, account, &keccak256(b"sessionPolicy()")[..4], block).await;
+    let policy = match policy {
+        Ok(p) if p.len() >= 160 => p,
+        Ok(_) => return Ok(()),
+        Err(e) if super::context::is_revert(&e) => return Ok(()),
+        Err(e) => return Err(e.context("sessionPolicy() of the account")),
+    };
+    let word = |i: usize| u128::from_be_bytes(policy[i * 32 + 16..i * 32 + 32].try_into().unwrap());
+    let (penalty, reward) = (word(3), word(4));
+    if penalty == 0 {
+        return Ok(());
+    }
+    let sel = &keccak256(b"dustAllowance(address,address)")[..4];
+    for t in targets {
+        let mut data = sel.to_vec();
+        data.extend_from_slice(&account.word());
+        data.extend_from_slice(&t.word());
+        let allowance = match eth_call_at(rpc_url, verifier, &data, block).await {
+            Ok(b) if b.len() >= 32 => b[..32].to_vec(),
+            Ok(_) => vec![0; 32],
+            Err(e) if super::context::is_revert(&e) => vec![0; 32],
+            Err(e) => return Err(e.context("dustAllowance(account, target) of the verifier")),
+        };
+        if allowance.iter().all(|b| *b == 0) {
+            bail!(
+                "slot {}: the account has an abort penalty ({penalty} wei, reward {reward}) and no dust allowance for \
+                 {} on its verifier {}: one unit sent by a stranger would void an honest \"no action\" and slash the \
+                 host. The account calls setDustAllowance({}, amount) on the verifier, with an amount worth more than \
+                 the reward and well below the balance (no session opened)",
+                slot,
+                t.to_hex(),
+                verifier.to_hex(),
+                t.to_hex()
+            );
+        }
+        info!(
+            "  dust allowance for {}: {} (must be worth more than the reward {reward} wei)",
+            t.to_hex(),
+            hex0x(&allowance)
+        );
+    }
+    Ok(())
+}
+
 /// Run the plan at the pinned block (see the module docs).
 pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTrace> {
     let url = x.rpc_url;
@@ -1489,6 +1566,7 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
             x.verifier.to_hex()
         );
     }
+    check_dust_allowances(plan, x.rpc_url, &x.account, &x.verifier, x.block, x.slot).await?;
     if config.plan_hash != plan.hash {
         bail!(
             "TraceVerifier pins planHash {} for the account, the AID's trace section gives {} \
@@ -2215,6 +2293,67 @@ mod tests {
         );
         let other = read_config(&node, &verifier, &account, &[0; 32], 1).await;
         assert!(format!("{:#}", other.unwrap_err()).contains("ZkSlotVerifier.config"));
+    }
+
+    /// Audit recheck C5-1: with an abort penalty, no dust allowance for a balance read means no slot.
+    #[tokio::test]
+    async fn dust_allowance_required_with_a_penalty() {
+        let (account, verifier, usdc) = (
+            Address([0xaa; 20]),
+            Address([0x2c; 20]),
+            Address([0x11; 20]),
+        );
+        let plan = vector_aid(&usdc).plan(&account).unwrap();
+        let targets = rising_read_targets(&plan, &account);
+        assert!(!targets.is_empty(), "the vector AID reads a balance");
+        let calls: Calls = Arc::default();
+        let node = fake_node(calls.clone(), json!([]), Arc::default()).await;
+        // No sessionPolicy (reverts): no penalty, nothing to check.
+        check_dust_allowances(&plan, &node, &account, &verifier, 1, 0)
+            .await
+            .unwrap();
+        let mut policy = vec![
+            Address([1; 20]).word(),
+            Address([2; 20]).word(),
+            u128_word(60),
+        ];
+        policy.push(u128_word(10u128.pow(16)));
+        policy.push(u128_word(10u128.pow(15)));
+        calls.lock().unwrap().insert(
+            (account.to_hex(), hex0x(&call_data("sessionPolicy()", &[]))),
+            ret_words(&policy),
+        );
+        let e = format!(
+            "{:#}",
+            check_dust_allowances(&plan, &node, &account, &verifier, 1, 0)
+                .await
+                .unwrap_err()
+        );
+        assert!(e.contains("no dust allowance"), "{e}");
+        for t in &targets {
+            calls.lock().unwrap().insert(
+                (
+                    verifier.to_hex(),
+                    hex0x(&call_data(
+                        "dustAllowance(address,address)",
+                        &[account.word(), t.word()],
+                    )),
+                ),
+                ret_words(&[u128_word(50_000_000)]),
+            );
+        }
+        check_dust_allowances(&plan, &node, &account, &verifier, 1, 0)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn rpc_32015_is_a_revert() {
+        let e = anyhow::Error::new(super::super::context::RpcError {
+            method: "eth_call".into(),
+            error: json!({"code": -32015, "message": "VM execution error."}),
+        });
+        assert!(super::super::context::is_revert(&e));
     }
 
     /// Audit A1 (recheck 2): the agent reads the account's own verifier, traced

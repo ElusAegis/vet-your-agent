@@ -262,7 +262,8 @@ impl RpcError {
             .as_str()
             .unwrap_or_default()
             .to_ascii_lowercase();
-        self.error["code"].as_i64() == Some(3) || msg.contains("revert")
+        // -32015: some nodes' "VM execution error" for a reverted call (audit recheck F6).
+        matches!(self.error["code"].as_i64(), Some(3) | Some(-32015)) || msg.contains("revert")
     }
 }
 
