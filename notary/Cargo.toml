@@ -16,7 +16,7 @@ dotenvy = { workspace = true }
 k256 = { workspace = true, features = ["pem"] }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true, features = ["compat"] }
 tracing = { workspace = true }

@@ -24,7 +24,9 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 use tracing::{error, info, warn};
 
 mod doors;
-use doors::{Closed, Doors};
+mod peek;
+use ai_passport::session_label::GuardAdmitted;
+use doors::{Closed, Doors, Pending};
 
 /// TLSNotary's public test fixture key, only with `--insecure-test-key`.
 const TEST_KEY_PEM: &str = include_str!("../notary/notary.key");
@@ -204,10 +206,10 @@ struct Args {
     #[arg(long, env = "NOTARY_HANDSHAKE_TIMEOUT_MS", default_value_t = 10_000)]
     handshake_timeout_ms: u64,
 
-    /// Of --max-connections, how many are kept for peer IPs that had a GUARD
-    /// label or step admitted in the last 300 s (a running slot's host, whose
-    /// next step must not be shut out by strangers' idle sockets); the
-    /// others are shared by everyone
+    /// Of --max-connections, how many are reserve tokens: each admitted
+    /// GUARD slot holds one until it ends (its step gap or 300 s pass), so
+    /// its next step is never shut out by strangers' sockets; with none
+    /// free, new slots are refused. The others are shared by everyone
     #[arg(long, env = "NOTARY_RESERVED_CONNECTIONS", default_value_t = 32)]
     reserved_connections: u32,
 
@@ -485,9 +487,9 @@ async fn main() -> Result<()> {
     // end this loop. Accept errors (EMFILE, ECONNABORTED, ...) are logged and
     // retried after a pause; connections past --max-connections (or past
     // --max-connections-per-ip for one IP) are closed at once, and
-    // --reserved-connections of them are only for running slots' hosts
-    // (`doors`, audit B5); a TLS handshake or GUARD preamble slower than
-    // --handshake-timeout-ms is dropped.
+    // --reserved-connections of them are reserve tokens, one per running
+    // slot (`doors`, audit B5 and recheck R4); a TLS handshake or GUARD
+    // preamble slower than --handshake-timeout-ms is dropped.
     let reserved = args.reserved_connections.min(args.max_connections / 2);
     if reserved < args.reserved_connections {
         warn!(
@@ -499,6 +501,7 @@ async fn main() -> Result<()> {
         args.max_connections as usize,
         reserved as usize,
         args.max_connections_per_ip as usize,
+        Some(Duration::from_secs(args.max_step_gap_secs)).filter(|g| !g.is_zero()),
     );
     let handshake_timeout = Duration::from_millis(args.handshake_timeout_ms);
     loop {
@@ -543,24 +546,24 @@ async fn main() -> Result<()> {
         let guard = guard.clone();
         let doors = doors.clone();
         tokio::spawn(async move {
+            let on_reserve = permit.reserved;
             let _permit = permit;
             let ip = peer.ip();
             info!("notarization started for {peer}");
             let peer = peer.to_string();
+            let conn = Conn {
+                policy: &policy,
+                guard: guard.as_ref(),
+                peer: &peer,
+                timeout: handshake_timeout,
+                doors: &doors,
+                ip,
+                on_reserve,
+            };
             let res = match acceptor {
                 Some(acceptor) => {
                     match tokio::time::timeout(handshake_timeout, acceptor.accept(tcp)).await {
-                        Ok(Ok(tls)) => {
-                            serve(
-                                tls.compat(),
-                                &policy,
-                                guard.as_ref(),
-                                &peer,
-                                handshake_timeout,
-                                |slot| doors.admitted(ip, slot),
-                            )
-                            .await
-                        }
+                        Ok(Ok(tls)) => conn.run(tls).await,
                         Ok(Err(e)) => Err(e.into()),
                         Err(_) => Err(anyhow::anyhow!(
                             "TLS handshake timed out after {} ms",
@@ -568,23 +571,88 @@ async fn main() -> Result<()> {
                         )),
                     }
                 }
-                None => {
-                    serve(
-                        tcp.compat(),
-                        &policy,
-                        guard.as_ref(),
-                        &peer,
-                        handshake_timeout,
-                        |slot| doors.admitted(ip, slot),
-                    )
-                    .await
-                }
+                None => conn.run(tcp).await,
             };
             match res {
                 Ok(()) => info!("notarization finished for {peer}"),
                 Err(e) => error!("notarization failed for {peer}: {e:#}"),
             }
         });
+    }
+}
+
+/// One accepted connection, after the door.
+struct Conn<'a> {
+    policy: &'a NotaryPolicy,
+    guard: Option<&'a Arc<Admission>>,
+    peer: &'a str,
+    timeout: Duration,
+    doors: &'a Arc<Doors>,
+    ip: std::net::IpAddr,
+    /// The connection entered on a running slot's reserve token.
+    on_reserve: bool,
+}
+
+impl Conn<'_> {
+    /// With `--session-log`, a new slot (`GRD1`) takes a reserve token before
+    /// it is admitted, or is refused (`doors`, audit recheck R4); a later
+    /// step (`GRD5`) keeps its slot's token alive.
+    async fn run<T>(self, mut io: T) -> Result<()>
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+    {
+        if self.guard.is_none() {
+            return serve(
+                io.compat(),
+                self.policy,
+                None,
+                self.peer,
+                self.timeout,
+                |_| (),
+            )
+            .await;
+        }
+        let pre = peek::read(&mut io, self.timeout).await?;
+        let mut pending: Option<Pending> = None;
+        if let Some(request) = &pre.session {
+            let label = request.as_ref().map(|r| r.label().to_string());
+            let refusal = if self.on_reserve {
+                Some("the notary is full: a new slot may not use a connection reserved for running slots")
+            } else {
+                match self.doors.hold(self.ip, label.as_deref()) {
+                    Ok(p) => {
+                        pending = Some(p);
+                        None
+                    }
+                    Err(_) => {
+                        Some("the notary is full: no reserved connection is left for a new slot")
+                    }
+                }
+            };
+            if let Some(why) = refusal {
+                warn!("{why}: refusing {}", self.peer);
+                peek::refuse_session(&mut io, why).await.ok();
+                anyhow::bail!("{why}");
+            }
+        }
+        let (doors, ip) = (self.doors.clone(), self.ip);
+        let on_admitted = move |a: &GuardAdmitted| {
+            let label = a.start.started.label.to_string();
+            match (&a.step, pending) {
+                (None, Some(p)) => p.bind(label),
+                (Some(s), _) => doors.stepped(ip, &label, s.step),
+                (None, None) => {}
+            }
+        };
+        serve(
+            peek::Prefixed::new(pre.bytes, io).compat(),
+            self.policy,
+            self.guard,
+            self.peer,
+            self.timeout,
+            on_admitted,
+        )
+        .await
     }
 }
 
@@ -603,7 +671,7 @@ async fn serve<S: ai_passport::notary::NotaryIo>(
     guard: Option<&Arc<Admission>>,
     peer: &str,
     preamble_timeout: Duration,
-    on_admitted: impl FnOnce(String),
+    on_admitted: impl FnOnce(&GuardAdmitted),
 ) -> Result<()> {
     if guard.is_none() {
         let cache = policy.replay_cache.as_deref();
@@ -635,8 +703,9 @@ async fn serve<S: ai_passport::notary::NotaryIo>(
     // --handshake-timeout-ms). GRD1: step 0 (v1.3); GRD5: a later step of
     // an admitted slot (v1.5).
     let admitted = adm.serve_guard(&mut io, peer).await?;
-    // This IP now runs this slot: its next steps may use reserved connections.
-    on_admitted(admitted.start.started.label.to_string());
+    // Step 0: the slot keeps its reserve token until it ends; a later step
+    // keeps it alive.
+    on_admitted(&admitted);
     let e = admitted.start.checked_entropy()?;
     match &admitted.step {
         None => info!(
