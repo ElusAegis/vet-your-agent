@@ -14,21 +14,32 @@
 //! step 1 (read by the caller), and the receipt trailer before the
 //! attestation in step 3.
 
+use super::connection::{session_config, PeerConnection};
 use super::session_label::{unix_now, GuardAdmitted, SessionLog, SessionStart};
 use super::NotaryIo;
 use anyhow::{anyhow, bail, Context, Result};
 use futures::{AsyncReadExt, AsyncWriteExt};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tlsn::attestation::request::Request as AttestationRequest;
 use tlsn::attestation::signing::SignatureAlgId;
 use tlsn::attestation::{Attestation, AttestationConfig, CryptoProvider};
 use tlsn::config::verifier::VerifierConfig;
 use tlsn::connection::{CertBinding, ConnectionInfo, TranscriptLength};
-use tlsn::transcript::ContentType;
-use tlsn::verifier::{VerifierCommitStart, VerifierOutput};
+use tlsn::transcript::{ContentType, Record, TlsTranscript, TranscriptCommitment};
+use tlsn::verifier::VerifierCommitStart;
 use tlsn::webpki::RootCertStore;
-use tlsn::Session;
+use tlsn::{Session, SessionHandle};
 use tracing::debug;
+
+/// Default [`NotaryPolicy::max_streams`]: above the backlog a slow notary can
+/// hold, about 2350 streams for any transcript size.
+pub const DEFAULT_MAX_STREAMS: usize = 3072;
+
+/// Default [`NotaryPolicy::session_timeout`]. An interactive `tls-single` chat
+/// is one session.
+pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Signature scheme used for attestations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +74,13 @@ pub struct NotaryPolicy {
     /// Session label v1.4 (optional): refuse any client random this notary
     /// has taken part in before (checked inside MPC-TLS, before the
     /// ClientHello reaches the server). `None`: upstream behaviour.
-    pub replay_cache: Option<std::sync::Arc<super::replay::ReplayCache>>,
+    pub replay_cache: Option<Arc<super::replay::ReplayCache>>,
+    /// Live streams accepted per session, at most
+    /// [`MAX_STREAMS_LIMIT`](super::connection::MAX_STREAMS_LIMIT). One more
+    /// ends the session.
+    pub max_streams: usize,
+    /// How long [`notarize`] may take. A session past it fails.
+    pub session_timeout: Duration,
 }
 
 /// The notary's attestation config. It keeps tlsn's default extension
@@ -96,11 +113,14 @@ pub fn attestation_config(policy: &NotaryPolicy) -> Result<AttestationConfig> {
 /// right before the prover can first learn server data after the handshake
 /// (none if the session fails before); it is sent to the prover before the
 /// attestation.
+///
+/// Fails when the prover's connection is lost or `policy.session_timeout`
+/// passes. Dropping the future closes the connection.
 pub async fn notarize<S: NotaryIo>(
     socket: S,
     policy: &NotaryPolicy,
     guard: Option<&SessionStart>,
-    host_use: Option<std::sync::Arc<super::replay::HostUseSession>>,
+    host_use: Option<Arc<super::replay::HostUseSession>>,
 ) -> Result<()> {
     let admitted = guard.map(|s| GuardAdmitted {
         start: s.clone(),
@@ -117,7 +137,7 @@ pub async fn notarize_guard<S: NotaryIo>(
     socket: S,
     policy: &NotaryPolicy,
     admitted: &GuardAdmitted,
-    log: Option<std::sync::Arc<SessionLog>>,
+    log: Option<Arc<SessionLog>>,
 ) -> Result<()> {
     notarize_inner(socket, policy, Some(admitted), log, None).await
 }
@@ -126,8 +146,28 @@ async fn notarize_inner<S: NotaryIo>(
     socket: S,
     policy: &NotaryPolicy,
     guard: Option<&GuardAdmitted>,
-    log: Option<std::sync::Arc<SessionLog>>,
-    host_use: Option<std::sync::Arc<super::replay::HostUseSession>>,
+    log: Option<Arc<SessionLog>>,
+    host_use: Option<Arc<super::replay::HostUseSession>>,
+) -> Result<()> {
+    tokio::time::timeout(
+        policy.session_timeout,
+        run_session(socket, policy, guard, log, host_use),
+    )
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "session exceeded its deadline of {} s (--session-timeout-secs)",
+            policy.session_timeout.as_secs_f32()
+        )
+    })?
+}
+
+async fn run_session<S: NotaryIo>(
+    socket: S,
+    policy: &NotaryPolicy,
+    guard: Option<&GuardAdmitted>,
+    log: Option<Arc<SessionLog>>,
+    host_use: Option<Arc<super::replay::HostUseSession>>,
 ) -> Result<()> {
     anyhow::ensure!(
         policy.replay_cache.is_none() || host_use.is_some() || guard.is_some(),
@@ -139,30 +179,95 @@ async fn notarize_inner<S: NotaryIo>(
         (None, Some(u)) => Some(u.client_random),
         (None, None) => None,
     };
-    let receipt: std::sync::Arc<
-        std::sync::Mutex<Option<super::session_label::client_acks::ClientRandomReceipt>>,
-    > = Default::default();
-    let receipt_signer = match &host_use {
-        Some(_) => Some(std::sync::Arc::new(
-            super::session_label::SessionSigner::new(&policy.signing_key)?,
-        )),
-        None => None,
-    };
-    let session = Session::new(socket);
+    let receipt: SharedReceipt = Default::default();
+    let session = Session::new_with_config(socket, session_config(policy.max_streams)?);
     let (driver, mut handle) = session.split();
-    let driver_task = tokio::spawn(driver);
-    // On any early return (a refused session: wrong or replayed client
-    // random, verifier error) the driver task would keep the connection open
-    // and the prover would wait for it until its own timeout: abort it, which
-    // drops the socket. A no-op once the driver has finished.
-    struct AbortOnDrop(tokio::task::AbortHandle);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
+    // Dropped on any early return (a refused session: wrong or replayed
+    // client random, verifier error), which closes the connection: the prover
+    // does not wait for its own timeout.
+    let mut connection = PeerConnection::new("prover", tokio::spawn(driver));
+
+    let (tls_transcript, transcript_commitments) = connection
+        .run(verify(
+            &mut handle,
+            policy,
+            client_random,
+            host_use.clone(),
+            receipt.clone(),
+        ))
+        .await?;
+    let finished_at = unix_now();
+
+    handle.close();
+    let (mut socket, mut request_bytes) = connection.into_io().await?;
+    socket.read_to_end(&mut request_bytes).await?;
+    let request: AttestationRequest =
+        bincode::deserialize(&request_bytes).context("decoding attestation request")?;
+
+    let att_config = attestation_config(policy)?;
+
+    let CertBinding::V1_2(binding) = tls_transcript.certificate_binding() else {
+        return Err(anyhow!("unsupported TLS certificate binding version"));
+    };
+    if let Some(cr) = client_random {
+        // Belt and braces: the follower already enforced it.
+        anyhow::ensure!(
+            binding.client_random == cr,
+            "session used another TLS client random than the admitted one"
+        );
+    }
+
+    let mut builder = Attestation::builder(&att_config).accept_request(request)?;
+    builder
+        .connection_info(ConnectionInfo {
+            time: tls_transcript.time(),
+            version: tls_transcript.version(),
+            transcript_length: TranscriptLength {
+                sent: app_data_len(tls_transcript.sent()),
+                received: app_data_len(tls_transcript.recv()),
+            },
+        })
+        .server_ephemeral_key(binding.server_ephemeral_key.clone())
+        .transcript_commitments(transcript_commitments);
+    if let Some(g) = guard {
+        for ext in g.extensions(finished_at)? {
+            builder.extension(ext);
         }
     }
-    let _driver_guard = AbortOnDrop(driver_task.abort_handle());
+    let attestation = builder.build(&signing_provider(policy)?)?;
+    if let (Some(g), Some(log)) = (guard, log) {
+        // v1.5: the next step chains to this attestation; log its hash
+        // before the prover gets it.
+        let hash = super::session_label::attestation_hash(&attestation)?;
+        let (label, step) = (g.start.label(), g.step_index());
+        tokio::task::spawn_blocking(move || log.record_attestation(&label, step, &hash))
+            .await
+            .context("session log task")??;
+    }
 
+    if host_use.is_some() {
+        let r = receipt.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        socket
+            .write_all(&super::replay::receipt_trailer(r.as_ref())?)
+            .await?;
+    }
+    socket.write_all(&bincode::serialize(&attestation)?).await?;
+    socket.close().await?;
+    debug!("attestation issued");
+    Ok(())
+}
+
+/// The v1.4 receipt, filled in by the MPC-TLS follower's server data hook.
+type SharedReceipt = Arc<Mutex<Option<super::session_label::client_acks::ClientRandomReceipt>>>;
+
+/// Runs the verifier until the prover has proven its commitments.
+async fn verify(
+    handle: &mut SessionHandle,
+    policy: &NotaryPolicy,
+    client_random: Option<[u8; 32]>,
+    host_use: Option<Arc<super::replay::HostUseSession>>,
+    receipt: SharedReceipt,
+) -> Result<(TlsTranscript, Vec<TranscriptCommitment>)> {
     let verifier_config = VerifierConfig::builder()
         .root_store(policy.root_store.clone())
         .build()?;
@@ -196,22 +301,26 @@ async fn notarize_inner<S: NotaryIo>(
             // that reached no server data is refused at the close): a session
             // that fails before the reply has no receipt.
             let check = policy.replay_cache.clone().map(|c| {
-                tlsn::verifier::ClientRandomCheck(std::sync::Arc::new(move |cr: &[u8; 32]| {
+                tlsn::verifier::ClientRandomCheck(Arc::new(move |cr: &[u8; 32]| {
                     c.check_in_async(cr)
                 }))
             });
+            let receipt_signer = match &host_use {
+                Some(_) => Some(Arc::new(super::session_label::SessionSigner::new(
+                    &policy.signing_key,
+                )?)),
+                None => None,
+            };
             let server_data = match (&policy.replay_cache, &host_use, &receipt_signer) {
                 (Some(c), Some(u), Some(k)) => {
                     let (c, u, k, slot) = (c.clone(), u.clone(), k.clone(), receipt.clone());
-                    Some(tlsn::verifier::ServerDataHook(std::sync::Arc::new(
-                        move || {
-                            let r = super::replay::ReplayCache::blocking(|| {
-                                c.add_receipt(&u.client_random, |t| u.sign_receipt(&k, t))
-                            })?;
-                            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
-                            Ok(())
-                        },
-                    )))
+                    Some(tlsn::verifier::ServerDataHook(Arc::new(move || {
+                        let r = super::replay::ReplayCache::blocking(|| {
+                            c.add_receipt(&u.client_random, |t| u.sign_receipt(&k, t))
+                        })?;
+                        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+                        Ok(())
+                    })))
                 }
                 _ => None,
             };
@@ -234,38 +343,22 @@ async fn notarize_inner<S: NotaryIo>(
         }
     };
 
-    let (
-        VerifierOutput {
-            transcript_commitments,
-            ..
-        },
-        verifier,
-    ) = verifier.verify().await?.accept().await?;
-
+    let (output, verifier) = verifier.verify().await?.accept().await?;
     let tls_transcript = verifier.tls_transcript().clone();
     verifier.close().await?;
-    let finished_at = unix_now();
+    Ok((tls_transcript, output.transcript_commitments))
+}
 
-    let app_data_len = |records: &[tlsn::transcript::Record]| -> u32 {
-        records
-            .iter()
-            .filter(|r| matches!(r.typ, ContentType::ApplicationData))
-            .map(|r| r.ciphertext.len())
-            .sum::<usize>() as u32
-    };
-    let sent_len = app_data_len(tls_transcript.sent());
-    let recv_len = app_data_len(tls_transcript.recv());
+fn app_data_len(records: &[Record]) -> u32 {
+    records
+        .iter()
+        .filter(|r| matches!(r.typ, ContentType::ApplicationData))
+        .map(|r| r.ciphertext.len())
+        .sum::<usize>() as u32
+}
 
-    handle.close();
-    let mut socket = driver_task
-        .await
-        .context("notary session driver panicked")??;
-
-    let mut request_bytes = Vec::new();
-    socket.read_to_end(&mut request_bytes).await?;
-    let request: AttestationRequest =
-        bincode::deserialize(&request_bytes).context("decoding attestation request")?;
-
+/// The policy's key, for each signature algorithm it accepts.
+fn signing_provider(policy: &NotaryPolicy) -> Result<CryptoProvider> {
     let mut provider = CryptoProvider::default();
     for sig in &policy.signatures {
         match sig {
@@ -275,57 +368,7 @@ async fn notarize_inner<S: NotaryIo>(
             }
         };
     }
-    let att_config = attestation_config(policy)?;
-
-    let CertBinding::V1_2(binding) = tls_transcript.certificate_binding() else {
-        return Err(anyhow!("unsupported TLS certificate binding version"));
-    };
-    if let Some(cr) = client_random {
-        // Belt and braces: the follower already enforced it.
-        anyhow::ensure!(
-            binding.client_random == cr,
-            "session used another TLS client random than the admitted one"
-        );
-    }
-
-    let mut builder = Attestation::builder(&att_config).accept_request(request)?;
-    builder
-        .connection_info(ConnectionInfo {
-            time: tls_transcript.time(),
-            version: tls_transcript.version(),
-            transcript_length: TranscriptLength {
-                sent: sent_len,
-                received: recv_len,
-            },
-        })
-        .server_ephemeral_key(binding.server_ephemeral_key.clone())
-        .transcript_commitments(transcript_commitments);
-    if let Some(g) = guard {
-        for ext in g.extensions(finished_at)? {
-            builder.extension(ext);
-        }
-    }
-    let attestation = builder.build(&provider)?;
-    if let (Some(g), Some(log)) = (guard, log) {
-        // v1.5: the next step chains to this attestation; log its hash
-        // before the prover gets it.
-        let hash = super::session_label::attestation_hash(&attestation)?;
-        let (label, step) = (g.start.label(), g.step_index());
-        tokio::task::spawn_blocking(move || log.record_attestation(&label, step, &hash))
-            .await
-            .context("session log task")??;
-    }
-
-    if host_use.is_some() {
-        let r = receipt.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        socket
-            .write_all(&super::replay::receipt_trailer(r.as_ref())?)
-            .await?;
-    }
-    socket.write_all(&bincode::serialize(&attestation)?).await?;
-    socket.close().await?;
-    debug!("attestation issued");
-    Ok(())
+    Ok(provider)
 }
 
 #[cfg(test)]
@@ -343,6 +386,8 @@ mod tests {
             signatures: vec![NotarySignature::Secp256k1Eth],
             root_store: RootCertStore::empty(),
             replay_cache: None,
+            max_streams: DEFAULT_MAX_STREAMS,
+            session_timeout: DEFAULT_SESSION_TIMEOUT,
         };
         let config = attestation_config(&policy).unwrap();
         let request = |extensions: serde_json::Value| -> AttestationRequest {

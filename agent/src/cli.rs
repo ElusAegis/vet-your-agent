@@ -125,6 +125,11 @@ pub struct AgentArgs {
     #[arg(long = "rpc-url", env = "GUARD_RPC_URL")]
     pub rpc_url: Option<String>,
 
+    /// GUARD: block of the current price; look-backs count from it (needs a
+    /// [market] section, overrides its anchor_block; default: the freshness block)
+    #[arg(long = "market-block", env = "GUARD_MARKET_BLOCK")]
+    pub market_block: Option<u64>,
+
     /// GUARD (offline): freshness block number
     #[arg(long = "block-number", requires_all = ["block_hash", "block_timestamp"])]
     pub block_number: Option<u64>,

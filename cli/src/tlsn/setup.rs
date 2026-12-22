@@ -1,4 +1,7 @@
-use super::notary::{notarize, NotaryPolicy, NotarySignature};
+pub use super::connection::PeerConnection;
+use super::notary::{
+    notarize, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
+};
 use super::roots::{extra_root_certs, root_store};
 use super::session_label::client_acks::ClientAckBundle;
 use super::session_label::drand::QUICKNET_PERIOD;
@@ -30,7 +33,7 @@ use tracing::{debug, info};
 pub struct ProverSession {
     pub prover_task: JoinHandle<tlsn::Result<Prover<state::Committed>>>,
     pub handle: SessionHandle,
-    pub driver_task: JoinHandle<tlsn::Result<BoxedNotaryIo>>,
+    pub connection: PeerConnection<BoxedNotaryIo>,
     pub server_name: String,
     pub signature: NotarySignature,
     /// The notary's signed SessionStart, when a GUARD label was admitted
@@ -133,32 +136,31 @@ pub async fn setup_tls_via(
     };
     let session = Session::new(notary_io);
     let (driver, mut handle) = session.split();
-    let driver_task = tokio::spawn(driver);
+    let mut connection = PeerConnection::new("notary", tokio::spawn(driver));
 
     let new_prover = handle.new_prover(ProverConfig::builder().build()?)?;
-    let prover = match (&session_start, &client_acks) {
+    // The TLS client random, `None` for tlsn's own.
+    let client_random = match (&session_start, &client_acks) {
         // v1.5: a later step of the slot, with the step's client random.
-        (Some(_), _) if step_start.is_some() => {
-            let cr = step_start.as_ref().expect("checked").client_random;
-            new_prover.commit_with_client_random(mpc_config, cr).await
-        }
+        (Some(_), _) if step_start.is_some() => step_start.as_ref().map(|s| s.client_random),
         // v1.2: the ClientHello random is the notary's (vendored tlsn patch);
         // the notary refuses any other.
-        (Some(start), _) => {
-            new_prover
-                .commit_with_client_random(mpc_config, start.checked_entropy()?.client_random)
-                .await
-        }
+        (Some(start), _) => Some(start.checked_entropy()?.client_random),
         // v1.4: the host's, derived from drand and every target's ack; a
         // plain notary takes it (with its replay cache, at most once).
-        (None, Some(b)) => {
-            new_prover
-                .commit_with_client_random(mpc_config, b.client_random)
-                .await
-        }
-        (None, None) => new_prover.commit(mpc_config).await,
-    }
-    .map_err(|e| notary_setup_error(nc, e.into()))?;
+        (None, Some(b)) => Some(b.client_random),
+        (None, None) => None,
+    };
+    let commit = async {
+        Ok(match client_random {
+            Some(cr) => new_prover.commit_with_client_random(mpc_config, cr).await?,
+            None => new_prover.commit(mpc_config).await?,
+        })
+    };
+    let prover = connection
+        .run(commit)
+        .await
+        .map_err(|e| notary_setup_error(nc, e))?;
     debug!("Prover setup complete!");
 
     // Open a socket to the application server.
@@ -184,7 +186,7 @@ pub async fn setup_tls_via(
         ProverSession {
             prover_task,
             handle,
-            driver_task,
+            connection,
             server_name: domain.to_string(),
             signature: nc.signature,
             session_start,
@@ -559,6 +561,8 @@ fn setup_ephemeral_notary(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
         signatures: vec![NotarySignature::Secp256k1, NotarySignature::Secp256k1Eth],
         root_store: root_store()?,
         replay_cache: None,
+        max_streams: DEFAULT_MAX_STREAMS,
+        session_timeout: DEFAULT_SESSION_TIMEOUT,
     };
 
     tokio::spawn(async move {

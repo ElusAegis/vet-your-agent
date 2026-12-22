@@ -14,6 +14,8 @@ pub struct Config {
     pub cert_path: String,
     pub key_path: String,
     pub guard_policy: GuardPolicy,
+    /// Answer the completion routes with chunked bodies.
+    pub chunked: bool,
 }
 
 impl Config {
@@ -26,6 +28,7 @@ impl Config {
     /// Optional:
     /// - `MODEL_API_PORT`: Port to bind to (default: 3000)
     /// - `MODEL_API_KEY`: API key for authentication (if set, enables auth)
+    /// - `MODEL_SERVER_CHUNKED`: `1` answers completions with chunked bodies
     pub fn from_env() -> anyhow::Result<Self> {
         dotenvy::dotenv().ok();
 
@@ -46,7 +49,10 @@ impl Config {
         let guard_policy =
             GuardPolicy::parse(&env::var("MODEL_SERVER_GUARD_POLICY").unwrap_or_default())?;
 
+        let chunked = env::var("MODEL_SERVER_CHUNKED").is_ok_and(|v| v == "1");
+
         Ok(Self {
+            chunked,
             guard_policy,
             bind_addr,
             api_key,

@@ -34,12 +34,17 @@ room.
 4. **Inputs.** Portfolio (simulated state file, or ERC-20 `balanceOf(account)`
    via RPC) and the enabled tools: `coingecko` prices (direct, or through the
    attestation/TEE proxy with `tools.attestation = "proxy"`), `polymarket`
-   markets. Prices from the price tool override the configured fallbacks.
+   markets. Prices from the price tool override the configured fallbacks. With
+   a `[market]` section the prices come from a Uniswap v3 pool instead (see
+   "Prices from a Uniswap v3 pool"). With `rpc` balances the menu starts from
+   the exact raw balance, so a 100% trade never asks for more than the account
+   holds.
 5. **Menu.** Every ordered pair of configured assets x `fractions_bps` of the
-   input balance becomes one complete intent on the mock DEX (below). Only
+   input balance becomes one complete intent on `guard.venue` (below). Only
    candidates whose `(target, selector)` is in `aid.actions.calls` (or, for an
    AID without `calls`, whose target is in `aid.actions.targets`) are offered;
-   the agent refuses to start if `swap` on `guard.target` is not permitted.
+   the agent refuses to start if the venue's swap function on `guard.target` is
+   not permitted.
    With `aid.actions.swapPolicy` (below) the menu is further limited to the
    policy's tokens, sizes and slippage, and a `[guard]` menu that asks for
    more is refused at startup. No candidate ever has `minOut = 0`.
@@ -60,7 +65,8 @@ room.
    providers). The agent then verifies its own presentation and checks it as
    the attester will: key, server name, exactly one request (its
    `content-length` is the rest of the sent bytes), body shape and values,
-   redaction, session time.
+   redaction, exactly one well-formed response, session time. The response may
+   be chunked (api.anthropic.com always is); the chunk framing is disclosed too.
 8. **Envelope.** The reply must contain exactly one ```` ```guard ```` block
    with `{"intent": {...}}` or `{"noAction": true, "reason": ...}`. An intent
    must be byte-for-byte one of the offered candidates and permitted by
@@ -191,6 +197,80 @@ For each candidate: `amountIn = floor(balance_raw * bps / 10000)`;
 Candidates are numbered `a1, a2, ...` in a fixed order (assets in config order,
 then output asset, then fraction), so the same inputs give the same menu.
 
+### Uniswap v3 venue
+
+```toml
+[guard]
+target = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"  # SwapRouter02
+venue = "uniswap-v3"                                   # default: "mock"
+pool_fee = 500                                         # 0.05% pool
+gas_limit = 300000
+```
+
+The calldata is `exactInputSingle` of SwapRouter02:
+
+```solidity
+// (target, selector 0x04e45aaf) in aid.actions.calls. value is always 0.
+function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient,
+    uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) params)
+    external returns (uint256 amountOut);
+```
+
+- `recipient` is `guard.account`. `sqrtPriceLimitX96` is 0, so
+  `amountOutMinimum` is the only price bound.
+- The account must approve the router for each input token.
+- `amountIn`, `minOut`, the AID call check and `swapPolicy` work as for the
+  mock.
+- `minOut` comes from the pool's mid price. `slippage_bps` must cover the pool
+  fee and the price impact, or the swap reverts.
+
+### Prices from a Uniswap v3 pool
+
+```toml
+[market]
+source = "uniswap-v3"
+pool = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"
+base = "WETH"      # symbol in [[portfolio.assets]] that the pool prices
+quote = "USDC"     # numeraire, valued at 1.0
+history_blocks = [300, 1800, 7200, 21600, 50400]
+# anchor_block = 26464163   # default: the freshness block; --market-block overrides
+```
+
+The agent reads `slot0()` with `eth_call` through `guard.rpc_url`. The current
+price is the one at the anchor block. Each `history_blocks` entry is a look-back
+from the anchor. The prices of `base` and `quote` replace any configured
+`price_usd`. The prompt gets one compact table:
+
+```text
+## Market: WETH/USDC (Uniswap v3 pool, block 26464163)
+Price now: 1435.10
+blocks ago | hours ago | price | change to now
+300 | 1.0 | 1431.52 | +0.25%
+```
+
+- A failed read stops the slot. The agent never falls back to a configured
+  price.
+- The pool's `token0()` and `token1()` must be the configured `base` and
+  `quote`, in either order. The assets' configured `decimals` scale the price.
+- `[market]` needs `mode = "guard"` and `guard.rpc_url`. It refuses the
+  `coingecko` tool, which is a second price source.
+- **On a fork**, pass `--market-block <N>` (env `GUARD_MARKET_BLOCK`) with the
+  historical block. Local blocks on top of the fork would shift every look-back.
+- **In a backtest**, set `[tools] enabled = ["portfolio"]`. `polymarket` returns
+  today's data, which the simulated date must not see.
+- `slot0()` is a spot price. One large trade in the same block can move it, so
+  it is not a manipulation-resistant oracle.
+
+### Model settings for a real API
+
+- `claude-haiku-4-5`: `temperature` 0 is accepted and thinking is off.
+- `claude-haiku-5-5`: only `temperature` 1 is accepted, so the AID must say 1.
+  Thinking is on by default and counts towards `maxTokens`: use at least 4096.
+  The agent reads the `text` blocks of the reply and skips `thinking` blocks.
+- The byte budgets grow by themselves: the request budget is at least the
+  message, the system prompt and 4 KiB, and the response budget is at least
+  `7 * maxTokens`. `max_request_kib` and `max_response_kib` only raise them.
+
 ### The prompt's candidate lines
 
 ```text
@@ -222,6 +302,8 @@ missing `temperature`/`max_tokens`, more than one user message, a
 | `presentations` | the one presentation file, relative to the manifest's directory |
 | `guardBlock`, `envelope` | the block's text as the model wrote it, and its decoding |
 | `chosenCandidate`, `candidates` | menu bookkeeping (only permitted candidates are listed) |
+| `market` | with `[market]`: `source`, `pool`, `base`, `quote`, `anchorBlock`, `price`, and `history` (`blocksAgo`, `block`, `hoursAgo`, `price`, `changeToNowPct`); otherwise null |
+| `usage` | the API's `usage` object from the disclosed response (`input_tokens`, `output_tokens`, ...); null if the response has none |
 | `portfolioBefore`, `portfolioAfter`, `modelReply`, `createdAt` | inputs and effect |
 | `trace` | trace v1 only: `planHash`, `blockNumber`, `traceHead`, `memRootPrev`, `memoryWritten`, `newMemory`, `memRootNew`, the outcome's `inputCommitment`, and the bundle file (`trace-bundle.json`) |
 
@@ -243,8 +325,14 @@ Not fixed here, and worth stating plainly:
   chose from them, not that they are true or complete; a host can offer a
   biased menu or skewed prices. Only a tool proof (TEE proxy or TLSNotary for
   the data source) that the attester checks would bind them.
+- **`[market]` does not change that.** An honest agent reads the price from the
+  pool, but the host still writes it into the prompt, and the host chooses the
+  RPC endpoint. The presentation does not prove the price. The table names the
+  block, so a verifier with an archive node can recompute every price, but the
+  attester does not do this today.
 - **The price source.** `minOut` is computed from prices the host supplies
-  (configured fallbacks or a price tool), unless a tool proof that the
+  (configured fallbacks, a price tool or the `[market]` pool read), unless a
+  tool proof that the
   attester checks binds them. With `actions.swapPolicy` the token set, the
   size and the slippage are bounded, but a host who skews the price can still
   push `minOut` below a fair quote. The on-chain bound `minOut >=
@@ -417,9 +505,17 @@ feed.
   preamble read each have `--handshake-timeout-ms` (default 10 s), so idle
   connections are dropped and free their slot. Raise the process's
   file-descriptor limit above `--max-connections` plus the feed's 64.
+  An admitted session that takes longer than `--session-timeout-secs`
+  (default 900) fails and frees its connection. A session also fails, and
+  frees its connection, as soon as the prover's connection is lost. Either
+  way the slot stays spent.
   Only an empty `0x` result or a revert of `sessionPolicy()` means "not a
   GuardAccount" (cached); malformed data and other RPC errors are refused
   and not cached.
+- **Streams.** A session accepts at most `--max-streams` (default 3072,
+  512 to 4096) live streams; one more ends it. The prover does not wait for
+  the notary while it proves, so a notary under load holds up to about 2350
+  streams at once, for any transcript size. Each stream can buffer 256 KiB.
 - **Stale-cache stranding.** The policy cache (`--session-policy-ttl-ms`,
   default 3 s) can strand an account for up to that long: after the root
   replaces its sessionHost the OLD host is still admitted and the NEW one

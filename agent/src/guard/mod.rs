@@ -7,8 +7,9 @@
 //!    a freshness block (RPC `latest`, or given offline), picks `notBefore` /
 //!    `deadline` within the AID's freshness bounds and builds the
 //!    `GUARD-CONTEXT` line (`... blockNumber=<n> inputCommitment=<keccak256(abi.encode(n, hash))>`);
-//! 2. loads the portfolio and runs the enabled tools (prices, markets);
-//! 3. enumerates the permitted swaps on the mock DEX as complete intents,
+//! 2. loads the portfolio, reads the pool prices (`[market]`) and runs the
+//!    enabled tools (prices, markets);
+//! 3. enumerates the permitted swaps on the configured venue as complete intents,
 //!    keeping only `(target, selector)` pairs in `aid.actions.calls`;
 //! 4. sends one request in one TLS session: `system` = the AID's exact system
 //!    prompt, `model`, `temperature`, `max_tokens` from the AID, and exactly
@@ -25,12 +26,11 @@ pub mod context;
 pub mod envelope;
 pub mod eth;
 pub mod fetchloop;
+pub mod market;
 pub mod request;
 pub mod trace;
 
-use crate::guard::actions::{
-    build_menu, check_menu_params, Asset, Candidate, MenuParams, SWAP_SIGNATURE,
-};
+use crate::guard::actions::{build_menu, check_menu_params, Asset, Candidate, MenuParams, Venue};
 use crate::guard::aid::{sha256_hex, Aid};
 use crate::guard::context::{
     check_chain_id, check_session_time, fetch_block, fetch_latest_block, fetch_next_slot,
@@ -38,7 +38,8 @@ use crate::guard::context::{
 };
 use crate::guard::envelope::Envelope;
 use crate::guard::eth::{hex0x, selector, Address};
-use crate::guard::request::{presentation_problems, ApiShape};
+use crate::guard::market::{Market, MarketData};
+use crate::guard::request::{presentation_problems, response_usage, ApiShape};
 use crate::guard::trace::{HostText, MemoryStore, TraceInputs, TraceOutcome, TracePlan};
 use crate::portfolio::PortfolioState;
 use crate::settings::Settings;
@@ -115,6 +116,8 @@ struct Run<'a> {
     model_id: String,
     assets: Vec<Asset>,
     menu: MenuParams,
+    /// `[market]`, when configured.
+    market: Option<Market>,
     out_dir: PathBuf,
     /// After a failed run, how long to wait before re-polling the feed
     /// ([`REPLY_TIMEOUT`]; shorter in tests).
@@ -235,6 +238,17 @@ pub fn print_plan(s: &Settings) -> Result<()> {
     d["aidHash"] = json!(aid.hash_hex());
     println!("{}", serde_json::to_string_pretty(&d)?);
     Ok(())
+}
+
+/// The checked `[market]`, if configured. Refuses a second price source.
+fn market(s: &Settings, assets: &[Asset]) -> Result<Option<Market>> {
+    let Some(cfg) = &s.market else {
+        return Ok(None);
+    };
+    if s.has_tool("coingecko") {
+        bail!("[market] and the coingecko tool both set prices; remove coingecko from [tools] enabled");
+    }
+    Market::from_config(cfg, s.guard.rpc_url.as_deref(), assets).map(Some)
 }
 
 /// Refuse the public test notary unless explicitly allowed (spec v1.1 rule 9).
@@ -408,10 +422,13 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         .as_ref()
         .is_some_and(|t| t.host_text == HostText::None);
     let target = Address::parse(required(&g.target, "target")?)?;
-    if !fixed_prompt && !aid.allows_call(&target, selector(SWAP_SIGNATURE)) {
+    let account = Address::parse(required(&g.account, "account")?)?;
+    let venue = Venue::from_config(g.venue.as_deref(), g.pool_fee, account)?;
+    let signature = venue.signature();
+    if !fixed_prompt && !aid.allows_call(&target, selector(signature)) {
         bail!(
-            "aid.actions does not permit {SWAP_SIGNATURE} (selector {}) on target {}",
-            hex0x(&selector(SWAP_SIGNATURE)),
+            "aid.actions does not permit {signature} (selector {}) on target {}",
+            hex0x(&selector(signature)),
             target.to_hex()
         );
     }
@@ -441,9 +458,11 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         aid_path,
         system_prompt,
         model_id,
+        market: market(s, &assets)?,
         assets,
         menu: MenuParams {
             target,
+            venue,
             gas_limit: g.gas_limit.unwrap_or(200_000),
             fractions_bps: g.fractions_bps.clone().unwrap_or_else(|| vec![2500, 5000]),
             slippage_bps: g.slippage_bps.unwrap_or(100),
@@ -491,7 +510,6 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
     if run.aid.doc.notary_keys.is_empty() {
         warn!("aid.notaryKeys is empty: no attester will accept these presentations");
     }
-    let account = Address::parse(required(&g.account, "account")?)?;
     if let Some(url) = &g.rpc_url {
         check_chain_id(url, *required(&g.chain_id, "chain_id")?).await?;
     }
@@ -704,6 +722,13 @@ impl Run<'_> {
 
         // Portfolio + tools
         let mut portfolio = s.portfolio.load(&s.assets).await?;
+        let market = match &self.market {
+            Some(m) => Some(m.read(ctx.block.number).await?),
+            None => None,
+        };
+        if let Some(m) = &market {
+            m.apply(&mut portfolio);
+        }
         let mut outputs = Vec::new();
         for tool in tools.iter().filter(|_| !self.fixed_prompt) {
             info!("  Fetching {}...", tool.name());
@@ -774,7 +799,7 @@ impl Run<'_> {
             Some(p) => {
                 build_traced_user_message(&ctx, &p.rendered, p.max_memory_bytes, &candidates)
             }
-            None => build_user_message(&ctx, &outputs, &candidates),
+            None => build_user_message(&ctx, market.as_ref(), &outputs, &candidates),
         };
         // Trace v2: how to call fetches and tools.
         let user = match &self.aid.doc.fetch {
@@ -1130,6 +1155,8 @@ impl Run<'_> {
             "candidates": candidates,
             "portfolioBefore": before,
             "portfolioAfter": after,
+            "market": market,
+            "usage": response_usage(&summary.recv),
             "modelReply": reply,
             "createdAt": now(),
         });
@@ -1173,6 +1200,7 @@ impl Run<'_> {
                         "result": st.result,
                         "step": st.notary_step,
                         "ms": st.record.get("ms"),
+                        "usage": st.record.get("usage"),
                     }))
                     .collect::<Vec<_>>());
                 manifest["trace"]["timingsMs"]["loop"] = json!(loop_ms);
@@ -1831,10 +1859,11 @@ fn apply_prices(portfolio: &mut PortfolioState, out: &ToolOutput) {
 /// The first (and only) user message of a slot.
 pub fn build_user_message(
     ctx: &GuardContext,
+    market: Option<&MarketData>,
     outputs: &[ToolOutput],
     menu: &[Candidate],
 ) -> String {
-    build_message(ctx, None, outputs, menu)
+    build_message(ctx, None, market, outputs, menu)
 }
 
 /// Trace v1: the user message with the rendered `GUARD-TRACE` block right
@@ -1846,12 +1875,13 @@ pub fn build_traced_user_message(
     memory_max_bytes: u32,
     menu: &[Candidate],
 ) -> String {
-    build_message(ctx, Some((rendered, memory_max_bytes)), &[], menu)
+    build_message(ctx, Some((rendered, memory_max_bytes)), None, &[], menu)
 }
 
 fn build_message(
     ctx: &GuardContext,
     trace: Option<(&str, u32)>,
+    market: Option<&MarketData>,
     outputs: &[ToolOutput],
     menu: &[Candidate],
 ) -> String {
@@ -1866,6 +1896,10 @@ fn build_message(
         "Decide the action for slot {} (valid from {} until {}).\n\n",
         ctx.slot, ctx.not_before, ctx.deadline
     ));
+    if let Some(market) = market {
+        m.push_str(&market.prompt_section());
+        m.push('\n');
+    }
     for o in outputs {
         m.push_str(&format!("## {} data\n```json\n{}\n```\n\n", o.name, o.data));
     }
@@ -2104,7 +2138,7 @@ mod tests {
             data: "{}".into(),
             fetch_time_ms: 0,
         };
-        let plain = build_user_message(&ctx, std::slice::from_ref(&out), &[]);
+        let plain = build_user_message(&ctx, None, std::slice::from_ref(&out), &[]);
         assert!(plain.contains("## coingecko data"));
         assert!(!plain.contains("GUARD-TRACE") && !plain.contains("\"memory\""));
         ctx.input_commitment = hex0x(&[0x33; 32]);

@@ -1,4 +1,4 @@
-use super::disclosure::{full_disclosure_ranges, Disclosure};
+use super::disclosure::{commit_selective, full_disclosure_ranges, parse_transcript, Disclosure};
 use super::session_label::{
     eth_address, hex0x, SessionExtension, SessionStart, StepExtension, StepStart, EXTENSION_ID,
     STEP_EXTENSION_ID,
@@ -13,7 +13,6 @@ use tlsn::connection::{CertBinding, HandshakeData, ServerName};
 use tlsn::hash::HashAlgId;
 use tlsn::prover::ProverOutput;
 use tlsn::transcript::{TranscriptCommitConfig, TranscriptCommitmentKind};
-use tlsn_formats::http::{DefaultHttpCommitter, HttpCommit, HttpTranscript};
 use tracing::{debug, trace};
 
 /// Commit to the transcript, close the MPC session and obtain a signed
@@ -59,7 +58,7 @@ async fn notarise_with(
     let ProverSession {
         prover_task,
         handle,
-        driver_task,
+        mut connection,
         server_name,
         signature,
         session_start,
@@ -68,11 +67,13 @@ async fn notarise_with(
         expect_receipt,
         receipt_dir,
     } = session;
-    let mut prover = prover_task.await.context("prover task panicked")??;
+    let mut prover = connection
+        .run(async { Ok(prover_task.await.context("prover task panicked")??) })
+        .await?;
 
     // HttpTranscript is !Send, so keep it out of scope across awaits.
     let transcript_commit = {
-        let transcript = HttpTranscript::parse(prover.transcript())?;
+        let transcript = parse_transcript(prover.transcript())?;
         if let Some(body) = transcript.responses.first().and_then(|r| r.body.as_ref()) {
             trace!(
                 "Response body: {}",
@@ -84,9 +85,7 @@ async fn notarise_with(
         match disclosure {
             // Commit to request/response parts separately (headers, bodies, ...).
             // See https://docs.tlsnotary.org/protocol/commit_strategy.html
-            Disclosure::Selective => {
-                DefaultHttpCommitter::default().commit_transcript(&mut builder, &transcript)?;
-            }
+            Disclosure::Selective => commit_selective(&mut builder, &transcript)?,
             // Commit to exactly the ranges that will be revealed, with SHA-256
             // plaintext hashes: the EVM has a SHA-256 precompile, so a
             // contract can open these commitments (guard TlsnVerifier; tlsn's
@@ -141,7 +140,9 @@ async fn notarise_with(
         transcript_commitments,
         transcript_secrets,
         ..
-    } = prover.prove(&prove_config).await?;
+    } = connection
+        .run(async { Ok(prover.prove(&prove_config).await?) })
+        .await?;
 
     let prover_transcript = prover.transcript().clone();
     let tls_transcript = prover.tls_transcript().clone();
@@ -196,12 +197,11 @@ async fn notarise_with(
 
     // Close the MPC session and reclaim the raw notary connection.
     handle.close();
-    let mut socket = driver_task.await.context("session driver panicked")??;
+    let (mut socket, mut reply) = connection.into_io().await?;
 
     socket.write_all(&bincode::serialize(&request)?).await?;
     socket.close().await?;
 
-    let mut reply = Vec::new();
     socket.read_to_end(&mut reply).await?;
     // v1.4 host-use sessions: the notary's receipt comes first.
     let attestation_bytes = if expect_receipt {

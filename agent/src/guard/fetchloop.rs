@@ -27,7 +27,7 @@
 
 use super::context::{check_session_time, GuardContext};
 use super::eth::{hex0x, keccak256, Address};
-use super::request::conversation_presentation_problems;
+use super::request::{conversation_presentation_problems, response_usage};
 use super::trace::{step_hash, tool_id};
 use super::{OneShot, Run};
 use ai_passport::fetch::{
@@ -1232,7 +1232,7 @@ impl Run<'_> {
                 input_hash: ih,
                 output_hash: oh,
                 notary_step: Some(n),
-                record: json!({"presentation": step_file(n), "ms": ms}),
+                record: json!({"presentation": step_file(n), "ms": ms, "usage": response_usage(&sum.recv)}),
             });
             prev_att = sum.attestation_hash;
             notarised += 1;

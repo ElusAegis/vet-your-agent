@@ -3031,6 +3031,7 @@ dependencies = [
  "axum",
  "axum-server",
  "dotenvy",
+ "futures",
  "rand 0.9.4",
  "regex",
  "rustls",

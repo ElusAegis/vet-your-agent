@@ -13,7 +13,9 @@
 //! - re-admitting step 1 is refused.
 
 use ai_passport::fetch::{notarised_get, parse_https_url, request_bytes, Extractor};
-use ai_passport::notary::{notarize_guard, NotaryPolicy, NotarySignature};
+use ai_passport::notary::{
+    notarize_guard, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
+};
 use ai_passport::session_label::drand::LOCAL_TEST_SECRET;
 use ai_passport::session_label::{
     derive_step_client_random, unix_now, AccountState, Admission, BeaconSource, ChainView,
@@ -155,6 +157,8 @@ async fn fetch_steps_chain_through_mpc_tls() {
             roots: vec![CertificateDer(CA_CERT_DER.to_vec())],
         },
         replay_cache: None,
+        max_streams: DEFAULT_MAX_STREAMS,
+        session_timeout: DEFAULT_SESSION_TIMEOUT,
     };
 
     // The notary, as `notary --session-log` serves each connection.

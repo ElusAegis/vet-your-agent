@@ -254,6 +254,13 @@ test fixture key** (`notary/notary/notary.key`) instead; anyone can forge
 attestations with it, so use it only for local tests. The in-process
 `ephemeral` notary of `ai-passport prove` also uses a public test key.
 
+| Flag | Env | Default | Description |
+|------|-----|---------|-------------|
+| `--max-streams` | `NOTARY_MAX_STREAMS` | `3072` | Live streams per session (512 to 4096); one more ends the session |
+| `--session-timeout-secs` | `NOTARY_SESSION_TIMEOUT_SECS` | `900` | Longest session; an interactive `tls-single` chat is one session |
+
+`notary --help` lists every flag.
+
 ### Mock Model Server
 
 For testing without real API credentials. It serves `GET /v1/models`,
@@ -270,6 +277,9 @@ carries a `GUARD-CONTEXT` line gets a deterministic ```` ```guard ```` block
 `candidate:<id>`), so the agent's GUARD mode runs offline. Such a request must
 have the GUARD v1.1 shape (only `model`, `system`, `messages`, `max_tokens`,
 `temperature`, `stream: false`; one user message), or the mock answers 400.
+
+`MODEL_SERVER_CHUNKED=1` makes both completion routes answer with
+`transfer-encoding: chunked` (at least 3 chunks), as api.anthropic.com does.
 
 ---
 

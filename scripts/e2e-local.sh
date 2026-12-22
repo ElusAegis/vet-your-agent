@@ -3,6 +3,7 @@
 # prove + verify with every TLSNotary mode. No API keys or secrets needed.
 #
 #   scripts/e2e-local.sh [BIN_DIR]     # default: target/release
+#   MODEL_SERVER_CHUNKED=1 scripts/e2e-local.sh   # the mock answers in chunks
 set -euo pipefail
 
 BIN_DIR="$(cd "${1:-target/release}" && pwd)"
@@ -186,9 +187,18 @@ check_slot() {
     || { echo "temperature/max_tokens from the AID not in the request"; exit 1; }
   grep -q '^x-api-key: XXXXXXXXXX' "$log" || { echo "API key value not redacted"; exit 1; }
   [ "$(grep -c 'XXX' "$log")" = 1 ] || { echo "more than the API key is undisclosed"; grep -n XXX "$log"; exit 1; }
-  # Disclosed response: headers and the ```guard block.
-  grep -qi '^content-length: ' "$log" && grep -qF '```guard' "$log" \
-    || { echo "response not fully disclosed"; exit 1; }
+  # Disclosed response: headers and the ```guard block, or the chunk framing
+  # up to the terminal chunk (a chunk boundary may split the block).
+  if [ "${MODEL_SERVER_CHUNKED:-0}" = 1 ]; then
+    grep -qi '^transfer-encoding: chunked' "$log" && grep -q $'^0\r$' "$log" \
+      || { echo "chunk framing not disclosed"; exit 1; }
+  else
+    grep -qi '^content-length: ' "$log" && grep -qF '```guard' "$log" \
+      || { echo "response not fully disclosed"; exit 1; }
+  fi
+  # The agent read the disclosed body.
+  jq -e '(.usage.output_tokens > 0) and (.modelReply | contains("```guard"))' "$m" > /dev/null \
+    || { echo "no usage or reply in $m"; exit 1; }
 }
 
 guard_case() {

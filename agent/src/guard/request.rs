@@ -3,6 +3,7 @@
 //! actually discloses, i.e. on what the attester will see.
 
 use super::aid::AidModel;
+use ai_passport::http_response::response_body;
 use ai_passport::PresentationSummary;
 use serde_json::Value;
 use std::ops::Range;
@@ -171,8 +172,17 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// The API's `usage` object from the disclosed response bytes, if it has one.
+pub fn response_usage(recv: &[u8]) -> Option<Value> {
+    let body = response_body(recv).ok()?;
+    let mut response: Value = serde_json::from_slice(&body).ok()?;
+    let usage = response.get_mut("usage")?.take();
+    usage.is_object().then_some(usage)
+}
+
 /// Check a presentation of one GUARD model call: rule 3 (only the auth header
-/// value undisclosed) and rule 2 (exactly one request, of the right shape).
+/// value undisclosed) and rule 2 (exactly one request, of the right shape, and
+/// exactly one response).
 pub fn presentation_problems(
     s: &PresentationSummary,
     auth_headers: &[&str],
@@ -207,6 +217,11 @@ pub fn conversation_presentation_problems(
     let mut p = Vec::new();
     if !undisclosed(&s.recv_disclosed, s.recv.len()).is_empty() {
         p.push("the response is not fully disclosed".into());
+    }
+    if let Err(e) = response_body(&s.recv) {
+        p.push(format!(
+            "the session must hold exactly one well-formed response: {e:#}"
+        ));
     }
     let hidden = undisclosed(&s.sent_disclosed, s.sent.len());
     let head_end = find(&s.sent, b"\r\n\r\n").map(|i| i + 4);
@@ -382,5 +397,35 @@ pub(crate) mod tests {
         // A second request in the session is rejected.
         let twice = format!("{sent}{sent}");
         assert!(!check(&summary(&twice, at..at + 6)).is_empty());
+        // A chunked response is accepted, a truncated or a second one rejected.
+        let respond = |recv: &str| {
+            let mut s = summary(&sent, at..at + 6);
+            s.recv = recv.as_bytes().to_vec();
+            s.recv_disclosed = std::iter::once(0..recv.len()).collect();
+            check(&s)
+        };
+        let chunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        assert_eq!(respond(chunked), Vec::<String>::new());
+        assert!(!respond(chunked.trim_end()).is_empty());
+        assert!(!respond(&chunked.repeat(2)).is_empty());
+    }
+
+    #[test]
+    fn usage_of_a_response() {
+        let recv = |body: &str| format!("HTTP/1.1 200 OK\r\na: b\r\n\r\n{body}").into_bytes();
+        let usage = json!({"input_tokens": 3017, "output_tokens": 412, "service_tier": "standard"});
+        let body = json!({"type": "message", "usage": usage}).to_string();
+        assert_eq!(response_usage(&recv(&body)), Some(usage.clone()));
+        let (a, b) = body.split_at(body.len() / 2);
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+            a.len(),
+            b.len()
+        );
+        assert_eq!(response_usage(chunked.as_bytes()), Some(usage));
+        for none in ["{}", r#"{"usage":null}"#, "[]", "5\r\nhello"] {
+            assert_eq!(response_usage(&recv(none)), None, "{none}");
+        }
+        assert_eq!(response_usage(b"HTTP/1.1 200 OK\r\n"), None);
     }
 }
