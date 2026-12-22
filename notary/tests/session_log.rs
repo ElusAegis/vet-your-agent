@@ -1496,7 +1496,14 @@ async fn r3_sixteen_self_made_slots_take_the_reserve() {
         &dir.join("s.jsonl"),
         &dir.join("notary.out"),
         &rpc.url,
-        &["--max-connections-per-ip", "32"],
+        // A stranger with many addresses (audit recheck 3, O-1: one address
+        // holds 4 tokens by default).
+        &[
+            "--max-connections-per-ip",
+            "32",
+            "--reserved-connections-per-ip",
+            "32",
+        ],
     )
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1610,5 +1617,89 @@ async fn r3_one_contract_many_slots() {
     // One for the stranger's account, one per victim try.
     let taken = out.matches("takes a connection reserved").count();
     assert!((2..=5).contains(&taken), "{taken} reserved connections");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Audit recheck 3, O-1 (was round 4's PoC, which printed the attack): ONE
+/// address, 32 contracts whose nextSlot() grows by itself, no idle socket
+/// held. Before the fix every free token was taken once and then renewed by
+/// each contract's next slot, so 24 of 24 honest new slots were refused. Now
+/// one address holds `--reserved-connections-per-ip` (default 4) tokens, so
+/// an honest new slot from another address is admitted every round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_one_ip_refuses_every_new_slot_for_good() {
+    let dir = tmp("poc-r4");
+    let rpc = mock_rpc(good_state(1)).await;
+    let n = start_notary_with(
+        &dir.join("s.jsonl"),
+        &dir.join("notary.out"),
+        &rpc.url,
+        &["--max-connections-per-ip", "32", "--max-step-gap-secs", "3"],
+    )
+    .await;
+    let t0 = Instant::now();
+    let (mut admitted, mut stranger) = (0, 0);
+    let mut refusals = vec![];
+    for round in 0..8u64 {
+        rpc.state.lock().unwrap().next_slot = 1 + round;
+        for i in 0..32u8 {
+            match evil_start(n.port, &evil_label(i, 1 + round)).await {
+                Ok(_) => stranger += 1,
+                Err(e) => println!("  stranger refused: {e:#}"),
+            }
+        }
+        // Its own nextSlot, the account's own host, no socket held by anyone
+        // else: the first try of each round is admitted (a second one is
+        // refused, the label already started).
+        match start_with(n.port, &request(&host(), 1 + round)).await {
+            Ok(_) => {
+                admitted += 1;
+                println!("t={:?} honest slot ADMITTED", t0.elapsed());
+            }
+            Err(e) => refusals.push(format!("round {round}: {e:#}")),
+        }
+        tokio::time::sleep(Duration::from_millis(2700)).await;
+    }
+    println!("honest new slots admitted {admitted}/8; stranger admissions {stranger}");
+    assert_eq!(admitted, 8, "honest new slots refused: {refusals:?}");
+    // The stranger's address holds 4 tokens: 4 slots a round at most.
+    assert!(stranger <= 4 * 8, "{stranger} stranger admissions");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Audit recheck 3, O-2 (was round 4's PoC): a silently lost connection of
+/// the host's own (accepted, then nothing: a dropped network path) held the
+/// slot's one token, so with the shared part full all four retries were
+/// closed at the door. Now a retry replaces a connection on the token that
+/// has waited half a second without being admitted: every retry after the
+/// first (sent 100 ms after the stuck one) gets in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_one_stuck_connection_blocks_the_retries() {
+    let dir = tmp("poc-r4s");
+    let rpc = mock_rpc(good_state(1)).await;
+    let n = start_notary_with(
+        &dir.join("s.jsonl"),
+        &dir.join("notary.out"),
+        &rpc.url,
+        &["--max-connections-per-ip", "32"],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let start = start_with(n.port, &request(&host(), 1)).await.unwrap();
+    let idle = flood(n.port).await;
+    let stuck = connect_from("127.0.0.1", n.port).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let answers = victim_retries(n.port, &start).await;
+    for a in &answers {
+        println!("retry with one stuck connection: {a}");
+    }
+    for a in &answers[1..] {
+        assert!(
+            a.contains("previous step not attested"),
+            "retry kept out by a stuck connection: {answers:?}"
+        );
+    }
+    drop(stuck);
+    drop(idle);
     std::fs::remove_dir_all(&dir).ok();
 }

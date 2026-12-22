@@ -26,7 +26,7 @@ use tracing::{error, info, warn};
 mod doors;
 mod peek;
 use ai_passport::session_label::GuardAdmitted;
-use doors::{Closed, Doors, Pending};
+use doors::{Closed, Doors, Pending, Seat};
 
 /// TLSNotary's public test fixture key, only with `--insecure-test-key`.
 const TEST_KEY_PEM: &str = include_str!("../notary/notary.key");
@@ -212,6 +212,13 @@ struct Args {
     /// free, new slots are refused. The others are shared by everyone
     #[arg(long, env = "NOTARY_RESERVED_CONNECTIONS", default_value_t = 32)]
     reserved_connections: u32,
+
+    /// Reserve tokens one network (an IPv4 address, an IPv6 /64) may take
+    /// for new slots; a token counts there until its slot ends, also after it
+    /// moves to the account's next slot. More new slots from it are refused
+    /// (nothing consumed). Hosts behind one NAT or proxy share it
+    #[arg(long, env = "NOTARY_RESERVED_CONNECTIONS_PER_IP", default_value_t = doors::DEFAULT_TOKENS_PER_NET as u32, value_parser = clap::value_parser!(u32).range(1..))]
+    reserved_connections_per_ip: u32,
 
     /// Connections one peer IP may hold at once; more are closed at once
     #[arg(long, env = "NOTARY_MAX_CONNECTIONS_PER_IP", default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..))]
@@ -501,6 +508,7 @@ async fn main() -> Result<()> {
         args.max_connections as usize,
         reserved as usize,
         args.max_connections_per_ip as usize,
+        args.reserved_connections_per_ip as usize,
         Some(Duration::from_secs(args.max_step_gap_secs)).filter(|g| !g.is_zero()),
     );
     let handshake_timeout = Duration::from_millis(args.handshake_timeout_ms);
@@ -518,7 +526,7 @@ async fn main() -> Result<()> {
         };
         let permit = match doors.enter(peer.ip()) {
             Ok(p) => p,
-            Err(Closed::Full) => {
+            Err(Closed::Full | Closed::NetTokens) => {
                 warn!(
                     "connection limit ({}, {reserved} reserved for running slots) reached: closing {peer}",
                     args.max_connections
@@ -547,6 +555,7 @@ async fn main() -> Result<()> {
         let doors = doors.clone();
         tokio::spawn(async move {
             let on_reserve = permit.reserved;
+            let seat = permit.seat.clone();
             let _permit = permit;
             let ip = peer.ip();
             info!("notarization started for {peer}");
@@ -559,19 +568,33 @@ async fn main() -> Result<()> {
                 doors: &doors,
                 ip,
                 on_reserve,
+                seat: seat.clone(),
             };
-            let res = match acceptor {
-                Some(acceptor) => {
-                    match tokio::time::timeout(handshake_timeout, acceptor.accept(tcp)).await {
-                        Ok(Ok(tls)) => conn.run(tls).await,
-                        Ok(Err(e)) => Err(e.into()),
-                        Err(_) => Err(anyhow::anyhow!(
-                            "TLS handshake timed out after {} ms",
-                            handshake_timeout.as_millis()
-                        )),
+            let work = async move {
+                match acceptor {
+                    Some(acceptor) => {
+                        match tokio::time::timeout(handshake_timeout, acceptor.accept(tcp)).await {
+                            Ok(Ok(tls)) => conn.run(tls).await,
+                            Ok(Err(e)) => Err(e.into()),
+                            Err(_) => Err(anyhow::anyhow!(
+                                "TLS handshake timed out after {} ms",
+                                handshake_timeout.as_millis()
+                            )),
+                        }
                     }
+                    None => conn.run(tcp).await,
                 }
-                None => conn.run(tcp).await,
+            };
+            // On a reserve token: a newer connection from the same address
+            // replaces this one until it is admitted (audit recheck 3, O-2).
+            let res = match seat {
+                Some(seat) => tokio::select! {
+                    r = work => r,
+                    _ = seat.kicked() => Err(anyhow::anyhow!(
+                        "replaced on its reserve token by a newer connection from {ip} before admission"
+                    )),
+                },
+                None => work.await,
             };
             match res {
                 Ok(()) => info!("notarization finished for {peer}"),
@@ -591,6 +614,8 @@ struct Conn<'a> {
     ip: std::net::IpAddr,
     /// The connection entered on a running slot's reserve token.
     on_reserve: bool,
+    /// Its place on that token, marked on admission.
+    seat: Option<Arc<Seat>>,
 }
 
 impl Conn<'_> {
@@ -614,20 +639,30 @@ impl Conn<'_> {
         }
         let pre = peek::read(&mut io, self.timeout).await?;
         let mut pending: Option<Pending> = None;
+        // A new slot whose request fails the cheap checks takes no token: the
+        // admission refuses it as before (audit recheck 3, O-1).
+        let cheap_ok = match &pre.session {
+            Some(Some(r)) => cheap_checks(self.guard.expect("checked above"), r),
+            _ => false,
+        };
         if let Some(request) = &pre.session {
-            let label = request.as_ref().map(|r| r.label().to_string());
             let refusal = if self.on_reserve {
                 Some("the notary is full: a new slot may not use a connection reserved for running slots")
-            } else {
-                match self.doors.hold(self.ip, label.as_deref()) {
+            } else if let (true, Some(r)) = (cheap_ok, request) {
+                match self.doors.hold(self.ip, &r.label().to_string()) {
                     Ok(p) => {
                         pending = Some(p);
                         None
                     }
+                    Err(Closed::NetTokens) => Some(
+                        "the notary is full for this address: it holds its share of the connections reserved for running slots",
+                    ),
                     Err(_) => {
                         Some("the notary is full: no reserved connection is left for a new slot")
                     }
                 }
+            } else {
+                None
             };
             if let Some(why) = refusal {
                 warn!("{why}: refusing {}", self.peer);
@@ -636,7 +671,11 @@ impl Conn<'_> {
             }
         }
         let (doors, ip) = (self.doors.clone(), self.ip);
+        let seat = self.seat.clone();
         let on_admitted = move |a: &GuardAdmitted| {
+            if seat.as_ref().is_some_and(|s| !s.admit()) {
+                warn!("admitted on a reserve token just after a newer connection replaced it");
+            }
             let label = a.start.started.label.to_string();
             match (&a.step, pending) {
                 (None, Some(p)) => p.bind(label),
@@ -654,6 +693,18 @@ impl Conn<'_> {
         )
         .await
     }
+}
+
+/// The checks of a `GRD1` request that need no chain read (the admission
+/// repeats them): this notary's chain, the expiry, the host's signature, a
+/// label not yet started. A request that fails them takes no reserve token.
+fn cheap_checks(adm: &Admission, r: &ai_passport::session_label::SessionRequest) -> bool {
+    let now = ai_passport::session_label::unix_now();
+    r.chain_id == adm.chain_id
+        && r.expiry >= now
+        && r.expiry <= now + ai_passport::session_label::MAX_EXPIRY_AHEAD
+        && r.verify_signature().is_ok()
+        && adm.log.started_at(&r.label()).is_none()
 }
 
 /// With `--session-log`, admit the GRD1 label first (its start, drand round

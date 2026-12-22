@@ -512,9 +512,26 @@ feed.
   most 300 s, or the account's next slot). Its later steps enter on that
   token when the shared part is full, so neither idle sockets nor a
   stranger's self-made slots can shut a running slot's next step out
-  (audit B5, recheck R4). Limits: an IP change until one step is admitted
-  from the new address, a notary restart, IPv6 /64s count as many
-  addresses, and enough self-made slots can refuse new slots (not steps). The prover retries a step whose connection fails before
+  (audit B5, recheck R4). A request takes a token only after the checks that
+  need no chain read pass (chain id, expiry, the host's signature, a label
+  not yet started). One network (an IPv4 address, an IPv6 /64) holds at most
+  `--reserved-connections-per-ip` tokens (default 4), counted there for as
+  long as each is held, also after it moves to the account's next slot, so
+  one address with many cheap contracts cannot take every token (recheck 3,
+  O-1). Once a new slot has been refused for want of a token, an account
+  whose token has passed from slot to slot for 300 s takes a fresh one for
+  its next slot, like everyone else (its running slot keeps the old one
+  until it ends). One connection at a time enters on a token, but a newer
+  one from the same address replaces one that has waited 0.5 s without
+  being admitted, so a hung attempt does not shut out the host's retries
+  (O-2). Limits: an IP change until one step is admitted from the new
+  address; a notary restart; hosts behind one NAT or proxy share its tokens
+  (raise the cap); a stranger with many networks (a /48 is 65,536 /64s) can
+  still take every free token and refuse new slots (not steps), and under
+  that an honest host's next slot may wait until its old token ends; a
+  stranger on the host's own address can close the host's not-yet-admitted
+  connection on the token (the retry closes it back). The prover retries a
+  step whose connection fails before
   the notary answers (4 attempts, 1/2/4 s apart); nothing was consumed.
   Raise the process's file-descriptor limit above `--max-connections` plus
   the feed's 64.
