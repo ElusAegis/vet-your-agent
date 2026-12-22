@@ -214,6 +214,11 @@ pub struct GuardSection {
     /// account's sessionHost secret key (hex) that signs each SessionRequest
     /// (default `GUARD_HOST_KEY`). The key itself never goes in this file.
     pub host_key_env: Option<String>,
+    /// The address the host delivers its slots' evidence from, when it is
+    /// not the sessionHost key's (audit V7-6: checked at start, with
+    /// `rpc_url`, to be a plain key: a smart wallet or an EIP-7702 delegated
+    /// key gets no excuse for a failed delivery, `DeliveryNotDirect`)
+    pub delivery_address: Option<String>,
     /// Trace v1: the TraceVerifier contract (required when the AID has a
     /// `trace` section)
     pub trace_verifier: Option<String>,

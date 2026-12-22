@@ -459,7 +459,13 @@ feed.
 - The agent's GUARD mode sends its label with `[notary] session_label = true`
   or `--notary-session-label` (opt-in: a notary without `--session-log` does
   not understand the preamble). The host key comes from the environment
-  variable named by `[guard] host_key_env` (default `GUARD_HOST_KEY`). It
+  variable named by `[guard] host_key_env` (default `GUARD_HOST_KEY`). With
+  `rpc_url`, the agent refuses to start if the key that delivers the slots'
+  evidence has code (`eth_getCode` not empty: a smart wallet, a contract or
+  an EIP-7702 delegated key): the account excuses a failed delivery only
+  when a plain key sends it as the transaction itself, and reverts it
+  otherwise (`DeliveryNotDirect`; audit V7-6). That key is `[guard]
+  delivery_address` if set, else the sessionHost key's address. It
   checks the `SessionStart` against the presentation (label, host, startedAt,
   signer = notary key) and writes it to `manifest.sessionStart` (`chainId`,
   `account`, `slot`, `host`, `startedAt`, `signature`, `notary`) for a

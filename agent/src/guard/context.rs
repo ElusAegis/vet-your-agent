@@ -368,6 +368,38 @@ pub async fn check_chain_id(url: &str, chain_id: u64) -> Result<()> {
     Ok(())
 }
 
+/// Audit V7-6: the account excuses a failed delivery only when a plain key
+/// sends it as the transaction itself; from a contract, a smart wallet or an
+/// EIP-7702 delegated key the whole transaction reverts
+/// (`DeliveryNotDirect`), so such a host could never show that it delivered.
+/// Refuses `who` at `addr` unless `eth_getCode` is empty.
+pub async fn check_plain_sender(url: &str, who: &str, addr: &[u8; 20]) -> Result<()> {
+    let code = rpc(url, "eth_getCode", json!([hex0x(addr), "latest"])).await?;
+    plain_sender(who, addr, code.as_str().context("eth_getCode")?)
+}
+
+/// [`check_plain_sender`] on the code read.
+pub fn plain_sender(who: &str, addr: &[u8; 20], code: &str) -> Result<()> {
+    let code = code.trim_start_matches("0x").to_ascii_lowercase();
+    if code.is_empty() {
+        return Ok(());
+    }
+    let what = match code.strip_prefix("ef0100") {
+        Some(to) if to.len() == 40 => format!("an EIP-7702 delegated key (delegated to 0x{to})"),
+        _ => format!(
+            "a contract or smart wallet ({} bytes of code)",
+            code.len() / 2
+        ),
+    };
+    bail!(
+        "{who} {} is {what}: the account excuses a failed delivery only when a plain key sends it as the \
+         transaction itself (from any other sender the transaction reverts, DeliveryNotDirect), so this host \
+         could never show that it delivered and every failed trade would be slashed. Use a plain key \
+         (undelegated EOA) for delivery",
+        hex0x(addr)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,5 +551,31 @@ mod tests {
         assert_eq!(decode_u64_word(&u128_word(42)).unwrap(), 42);
         assert!(decode_u64_word(&[]).is_err());
         assert!(decode_u64_word(&[0xff; 32]).is_err());
+    }
+
+    /// Audit V7-6: a plain key passes; a delegated key or a contract is
+    /// refused, with the reason.
+    #[test]
+    fn delivery_needs_a_plain_key() {
+        let a = [0x11; 20];
+        plain_sender("host", &a, "0x").unwrap();
+        plain_sender("host", &a, "").unwrap();
+        let e = plain_sender(
+            "host",
+            &a,
+            "0xef01002222222222222222222222222222222222222222",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("EIP-7702 delegated key"), "{e}");
+        assert!(
+            e.contains("0x2222222222222222222222222222222222222222"),
+            "{e}"
+        );
+        assert!(e.contains("DeliveryNotDirect"), "{e}");
+        let e = plain_sender("delivery_address", &a, "0x6080604052")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("contract or smart wallet (5 bytes"), "{e}");
     }
 }

@@ -33,8 +33,8 @@ pub mod trace;
 use crate::guard::actions::{build_menu, check_menu_params, Asset, Candidate, MenuParams, Venue};
 use crate::guard::aid::{sha256_hex, Aid};
 use crate::guard::context::{
-    check_chain_id, check_session_time, fetch_block, fetch_latest_block, fetch_next_slot,
-    plan_window, Block, GuardContext,
+    check_chain_id, check_plain_sender, check_session_time, fetch_block, fetch_latest_block,
+    fetch_next_slot, plan_window, Block, GuardContext,
 };
 use crate::guard::envelope::Envelope;
 use crate::guard::eth::{hex0x, selector, Address};
@@ -513,8 +513,27 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
     if run.aid.doc.notary_keys.is_empty() {
         warn!("aid.notaryKeys is empty: no attester will accept these presentations");
     }
+    // Audit V7-6: an excuse for a failed delivery needs a plain sending key:
+    // `[guard] delivery_address` if set, else the sessionHost key's address.
+    let sender = match &g.delivery_address {
+        Some(d) => Some((
+            "[guard] delivery_address",
+            Address::parse(d).context("[guard] delivery_address")?.0,
+        )),
+        None => run
+            .host_key
+            .as_ref()
+            .map(|k| ("the sessionHost key", k.address)),
+    };
     if let Some(url) = &g.rpc_url {
         check_chain_id(url, *required(&g.chain_id, "chain_id")?).await?;
+        if let Some((who, addr)) = &sender {
+            check_plain_sender(url, who, addr).await?;
+        }
+    } else if sender.is_some() {
+        warn!(
+            "without rpc_url the delivery key is not checked to be a plain key (DeliveryNotDirect)"
+        );
     }
 
     let mut manifests = Vec::new();
