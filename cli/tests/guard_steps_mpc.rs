@@ -100,8 +100,23 @@ fn check_full(o: &FetchOutcome) {
     assert_eq!(mode & 0o777, 0o600);
 }
 
-/// The HTTPS stand-in: answers every connection's GET with BODY.
-async fn https_server(listener: tokio::net::TcpListener, expect: Vec<u8>) -> Result<()> {
+/// The CoinGecko-shaped answer: BODY with a cookie and a content-length.
+fn ok_response() -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nset-cookie: session=SECRET\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{BODY}",
+        BODY.len()
+    )
+    .into_bytes()
+}
+
+/// The HTTPS stand-in: answers the connections' GETs with `answers` in
+/// order, then with [`ok_response`].
+async fn https_server(
+    listener: tokio::net::TcpListener,
+    expect: Vec<u8>,
+    answers: Vec<Vec<u8>>,
+) -> Result<()> {
+    let mut answers = answers.into_iter();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -125,11 +140,8 @@ async fn https_server(listener: tokio::net::TcpListener, expect: Vec<u8>) -> Res
             req.extend_from_slice(&buf[..n]);
         }
         assert_eq!(req, expect, "the request must be exactly the fixed one");
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nset-cookie: session=SECRET\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{BODY}",
-            BODY.len()
-        );
-        tls.write_all(resp.as_bytes()).await?;
+        let resp = answers.next().unwrap_or_else(ok_response);
+        tls.write_all(&resp).await?;
         tls.shutdown().await?;
     }
 }
@@ -164,97 +176,124 @@ impl BeaconSource for Beacon {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fetch_steps_chain_through_mpc_tls() {
-    let dir = std::env::temp_dir().join(format!("guard-steps-mpc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    // The prover's and the presentation check's root store: the fixture CA.
-    let ca = dir.join("ca.pem");
-    std::fs::write(
-        &ca,
-        format!(
-            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-            b64(CA_CERT_DER)
-        ),
-    )
-    .unwrap();
-    std::env::set_var(ai_passport::notary::EXTRA_ROOT_CA_ENV, &ca);
+/// A notary (as `notary --session-log` serves), an HTTPS stand-in and a label.
+struct Harness {
+    dir: std::path::PathBuf,
+    log: Arc<SessionLog>,
+    label: SessionLabel,
+    host: Arc<SessionSigner>,
+    notary_port: u16,
+    server_port: u16,
+    url: ai_passport::fetch::FetchUrl,
+}
 
-    let notary_key = Arc::new(SessionSigner::new(&NOTARY_KEY).unwrap());
-    let host = Arc::new(SessionSigner::new(&HOST_KEY).unwrap());
-    let log = Arc::new(SessionLog::open(&dir.join("sessions.jsonl"), notary_key.address).unwrap());
-    let adm = Arc::new(Admission::new(
-        log.clone(),
-        notary_key.clone(),
-        Arc::new(StaticChain(AccountState {
-            session_notary: notary_key.address,
-            session_host: host.address,
-            next_slot: 7,
-            ..Default::default()
-        })),
-        31337,
-        Arc::new(Beacon(
-            LocalBeacon::new(&LOCAL_TEST_SECRET, unix_now() - 30, 3).unwrap(),
-        )),
-    ));
-    let policy = NotaryPolicy {
-        max_sent_data: 4096,
-        max_recv_data: 16384,
-        signing_key: NOTARY_KEY,
-        signatures: vec![NotarySignature::Secp256k1Eth],
-        root_store: RootCertStore {
-            roots: vec![CertificateDer(CA_CERT_DER.to_vec())],
-        },
-        replay_cache: None,
-        max_streams: DEFAULT_MAX_STREAMS,
-        session_timeout: DEFAULT_SESSION_TIMEOUT,
-    };
-
-    // The notary, as `notary --session-log` serves each connection.
-    let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let notary_port = nl.local_addr().unwrap().port();
-    let a2 = adm.clone();
-    tokio::spawn(async move {
-        loop {
-            let (tcp, peer) = nl.accept().await.unwrap();
-            let (adm, policy) = (a2.clone(), policy.clone());
-            tokio::spawn(async move {
-                let mut io = tcp.compat();
-                let Ok(admitted) = adm.serve_guard(&mut io, &peer.to_string()).await else {
-                    return;
-                };
-                if let Err(e) = notarize_guard(io, &policy, &admitted, Some(adm.log.clone())).await
-                {
-                    eprintln!("notarize: {e:#}");
-                }
-            });
-        }
-    });
-
-    let url = parse_https_url(&format!(
-        "https://{SERVER_DOMAIN}/api/v3/simple/price?ids=ethereum&vs_currencies=usd"
-    ))
-    .unwrap();
-    let sl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let server_port = sl.local_addr().unwrap().port();
-    tokio::spawn(https_server(sl, request_bytes(&url)));
-
-    let label: SessionLabel = "31337:0x00000000000000000000000000000000000a11ce:7"
-        .parse()
+impl Harness {
+    async fn new(name: &str, answers: Vec<Vec<u8>>) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("guard-steps-mpc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The prover's and the presentation check's root store: the fixture CA
+        // (process-wide, so outside the per-test directory).
+        let ca =
+            std::env::temp_dir().join(format!("guard-steps-mpc-ca-{}.pem", std::process::id()));
+        std::fs::write(
+            &ca,
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                b64(CA_CERT_DER)
+            ),
+        )
         .unwrap();
-    let nc = |step: Option<GuardStep>| -> NotaryConfig {
+        std::env::set_var(ai_passport::notary::EXTRA_ROOT_CA_ENV, &ca);
+
+        let notary_key = Arc::new(SessionSigner::new(&NOTARY_KEY).unwrap());
+        let host = Arc::new(SessionSigner::new(&HOST_KEY).unwrap());
+        let log =
+            Arc::new(SessionLog::open(&dir.join("sessions.jsonl"), notary_key.address).unwrap());
+        let adm = Arc::new(Admission::new(
+            log.clone(),
+            notary_key.clone(),
+            Arc::new(StaticChain(AccountState {
+                session_notary: notary_key.address,
+                session_host: host.address,
+                next_slot: 7,
+                ..Default::default()
+            })),
+            31337,
+            Arc::new(Beacon(
+                LocalBeacon::new(&LOCAL_TEST_SECRET, unix_now() - 30, 3).unwrap(),
+            )),
+        ));
+        let policy = NotaryPolicy {
+            max_sent_data: 4096,
+            max_recv_data: 16384,
+            signing_key: NOTARY_KEY,
+            signatures: vec![NotarySignature::Secp256k1Eth],
+            root_store: RootCertStore {
+                roots: vec![CertificateDer(CA_CERT_DER.to_vec())],
+            },
+            replay_cache: None,
+            max_streams: DEFAULT_MAX_STREAMS,
+            session_timeout: DEFAULT_SESSION_TIMEOUT,
+        };
+
+        // The notary, as `notary --session-log` serves each connection.
+        let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let notary_port = nl.local_addr().unwrap().port();
+        let a2 = adm.clone();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, peer) = nl.accept().await.unwrap();
+                let (adm, policy) = (a2.clone(), policy.clone());
+                tokio::spawn(async move {
+                    let mut io = tcp.compat();
+                    let Ok(admitted) = adm.serve_guard(&mut io, &peer.to_string()).await else {
+                        return;
+                    };
+                    if let Err(e) =
+                        notarize_guard(io, &policy, &admitted, Some(adm.log.clone())).await
+                    {
+                        eprintln!("notarize: {e:#}");
+                    }
+                });
+            }
+        });
+
+        let url = parse_https_url(&format!(
+            "https://{SERVER_DOMAIN}/api/v3/simple/price?ids=ethereum&vs_currencies=usd"
+        ))
+        .unwrap();
+        let sl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_port = sl.local_addr().unwrap().port();
+        tokio::spawn(https_server(sl, request_bytes(&url), answers));
+
+        let label: SessionLabel = "31337:0x00000000000000000000000000000000000a11ce:7"
+            .parse()
+            .unwrap();
+        Harness {
+            dir,
+            log,
+            label,
+            host,
+            notary_port,
+            server_port,
+            url,
+        }
+    }
+
+    fn nc(&self, step: Option<GuardStep>) -> NotaryConfig {
         NotaryConfig::builder()
             .domain("127.0.0.1".to_string())
-            .port(notary_port)
+            .port(self.notary_port)
             .mode(NotaryMode::RemoteNonTLS)
             .max_total_sent(4096)
             .max_total_recv(4096)
             .signature(NotarySignature::Secp256k1Eth)
             .guard_session(Some(GuardSession {
-                label,
-                host_key: host.clone(),
-                start_dir: Some(dir.clone()),
+                label: self.label,
+                host_key: self.host.clone(),
+                start_dir: Some(self.dir.clone()),
                 allow_plaintext: true,
                 drand_chain: None,
                 allow_test_beacon: false,
@@ -264,9 +303,27 @@ async fn fetch_steps_chain_through_mpc_tls() {
             }))
             .build()
             .unwrap()
-    };
+    }
+
+    fn connect(&self) -> Option<(&'static str, u16)> {
+        Some(("127.0.0.1", self.server_port))
+    }
+
+    fn start(&self) -> SessionStart {
+        serde_json::from_slice(
+            &std::fs::read(self.dir.join(self.label.session_start_file())).unwrap(),
+        )
+        .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetch_steps_chain_through_mpc_tls() {
+    let h = Harness::new("chain", vec![]).await;
+    let (dir, log, label, url) = (h.dir.clone(), h.log.clone(), h.label, h.url.clone());
+    let nc = |step| h.nc(step);
     let ex = Extractor::Json("/ethereum/usd".into());
-    let connect = Some(("127.0.0.1", server_port));
+    let connect = h.connect();
 
     // Step 0.
     let t = std::time::Instant::now();
@@ -384,4 +441,131 @@ async fn fetch_steps_chain_through_mpc_tls() {
     .unwrap_err();
     assert!(format!("{e:#}").contains("step already admitted"), "{e:#}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Audit B7: ordinary answers that the strict HTTP parser (or spansy)
+/// refuses are notarised like any other and become error (or ok) steps
+/// through `extract`; with full disclosure only an answer that is not
+/// complete (`check_complete`) is refused, after the TLS session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_responses_are_steps_not_aborts() {
+    let l = |b: &str| format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{b}", b.len());
+    // (name, answer, full, expected: Some((ok, text)) or None = refused)
+    let cases: Vec<(&str, String, bool, Option<(bool, &str)>)> = vec![
+        (
+            "gzip",
+            "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 2\r\n\r\nxx".into(),
+            false,
+            Some((false, "unsupported response: content-encoding")),
+        ),
+        (
+            "http/1.0",
+            "HTTP/1.0 200 OK\r\ncontent-length: 9\r\n\r\n{\"p\":\"1\"}".into(),
+            false,
+            Some((true, "\"1\"")),
+        ),
+        (
+            "repeated content-length",
+            "HTTP/1.1 200 OK\r\ncontent-length: 9\r\ncontent-length: 9\r\n\r\n{\"p\":\"1\"}".into(),
+            false,
+            Some((true, "\"1\"")),
+        ),
+        (
+            "chunk trailer",
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n9\r\n{\"p\":\"1\"}\r\n0\r\nx: y\r\n\r\n".into(),
+            false,
+            Some((true, "\"1\"")),
+        ),
+        (
+            "invalid JSON",
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 4\r\n\r\noops".into(),
+            false,
+            Some((false, "invalid JSON")),
+        ),
+        (
+            "no length",
+            "HTTP/1.1 200 OK\r\n\r\n{\"p\":\"1\"}".into(),
+            false,
+            Some((true, "\"1\"")),
+        ),
+        (
+            "gzip, full disclosure",
+            "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 2\r\n\r\nxx".into(),
+            true,
+            Some((false, "unsupported response: content-encoding")),
+        ),
+        (
+            "chunk trailer, full disclosure",
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n9\r\n{\"p\":\"1\"}\r\n0\r\nx: y\r\n\r\n".into(),
+            true,
+            Some((true, "\"1\"")),
+        ),
+        ("plain", l(r#"{"p":"1"}"#), false, Some((true, "\"1\""))),
+        // Last: a refused step leaves its admission unused.
+        (
+            "no length, full disclosure",
+            "HTTP/1.1 200 OK\r\n\r\n{\"p\":\"1\"}".into(),
+            true,
+            None,
+        ),
+    ];
+    let h = Harness::new(
+        "shapes",
+        cases.iter().map(|c| c.1.clone().into_bytes()).collect(),
+    )
+    .await;
+    let ex = Extractor::Json("/p".into());
+    let mut prev: Option<[u8; 32]> = None;
+    for (n, (name, answer, full, expected)) in cases.iter().enumerate() {
+        let step = prev.map(|p| GuardStep {
+            step: n as u32,
+            prev_attestation: p,
+            start: h.start(),
+        });
+        let r = notarised_get(
+            &h.nc(step),
+            &h.url,
+            &ex,
+            256,
+            *full,
+            &h.dir.join(format!("step-{n}.json")),
+            &h.dir.join(format!("step-{n}.full.json")),
+            h.connect(),
+        )
+        .await;
+        match expected {
+            Some((ok, text)) => {
+                let o = r.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                assert_eq!(
+                    (o.extracted.ok, o.extracted.text.as_str()),
+                    (*ok, *text),
+                    "{name}"
+                );
+                assert_eq!(o.response_len, answer.len(), "{name}");
+                // The whole answer is notarised and opened by the private presentation.
+                let full_p = inspect_presentation(&o.full_presentation).unwrap();
+                assert_eq!(full_p.recv, answer.as_bytes(), "{name}");
+                assert_eq!(
+                    recv_commitments(&o.full_presentation),
+                    partition(&o.extracted.recv_ranges, o.response_len),
+                    "{name}"
+                );
+                let public = inspect_presentation(&o.presentation).unwrap();
+                assert_eq!(public.recv_disclosed, o.extracted.recv_ranges, "{name}");
+                assert_eq!(
+                    h.log.attestation(&h.label, n as u32),
+                    Some(o.attestation_hash)
+                );
+                prev = Some(o.attestation_hash);
+            }
+            None => {
+                let e = r.unwrap_err();
+                assert!(
+                    format!("{e:#}").contains("cut short or does not show its length"),
+                    "{name}: {e:#}"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(&h.dir).ok();
 }

@@ -73,19 +73,20 @@ async fn notarise_with(
 
     // HttpTranscript is !Send, so keep it out of scope across awaits.
     let transcript_commit = {
-        let transcript = parse_transcript(prover.transcript())?;
-        if let Some(body) = transcript.responses.first().and_then(|r| r.body.as_ref()) {
-            trace!(
-                "Response body: {}",
-                String::from_utf8_lossy(&body.content_data())
-            );
-        }
-
         let mut builder = TranscriptCommitConfig::builder(prover.transcript());
         match disclosure {
             // Commit to request/response parts separately (headers, bodies, ...).
             // See https://docs.tlsnotary.org/protocol/commit_strategy.html
-            Disclosure::Selective => commit_selective(&mut builder, &transcript)?,
+            Disclosure::Selective => {
+                let transcript = parse_transcript(prover.transcript())?;
+                if let Some(body) = transcript.responses.first().and_then(|r| r.body.as_ref()) {
+                    trace!(
+                        "Response body: {}",
+                        String::from_utf8_lossy(&body.content_data())
+                    );
+                }
+                commit_selective(&mut builder, &transcript)?
+            }
             // Commit to exactly the ranges that will be revealed, with SHA-256
             // plaintext hashes: the EVM has a SHA-256 precompile, so a
             // contract can open these commitments (guard TlsnVerifier; tlsn's
@@ -94,6 +95,11 @@ async fn notarise_with(
                 builder.default_kind(TranscriptCommitmentKind::Hash {
                     alg: HashAlgId::SHA256,
                 });
+                // Given ranges (a proven fetch, audit B7): the HTTP is never
+                // parsed here. Any response the server sends, however framed,
+                // is committed and notarised; `fetch::extract` alone decides
+                // what it means (an error result is still a step). Only the
+                // model-call path parses (and so refuses) a malformed reply.
                 let (sent, recv) = match ranges {
                     Some(r) => r,
                     None => {

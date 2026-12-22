@@ -611,6 +611,67 @@ mod tests {
         }
     }
 
+    /// Audit B7: answers that a strict HTTP parser refuses are results here
+    /// (`extract`), and with full disclosure only an incomplete one is refused.
+    #[test]
+    fn ordinary_answers_are_results() {
+        let ex = Extractor::Json("/p".into());
+        // (answer, extract (ok, text), check_complete ok)
+        let cases: [(&str, (bool, &str), bool); 8] = [
+            (
+                "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 2\r\n\r\nxx",
+                (false, errors::ENCODING),
+                true,
+            ),
+            (
+                "HTTP/1.1 404 Not Found\r\ncontent-encoding: gzip\r\ncontent-length: 2\r\n\r\nxx",
+                (false, "HTTP 404"),
+                true,
+            ),
+            (
+                "HTTP/1.0 200 OK\r\ncontent-length: 9\r\n\r\n{\"p\":\"1\"}",
+                (true, "\"1\""),
+                true,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\ncontent-length: 9\r\ncontent-length: 9\r\n\r\n{\"p\":\"1\"}",
+                (true, "\"1\""),
+                true,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\n{\"p\":\"1\"}",
+                (false, errors::BODY_LENGTH),
+                false,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n9\r\n{\"p\":\"1\"}\r\n0\r\nx: y\r\n\r\n",
+                (true, "\"1\""),
+                true,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 4\r\n\r\noops",
+                (false, errors::INVALID_JSON),
+                true,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\n\r\n{\"p\":\"1\"}",
+                (true, "\"1\""),
+                false,
+            ),
+        ];
+        for (answer, (ok, text), complete) in cases {
+            let e = extract(answer.as_bytes(), &ex, 64);
+            assert_eq!((e.ok, e.text.as_str()), (ok, text), "{answer}");
+            assert!(merge_ranges(e.recv_ranges.clone()) == e.recv_ranges);
+            assert!(e.recv_ranges.iter().all(|r| r.end <= answer.len()));
+            assert_eq!(
+                check_complete(answer.as_bytes()).is_ok(),
+                complete,
+                "{answer}"
+            );
+        }
+    }
+
     #[test]
     fn urls() {
         let u = parse_https_url(
