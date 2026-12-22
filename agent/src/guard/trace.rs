@@ -1491,7 +1491,9 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
                     x.witnesses,
                     &req,
                     set,
-                    *k as usize,
+                    // GuardTrace.oracleQuorum: max(k, 2(n - k) + 1) observations, so no subset choice
+                    // lets one lying witness set the median (audit B4).
+                    (*k as usize).max(2 * set.len().saturating_sub(*k as usize) + 1),
                     earliest,
                     x.deadline,
                 )
