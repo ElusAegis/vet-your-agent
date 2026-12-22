@@ -554,6 +554,23 @@ impl Admission {
         Ok((p, w, Some(block)))
     }
 
+    /// The account's `sessionHost` (`None`: not a GuardAccount), for a
+    /// caller that checks a request before admitting it (the notary's
+    /// reserve, audit N7-C). Under the same bounds as an admission's own
+    /// policy read: at most `peer_inflight` at once per peer IP, the policy
+    /// pool ([`RPC_CONCURRENCY`], refused [`Refusal::Busy`] after
+    /// [`RPC_QUEUE_TIMEOUT`]) and the policy cache, which the admission then
+    /// reuses.
+    pub async fn session_host(
+        &self,
+        account: &[u8; 20],
+        peer: &str,
+    ) -> std::result::Result<Option<[u8; 20]>, Refusal> {
+        let _peer = self.enter_peer(peer)?;
+        let (policy, _, _) = self.policy(account).await?;
+        Ok(policy.map(|p| p.session_host))
+    }
+
     /// Serve one GRD1 preamble on `io`. The read is bounded by
     /// [`PREAMBLE_TIMEOUT`] (or [`Self::with_preamble_timeout`]); admission and reply are not. Returns the start
     /// on admission; on refusal the error reply has been sent, the stream
@@ -1571,6 +1588,70 @@ pub(crate) mod tests {
         let _ = other.await;
         assert_eq!(results.len(), PEER_MAX_INFLIGHT);
         assert!(adm.peers.lock().unwrap().is_empty(), "peer counts leaked");
+    }
+
+    /// Audit N7-C: the notary's check of a listed account's host before
+    /// admission reads the chain under admission's bounds: one peer holds at
+    /// most PEER_MAX_INFLIGHT reads, the pool caps all peers, and the cache
+    /// serves repeats.
+    #[tokio::test(start_paused = true)]
+    async fn session_host_reads_are_bounded_like_admission() {
+        let (adm, chain, host, _store) = setup();
+        let adm = Arc::new(adm.with_policy_ttl(Duration::ZERO).with_rpc_concurrency(2));
+        *chain.delay.lock().unwrap() = Duration::from_secs(1);
+        let account = vector_label().account;
+        let mut tasks = Vec::new();
+        for i in 0..40u32 {
+            let a = adm.clone();
+            // 30 from one address, 10 from ten others.
+            let peer = if i < 30 {
+                format!("10.7.7.7:{i}")
+            } else {
+                format!("10.8.8.{i}:1")
+            };
+            tasks.push(tokio::spawn(async move {
+                a.session_host(&account, &peer).await
+            }));
+        }
+        let results = futures::future::join_all(tasks).await;
+        let busy = results
+            .iter()
+            .filter(|r| matches!(r, Ok(Err(Refusal::PeerBusy))))
+            .count();
+        assert_eq!(busy, 30 - PEER_MAX_INFLIGHT, "per-peer cap");
+        // The other 14 share the pool of 2 (2 s per read): those that wait
+        // past RPC_QUEUE_TIMEOUT are refused Busy, the rest get the host.
+        let (mut ok, mut pool_busy) = (0, 0);
+        for r in results {
+            match r.unwrap() {
+                Ok(h) => {
+                    assert_eq!(h, Some(host.address));
+                    ok += 1;
+                }
+                Err(Refusal::Busy) => pool_busy += 1,
+                Err(Refusal::PeerBusy) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert_eq!(ok + pool_busy, PEER_MAX_INFLIGHT + 10);
+        assert!(ok >= 2 && pool_busy >= 1, "ok {ok}, busy {pool_busy}");
+        assert_eq!(chain.calls()[1], ok, "{:?}", chain.calls());
+        assert!(adm.peers.lock().unwrap().is_empty(), "peer counts leaked");
+        // With a TTL, repeats are served from the cache admission uses.
+        let (adm, chain, host, _store) = setup();
+        let adm = adm.with_policy_ttl(Duration::from_secs(60));
+        for _ in 0..20 {
+            assert_eq!(
+                adm.session_host(&account, "10.7.7.7:1").await.unwrap(),
+                Some(host.address)
+            );
+        }
+        assert_eq!(chain.calls()[1], 1);
+        let req = host.sign_request(&vector_label(), NOW + 60).unwrap();
+        adm.admit_at(&req, "10.7.7.7:2", NOW, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(chain.calls()[1], 1, "admission reused the cached policy");
     }
 
     /// Session label v1.5 over the wire: GRD1 then GRD5 on `serve_guard`;

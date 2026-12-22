@@ -18,9 +18,7 @@ use ai_passport::session_label::{
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use k256::{pkcs8::DecodePrivateKey, SecretKey};
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::collections::HashSet;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -468,9 +466,6 @@ async fn main() -> Result<()> {
         Some(adm) => Arc::new(Accounts::from_args(&args, adm.chain_id)?),
         None => Arc::new(Accounts::default()),
     };
-    let hosts = Arc::new(Hosts::new(Duration::from_millis(
-        args.session_policy_ttl_ms,
-    )));
 
     if let (Some(addr), Some(adm)) = (&args.session_feed, &guard) {
         let listener = TcpListener::bind(addr)
@@ -569,7 +564,6 @@ async fn main() -> Result<()> {
         let acceptor = acceptor.clone();
         let guard = guard.clone();
         let accounts = accounts.clone();
-        let hosts = hosts.clone();
         tokio::spawn(async move {
             info!("notarization started for {peer}");
             let peer = peer.to_string();
@@ -579,7 +573,6 @@ async fn main() -> Result<()> {
                 peer: &peer,
                 timeout: handshake_timeout,
                 accounts: &accounts,
-                hosts: &hosts,
                 pass,
             };
             let res = async move {
@@ -613,7 +606,6 @@ struct Conn<'a> {
     peer: &'a str,
     timeout: Duration,
     accounts: &'a Accounts,
-    hosts: &'a Hosts,
     /// Its place (shared, waiting or reserved), held until it ends.
     pass: Pass,
 }
@@ -646,7 +638,7 @@ impl Conn<'_> {
                         account.0,
                         to_hex(&account.1)
                     ))
-                } else if verified(adm, self.hosts, r).await {
+                } else if verified(adm, self.peer, r).await {
                     match pass.identify(&account) {
                         Ok(()) => {
                             if pass.reserved() {
@@ -694,9 +686,11 @@ impl Conn<'_> {
 /// Whether `r` is signed by its account's session host, as far as the
 /// notary can tell before admitting it: this notary's chain, the expiry
 /// window, the signature, and the host: `sessionPolicy()` read from chain
-/// for a new slot (`GRD1`), the host of the slot's logged start for a later
-/// step (`GRD5`). The admission checks all of it again.
-async fn verified(adm: &Admission, hosts: &Hosts, r: &Request) -> bool {
+/// for a new slot (`GRD1`; under admission's own bounds on chain reads:
+/// per peer, the policy pool and its cache, audit N7-C), the host of the
+/// slot's logged start for a later step (`GRD5`). The admission checks all
+/// of it again.
+async fn verified(adm: &Admission, peer: &str, r: &Request) -> bool {
     let now = ai_passport::session_label::unix_now();
     let fresh = |chain_id: u64, expiry: u64| {
         chain_id == adm.chain_id && expiry >= now && expiry <= now + MAX_EXPIRY_AHEAD
@@ -705,7 +699,7 @@ async fn verified(adm: &Admission, hosts: &Hosts, r: &Request) -> bool {
         Request::Session(r) => {
             fresh(r.chain_id, r.expiry)
                 && r.verify_signature().is_ok()
-                && hosts.session_host(adm.chain.as_ref(), &r.account).await == Some(Some(r.host))
+                && adm.session_host(&r.account, peer).await.ok() == Some(Some(r.host))
         }
         Request::Step(r) => {
             fresh(r.chain_id, r.expiry)
@@ -794,53 +788,6 @@ fn parse_account(s: &str) -> Result<Account> {
     let (c, a) = s.split_once(':').context("expected chainId:0xaccount")?;
     let chain_id = c.trim().parse::<u64>().context("chainId")?;
     Ok((chain_id, parse_address(a.trim())?))
-}
-
-/// Listed accounts' session hosts read from chain (cached for
-/// `--session-policy-ttl-ms`; only listed accounts are looked up, so the
-/// cache is bounded by the list).
-struct Hosts {
-    ttl: Duration,
-    /// Account -> (read at, its session host or `None`: not a GuardAccount).
-    cache: Mutex<HashMap<[u8; 20], HostEntry>>,
-}
-
-type HostEntry = (Instant, Option<[u8; 20]>);
-
-impl Hosts {
-    fn new(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            cache: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// `Some(host)`, `Some(None)` for "not a GuardAccount", `None` when the
-    /// chain could not be read.
-    async fn session_host(
-        &self,
-        chain: &dyn ChainView,
-        account: &[u8; 20],
-    ) -> Option<Option<[u8; 20]>> {
-        if let Some((at, h)) = self.cache.lock().unwrap().get(account) {
-            if at.elapsed() < self.ttl {
-                return Some(*h);
-            }
-        }
-        let block = chain.block_number().await.ok()?;
-        let host = chain
-            .session_policy(account, block)
-            .await
-            .ok()?
-            .map(|p| p.session_host);
-        if !self.ttl.is_zero() {
-            self.cache
-                .lock()
-                .unwrap()
-                .insert(*account, (Instant::now(), host));
-        }
-        Some(host)
-    }
 }
 
 /// With `--session-log`, admit the GRD1 label first (its start, drand round
