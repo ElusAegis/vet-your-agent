@@ -241,10 +241,13 @@ pub fn print_plan(s: &Settings) -> Result<()> {
 }
 
 /// The checked `[market]`, if configured. Refuses a second price source.
-fn market(s: &Settings, assets: &[Asset]) -> Result<Option<Market>> {
+fn market(s: &Settings, assets: &[Asset], traced: bool) -> Result<Option<Market>> {
     let Some(cfg) = &s.market else {
         return Ok(None);
     };
+    if traced {
+        bail!("[market] is host data and the AID has a trace section: the model would not see it; remove [market]");
+    }
     if s.has_tool("coingecko") {
         bail!("[market] and the coingecko tool both set prices; remove coingecko from [tools] enabled");
     }
@@ -458,7 +461,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         aid_path,
         system_prompt,
         model_id,
-        market: market(s, &assets)?,
+        market: market(s, &assets, aid.doc.trace.is_some())?,
         assets,
         menu: MenuParams {
             target,
