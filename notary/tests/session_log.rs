@@ -131,13 +131,18 @@ fn answer(body: &[u8], s: &AccountState, w: &(Vec<[u8; 20]>, u8)) -> String {
             let to = req["params"][0]["to"].as_str().unwrap().to_lowercase();
             let data = req["params"][0]["data"].as_str().unwrap();
             let sel = |sig| hex0x(&selector(sig));
-            if to != ACCOUNT.to_lowercase() {
+            let evil = to == EVIL;
+            if to != ACCOUNT.to_lowercase() && !evil {
                 "0x".into()
             } else if data == sel(SESSION_POLICY_SIG) {
                 format!(
                     "0x{}{}{}{}{}",
                     word_a(&s.session_notary),
-                    word_a(&s.session_host),
+                    word_a(&if evil {
+                        SessionSigner::new(&[0x66; 32]).unwrap().address
+                    } else {
+                        s.session_host
+                    }),
                     word_u(s.abort_grace as u128),
                     word_u(s.abort_penalty),
                     word_u(s.reporter_reward)
@@ -1362,4 +1367,77 @@ async fn witness_quorum_admission() {
         kinds,
         ["attempt", "start", "attempt", "start", "attempt"].map(|k| format!("\"{k}\""))
     );
+}
+
+/// A contract the attacker deployed: sessionPolicy() names this notary and the attacker's own key.
+const EVIL: &str = "0x00000000000000000000000000000000000e0e11";
+
+async fn victim_retries(port: u16, start: &SessionStart) -> Vec<String> {
+    let mut v = vec![];
+    for w in [0u64, 1000, 2000, 4000] {
+        tokio::time::sleep(Duration::from_millis(w)).await;
+        v.push(step_answer(port, 1, start).await);
+    }
+    v
+}
+
+/// Audit recheck R4: a stranger with a slot of its own admitted, and 224 idle
+/// sockets from seven other addresses, cannot keep a running slot's next step
+/// out (default flags: 256 / 32 reserved / 32 per IP). A step that reaches
+/// admission is refused here for a missing attestation of step 0: it got in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stranger_with_own_slot_cannot_take_the_reserve() {
+    let dir = tmp("poc-b5");
+    let rpc = mock_rpc(good_state(1)).await;
+    let n = start_notary_with(
+        &dir.join("s.jsonl"),
+        &dir.join("notary.out"),
+        &rpc.url,
+        &["--max-connections-per-ip", "32"],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let start = start_with(n.port, &request(&host(), 1)).await.unwrap();
+    println!(
+        "control, no attack: {}",
+        step_answer(n.port, 1, &start).await
+    );
+    // attacker: one admission for its own contract from 127.0.0.9
+    let evil = SessionSigner::new(&[0x66; 32]).unwrap();
+    let l: SessionLabel = format!("31337:{EVIL}:1").parse().unwrap();
+    let r = evil
+        .sign_request(&l, ai_passport::session_label::unix_now() + 120)
+        .unwrap();
+    let tcp = connect_from("127.0.0.9", n.port).await.unwrap();
+    request_session_start(&mut tcp.compat(), &r)
+        .await
+        .expect("attacker admitted");
+    let mut idle = Vec::new();
+    for last in 2..=8 {
+        for _ in 0..32 {
+            idle.push(
+                connect_from(&format!("127.0.0.{last}"), n.port)
+                    .await
+                    .unwrap(),
+            );
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    println!(
+        "224 strangers' sockets, reserve untouched: {}",
+        step_answer(n.port, 1, &start).await
+    );
+    for _ in 0..32 {
+        idle.push(connect_from("127.0.0.9", n.port).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for a in victim_retries(n.port, &start).await {
+        assert!(
+            a.contains("previous step not attested"),
+            "victim's step kept out: {a}"
+        );
+    }
+    drop(idle);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    println!("attack over: {}", step_answer(n.port, 1, &start).await);
 }

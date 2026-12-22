@@ -1438,6 +1438,8 @@ pub struct PreparedTrace {
     pub chain_ms: u64,
     /// Wall time of the `oracle` steps' `/observe` rounds, ms.
     pub observe_ms: u64,
+    /// The account's verifier is a `ZkSlotVerifier`: the slot needs a proof.
+    pub zk_slot: bool,
 }
 
 /// Run the plan at the pinned block (see the module docs).
@@ -1571,6 +1573,7 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
     )?;
     let rendered = render_trace(&memory, plan, &results)?;
     Ok(PreparedTrace {
+        zk_slot: config.zk_slot,
         plan: plan.clone(),
         block: x.block,
         mem_root_prev,

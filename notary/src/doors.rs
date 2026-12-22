@@ -11,7 +11,13 @@
 //! - `reserved` of the slots are kept for peer IPs that had a GUARD label or
 //!   step admitted in the last [`CONTINUING_WINDOW`] (a running slot's host:
 //!   it cannot be spoofed by a stranger, who would need that source address
-//!   for a TCP handshake); everyone else shares the rest.
+//!   for a TCP handshake); everyone else shares the rest;
+//! - the reserve is tied to slots, not to addresses (audit recheck R4): an IP
+//!   holds at most [`RESERVED_PER_SLOT`] reserved connections for each
+//!   distinct slot it had admitted within the window. A stranger who gets one
+//!   slot of its own admitted takes two reserved connections, not all of
+//!   them; to fill the reserve it needs `reserved / 2` admitted slots, each an
+//!   account, a witness quorum and a drand round of its own.
 //!
 //! The host retries a step whose connection fails before admission
 //! (`setup::STEP_ADMIT_ATTEMPTS`), which nothing consumes.
@@ -29,12 +35,21 @@ pub const CONTINUING_WINDOW: Duration = Duration::from_secs(300);
 /// Bound on remembered continuing IPs (oldest dropped first).
 const MAX_CONTINUING: usize = 65_536;
 
+/// Reserved connections an IP may hold per slot it runs: the step in flight
+/// and one retry.
+pub const RESERVED_PER_SLOT: usize = 2;
+
+/// Bound on remembered slots per IP (oldest dropped first).
+const MAX_SLOTS_PER_IP: usize = 64;
+
 pub struct Doors {
     general: Arc<Semaphore>,
     reserved: Arc<Semaphore>,
     per_ip: usize,
-    open: Mutex<HashMap<IpAddr, usize>>,
-    continuing: Mutex<HashMap<IpAddr, Instant>>,
+    /// Connections per IP: (all, reserved).
+    open: Mutex<HashMap<IpAddr, (usize, usize)>>,
+    /// Per IP, the slots it had admitted and when last.
+    continuing: Mutex<HashMap<IpAddr, HashMap<String, Instant>>>,
     window: Duration,
 }
 
@@ -59,8 +74,11 @@ pub struct Pass {
 impl Drop for Pass {
     fn drop(&mut self) {
         let mut m = self.doors.open.lock().unwrap();
-        if let Some(n) = m.get_mut(&self.ip) {
+        if let Some((n, r)) = m.get_mut(&self.ip) {
             *n -= 1;
+            if self.reserved {
+                *r -= 1;
+            }
             if *n == 0 {
                 m.remove(&self.ip);
             }
@@ -90,46 +108,60 @@ impl Doors {
         Arc::new(d)
     }
 
-    /// Whether `ip` had a GUARD admission within the window.
-    fn is_continuing(&self, ip: &IpAddr) -> bool {
-        self.continuing
-            .lock()
-            .unwrap()
-            .get(ip)
-            .is_some_and(|t| t.elapsed() <= self.window)
+    /// Slots that `ip` had admitted within the window.
+    fn live_slots(&self, ip: &IpAddr) -> usize {
+        let w = self.window;
+        self.continuing.lock().unwrap().get(ip).map_or(0, |slots| {
+            slots.values().filter(|t| t.elapsed() <= w).count()
+        })
     }
 
-    /// Note that `ip` had a GUARD label or step admitted now.
-    pub fn admitted(&self, ip: IpAddr) {
+    /// Note that `ip` had a step of `slot` (a GUARD label: chain, account,
+    /// slot) admitted now.
+    pub fn admitted(&self, ip: IpAddr, slot: String) {
+        let w = self.window;
         let mut m = self.continuing.lock().unwrap();
         if m.len() >= MAX_CONTINUING && !m.contains_key(&ip) {
-            let w = self.window;
-            m.retain(|_, t| t.elapsed() <= w);
+            m.retain(|_, slots| slots.values().any(|t| t.elapsed() <= w));
             if m.len() >= MAX_CONTINUING {
-                if let Some(oldest) = m.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
+                let last = |slots: &HashMap<String, Instant>| slots.values().max().copied();
+                if let Some(oldest) = m.iter().min_by_key(|(_, s)| last(s)).map(|(k, _)| *k) {
                     m.remove(&oldest);
                 }
             }
         }
-        m.insert(ip, Instant::now());
+        let slots = m.entry(ip).or_default();
+        slots.retain(|_, t| t.elapsed() <= w);
+        if slots.len() >= MAX_SLOTS_PER_IP && !slots.contains_key(&slot) {
+            if let Some(oldest) = slots
+                .iter()
+                .min_by_key(|(_, t)| **t)
+                .map(|(k, _)| k.clone())
+            {
+                slots.remove(&oldest);
+            }
+        }
+        slots.insert(slot, Instant::now());
     }
 
     /// Take a slot for a connection from `ip`, or say why not.
     pub fn enter(self: &Arc<Self>, ip: IpAddr) -> Result<Pass, Closed> {
         let mut open = self.open.lock().unwrap();
-        let n = open.get(&ip).copied().unwrap_or(0);
+        let (n, r) = open.get(&ip).copied().unwrap_or((0, 0));
         if n >= self.per_ip {
             return Err(Closed::PerIp);
         }
         let (permit, reserved) = match self.general.clone().try_acquire_owned() {
             Ok(p) => (p, false),
-            Err(_) if self.is_continuing(&ip) => match self.reserved.clone().try_acquire_owned() {
-                Ok(p) => (p, true),
-                Err(_) => return Err(Closed::Full),
-            },
+            Err(_) if r < RESERVED_PER_SLOT * self.live_slots(&ip) => {
+                match self.reserved.clone().try_acquire_owned() {
+                    Ok(p) => (p, true),
+                    Err(_) => return Err(Closed::Full),
+                }
+            }
             Err(_) => return Err(Closed::Full),
         };
-        open.insert(ip, n + 1);
+        open.insert(ip, (n + 1, r + usize::from(reserved)));
         Ok(Pass {
             doors: self.clone(),
             ip,
@@ -160,7 +192,7 @@ mod tests {
     #[test]
     fn strangers_cannot_take_the_reserved_slots() {
         let d = Doors::new(6, 2, 100);
-        d.admitted(ip(1));
+        d.admitted(ip(1), "slot-1".into());
         // Strangers fill the general part (4) and no more.
         let held: Vec<_> = (0..4).map(|_| d.enter(ip(9)).unwrap()).collect();
         assert_eq!(d.enter(ip(9)).err(), Some(Closed::Full));
@@ -178,10 +210,32 @@ mod tests {
     #[test]
     fn continuing_expires() {
         let d2 = Doors::new(2, 1, 10).with_window(Duration::from_millis(20));
-        d2.admitted(ip(1));
+        d2.admitted(ip(1), "slot-1".into());
         let _g = d2.enter(ip(9)).unwrap();
         assert!(d2.enter(ip(1)).unwrap().reserved);
         std::thread::sleep(Duration::from_millis(40));
         assert_eq!(d2.enter(ip(1)).err(), Some(Closed::Full));
+    }
+
+    #[test]
+    fn the_reserve_is_per_slot_not_per_address() {
+        // Audit recheck R4: a stranger with one admitted slot of its own.
+        let d = Doors::new(40, 32, 1000);
+        d.admitted(ip(9), "stranger-slot".into());
+        d.admitted(ip(1), "victim-slot".into());
+        let general: Vec<_> = (0..8).map(|_| d.enter(ip(9)).unwrap()).collect();
+        assert!(general.iter().all(|p| !p.reserved));
+        let r: Vec<_> = (0..2).map(|_| d.enter(ip(9)).unwrap()).collect();
+        assert!(r.iter().all(|p| p.reserved));
+        assert_eq!(d.enter(ip(9)).err(), Some(Closed::Full));
+        // The victim's next steps still get in.
+        assert!(d.enter(ip(1)).unwrap().reserved);
+        // Each further admitted slot adds two.
+        d.admitted(ip(9), "stranger-slot-2".into());
+        let _more: Vec<_> = (0..2).map(|_| d.enter(ip(9)).unwrap()).collect();
+        assert_eq!(d.enter(ip(9)).err(), Some(Closed::Full));
+        // Steps of one slot count once.
+        d.admitted(ip(9), "stranger-slot-2".into());
+        assert_eq!(d.enter(ip(9)).err(), Some(Closed::Full));
     }
 }

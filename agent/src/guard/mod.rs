@@ -780,6 +780,14 @@ impl Run<'_> {
                 let p = trace::prepare(&t.plan, &x)
                     .await
                     .with_context(|| format!("trace for slot {slot}"))?;
+                // Audit A1: the window check above needs the proving time.
+                if p.zk_slot && g.zk_proving_secs.is_none() {
+                    bail!(
+                        "slot {slot}: the account's verifier is a ZkSlotVerifier, so the slot needs an SP1 proof \
+                         before its deadline; set [guard] zk_proving_secs to the proving time of the machine that \
+                         proves (no session opened)"
+                    );
+                }
                 ctx.input_commitment = hex0x(&p.trace_head);
                 let bundle = p.bundle(ctx.chain_id, &account, slot, &self.aid.hash, &t.verifier);
                 let path = p.write_bundle(&slot_dir, &bundle)?;

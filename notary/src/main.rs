@@ -557,7 +557,7 @@ async fn main() -> Result<()> {
                                 guard.as_ref(),
                                 &peer,
                                 handshake_timeout,
-                                || doors.admitted(ip),
+                                |slot| doors.admitted(ip, slot),
                             )
                             .await
                         }
@@ -575,7 +575,7 @@ async fn main() -> Result<()> {
                         guard.as_ref(),
                         &peer,
                         handshake_timeout,
-                        || doors.admitted(ip),
+                        |slot| doors.admitted(ip, slot),
                     )
                     .await
                 }
@@ -603,7 +603,7 @@ async fn serve<S: ai_passport::notary::NotaryIo>(
     guard: Option<&Arc<Admission>>,
     peer: &str,
     preamble_timeout: Duration,
-    on_admitted: impl FnOnce(),
+    on_admitted: impl FnOnce(String),
 ) -> Result<()> {
     if guard.is_none() {
         let cache = policy.replay_cache.as_deref();
@@ -635,8 +635,8 @@ async fn serve<S: ai_passport::notary::NotaryIo>(
     // --handshake-timeout-ms). GRD1: step 0 (v1.3); GRD5: a later step of
     // an admitted slot (v1.5).
     let admitted = adm.serve_guard(&mut io, peer).await?;
-    // This IP now runs a slot: its next steps may use reserved connections.
-    on_admitted();
+    // This IP now runs this slot: its next steps may use reserved connections.
+    on_admitted(admitted.start.started.label.to_string());
     let e = admitted.start.checked_entropy()?;
     match &admitted.step {
         None => info!(
