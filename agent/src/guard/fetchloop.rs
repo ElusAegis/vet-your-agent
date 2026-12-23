@@ -1014,6 +1014,8 @@ pub(super) struct LoopInput<'a> {
     pub start: Option<SessionStart>,
     pub user0: &'a str,
     pub reply0: String,
+    /// Native tool calls: how the proof read step 0's reply (`reply0` is its text).
+    pub native0: Option<super::native::Read>,
     pub presentation0: &'a Path,
     pub summary0: &'a PresentationSummary,
     pub model_ms0: u64,
@@ -1073,14 +1075,23 @@ impl Run<'_> {
         let mut prev_att = x.summary0.attestation_hash;
         let mut notarised = 1u32;
         let mut fetches = 0u32;
-        let mut history = vec![
-            ChatMessage::user(x.user0),
-            ChatMessage::assistant(&x.reply0),
-        ];
-        let mut conversation: Vec<(&'static str, String)> = vec![
-            ("user", x.user0.to_string()),
-            ("assistant", x.reply0.clone()),
-        ];
+        // Native tool calls: messages are content blocks, and each reply with a call is repeated
+        // as its raw content array (`echo`).
+        let local: Vec<String> = tools.iter().map(|t| t.name().to_owned()).collect();
+        let mut echo = x.native0.as_ref().and_then(|r| r.echo.clone());
+        let native = x.native0.is_some();
+        let said = |text: &str, echo: &Option<(String, String)>| match echo {
+            Some((raw, _)) => (ChatMessage::assistant_raw(raw), raw.clone()),
+            None => (ChatMessage::assistant(text), text.to_owned()),
+        };
+        let first = match native {
+            true => serde_json::json!([{"text": x.user0, "type": "text"}]).to_string(),
+            false => x.user0.to_string(),
+        };
+        let (reply0, said0) = said(&x.reply0, &echo);
+        let mut history = vec![ChatMessage::user(x.user0), reply0];
+        let mut conversation: Vec<(&'static str, String)> =
+            vec![("user", first), ("assistant", said0)];
         let mut reply = x.reply0.clone();
         let mut attack = HostAttack::from_env()?;
         let mut void = None;
@@ -1224,7 +1235,17 @@ impl Run<'_> {
                     self.run_tool(&x, tool, &tc, v, index).await?
                 }
             };
-            let user = result_message(index, kind_label, &step.name, ok, &result_text);
+            let (user, message) = match (&echo, native) {
+                (Some((_, id)), true) => {
+                    let blocks = super::native::results(id, ok, &result_text);
+                    (blocks.to_string(), ChatMessage::user_blocks(blocks))
+                }
+                (None, true) => bail!("a native reply with a call has no echo"),
+                (_, false) => {
+                    let text = result_message(index, kind_label, &step.name, ok, &result_text);
+                    (text.clone(), ChatMessage::user(&text))
+                }
+            };
             steps.push(step);
 
             // The next model call: the conversation so far + the result.
@@ -1236,7 +1257,7 @@ impl Run<'_> {
             let nc = self.step_notary(&x, n, prev_att, 0)?;
             let reply_slot = Arc::new(Mutex::new(None));
             let source = OneShot {
-                message: Some(ChatMessage::user(&user)),
+                message: Some(message.clone()),
                 reply: reply_slot.clone(),
             };
             let prover = AgentProver::TlsSingleShot(TlsSingleShotProver::new(nc));
@@ -1282,10 +1303,16 @@ impl Run<'_> {
             );
             let (ih, oh) = model_hashes(&sum)?;
             append_model_call(x.slot_dir, n, &next, &sum.recv);
-            let next = match self.committed {
-                Some(_) => super::committed::finished_reply(next, &sum.recv)
+            let next = match (native, &self.committed) {
+                (true, _) => {
+                    let read = super::committed::finished_native(&next, &sum.recv, &local)
+                        .with_context(|| format!("notary step {n}"))?;
+                    echo = read.echo.clone();
+                    read.text
+                }
+                (false, Some(_)) => super::committed::finished_reply(next, &sum.recv)
                     .with_context(|| format!("notary step {n}"))?,
-                None => next,
+                (false, None) => next,
             };
             info!("  [{index}] model reply {} bytes ({ms} ms)", next.len());
             steps.push(LoopStep {
@@ -1303,9 +1330,10 @@ impl Run<'_> {
             prev_att = sum.attestation_hash;
             notarised += 1;
             presentations.push(out);
-            history.push(ChatMessage::user(&user));
-            history.push(ChatMessage::assistant(&next));
-            conversation.push(("assistant", next.clone()));
+            let (assistant, said_next) = said(&next, &echo);
+            history.push(message);
+            history.push(assistant);
+            conversation.push(("assistant", said_next));
             reply = next;
         }
         if !problems.is_empty() {

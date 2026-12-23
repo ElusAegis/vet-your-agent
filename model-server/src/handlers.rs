@@ -183,6 +183,9 @@ fn anthropic_text(content: &Value) -> String {
 /// ```` ```guard ```` block (see [`crate::guard`]); otherwise the same
 /// word-count / fixed replies as `/v1/chat/completions`.
 pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> Response {
+    if crate::native::is_native(&req) {
+        return native_messages(&state, &req).await;
+    }
     let guard_user = if is_guard_request(&req) {
         match check_request(&req, Shape::Anthropic) {
             Ok(conv) => Some(conv),
@@ -238,5 +241,36 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> 
         "usage": {"input_tokens": input_tokens, "output_tokens": text.len() / 4},
     });
 
+    (StatusCode::OK, json_headers(), Json(resp)).into_response()
+}
+
+/// POST /v1/messages with `tools`: the stand-in's guard reply as one `tool_use` block
+/// (see [`crate::native`]).
+async fn native_messages(state: &AppState, req: &Value) -> Response {
+    let (system, conv) = match crate::native::legacy(req) {
+        Ok(c) => c,
+        Err(e) => return bad_request(Shape::Anthropic, e),
+    };
+    let model = req["model"].as_str().unwrap_or("unknown").to_string();
+    tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(&model))).await;
+    let text = guard_reply(&system, &conv, &state.guard_policy);
+    let mut content = crate::native::content(&text, conv.len());
+    let called = content.iter().any(|b| b["type"] == "tool_use");
+    if state.thinking {
+        content.insert(
+            0,
+            json!({"type": "thinking", "thinking": "", "signature": "c3RhbmQtaW4="}),
+        );
+    }
+    let resp = json!({
+        "id": format!("msg_{}", Uuid::new_v4().simple()),
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": if called { "tool_use" } else { "end_turn" },
+        "stop_sequence": null,
+        "usage": {"input_tokens": conv.iter().map(|t| t.len() / 4).sum::<usize>(), "output_tokens": text.len() / 4},
+    });
     (StatusCode::OK, json_headers(), Json(resp)).into_response()
 }

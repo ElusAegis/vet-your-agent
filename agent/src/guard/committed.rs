@@ -213,6 +213,19 @@ pub(super) fn finished_reply(reply: String, recv: &[u8]) -> Result<String> {
     Ok(String::new())
 }
 
+/// As [`finished_reply`] for native tool calls: `body` is the whole response body. A body that
+/// is not JSON is void only once the response is shown whole, as the proof reads it.
+pub(super) fn finished_native(
+    body: &str,
+    recv: &[u8],
+    local: &[String],
+) -> Result<super::native::Read> {
+    if !super::native::finished(body) {
+        check_complete(recv).context("the model's reply is not whole")?;
+    }
+    Ok(super::native::read(body, local))
+}
+
 /// Tells how a slot ended without a decision.
 pub(super) fn log_void(ctx: &GuardContext, why: &str) {
     tracing::warn!("  slot {} is void, no action: {why}", ctx.slot);

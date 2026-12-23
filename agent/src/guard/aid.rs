@@ -56,6 +56,10 @@ pub struct AidModel {
     pub temperature: serde_json::Number,
     /// Sent as `max_tokens`.
     pub max_tokens: u32,
+    /// Native tool calls (guard docs/TOOL-CALLS.md): `tools`, `tool_choice` and `thinking` as
+    /// sent. Absent: guard blocks.
+    #[serde(default)]
+    pub native: Option<ai_passport::NativeRequest>,
 }
 
 /// Freshness bounds (spec v1.1 rule 5), relative to the committed block's

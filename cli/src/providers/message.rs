@@ -31,6 +31,15 @@ pub enum ChatMessageRole {
     Assistant,
 }
 
+/// The content of a message of a native tool-call request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Blocks {
+    /// Content blocks, serialised like the rest of the body.
+    Json(serde_json::Value),
+    /// A content array exactly as the model's response spelled it, sent byte for byte.
+    Raw(String),
+}
+
 /// A single message in a chat conversation.
 ///
 /// Represents a message exchanged between a user and an AI assistant.
@@ -58,6 +67,9 @@ pub struct ChatMessage {
     role: ChatMessageRole,
     /// The text content of the message.
     pub(crate) content: String,
+    /// Native tool calls: the content as blocks, sent instead of `content`.
+    #[serde(skip)]
+    pub(crate) blocks: Option<Blocks>,
 }
 
 impl ChatMessage {
@@ -76,6 +88,7 @@ impl ChatMessage {
         ChatMessage {
             role: ChatMessageRole::User,
             content: content.to_string(),
+            blocks: None,
         }
     }
 
@@ -94,7 +107,28 @@ impl ChatMessage {
         ChatMessage {
             role: ChatMessageRole::Assistant,
             content: content.to_string(),
+            blocks: None,
         }
+    }
+
+    /// A user message of content blocks (native tool calls).
+    pub fn user_blocks(blocks: serde_json::Value) -> ChatMessage {
+        let mut m = ChatMessage::user("");
+        m.blocks = Some(Blocks::Json(blocks));
+        m
+    }
+
+    /// An assistant message whose content array is sent exactly as `raw` spells it.
+    pub fn assistant_raw<S: ToString>(raw: S) -> ChatMessage {
+        let raw = raw.to_string();
+        let mut m = ChatMessage::assistant(&raw);
+        m.blocks = Some(Blocks::Raw(raw));
+        m
+    }
+
+    /// The content blocks of a native message, if any.
+    pub fn blocks(&self) -> Option<&Blocks> {
+        self.blocks.as_ref()
     }
 
     /// Get the content of the message.
@@ -111,6 +145,7 @@ impl ChatMessage {
         let message = Self {
             role,
             content: String::new(),
+            blocks: None,
         };
         serde_json::to_string(&message).unwrap().len()
     }

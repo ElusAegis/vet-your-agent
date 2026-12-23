@@ -54,6 +54,18 @@ pub struct ProveConfig {
     /// the conversation so far). Single-shot prover only.
     #[builder(default)]
     pub history: Vec<crate::providers::message::ChatMessage>,
+    /// Native tool calls (Anthropic Messages): the members sent beside the
+    /// system prompt, and messages as content blocks. None sends plain text.
+    #[builder(setter(into, strip_option), default)]
+    pub native: Option<NativeRequest>,
+}
+
+/// The members of a native tool-call request, as sent (GUARD `docs/TOOL-CALLS.md`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct NativeRequest {
+    pub tools: serde_json::Value,
+    pub tool_choice: serde_json::Value,
+    pub thinking: serde_json::Value,
 }
 
 impl ProveConfigBuilder {}

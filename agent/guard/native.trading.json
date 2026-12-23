@@ -1,0 +1,25 @@
+{
+  "tools": [
+    {"name": "fetch", "description": "Read one value of a page on an allowed host over a proven connection.",
+     "input_schema": {"type": "object", "properties": {
+       "url": {"type": "string", "description": "https URL on an allowed host"},
+       "pointer": {"type": "string", "description": "JSON pointer (RFC 6901) to the value"}},
+      "required": ["url", "pointer"], "additionalProperties": false}},
+    {"name": "pct_change", "description": "The change from a to b in basis points, re-run on chain.",
+     "input_schema": {"type": "object", "properties": {
+       "args": {"type": "string", "description": "a,b as decimals"}},
+      "required": ["args"], "additionalProperties": false}},
+    {"name": "decide", "description": "End the slot with the permitted action, copied exactly from the CANDIDATE line.",
+     "input_schema": {"type": "object", "properties": {
+       "target": {"type": "string"}, "value": {"type": "string"}, "data": {"type": "string"},
+       "gasLimit": {"type": "string", "description": "decimal"},
+       "memory": {"type": "string", "description": "note for the next slot"}},
+      "required": ["target", "value", "data", "gasLimit"], "additionalProperties": false}},
+    {"name": "no_action", "description": "End the slot without acting.",
+     "input_schema": {"type": "object", "properties": {
+       "memory": {"type": "string", "description": "note for the next slot"}},
+      "additionalProperties": false}}
+  ],
+  "tool_choice": {"type": "any", "disable_parallel_tool_use": true},
+  "thinking": {"type": "disabled"}
+}

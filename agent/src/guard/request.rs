@@ -36,6 +36,19 @@ fn content_text(c: &Value) -> Option<&str> {
     }
 }
 
+/// Top-level keys a native tool-call request carries besides [`ALLOWED_KEYS`], each exactly as
+/// the AID gives it.
+pub const NATIVE_KEYS: &[&str] = &["tools", "tool_choice", "thinking"];
+
+/// Whether message `m` carries `text`: its text, or, for native tool calls, the JSON of its
+/// content blocks.
+fn carries(m: &Value, text: &str, native: bool) -> bool {
+    match native {
+        true => serde_json::from_str::<Value>(text).is_ok_and(|v| v == m["content"]),
+        false => content_text(&m["content"]) == Some(text),
+    }
+}
+
 /// Violations of rule 2 by a request body, given the AID's model section and
 /// the exact system prompt and user message the agent meant to send.
 #[cfg(test)]
@@ -63,9 +76,20 @@ pub fn conversation_shape_problems(
     let Some(obj) = body.as_object() else {
         return vec!["request body is not a JSON object".into()];
     };
+    let native = model.native.as_ref();
     for k in obj.keys() {
-        if !ALLOWED_KEYS.contains(&k.as_str()) {
+        let allowed = ALLOWED_KEYS.contains(&k.as_str())
+            || (native.is_some() && NATIVE_KEYS.contains(&k.as_str()));
+        if !allowed {
             p.push(format!("request has disallowed top-level key '{k}'"));
+        }
+    }
+    if let Some(n) = native {
+        let want = [&n.tools, &n.tool_choice, &n.thinking];
+        for (k, v) in NATIVE_KEYS.iter().zip(want) {
+            if obj.get(*k) != Some(v) {
+                p.push(format!("request `{k}` is not the AID's"));
+            }
         }
     }
     if obj.get("stream").is_some_and(|s| s != &Value::Bool(false)) {
@@ -124,7 +148,7 @@ pub fn conversation_shape_problems(
     };
     match (user_msgs, expected) {
         ([m], [(_, user)]) if m["role"] == "user" => {
-            if content_text(&m["content"]) != Some(*user) {
+            if !carries(m, user, native.is_some()) {
                 p.push("the user message is not the one the agent built".into());
             }
         }
@@ -134,7 +158,7 @@ pub fn conversation_shape_problems(
         )),
         (msgs, exp) if msgs.len() == exp.len() => {
             for (i, (m, (role, text))) in msgs.iter().zip(exp).enumerate() {
-                if m["role"] != *role || content_text(&m["content"]) != Some(*text) {
+                if m["role"] != *role || !carries(m, text, native.is_some()) {
                     p.push(format!(
                         "message {i} is not the {role} message of the conversation the agent built"
                     ));
@@ -192,6 +216,13 @@ pub fn presentation_problems(
     system: &str,
     user: &str,
 ) -> Vec<String> {
+    // Native: the first message is one text block.
+    let blocks = serde_json::json!([{"text": user, "type": "text"}]).to_string();
+    let user = if model.native.is_some() {
+        &blocks
+    } else {
+        user
+    };
     conversation_presentation_problems(
         s,
         auth_headers,

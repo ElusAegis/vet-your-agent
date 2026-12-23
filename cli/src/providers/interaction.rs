@@ -126,7 +126,57 @@ async fn get_response_with_sizes(
     Ok((message, total_len))
 }
 
+/// The body of a native tool-call request: `messages` as content blocks (a plain user message
+/// becomes one text block; an assistant message is the reply's content array, byte for byte) and
+/// the native members, with every key in sorted order.
+fn native_body(
+    mut body: Value,
+    messages: &[ChatMessage],
+    native: &crate::config::prove::NativeRequest,
+) -> Result<String> {
+    use crate::providers::message::{Blocks, ChatMessageRole};
+    let placeholder = |i: usize| format!("\u{0}guard-raw-{i}\u{0}");
+    let mut raws = Vec::new();
+    let list = messages
+        .iter()
+        .map(|m| {
+            let content = match (m.blocks(), m.role()) {
+                (Some(Blocks::Json(v)), _) => v.clone(),
+                (Some(Blocks::Raw(r)), _) => {
+                    raws.push(r.clone());
+                    Value::String(placeholder(raws.len() - 1))
+                }
+                (None, ChatMessageRole::User) => json!([{"text": m.content(), "type": "text"}]),
+                (None, ChatMessageRole::Assistant) => {
+                    anyhow::bail!("a native assistant message needs its raw content")
+                }
+            };
+            Ok(json!({"content": content, "role": m.role()}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let obj = body.as_object_mut().context("the body is not an object")?;
+    obj.insert("messages".into(), Value::Array(list));
+    obj.insert("tools".into(), native.tools.clone());
+    obj.insert("tool_choice".into(), native.tool_choice.clone());
+    obj.insert("thinking".into(), native.thinking.clone());
+    let mut text = body.to_string();
+    for (i, raw) in raws.iter().enumerate() {
+        let quoted = serde_json::to_string(&placeholder(i))?;
+        anyhow::ensure!(
+            text.matches(&quoted).count() == 1,
+            "a raw placeholder is not unique"
+        );
+        text = text.replacen(&quoted, raw, 1);
+    }
+    Ok(text)
+}
+
 fn read_message(payload: &[u8], config: &ProveConfig) -> Result<ChatMessage> {
+    // Native tool calls: the whole body; the caller reads the reply itself.
+    if config.native.is_some() {
+        let body = std::str::from_utf8(payload).context("the response body is not UTF-8")?;
+        return Ok(ChatMessage::assistant(body));
+    }
     let parsed: Value = serde_json::from_slice(payload).context("Error parsing the response")?;
 
     trace!(
@@ -178,6 +228,11 @@ fn generate_request_with_limit(
         );
     }
 
+    let body = match &config.native {
+        Some(native) => native_body(json_body, messages, native)?,
+        None => json_body.to_string(),
+    };
+
     let chat_endpoint = config.provider.chat_endpoint();
 
     let mut builder = Request::builder().method(Method::POST).uri(chat_endpoint);
@@ -198,9 +253,7 @@ fn generate_request_with_limit(
         builder = builder.header(name, value);
     }
 
-    let request = builder
-        .body(json_body.to_string())
-        .context("Error building the request")?;
+    let request = builder.body(body).context("Error building the request")?;
 
     // Get total length of the request and check against budget
     let total_len = ChannelBudget::calculate_request_size(&request);

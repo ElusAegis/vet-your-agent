@@ -12,6 +12,7 @@ mod verify;
 
 pub use app::run;
 pub use config::notary::{ClientAcks, GuardSession, GuardStep, NotaryConfig, NotaryMode};
+pub use config::prove::NativeRequest;
 pub use config::ProveConfig;
 
 pub use prover::{

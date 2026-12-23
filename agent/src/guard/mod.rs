@@ -28,6 +28,7 @@ pub mod envelope;
 pub mod eth;
 pub mod fetchloop;
 pub mod market;
+pub mod native;
 pub mod request;
 pub mod trace;
 
@@ -613,7 +614,7 @@ impl Run<'_> {
         };
         let auth_headers = provider.request_censor_headers().to_vec();
         let history_len = serde_json::to_string(&history)?.len();
-        let config = ProveConfig::builder()
+        let mut config = ProveConfig::builder()
             .provider(provider)
             .model_id(self.model_id.clone())
             .system_prompt(self.system_prompt.clone())
@@ -633,6 +634,7 @@ impl Run<'_> {
             )
             .history(history)
             .build()?;
+        config.native = aid_model.native.clone();
         Ok((config, auth_headers, shape))
     }
 
@@ -870,8 +872,11 @@ impl Run<'_> {
             }
             None => build_user_message(&ctx, market.as_ref(), &outputs, &candidates),
         };
-        // Trace v2: how to call fetches and tools.
+        // Trace v2: how to call fetches and tools. Native tool calls: the tool definitions say
+        // it, and the first message uses neutral labels.
+        let native = aid_model.native.is_some();
         let user = match &self.aid.doc.fetch {
+            _ if native => native::neutral(&user),
             Some(f) if !self.fixed_prompt => format!(
                 "{}\n\n{}",
                 user.trim_end(),
@@ -992,9 +997,18 @@ impl Run<'_> {
             &user,
         ));
         problems.extend(check_session_time(&ctx, summary.time, freshness));
-        let reply = match self.committed {
-            Some(_) => committed::finished_reply(reply, &summary.recv)?,
-            None => reply,
+        let local = fetchloop::loop_tools(&self.aid.doc.tools)?
+            .iter()
+            .map(|t| t.name().to_owned())
+            .collect::<Vec<_>>();
+        let native0 = match native {
+            true => Some(committed::finished_native(&reply, &summary.recv, &local)?),
+            false => None,
+        };
+        let reply = match (&native0, &self.committed) {
+            (Some(read), _) => read.text.clone(),
+            (None, Some(_)) => committed::finished_reply(reply, &summary.recv)?,
+            (None, None) => reply,
         };
         // v1.4: the host's ack bundle instead of a notary SessionStart.
         let client_acks = match (label, &s.client_acks) {
@@ -1066,6 +1080,7 @@ impl Run<'_> {
                         start: session_start.as_ref().map(|c| c.start.clone()),
                         user0: &user,
                         reply0: reply.clone(),
+                        native0: native0.clone(),
                         presentation0: &p0,
                         summary0: &summary,
                         model_ms0: model_notary_ms,
