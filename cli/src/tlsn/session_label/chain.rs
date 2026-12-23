@@ -243,11 +243,23 @@ impl RpcChainView {
 
     /// `eth_call` of a no-argument function at `block`.
     pub async fn call(&self, to: &[u8; 20], signature: &str, block: u64) -> Result<Vec<u8>> {
+        self.call_with(to, signature, &[], block).await
+    }
+
+    /// As [`Self::call`], with ABI-encoded arguments.
+    pub async fn call_with(
+        &self,
+        to: &[u8; 20],
+        signature: &str,
+        args: &[[u8; 32]],
+        block: u64,
+    ) -> Result<Vec<u8>> {
+        let data = [&selector(signature)[..], &args.concat()].concat();
         let out = self
             .rpc(
                 "eth_call",
                 json!([
-                    {"to": hex0x(to), "data": hex0x(&selector(signature))},
+                    {"to": hex0x(to), "data": hex0x(&data)},
                     format!("0x{block:x}")
                 ]),
             )

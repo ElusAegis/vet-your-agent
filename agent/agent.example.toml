@@ -107,6 +107,12 @@ out_dir = "guard-out"
 # trace_verifier = "0x..."                     # TraceVerifier (also --trace-verifier)
 # observe_witnesses = ["http://127.0.0.1:7061", "http://127.0.0.1:7062"]   # POST <url>/observe
 # trace_logs_from_block = 0                    # where to search MemoryWritten logs
+# Commit-first sessions with an unmodified TLSNotary notary (docs/guard-trading.md, "Committed sessions"). The key in
+# host_key_env is then the operator's, and [notary] session_label stays off:
+# sessions = "committed"
+# signers = ["http://127.0.0.1:7061", "http://127.0.0.1:7062"]             # POST <url>/sign
+# threshold = 2                                # signatures per connection
+# pool = "0x..."                               # ProviderPool: names the slot that is due
 
 # Prices from a Uniswap v3 pool, read through guard.rpc_url. They replace price_usd above.
 # Remove coingecko from [tools] enabled: only one price source is allowed.

@@ -1,4 +1,7 @@
-use super::disclosure::{commit_selective, full_disclosure_ranges, parse_transcript, Disclosure};
+use super::disclosure::{
+    commit_selective, full_disclosure_ranges, parse_transcript, request_disclosure_ranges,
+    Disclosure,
+};
 use super::session_label::{
     eth_address, hex0x, SessionExtension, SessionStart, StepExtension, StepStart, EXTENSION_ID,
     STEP_EXTENSION_ID,
@@ -66,6 +69,7 @@ async fn notarise_with(
         client_acks,
         expect_receipt,
         receipt_dir,
+        committed,
     } = session;
     let mut prover = connection
         .run(async { Ok(prover_task.await.context("prover task panicked")??) })
@@ -103,7 +107,10 @@ async fn notarise_with(
                 let (sent, recv) = match ranges {
                     Some(r) => r,
                     None => {
-                        let d = full_disclosure_ranges(prover.transcript(), auth_headers)?;
+                        let d = match &committed {
+                            Some(_) => request_disclosure_ranges(prover.transcript(), auth_headers),
+                            None => full_disclosure_ranges(prover.transcript(), auth_headers),
+                        }?;
                         (d.sent, d.recv)
                     }
                 };
@@ -179,6 +186,17 @@ async fn notarise_with(
             "the TLS handshake used client random {}, not the acks' {}",
             hex0x(&cb.client_random),
             hex0x(&b.client_random)
+        );
+    }
+    if let Some(c) = &committed {
+        let CertBinding::V1_2(b) = tls_transcript.certificate_binding() else {
+            anyhow::bail!("a committed session needs a TLS 1.2 certificate binding");
+        };
+        anyhow::ensure!(
+            b.server_ephemeral_key.key == c.server_key,
+            "the TLS session used server key {}, but the signers signed {}",
+            hex0x(&b.server_ephemeral_key.key),
+            hex0x(&c.server_key)
         );
     }
     prover.close().await?;

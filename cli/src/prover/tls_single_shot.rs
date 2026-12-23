@@ -14,8 +14,9 @@ use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::interaction::single_interaction_round;
 use crate::providers::Provider;
+use crate::tlsn::disclosure::{request_disclosure_ranges, Disclosure};
 use crate::tlsn::notarise::notarise_session;
-use crate::tlsn::save_proof::save_to_file;
+use crate::tlsn::save_proof::{proof_path, save_ranges, save_to_file};
 use crate::tlsn::setup::setup;
 use crate::ui::spinner::with_spinner_future;
 use crate::ui::user_messages::display_proofs;
@@ -52,6 +53,13 @@ impl Prover for TlsSingleShotProver {
                 .get_or_insert_with(|| config.proofs_dir().to_path_buf());
         }
 
+        anyhow::ensure!(
+            optimal_notary.commit.is_none()
+                || (config.expected_exchanges == Some(1)
+                    && config.disclosure == Disclosure::AllButAuthHeader),
+            "a committed session holds exactly one request and hides only the API key"
+        );
+
         // 2) Setup TLS connection and prover with sized capacity
         let (prover_session, mut request_sender) = with_spinner_future(
             "Please wait while the system is setup...",
@@ -62,6 +70,8 @@ impl Prover for TlsSingleShotProver {
             ),
         )
         .await?;
+
+        let commitment = prover_session.committed.map(|c| c.value);
 
         // 3) Create budget for tracking actual usage during the session
         let mut budget = ChannelBudget::from_config(&optimal_notary, config);
@@ -85,6 +95,7 @@ impl Prover for TlsSingleShotProver {
                 &mut all_messages,
                 is_last_exchange,
                 &mut budget,
+                commitment.as_ref(),
             )
             .await?;
 
@@ -108,14 +119,23 @@ impl Prover for TlsSingleShotProver {
         .context("Error notarizing the session")?;
 
         // 6) Save the proof
-        let file_path = save_to_file(
-            config.proofs_dir(),
-            &format!("tls_{}_single_shot", config.model_id),
-            &attestation,
-            &config.provider,
-            &secrets,
-            config.disclosure,
-        )?;
+        let name = format!("tls_{}_single_shot", config.model_id);
+        let file_path = if commitment.is_some() {
+            let auth_headers = config.provider.request_censor_headers();
+            let shown = request_disclosure_ranges(secrets.transcript(), auth_headers)?;
+            let path = proof_path(config.proofs_dir(), &name);
+            save_ranges(&path, &attestation, &secrets, &shown.sent, &shown.recv)?;
+            path
+        } else {
+            save_to_file(
+                config.proofs_dir(),
+                &name,
+                &attestation,
+                &config.provider,
+                &secrets,
+                config.disclosure,
+            )?
+        };
 
         let file_paths = vec![file_path];
 

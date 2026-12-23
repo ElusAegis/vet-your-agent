@@ -117,6 +117,52 @@ pub fn full_disclosure_ranges(
     })
 }
 
+/// As [`full_disclosure_ranges`], for a committed session: any whole reply
+/// counts there, one that is no valid HTTP message or JSON included, so only
+/// the request is read.
+pub fn request_disclosure_ranges(
+    transcript: &Transcript,
+    auth_headers: &[&str],
+) -> Result<FullDisclosure> {
+    let (sent, len_recv) = (transcript.sent(), transcript.received().len());
+    let redacted = header_value(sent, auth_headers)?;
+    Ok(FullDisclosure {
+        sent: vec![0..redacted.start, redacted.end..sent.len()],
+        recv: Vec::from_iter((len_recv > 0).then_some(0..len_recv)),
+        redacted,
+    })
+}
+
+/// Where the value of the one header named in `names` is in `request`.
+fn header_value(request: &[u8], names: &[&str]) -> Result<Range<usize>> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    for line in request.split_inclusive(|b| *b == b'\n') {
+        let text = line.strip_suffix(b"\r\n").context("a bare line feed")?;
+        if text.is_empty() {
+            break;
+        }
+        if let Some(colon) = text.iter().position(|b| *b == b':') {
+            let (name, value) = (&text[..colon], &text[colon + 1..]);
+            if names
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n.as_bytes()))
+            {
+                let start = at + text.len() - value.trim_ascii_start().len();
+                found.push(start..start + value.trim_ascii().len());
+            }
+        }
+        at += line.len();
+    }
+    match found.as_slice() {
+        [r] if !r.is_empty() => Ok(r.clone()),
+        _ => bail!(
+            "the request needs exactly one {} header with a value",
+            names.join(" or ")
+        ),
+    }
+}
+
 /// Split `0..len` into disjoint ranges: the merged `disclosed` ranges and the
 /// gaps between them, in order. `disclosed` must lie inside `0..len`.
 pub fn partition(disclosed: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
@@ -138,6 +184,17 @@ pub fn partition(disclosed: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_header_value_is_found() {
+        let value = |r: &str| header_value(r.as_bytes(), &["x-api-key"]).map(|v| r[v].to_string());
+        let request =
+            "POST / HTTP/1.1\r\nhost: h\r\nX-Api-Key: sk 1\r\na: b\r\n\r\nx-api-key: body";
+        assert_eq!(value(request).unwrap(), "sk 1");
+        assert!(value("GET / HTTP/1.1\r\nhost: h\r\n\r\nx-api-key: body").is_err());
+        assert!(value("GET / HTTP/1.1\r\nx-api-key: \r\n\r\n").is_err());
+        assert!(value("GET / HTTP/1.1\r\nx-api-key: a\r\nx-api-key: b\r\n\r\n").is_err());
+    }
 
     /// Checks that `parts` is disjoint, ordered, and covers `0..len`.
     fn assert_covers(parts: &[Range<usize>], len: usize) {

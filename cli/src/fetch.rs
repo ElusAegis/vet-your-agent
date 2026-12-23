@@ -31,6 +31,7 @@
 //! result too large) are results with `ok = false` and a fixed error text.
 
 use crate::config::notary::NotaryConfig;
+use crate::tlsn::commit::{insert_header_line, HEADER_LINE_LEN};
 use crate::tlsn::disclosure::partition;
 use crate::tlsn::notarise::notarise_session_ranges;
 use crate::tlsn::save_proof::{save_full, save_ranges};
@@ -449,7 +450,8 @@ pub struct FetchOutcome {
     /// The private presentation file (JSON, mode 0600). It holds the full
     /// page: never publish it.
     pub full_presentation: PathBuf,
-    /// The exact request bytes.
+    /// The request bytes of [`request_bytes`]. A committed session sends them
+    /// with its header line inserted.
     pub request: Vec<u8>,
     /// The whole response (only `extracted.recv_ranges` are disclosed).
     pub response_len: usize,
@@ -522,7 +524,7 @@ pub async fn notarised_get(
     let t0 = std::time::Instant::now();
     let request = request_bytes(url);
     let mut nc = nc.clone();
-    nc.max_total_sent = request.len();
+    nc.max_total_sent = request.len() + nc.commit.as_ref().map_or(0, |_| HEADER_LINE_LEN);
     nc.max_decrypted_online = nc.max_decrypted_online.min(nc.max_total_recv);
     let (session, mut conn) = setup_tls_via(
         &nc,
@@ -530,9 +532,15 @@ pub async fn notarised_get(
         connect.unwrap_or((url.host.as_str(), url.port)),
     )
     .await?;
+    let sent_bytes = match &session.committed {
+        Some(c) => insert_header_line(&request, &c.value)?,
+        None => request.clone(),
+    };
     let cap = nc.max_total_recv;
     let io = async {
-        conn.write_all(&request).await.context("sending request")?;
+        conn.write_all(&sent_bytes)
+            .await
+            .context("sending request")?;
         conn.flush().await?;
         let mut resp = Vec::new();
         let mut buf = vec![0u8; 4096];
@@ -559,7 +567,7 @@ pub async fn notarised_get(
             .with_context(|| format!("GET https://{}{}", url.authority, url.target))?;
         extracted.recv_ranges = std::iter::once(0..response.len()).collect();
     }
-    let sent: Vec<Range<usize>> = std::iter::once(0..request.len()).collect();
+    let sent: Vec<Range<usize>> = std::iter::once(0..sent_bytes.len()).collect();
     let committed = partition(&extracted.recv_ranges, response.len());
     let (attestation, secrets) = notarise_session_ranges(session, sent.clone(), committed)
         .await

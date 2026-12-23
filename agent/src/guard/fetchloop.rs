@@ -1025,6 +1025,9 @@ pub(super) struct LoopInput<'a> {
 pub(super) struct LoopOutcome {
     /// The final reply (with the ```guard block).
     pub reply: String,
+    /// Committed sessions: why the final reply is neither a call nor a
+    /// decision.
+    pub void: Option<String>,
     pub steps: Vec<LoopStep>,
     /// Step presentations (`step-<s>.presentation.tlsn`), in order.
     pub presentations: Vec<PathBuf>,
@@ -1077,6 +1080,7 @@ impl Run<'_> {
         ];
         let mut reply = x.reply0.clone();
         let mut attack = HostAttack::from_env()?;
+        let mut void = None;
 
         loop {
             let call = parse_reply(&reply).with_context(|| {
@@ -1084,7 +1088,19 @@ impl Run<'_> {
                     "model reply at loop entry {} is not a valid loop reply:\n{reply}",
                     steps.len()
                 )
-            })?;
+            });
+            // Committed sessions: such a reply ends the slot, as does a call
+            // that no tool can answer.
+            let call = match call.and_then(|c| match (&self.committed, &c) {
+                (Some(_), Reply::Tool(tc, _)) => check_tool_call(&tools, tc).map(|()| c),
+                _ => Ok(c),
+            }) {
+                Err(e) if self.committed.is_some() => {
+                    void = Some(format!("{e:#}"));
+                    break;
+                }
+                call => call?,
+            };
             let index = x.prefix_steps + 1 + steps.len() as u32;
             let (kind_label, result_text, ok, step): CallDone = match call {
                 Reply::Final => break,
@@ -1248,6 +1264,11 @@ impl Run<'_> {
             );
             let (ih, oh) = model_hashes(&sum)?;
             append_model_call(x.slot_dir, n, &next, &sum.recv);
+            let next = match self.committed {
+                Some(_) => super::committed::finished_reply(next, &sum.recv)
+                    .with_context(|| format!("notary step {n}"))?,
+                None => next,
+            };
             info!("  [{index}] model reply {} bytes ({ms} ms)", next.len());
             steps.push(LoopStep {
                 index,
@@ -1274,6 +1295,7 @@ impl Run<'_> {
         }
         Ok(LoopOutcome {
             reply,
+            void,
             steps,
             presentations,
             problems,
@@ -1435,6 +1457,8 @@ impl Run<'_> {
                     "notary step {n}: the TLS client random is not the step's derived value"
                 )),
             }
+        } else if self.committed.is_some() {
+            p.extend(super::committed::step_problems(x.slot_dir, n, sum));
         } else if !sum.guard_steps.is_empty() {
             p.push(format!("notary step {n}: unexpected guard.step.v1"));
         }
@@ -1465,6 +1489,10 @@ impl Run<'_> {
                 start,
             });
             nc.guard_session = Some(g);
+        }
+        if let Some(c) = &self.committed {
+            let label = self.own_label(x.ctx.slot)?;
+            nc.commit = Some(c.session(label, x.ctx.block.number, n, x.slot_dir));
         }
         Ok(nc)
     }
@@ -1497,6 +1525,26 @@ fn model_hashes(sum: &PresentationSummary) -> Result<([u8; 32], [u8; 32])> {
         keccak256(&http_body(&sum.sent).context("model request")?),
         keccak256(&http_body(&sum.recv).context("model response")?),
     ))
+}
+
+/// Whether the AID has the tool of `tc` and it takes these arguments.
+fn check_tool_call(tools: &[LoopTool], tc: &ToolCall) -> Result<()> {
+    let tool = tools
+        .iter()
+        .find(|t| t.name() == tc.name)
+        .with_context(|| format!("the AID lists no tool '{}'", tc.name))?;
+    match tool {
+        LoopTool::Compute { layout, .. } => {
+            let words = tool_words(&tc.args)?;
+            if let ArgLayout::Static(n) = layout {
+                ensure!(*n == words.len(), "tool {} takes {n} arguments", tc.name);
+            }
+        }
+        LoopTool::Zk { .. } => {
+            sma_v1_inputs(&tc.args)?;
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a call when the loop could not end within the bounds: `cap` loop

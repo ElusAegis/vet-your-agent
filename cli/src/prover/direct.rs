@@ -107,6 +107,7 @@ impl Prover for DirectProver {
                 &mut messages,
                 false,
                 &mut budget,
+                None,
             )
             .await?;
 

@@ -188,7 +188,7 @@ fn ensure_dir<P: AsRef<Path>>(dir: P) -> Result<()> {
     fs::create_dir_all(&dir).with_context(|| format!("mkdir -p {}", dir.as_ref().display()))
 }
 
-fn proof_path(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn proof_path(dir: &Path, name: &str) -> PathBuf {
     let ts = unix_ts();
     let prefix = sanitize_prefix(name);
     let filename = format!("{prefix}_{ts}.json");

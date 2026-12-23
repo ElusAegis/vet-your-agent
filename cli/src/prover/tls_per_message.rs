@@ -57,6 +57,10 @@ impl Prover for TlsPerMessageProver {
                 "GUARD session label {label} admits one session; use tls-single, not tls-per-message"
             );
         }
+        anyhow::ensure!(
+            self.notary.commit.is_none(),
+            "committed sessions need the single-shot prover"
+        );
         let domain = &config.provider.domain;
         let port = config.provider.port;
 
@@ -121,6 +125,7 @@ impl Prover for TlsPerMessageProver {
                 &mut all_messages,
                 true,
                 &mut budget,
+                None,
             )
             .await?;
 

@@ -1,8 +1,10 @@
+use super::commit::Committed;
 pub use super::connection::PeerConnection;
 use super::notary::{
     notarize, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
 };
 use super::roots::{extra_root_certs, root_store};
+use super::server_key::Tap;
 use super::session_label::client_acks::ClientAckBundle;
 use super::session_label::drand::QUICKNET_PERIOD;
 use super::session_label::step::{request_step_start, step_retryable, StepRetryable};
@@ -49,6 +51,9 @@ pub struct ProverSession {
     pub expect_receipt: bool,
     /// Where the notary's receipt is saved (the slot directory).
     pub receipt_dir: Option<std::path::PathBuf>,
+    /// Commit-first sessions: the signed server key, and the value that the
+    /// request must carry.
+    pub committed: Option<Committed>,
 }
 
 pub async fn setup(
@@ -84,6 +89,13 @@ pub async fn setup_tls_via(
     domain: &str,
     connect: (&str, u16),
 ) -> Result<(ProverSession, tlsn::prover::TlsConnection)> {
+    if let Some(c) = &nc.commit {
+        anyhow::ensure!(
+            nc.guard_session.is_none(),
+            "a session is either labelled by the notary or committed to by the host, not both"
+        );
+        c.check_unused()?;
+    }
     let mpc_config = MpcTlsConfig::builder()
         .max_sent_data(nc.max_total_sent)
         .max_recv_data(nc.max_total_recv)
@@ -176,11 +188,41 @@ pub async fn setup_tls_via(
         .root_store(root_store()?)
         .build()?;
 
+    let (server_io, commit): (BoxedNotaryIo, _) = match &nc.commit {
+        Some(c) => {
+            let (tap, server_key, gate) = Tap::new(client_socket.compat());
+            (Box::new(tap), Some((c, server_key, gate)))
+        }
+        None => (Box::new(client_socket.compat()), None),
+    };
     let (tls_connection, prover) = prover
-        .connect(tls_config, client_socket.compat())
+        .connect(tls_config, server_io)
         .context("Error connecting Prover to server")?;
 
-    let prover_task = tokio::spawn(prover.into_future());
+    let mut prover_task = tokio::spawn(prover.into_future());
+    let committed = match commit {
+        Some((c, server_key, gate)) => {
+            let commit = async {
+                let Ok(key) = server_key.await else {
+                    // The handshake failed, and the prover knows why.
+                    (&mut prover_task).await??;
+                    anyhow::bail!("the connection to the server ended in the TLS handshake");
+                };
+                c.commit(key?).await
+            };
+            match connection.run(commit).await {
+                Ok(committed) => {
+                    gate.open();
+                    Some(committed)
+                }
+                Err(e) => {
+                    prover_task.abort();
+                    return Err(e.context(format!("committing step {} of {}", c.step, c.label)));
+                }
+            }
+        }
+        None => None,
+    };
 
     Ok((
         ProverSession {
@@ -198,6 +240,7 @@ pub async fn setup_tls_via(
                 .and_then(|g| g.start_dir.clone())
                 .filter(|_| client_acks.is_some()),
             client_acks,
+            committed,
         },
         tls_connection,
     ))

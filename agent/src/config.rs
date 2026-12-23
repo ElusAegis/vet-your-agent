@@ -231,6 +231,21 @@ pub struct GuardSection {
     pub zk_prover: Option<String>,
     /// Trace v2: `HOST[:PORT]=ADDR:PORT` fetch address overrides (see `--fetch-resolve`)
     pub fetch_resolve: Option<Vec<String>>,
+    /// Commit-first sessions (guard docs/SESSIONS.md). Unset: sessions as the
+    /// notary admits them
+    pub sessions: Option<Sessions>,
+    /// Committed sessions: base URLs of the signers (`POST <url>/sign`)
+    pub signers: Option<Vec<String>>,
+    /// Committed sessions: signatures needed per step
+    pub threshold: Option<usize>,
+    /// Committed sessions: the ProviderPool contract, which names the duty
+    pub pool: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sessions {
+    Committed,
 }
 
 impl AgentConfig {

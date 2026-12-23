@@ -7,6 +7,8 @@ use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::message::ChatMessage;
 use crate::providers::Provider;
+use crate::tlsn::commit::HEADER_NAME;
+use crate::tlsn::session_label::hex0x;
 use crate::ui::io_input::{get_new_user_message, notify_response};
 use crate::ui::spinner::with_spinner_future;
 use crate::utils::with_optional_timeout;
@@ -17,7 +19,7 @@ use hyper::client::conn::http1::SendRequest;
 use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST};
 use hyper::{Method, Request, StatusCode};
 use serde_json::Value;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 /// Execute a single interaction round (user input -> model response).
 ///
@@ -27,6 +29,7 @@ use tracing::{debug, trace};
 /// * `messages` - Accumulated conversation messages (modified in place)
 /// * `close_connection` - Whether to send `Connection: close` header
 /// * `budget` - Byte budget for tracking send/receive limits (includes shared overhead state)
+/// * `commitment` - Value of a commit-first session: the first header of the request
 ///
 /// # Returns
 /// * `Ok(true)` - Stop the interaction loop (user typed "exit" or empty input)
@@ -37,6 +40,7 @@ pub async fn single_interaction_round(
     messages: &mut Vec<ChatMessage>,
     close_connection: bool,
     budget: &mut ChannelBudget,
+    commitment: Option<&[u8; 32]>,
 ) -> Result<bool> {
     // 1) Read user input (with budget info displayed)
     let Some(user_message) =
@@ -53,7 +57,7 @@ pub async fn single_interaction_round(
 
     // 4) Build request with budget-aware max_tokens
     let (request, request_total_len) =
-        generate_request_with_limit(messages, config, close_connection, budget)
+        generate_request_with_limit(messages, config, close_connection, budget, commitment)
             .context("Error generating request")?;
 
     trace!("Request: {:?}", request);
@@ -62,7 +66,7 @@ pub async fn single_interaction_round(
     // 6) Send request and get response (with optional timeout)
     let response_future = with_spinner_future(
         "processing...",
-        get_response_with_sizes(request_sender, request, config),
+        get_response_with_sizes(request_sender, request, config, commitment.is_some()),
     );
     let (received_assistant_message, response_total_len): (ChatMessage, usize) =
         with_optional_timeout(response_future, config.request_timeout).await?;
@@ -82,11 +86,13 @@ pub async fn single_interaction_round(
 }
 
 /// Send request and parse response from the model API.
-/// Returns (parsed_message, total_bytes).
+/// Returns (parsed_message, total_bytes). In a committed session a whole
+/// reply without a readable message is an outcome too: an empty message.
 async fn get_response_with_sizes(
     request_sender: &mut SendRequest<String>,
     request: Request<String>,
     config: &ProveConfig,
+    committed: bool,
 ) -> Result<(ChatMessage, usize)> {
     let response = request_sender
         .send_request(request)
@@ -111,19 +117,29 @@ async fn get_response_with_sizes(
 
     let total_len = ChannelBudget::calculate_response_size(&headers, &payload);
 
-    let parsed: Value = serde_json::from_slice(&payload).context("Error parsing the response")?;
+    let message = match read_message(&payload, config) {
+        Err(e) if committed => {
+            warn!("the reply holds no message: {e:#}");
+            ChatMessage::assistant("")
+        }
+        message => message?,
+    };
+
+    Ok((message, total_len))
+}
+
+fn read_message(payload: &[u8], config: &ProveConfig) -> Result<ChatMessage> {
+    let parsed: Value = serde_json::from_slice(payload).context("Error parsing the response")?;
 
     trace!(
         "Response: {}",
         serde_json::to_string_pretty(&parsed).context("Error pretty printing the response")?
     );
 
-    let received_assistant_message = config
+    config
         .provider
         .parse_chat_reply_message(&parsed)
-        .context("Failed to parse assistant content from response")?;
-
-    Ok((received_assistant_message, total_len))
+        .context("Failed to parse assistant content from response")
 }
 
 /// Build an HTTP request for the model API with optional max_tokens limit.
@@ -132,6 +148,7 @@ fn generate_request_with_limit(
     config: &ProveConfig,
     close_connection: bool,
     budget: &ChannelBudget,
+    commitment: Option<&[u8; 32]>,
 ) -> Result<(Request<String>, usize)> {
     // Calculate max_tokens from remaining receive budget
     let max_tokens = config.max_tokens.or_else(|| {
@@ -157,9 +174,12 @@ fn generate_request_with_limit(
 
     let chat_endpoint = config.provider.chat_endpoint();
 
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri(chat_endpoint)
+    let mut builder = Request::builder().method(Method::POST).uri(chat_endpoint);
+    // hyper sends the headers in this order.
+    if let Some(value) = commitment {
+        builder = builder.header(HEADER_NAME, hex0x(value));
+    }
+    builder = builder
         .header(HOST, config.provider.domain.as_str())
         .header(ACCEPT_ENCODING, "identity")
         .header(

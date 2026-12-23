@@ -107,6 +107,7 @@ pub async fn exchange<S: NotaryIo>(
         signature: NotarySignature::Secp256k1Eth,
         session_start: start,
         step_start: None,
+        committed: None,
         client_acks: None,
         expect_receipt: false,
         receipt_dir: None,

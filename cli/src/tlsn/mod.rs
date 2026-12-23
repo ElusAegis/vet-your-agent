@@ -1,3 +1,4 @@
+pub mod commit;
 pub mod connection;
 pub mod disclosure;
 pub mod notarise;
@@ -6,6 +7,7 @@ pub mod onchain;
 pub mod replay;
 pub mod roots;
 pub mod save_proof;
+mod server_key;
 pub mod session_label;
 pub mod setup;
 

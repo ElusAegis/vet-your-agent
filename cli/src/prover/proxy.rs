@@ -245,9 +245,15 @@ impl Prover for ProxyProver {
         let mut messages = vec![];
 
         loop {
-            let stopped =
-                single_interaction_round(&mut sender, config, &mut messages, false, &mut budget)
-                    .await?;
+            let stopped = single_interaction_round(
+                &mut sender,
+                config,
+                &mut messages,
+                false,
+                &mut budget,
+                None,
+            )
+            .await?;
             if stopped {
                 break;
             }

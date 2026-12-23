@@ -1,3 +1,4 @@
+use crate::tlsn::commit::CommitSession;
 use crate::tlsn::notary::NotarySignature;
 use crate::tlsn::session_label::{SessionLabel, SessionSigner};
 use derive_builder::Builder;
@@ -47,6 +48,12 @@ pub struct NotaryConfig {
     #[builder(default)]
     #[serde(skip)]
     pub guard_session: Option<GuardSession>,
+    /// Commit-first session (guard `docs/SESSIONS.md`): sign the connection's
+    /// server key before the request, which carries the result. Any notary
+    /// will do. Not with `guard_session`.
+    #[builder(default)]
+    #[serde(skip)]
+    pub commit: Option<CommitSession>,
 }
 
 /// A GUARD session to request from a `--session-log` notary.

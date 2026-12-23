@@ -22,7 +22,7 @@ pub use providers::{
     budget::ChannelBudget, budget::BYTES_PER_TOKEN, message::ChatMessage, ApiProvider, Provider,
 };
 pub use tlsn::disclosure::Disclosure;
-pub use tlsn::{disclosure, notarise, replay, save_proof, session_label, setup};
+pub use tlsn::{commit, disclosure, notarise, replay, save_proof, session_label, setup};
 pub use verify::{inspect_presentation, presentation_client_random, PresentationSummary};
 /// Verifier-as-notary implementation shared by the ephemeral notary and the
 /// standalone `notary` binary.

@@ -22,6 +22,7 @@
 
 pub mod actions;
 pub mod aid;
+mod committed;
 pub mod context;
 pub mod envelope;
 pub mod eth;
@@ -32,6 +33,7 @@ pub mod trace;
 
 use crate::guard::actions::{build_menu, check_menu_params, Asset, Candidate, MenuParams, Venue};
 use crate::guard::aid::{sha256_hex, Aid};
+use crate::guard::committed::Committed;
 use crate::guard::context::{
     check_chain_id, check_plain_sender, check_session_time, fetch_block, fetch_latest_block,
     fetch_next_slot, plan_window, Block, GuardContext,
@@ -108,8 +110,10 @@ impl InputSource for OneShot {
 /// Everything fixed across slots.
 struct Run<'a> {
     s: &'a Settings,
-    /// The sessionHost key (session label on).
+    /// The sessionHost key (session label on), or the operator's (committed
+    /// sessions).
     host_key: Option<Arc<SessionSigner>>,
+    committed: Option<Committed>,
     aid: Aid,
     aid_path: PathBuf,
     system_prompt: String,
@@ -399,6 +403,8 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         }
         false => None,
     };
+    let committed = Committed::from_settings(s)?;
+    let host_key = host_key.or_else(|| committed.as_ref().map(|c| c.operator.clone()));
 
     let model_id = match &s.model_id {
         Some(m) if m != &aid.doc.model.model => {
@@ -457,6 +463,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
     let mut run = Run {
         s,
         host_key,
+        committed,
         repoll_after: REPLY_TIMEOUT,
         aid_path,
         system_prompt,
@@ -659,7 +666,17 @@ impl Run<'_> {
         let g = &s.guard;
         let aid_model = &self.aid.doc.model;
         let freshness = &self.aid.doc.freshness;
-        let slot_dir = self.out_dir.join(format!("slot-{slot}"));
+        let duty = match &self.committed {
+            Some(c) => {
+                let url = required(&g.rpc_url, "rpc_url")?;
+                Some(c.duty(url, &self.own_label(slot)?).await?)
+            }
+            None => None,
+        };
+        let slot_dir = match &duty {
+            Some(d) => committed::slot_dir(&self.out_dir, d),
+            None => self.out_dir.join(format!("slot-{slot}")),
+        };
         let manifest_path = slot_dir.join("manifest.json");
         if s.abandon_slot {
             // Decided or not: the outcome was not submitted and cannot be.
@@ -674,6 +691,9 @@ impl Run<'_> {
                     "{} exists: slot {slot} was already decided (submit it so nextSlot() advances; the attester accepts one outcome per slot; --force to overwrite)",
                     manifest_path.display()
                 );
+            }
+            if duty.is_some() {
+                bail!("--force: the steps of slot {slot} are committed to their connections; they cannot run again");
             }
             // v1.4: the slot's one signed request lives in the slot directory;
             // moving it aside would let this run sign a second (slashable).
@@ -730,6 +750,14 @@ impl Run<'_> {
                 (block, not_before, deadline)
             }
         };
+        if let Some(d) = &duty {
+            if self.trace.is_none() {
+                bail!(
+                    "committed sessions need an AID with trace.context: the duty's block and time"
+                );
+            }
+            committed::check_context(d, block.number, not_before, deadline)?;
+        }
         // Audit A1 (recheck 2): whether the account proves its slots with SP1,
         // from the account itself, traced or not.
         let zk_slot = match &g.rpc_url {
@@ -891,7 +919,14 @@ impl Run<'_> {
                 notary.guard_session = Some(g);
                 AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
             }
-            None => crate::build_prover(s)?,
+            None => match &self.committed {
+                Some(c) => {
+                    let mut notary = s.notary.clone();
+                    notary.commit = Some(c.session(own_label, ctx.block.number, 0, &slot_dir));
+                    AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
+                }
+                None => crate::build_prover(s)?,
+            },
         };
         let t_model = std::time::Instant::now();
         let presentations = match with_input_source(source, prover.run(&config)).await {
@@ -957,6 +992,13 @@ impl Run<'_> {
             &user,
         ));
         problems.extend(check_session_time(&ctx, summary.time, freshness));
+        let reply = match self.committed {
+            Some(_) => {
+                problems.extend(committed::step_problems(&slot_dir, 0, &summary));
+                committed::finished_reply(reply, &summary.recv)?
+            }
+            None => reply,
+        };
         // v1.4: the host's ack bundle instead of a notary SessionStart.
         let client_acks = match (label, &s.client_acks) {
             (Some(label), Some(_)) => {
@@ -1046,23 +1088,56 @@ impl Run<'_> {
         };
         let loop_ms = t_loop.elapsed().as_millis() as u64;
 
-        // Decode and check the envelope
-        let (envelope, block_text, reply_memory) =
-            Envelope::from_reply_with_memory(&reply, prepared.is_some())
-                .with_context(|| format!("model reply for slot {slot}:\n{reply}"))?;
         // Trace v1: memory written by the reply and the outcome's commitment
         // (v2: over the loop's traceRoot).
-        let traced = prepared.as_ref().map(|p| {
-            TraceOutcome::from_reply(
-                looped.as_ref().map_or(&p.trace_head, |(_, root)| root),
-                &p.mem_root_prev,
-                reply_memory.as_deref(),
-                p.max_memory_bytes,
-            )
-        });
+        let trace_outcome = |memory: Option<&str>| {
+            prepared.as_ref().map(|p| {
+                TraceOutcome::from_reply(
+                    looped.as_ref().map_or(&p.trace_head, |(_, root)| root),
+                    &p.mem_root_prev,
+                    memory,
+                    p.max_memory_bytes,
+                )
+            })
+        };
+        // Decode and check the envelope
+        let decision = match looped.as_ref().and_then(|(lo, _)| lo.void.as_ref()) {
+            Some(why) => Err(anyhow::anyhow!("{why}")),
+            None => Envelope::from_reply_with_memory(&reply, prepared.is_some())
+                .with_context(|| format!("model reply for slot {slot}:\n{reply}")),
+        }
+        .map(|(envelope, text, memory)| (envelope, text, trace_outcome(memory.as_deref())));
+        // Committed sessions: a whole reply without a valid decision is an
+        // outcome too, the void slot. It takes no action and writes no memory.
+        let (envelope, block_text, traced) = match (decision, &self.committed) {
+            (Ok((_, _, Some(o))), Some(_)) if !o.problems.is_empty() => {
+                committed::log_void(&ctx, &o.problems.join("; "));
+                (None, String::new(), trace_outcome(None))
+            }
+            (Err(e), Some(_)) => {
+                committed::log_void(&ctx, &format!("{e:#}"));
+                (None, String::new(), trace_outcome(None))
+            }
+            (decision, _) => {
+                let (envelope, text, traced) = decision?;
+                (Some(envelope), text, traced)
+            }
+        };
+        let void = envelope.is_none();
+        if let (None, Some(p), Some(t), Some(_)) =
+            (&looped, &prepared, &self.trace, &self.committed)
+        {
+            let account = Address::parse(&ctx.account)?;
+            let mut b = p.bundle(ctx.chain_id, &account, slot, &self.aid.hash, &t.verifier);
+            b["void"] = json!(void);
+            p.write_bundle(&slot_dir, &b)?;
+        }
         if let (Some((lo, root)), Some(p), Some(t)) = (&looped, &prepared, &self.trace) {
             let account = Address::parse(&ctx.account)?;
             let mut b = p.bundle(ctx.chain_id, &account, slot, &self.aid.hash, &t.verifier);
+            if self.committed.is_some() {
+                b["void"] = json!(void);
+            }
             b["version"] = json!(fetchloop::LOOP_VERSION);
             b["loop"] = json!(lo
                 .steps
@@ -1082,9 +1157,10 @@ impl Run<'_> {
             problems.extend(o.problems.iter().cloned());
         }
         let chosen: Option<&Candidate> = envelope
-            .intent()
+            .as_ref()
+            .and_then(Envelope::intent)
             .and_then(|i| candidates.iter().find(|c| &c.intent == i));
-        if let Some(intent) = envelope.intent() {
+        if let Some(intent) = envelope.as_ref().and_then(Envelope::intent) {
             if !self.aid.allows_intent(&intent.target, &intent.data) {
                 problems.push(format!(
                     "intent (target {}, data {}..) is not permitted by aid.actions",
@@ -1206,6 +1282,9 @@ impl Run<'_> {
             "createdAt": now(),
         });
         let mut manifest = manifest;
+        if self.committed.is_some() {
+            manifest["void"] = json!(void);
+        }
         if let (Some(p), Some(o), Some(t)) = (&prepared, &traced, &self.trace) {
             manifest["trace"] = json!({
                 "version": trace::TRACE_VERSION,
@@ -1291,8 +1370,9 @@ impl Run<'_> {
             "  slot {slot}: {} -> {}",
             chosen.map_or_else(
                 || match &envelope {
-                    Envelope::NoAction { reason, .. } => format!("no action ({reason})"),
-                    Envelope::Intent { .. } => "unmatched intent".into(),
+                    Some(Envelope::NoAction { reason, .. }) => format!("no action ({reason})"),
+                    Some(Envelope::Intent { .. }) => "unmatched intent".into(),
+                    None => "void".into(),
                 },
                 |c| format!("{} {}", c.id, c.description)
             ),

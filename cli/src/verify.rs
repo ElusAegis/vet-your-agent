@@ -156,6 +156,8 @@ pub struct PresentationSummary {
     /// (`CertBindingV1_2`), verified by tlsn-attestation; None without an
     /// identity proof.
     pub client_random: Option<[u8; 32]>,
+    /// The server's ephemeral key in the same proof (`0x04 || x || y`).
+    pub server_key: Option<[u8; 65]>,
     /// Session label v1.5: decoded `guard.step.v1` extensions (none at step 0).
     pub guard_steps: Vec<session_label::StepExtension>,
     /// `keccak256(BCS(header))` of the attestation (the next step's
@@ -179,23 +181,37 @@ fn guard_sessions(extensions: &[tlsn::attestation::Extension]) -> Result<Vec<Ses
 /// opening is checked against the attestation's server cert commitment, and
 /// the server's signature over client_random || server_random || key).
 pub fn presentation_client_random(presentation: &Presentation) -> Result<Option<[u8; 32]>> {
+    binding_bytes(presentation, &["client_random"])
+}
+
+/// The server's ephemeral key in the same proof, as in the TLS
+/// ServerKeyExchange (`0x04 || x || y`). The same condition holds.
+pub fn presentation_server_key(presentation: &Presentation) -> Result<Option<[u8; 65]>> {
+    binding_bytes(presentation, &["server_ephemeral_key", "key"])
+}
+
+fn binding_bytes<const N: usize>(
+    presentation: &Presentation,
+    path: &[&str],
+) -> Result<Option<[u8; N]>> {
+    let name = path.join(".");
     let v = serde_json::to_value(presentation).context("serialising presentation")?;
     let identity = &v["identity"];
     if identity.is_null() {
         return Ok(None);
     }
-    let cr = &identity["opening"]["data"]["binding"]["v1_2"]["client_random"];
-    let bytes: Vec<u8> = match cr {
+    let binding = &identity["opening"]["data"]["binding"]["v1_2"];
+    let bytes: Vec<u8> = match path.iter().fold(binding, |v, k| &v[k]) {
         serde_json::Value::Array(a) => a
             .iter()
             .map(|x| x.as_u64().and_then(|b| u8::try_from(b).ok()))
             .collect::<Option<_>>()
-            .context("client_random: not a byte array")?,
+            .with_context(|| format!("{name}: not a byte array"))?,
         serde_json::Value::String(h) => hex::decode(h.trim_start_matches("0x"))?,
-        _ => anyhow::bail!("presentation identity proof without a TLS 1.2 client_random"),
+        _ => anyhow::bail!("presentation identity proof without a TLS 1.2 {name}"),
     };
     Ok(Some(bytes.try_into().map_err(|_| {
-        anyhow::anyhow!("client_random must be 32 bytes")
+        anyhow::anyhow!("{name} must be {N} bytes")
     })?))
 }
 
@@ -209,6 +225,7 @@ pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummar
         serde_json::from_str(&text).context("decoding presentation")?;
     let notary_key = presentation.verifying_key().data.clone();
     let client_random = presentation_client_random(&presentation)?;
+    let server_key = presentation_server_key(&presentation)?;
     let attestation_hash = session_label::presentation_attestation_hash(
         &serde_json::to_value(&presentation).context("serialising presentation")?,
     )?;
@@ -246,6 +263,7 @@ pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummar
             .map(|e| session_label::StepExtension::abi_decode(&e.value))
             .collect::<Result<_>>()?,
         client_random,
+        server_key,
         attestation_hash,
     })
 }
