@@ -78,11 +78,7 @@ async fn mock_rpc(state: AccountState) -> MockRpc {
                     };
                     let policy = String::from_utf8_lossy(&body)
                         .contains(&hex::encode(selector(SESSION_POLICY_SIG)));
-                    let resp = if policy
-                        && fp
-                            .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                            .is_ok()
-                    {
+                    let resp = if policy && take_one(&fp) {
                         r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}"#
                             .to_string()
                     } else {
@@ -2200,4 +2196,19 @@ async fn n8_a_failed_chain_read_does_not_skip_the_new_slot_checks() {
     drop(hung);
     drop(n);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Takes one from `n` if it is above zero. (A loop instead of `fetch_update`, which newer Rust deprecates.)
+fn take_one(n: &std::sync::atomic::AtomicU64) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut cur = n.load(SeqCst);
+    loop {
+        if cur == 0 {
+            return false;
+        }
+        match n.compare_exchange(cur, cur - 1, SeqCst, SeqCst) {
+            Ok(_) => return true,
+            Err(now) => cur = now,
+        }
+    }
 }
