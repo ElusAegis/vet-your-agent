@@ -3,8 +3,8 @@
 //! before it sends anything on it.
 //!
 //! ```text
-//! TLS handshake -> c = hash(salt, both randoms, server key) -> c on L1 in slot T
-//!   -> a drand round after T -> V = hash(round, question, account, step, c, salt)
+//! TLS handshake -> (hold request) -> c = hash(salt, both randoms, server key) -> c on L1 in slot T
+//!   -> a random value R that comes out after T -> V = hash(R, question, account, step, c, salt)
 //!   -> request with V in `metadata.user_id` (model) or `_=V` (GET)
 //! ```
 //!
@@ -13,14 +13,20 @@
 //! step. The notary sees a plain TLSNotary session.
 //!
 //! This module has the byte formats and the evidence file; [`session`] sends
-//! the commitment and waits for the drand round.
+//! the commitment and waits for the random value, [`random`] has the sources
+//! of that value, and [`hold`] the request that keeps the connection open.
 
+pub mod events;
+pub mod hold;
+pub mod random;
 pub mod session;
 
 use super::session_label::client_acks::write_new_synced;
 use super::session_label::{addr_hex, hex_bytes};
+use crate::verify::PresentationSummary;
 use alloy_primitives::U256;
 use anyhow::{ensure, Context, Result};
+use random::Random;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -82,10 +88,10 @@ impl Opening {
     }
 
     /// `V`, which the request carries.
-    pub fn value(&self, drand_randomness: &[u8; 32]) -> [u8; 32] {
+    pub fn value(&self, randomness: &[u8; 32]) -> [u8; 32] {
         Sha256::new()
             .chain_update(VALUE_TAG)
-            .chain_update(drand_randomness)
+            .chain_update(randomness)
             .chain_update(U256::from(self.chain_id).to_be_bytes::<32>())
             .chain_update(self.session_log)
             .chain_update(self.question.to_be_bytes::<32>())
@@ -174,8 +180,8 @@ pub struct Timings {
     pub handshake: u64,
     /// From the TCP connect until the commitment's block was seen, ...
     pub connect_to_commitment: u64,
-    /// ... until the drand round was there, ...
-    pub connect_to_drand: u64,
+    /// ... until the random value was there, ...
+    pub connect_to_random: u64,
     /// ... and until the request was released.
     pub connect_to_request: u64,
     /// How long the server waited for the request after the handshake.
@@ -191,20 +197,17 @@ pub struct Evidence {
     #[serde(with = "hex_bytes")]
     pub commitment: [u8; 32],
     pub slot_time: u64,
-    pub drand_round: u64,
-    /// sha256(signature).
+    /// Where the random value came from.
+    pub random: Random,
     #[serde(with = "hex_bytes")]
-    pub drand_randomness: [u8; 32],
+    pub randomness: [u8; 32],
     #[serde(with = "hex_bytes")]
     pub value: [u8; 32],
-    /// As drand serves it (compressed G1).
-    #[serde(with = "hex_bytes")]
-    pub drand_signature: [u8; 48],
     pub tx_hash: String,
     pub block_number: u64,
     pub gas_used: u64,
     /// Connections dropped before this one: their commitment was not in the
-    /// block of its slot.
+    /// block of its slot, or that block was replaced.
     pub misses: u32,
     pub timings: Timings,
 }
@@ -226,13 +229,30 @@ impl Evidence {
             self.opening.handshake == *attested,
             "the commitment is to another connection"
         );
-        let randomness: [u8; 32] = Sha256::digest(self.drand_signature).into();
         ensure!(
             self.commitment == self.opening.commitment()
-                && self.drand_randomness == randomness
-                && self.value == self.opening.value(&randomness),
+                && self.value == self.opening.value(&self.randomness),
             "the commitment or its value does not recompute"
         );
+        Ok(())
+    }
+
+    /// Checks that `sum` is a session of this step, and leaves the pinned
+    /// request and its reply in it: without the hold exchange, if there is
+    /// one, and without the value.
+    pub fn take_out(&self, sum: &mut PresentationSummary) -> Result<()> {
+        let attested = sum
+            .handshake
+            .context("no server identity in the presentation")?;
+        self.check(&attested)?;
+        if self.random.from_next_block() {
+            hold::strip(sum)?;
+        }
+        sum.sent = remove_value(&sum.sent, &self.value)?;
+        // The API key, the only hidden range, comes before the value.
+        if let Some(last) = sum.sent_disclosed.last_mut() {
+            last.end = sum.sent.len();
+        }
         Ok(())
     }
 }
@@ -283,7 +303,7 @@ mod tests {
     #[test]
     fn values_match_the_program() {
         let v: Value =
-            serde_json::from_str(include_str!("../../fixtures/session-v2.json")).unwrap();
+            serde_json::from_str(include_str!("../../fixtures/session-v3.json")).unwrap();
         let steps = v["steps"].as_array().unwrap();
         assert!(!steps.is_empty());
         for s in steps {
@@ -293,7 +313,7 @@ mod tests {
             }
             let o: Opening = serde_json::from_value(fields).unwrap();
             assert_eq!(hex0x(&o.commitment()), s["commitment"]);
-            let randomness = hex::decode(&s["drandRandomness"].as_str().unwrap()[2..]).unwrap();
+            let randomness = hex::decode(&s["randomness"].as_str().unwrap()[2..]).unwrap();
             let value = o.value(&randomness.try_into().unwrap());
             assert_eq!(hex0x(&value), s["value"]);
             assert_eq!(metadata(&value), s["metadata"]);
@@ -331,14 +351,12 @@ mod tests {
     #[test]
     fn evidence_has_the_importer_names_and_checks_itself() {
         let opening = opening();
-        let drand_randomness = Sha256::digest([9; 48]).into();
         let e = Evidence {
             commitment: opening.commitment(),
             slot_time: 1_766_000_012,
-            drand_round: 77,
-            drand_randomness,
-            value: opening.value(&drand_randomness),
-            drand_signature: [9; 48],
+            random: Random::Blockhash,
+            randomness: [9; 32],
+            value: opening.value(&[9; 32]),
             tx_hash: hex0x(&[8; 32]),
             block_number: 5,
             gas_used: 90_000,
@@ -361,10 +379,9 @@ mod tests {
             "serverKey",
             "commitment",
             "slotTime",
-            "drandRound",
-            "drandRandomness",
+            "random",
+            "randomness",
             "value",
-            "drandSignature",
             "txHash",
             "blockNumber",
             "gasUsed",
@@ -378,6 +395,7 @@ mod tests {
             "1606938044258990275541962092341162602522202993782792835301383"
         );
         assert_eq!(v["step"], json!(3));
+        assert_eq!(v["random"], "blockhash");
         assert_eq!(serde_json::from_value::<Evidence>(v).unwrap(), e);
 
         let attested = e.opening.handshake;

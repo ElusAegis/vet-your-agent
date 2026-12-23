@@ -14,6 +14,7 @@
 #
 #   scripts/e2e-committed.sh [BIN_DIR]      # default: target/release
 #   REPEAT=1 LEAD=3 (connect_lead_secs) BENCH=1 (only the first slots)
+#   RANDOM_FROM=beacon (told by the session log), blockhash or drand: commitment.random of the AID
 #   STOCK_NOTARY_BIN: default stock-notary/target/release/stock-notary (cd stock-notary && cargo build --release)
 #   KEEP_E2E=1 keeps the work directory; needs python3, jq, openssl, curl and Foundry (anvil, cast, forge)
 set -euo pipefail
@@ -29,6 +30,8 @@ DRAND_PORT="${DRAND_PORT:-8082}"
 RPC_PORT="${RPC_PORT:-8548}"
 LEAD="${LEAD:-3}"
 REPEAT="${REPEAT:-1}"
+RANDOM_FROM="${RANDOM_FROM:-beacon}"
+case "$RANDOM_FROM" in beacon) SOURCE=1 ;; blockhash) SOURCE=2 ;; drand) SOURCE=3 ;; *) echo "RANDOM_FROM?"; exit 1 ;; esac
 for t in python3 jq openssl curl anvil cast forge; do command -v "$t" > /dev/null || { echo "needs $t"; exit 1; }; done
 [ -x "$STOCK_NOTARY_BIN" ] || { echo "no $STOCK_NOTARY_BIN: cd stock-notary && cargo build --release"; exit 1; }
 PIDS=()
@@ -89,7 +92,7 @@ deploy() { # CONTRACT ARGS...
 }
 mkdir contracts && cp "$REPO/scripts/committed-stub/Stub.sol" contracts/
 POOL=$(deploy PoolStub) || { cat forge.log; die "deploying the pool stub"; }
-SESSION_LOG=$(deploy SessionLogStub "$POOL" "$DRAND_GENESIS" 3) || { cat forge.log; die "deploying the session log stub"; }
+SESSION_LOG=$(deploy SessionLogStub "$POOL" "$DRAND_GENESIS" 3 "$SOURCE") || { cat forge.log; die "deploying the session log stub"; }
 ACCOUNT=$POOL VERIFIER=$POOL MATH=$POOL # one contract plays them all
 PLAN=0x$(printf '%064d' 0)
 open_slot() { # SLOT: the pool asks for it; sets SLOT_DIR
@@ -109,7 +112,8 @@ configure() { # NAME CANDIDATE-JSON MAX-STEPS -> NAME.txt, NAME.aid.json, NAME.t
     -e "s|^CANDIDATE buy .*|CANDIDATE buy $2|; s/@BUY_USDC@/25/" -e '/^GUARD-TOOL sma /d' \
     "$REPO/agent/guard/system-prompt.zk.txt" > "$1.txt"
   cat > "$1.aid.json" <<JSON
-{"version":"guard-aid/1.1","name":"committed-$1-e2e",
+{"version":"guard-aid/1.2","name":"committed-$1-e2e",
+ "commitment":{"type":"ethereum","every":"step","random":"$RANDOM_FROM","firstStepSecs":180,"stepSecs":180},
  "model":{"server":"localhost","path":"/v1/messages","model":"demo-claude-guard","temperature":0,"maxTokens":1024,"authHeaderValueLength":10},
  "systemPromptSha256":"0x$(sha256sum "$1.txt" | cut -d' ' -f1)",
  "tools":[{"name":"pct_change","kind":"compute","target":"$MATH","signature":"pctChange(int256,int256)","selector":"0x2e405215"}],
@@ -170,6 +174,7 @@ session_log = "$SESSION_LOG"
 drand_url = "http://127.0.0.1:$DRAND_PORT"
 drand_chain_hash = "$(jq -r .hash drand.json)"
 slot_genesis = $SLOT_GENESIS
+event_log = "events.jsonl"
 connect_lead_secs = $LEAD
 TOML
 }
@@ -200,13 +205,21 @@ check_slot() { # VOID LOOP: bundle, manifest, presentations and commitments of S
   for kind in ${2//,/ }; do
     [ "$kind" != compute ] || continue
     [ -s "$d/step-$s.presentation.tlsn" ] || die "$d: no presentation of step $s"
-    # The first commitment on chain, and the round, are those of the files.
-    jq -r '.account, .question, .step, .commitment, .drandRound' "$d/commitment-$s.json" > c.txt
-    { read -r account; read -r question; read -r step; read -r c; read -r round; } < c.txt
-    [ "$step" = "$s" ] || die "$d: step $s"
-    [ "$(cast call --rpc-url "$RPC" "$SESSION_LOG" 'commitments(address,uint256,uint32)(bytes32,uint64)' \
-      "$account" "$question" "$s" | cut -d' ' -f1 | xargs)" = "$c $round" ] || die "$d: commitment of step $s"
-    jq -e --argjson r "$round" '.round == $r and (.sigG1 | length) == 258' "$d/drand-$s.json" > /dev/null || die "$d: drand $s"
+    # The commitment on chain, and the random value, are those of the files.
+    jq -r '.account, .question, .step, .commitment, .slotTime, .blockNumber, .random, .randomness' \
+      "$d/commitment-$s.json" > c.txt
+    { read -r account; read -r question; read -r step; read -r c; read -r time; read -r at; read -r random; read -r r; } < c.txt
+    [ "$step $random" = "$s $RANDOM_FROM" ] || die "$d: step $s"
+    if [ "$random" = drand ]; then
+      at=$(jq -e 'select(.sigG1 | length == 258) | .round' "$d/drand-$s.json") || die "$d: drand $s"
+    else
+      # The contract has it one block after the agent.
+      until [ "$(cast block-number --rpc-url "$RPC")" -gt $((at + 1)) ]; do sleep 1; done
+      [ "$(cast call --rpc-url "$RPC" "$SESSION_LOG" 'randomness(address,uint256,uint32)(bytes32)' \
+        "$account" "$question" "$s")" = "$r" ] || die "$d: random value of step $s"
+    fi
+    [ "$(cast call --rpc-url "$RPC" "$SESSION_LOG" 'commitments(address,uint256,uint32)(bytes32,uint64,uint64,uint8)' \
+      "$account" "$question" "$s" | cut -d' ' -f1 | xargs)" = "$c $time $at $SOURCE" ] || die "$d: commitment of step $s"
     s=$((s + 1))
   done
   [ ! -e "$d/commitment-$s.json" ] || die "$d: more than $s steps"
@@ -216,7 +229,7 @@ report() { # the commitments of all slots
 import glob, json, statistics, sys
 
 rows = [json.load(open(f)) for f in sorted(glob.glob("out/slot-*/commitment-*[0-9].json")) if ".try-" not in f]
-keys = ["mpcSetup", "handshake", "connectToCommitment", "connectToDrand", "connectToRequest", "idle"]
+keys = ["mpcSetup", "handshake", "connectToCommitment", "connectToRandom", "connectToRequest", "idle"]
 print("    slotTime    step " + " ".join(f"{k:>20}" for k in keys) + "  misses     gas")
 for r in rows:
     print(f"    {r['slotTime']} {r['step']:>5} " + " ".join(f"{r['timings'][k]:>20}" for k in keys), f"{r['misses']:>7} {r['gasUsed']:>7}")
@@ -269,5 +282,7 @@ cast send --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$POOL" 'close()' > /de
 if timeout 60 "$BIN_DIR/agent" --config good.toml --allow-test-beacon --slot 203 > none.log 2>&1; then die "a slot ran without a duty"; fi
 grep -q "owes no answer" none.log || { tail none.log; die "expected: no duty"; }
 [ "$(grep -c "attestation issued" notary.log)" = "$issued" ] || die "a session was opened without a duty"
+jq -s -e 'map(.kind) | unique == ["commit", "connect", "decide", "random", "reply", "request", "signed"]' events.jsonl \
+  > /dev/null || die "the event log"
 report
 echo "=== all committed-session cases passed"

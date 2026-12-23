@@ -15,7 +15,7 @@
 //! Both disclose the chunk framing of a chunked response.
 
 use crate::fetch::merge_ranges;
-use crate::http_response::response_bodies;
+use crate::http_response::{request_end, response_bodies};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -117,20 +117,27 @@ pub fn full_disclosure_ranges(
     })
 }
 
-/// As [`full_disclosure_ranges`], for a committed session: any whole reply
-/// counts there, one that is no valid HTTP message or JSON included, so only
-/// the request is read.
+type Ranges = Vec<Range<usize>>;
+
+/// What a committed session discloses of `sent` and of `received` bytes. As
+/// [`full_disclosure_ranges`], but any whole reply counts there, one that is
+/// no valid HTTP message or JSON included, so only the requests are read:
+/// the hold request, if any, and the real one. Each hides its auth header.
 pub fn request_disclosure_ranges(
     transcript: &Transcript,
     auth_headers: &[&str],
-) -> Result<FullDisclosure> {
+) -> Result<(Ranges, Ranges)> {
     let (sent, len_recv) = (transcript.sent(), transcript.received().len());
-    let redacted = header_value(sent, auth_headers)?;
-    Ok(FullDisclosure {
-        sent: vec![0..redacted.start, redacted.end..sent.len()],
-        recv: Vec::from_iter((len_recv > 0).then_some(0..len_recv)),
-        redacted,
-    })
+    let (mut shown, mut from, mut at) = (Vec::new(), 0, 0);
+    while at < sent.len() {
+        let value = header_value(&sent[at..], auth_headers)?;
+        shown.push(from..at + value.start);
+        from = at + value.end;
+        at += request_end(&sent[at..])?;
+    }
+    ensure!(from > 0, "no request was sent");
+    shown.push(from..at);
+    Ok((shown, Vec::from_iter((len_recv > 0).then_some(0..len_recv))))
 }
 
 /// Where the value of the one header named in `names` is in `request`.
@@ -194,6 +201,27 @@ mod tests {
         assert!(value("GET / HTTP/1.1\r\nhost: h\r\n\r\nx-api-key: body").is_err());
         assert!(value("GET / HTTP/1.1\r\nx-api-key: \r\n\r\n").is_err());
         assert!(value("GET / HTTP/1.1\r\nx-api-key: a\r\nx-api-key: b\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn hides_the_key_in_both_requests() {
+        let both = [REQ, REQ].concat();
+        let (sent, recv) =
+            request_disclosure_ranges(&transcript(&both, RESP), &["x-api-key"]).unwrap();
+        let key = REQ.find("secret").unwrap();
+        let shown = |r: &Range<usize>| both[r.clone()].to_string();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(shown(&sent[0]), REQ[..key]);
+        assert_eq!(shown(&sent[1]), [&REQ[key + 6..], &REQ[..key]].concat());
+        assert_eq!(shown(&sent[2]), REQ[key + 6..]);
+        assert_eq!(recv, std::slice::from_ref(&(0..RESP.len())));
+
+        let cut = &both[..both.len() - 1];
+        let bare = [REQ, "HEAD / HTTP/1.1\r\n\r\n"].concat();
+        for bad in ["", cut, &bare] {
+            let t = transcript(bad, RESP);
+            assert!(request_disclosure_ranges(&t, &["x-api-key"]).is_err());
+        }
     }
 
     /// Checks that `parts` is disjoint, ordered, and covers `0..len`.

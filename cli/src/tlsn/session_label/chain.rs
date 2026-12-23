@@ -200,6 +200,8 @@ impl std::error::Error for NodeError {}
 #[derive(Clone, Debug)]
 pub struct BlockHead {
     pub number: u64,
+    pub hash: [u8; 32],
+    pub parent_hash: [u8; 32],
     pub timestamp: u64,
     pub base_fee: u64,
     /// Transaction hashes, `0x` hex.
@@ -264,6 +266,8 @@ impl RpcChainView {
         let transactions = b["transactions"].as_array().context("block transactions")?;
         Ok(BlockHead {
             number: hex_u64(&b["number"], "block number")?,
+            hash: hex_word(&b["hash"], "block hash")?,
+            parent_hash: hex_word(&b["parentHash"], "parentHash")?,
             timestamp: hex_u64(&b["timestamp"], "block timestamp")?,
             base_fee: hex_u64(&b["baseFeePerGas"], "baseFeePerGas")?,
             transactions: transactions
@@ -611,6 +615,12 @@ impl RpcChainView {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
+}
+
+fn hex_word(v: &Value, what: &str) -> Result<[u8; 32]> {
+    let s = v.as_str().with_context(|| format!("{what}: no string"))?;
+    let bytes = hex::decode(s.trim_start_matches("0x")).with_context(|| what.to_string())?;
+    <[u8; 32]>::try_from(bytes).map_err(|b| anyhow::anyhow!("{what}: {} bytes", b.len()))
 }
 
 fn hex_u64(v: &Value, what: &str) -> Result<u64> {

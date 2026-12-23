@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use http_body_util::BodyExt;
 use hyper::client::conn::http1::SendRequest;
 use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST};
+use hyper::http::request;
 use hyper::{Method, Request, StatusCode};
 use serde_json::{json, Value};
 use tracing::{debug, trace, warn};
@@ -178,10 +179,25 @@ fn generate_request_with_limit(
         );
     }
 
+    let request = request_head(config, close_connection)
+        .body(json_body.to_string())
+        .context("Error building the request")?;
+
+    // Get total length of the request and check against budget
+    let total_len = ChannelBudget::calculate_request_size(&request);
+    budget
+        .check_request_fits(total_len)
+        .context("Request exceeds available budget")?;
+
+    Ok((request, total_len))
+}
+
+fn request_head(config: &ProveConfig, close_connection: bool) -> request::Builder {
     let chat_endpoint = config.provider.chat_endpoint();
 
-    let mut builder = Request::builder().method(Method::POST).uri(chat_endpoint);
-    builder = builder
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(chat_endpoint)
         .header(HOST, config.provider.domain.as_str())
         .header(ACCEPT_ENCODING, "identity")
         .header(
@@ -198,15 +214,18 @@ fn generate_request_with_limit(
         builder = builder.header(name, value);
     }
 
-    let request = builder
-        .body(json_body.to_string())
-        .context("Error building the request")?;
+    builder
+}
 
-    // Get total length of the request and check against budget
-    let total_len = ChannelBudget::calculate_request_size(&request);
-    budget
-        .check_request_fits(total_len)
-        .context("Request exceeds available budget")?;
-
-    Ok((request, total_len))
+/// What fixes the hold request of a committed session: the request that will
+/// follow it, as hyper writes it, but only the model in its body.
+pub fn pinned_head(config: &ProveConfig) -> Result<Vec<u8>> {
+    let body = json!({"model": config.model_id}).to_string();
+    let request = request_head(config, true).body(())?;
+    let mut bytes = format!("POST {} HTTP/1.1\r\n", request.uri()).into_bytes();
+    for (name, value) in request.headers() {
+        bytes.extend([name.as_str().as_bytes(), b": ", value.as_bytes(), b"\r\n"].concat());
+    }
+    bytes.extend(format!("content-length: {}\r\n\r\n{body}", body.len()).into_bytes());
+    Ok(bytes)
 }

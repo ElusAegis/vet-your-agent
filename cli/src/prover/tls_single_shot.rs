@@ -12,8 +12,9 @@ use super::Prover;
 use crate::config::notary::NotaryConfig;
 use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
-use crate::providers::interaction::single_interaction_round;
+use crate::providers::interaction::{pinned_head, single_interaction_round};
 use crate::providers::Provider;
+use crate::tlsn::commit::hold;
 use crate::tlsn::disclosure::{request_disclosure_ranges, Disclosure};
 use crate::tlsn::notarise::notarise_session;
 use crate::tlsn::save_proof::{proof_path, save_ranges, save_to_file};
@@ -60,6 +61,12 @@ impl Prover for TlsSingleShotProver {
             "a committed session holds exactly one request and hides only the API key"
         );
 
+        // Create budget for tracking actual usage during the session
+        let mut budget = ChannelBudget::from_config(&optimal_notary, config);
+        if optimal_notary.commit.is_some() {
+            hold::add(&mut optimal_notary, &pinned_head(config)?)?;
+        }
+
         // 2) Setup TLS connection and prover with sized capacity
         let (prover_session, mut request_sender) = with_spinner_future(
             "Please wait while the system is setup...",
@@ -71,12 +78,9 @@ impl Prover for TlsSingleShotProver {
         )
         .await?;
 
-        let commitment = prover_session.committed.map(|c| c.value);
+        let commitment = prover_session.committed.as_ref().map(|c| c.value);
 
-        // 3) Create budget for tracking actual usage during the session
-        let mut budget = ChannelBudget::from_config(&optimal_notary, config);
-
-        // 4) Interaction loop
+        // 3) Interaction loop
         let mut all_messages = config.history.clone();
         let mut exchange_count = 0u32;
 
@@ -105,7 +109,7 @@ impl Prover for TlsSingleShotProver {
             }
         }
 
-        // 5) Notarize the session
+        // 4) Notarize the session
         debug!("Notarizing the session...");
         let (attestation, secrets) = with_spinner_future(
             "Generating a cryptographic proof of the conversation...",
@@ -118,13 +122,13 @@ impl Prover for TlsSingleShotProver {
         .await
         .context("Error notarizing the session")?;
 
-        // 6) Save the proof
+        // 5) Save the proof
         let name = format!("tls_{}_single_shot", config.model_id);
         let file_path = if commitment.is_some() {
             let auth_headers = config.provider.request_censor_headers();
-            let shown = request_disclosure_ranges(secrets.transcript(), auth_headers)?;
+            let (sent, recv) = request_disclosure_ranges(secrets.transcript(), auth_headers)?;
             let path = proof_path(config.proofs_dir(), &name);
-            save_ranges(&path, &attestation, &secrets, &shown.sent, &shown.recv)?;
+            save_ranges(&path, &attestation, &secrets, &sent, &recv)?;
             path
         } else {
             save_to_file(
@@ -139,7 +143,7 @@ impl Prover for TlsSingleShotProver {
 
         let file_paths = vec![file_path];
 
-        // 7) Display success
+        // 6) Display success
         display_proofs(&file_paths);
 
         Ok(file_paths)

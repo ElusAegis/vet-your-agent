@@ -45,6 +45,47 @@ pub fn response_bodies(recv: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(bodies)
 }
 
+/// The status of the response that `recv` starts with, and where it ends. It
+/// must show its length, or have no body because it answers a HEAD request
+/// (`to_head`).
+pub(crate) fn first_response(recv: &[u8], to_head: bool) -> Result<(u16, usize)> {
+    let (line, pos) = take_line(recv, 0).context("status line")?;
+    let status = line
+        .strip_prefix(b"HTTP/1.1 ")
+        .and_then(|l| std::str::from_utf8(l.get(..3)?).ok()?.parse().ok())
+        .context("not an HTTP/1.1 response")?;
+    if to_head {
+        // Its headers are those of the body that a GET would get.
+        let mut pos = pos;
+        loop {
+            let (line, next) = take_line(recv, pos).context("header")?;
+            pos = next;
+            if line.is_empty() {
+                return Ok((status, pos));
+            }
+        }
+    }
+    let (framing, _) = parse_headers(recv, pos)?;
+    ensure!(
+        framing != Framing::ToEnd,
+        "the response does not show its length"
+    );
+    Ok((status, parse_response(recv, 0)?.1))
+}
+
+/// Where the first request in `sent` ends.
+pub(crate) fn request_end(sent: &[u8]) -> Result<usize> {
+    let (_, pos) = take_line(sent, 0).context("request line")?;
+    let (framing, pos) = parse_headers(sent, pos)?;
+    let body = match framing {
+        Framing::Length(len) => len,
+        Framing::ToEnd => 0,
+        Framing::Chunked => bail!("a chunked request"),
+    };
+    let end = pos.checked_add(body).filter(|&end| end <= sent.len());
+    end.context("truncated request")
+}
+
 /// The body of the response at `start`, and where the response ends.
 fn parse_response(recv: &[u8], start: usize) -> Result<(Vec<u8>, usize)> {
     let (status, pos) = take_line(recv, start).context("status line")?;

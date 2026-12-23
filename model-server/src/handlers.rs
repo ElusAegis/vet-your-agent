@@ -240,3 +240,33 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> 
 
     (StatusCode::OK, json_headers(), Json(resp)).into_response()
 }
+
+/// POST /v1/messages/count_tokens - as the real API answers it, but only the
+/// hold request of a committed session (guard `docs/SESSIONS.md` section 3).
+pub async fn count_tokens(Json(req): Json<Value>) -> Response {
+    let hello = json!([{"content": "Hello", "role": "user"}]);
+    if req != json!({"messages": hello, "model": req["model"]}) || !req["model"].is_string() {
+        return bad_request(Shape::Anthropic, "not a hold request".into());
+    }
+    let id = format!("req_{}", Uuid::new_v4().simple());
+    ([("request-id", id)], Json(json!({"input_tokens": 8}))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_the_hold_request_is_counted() {
+        let hold = json!({"messages": [{"content": "Hello", "role": "user"}], "model": "m"});
+        let ok = count_tokens(Json(hold.clone())).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(ok.headers().contains_key("request-id"));
+        for (key, value) in [("system", json!("s")), ("model", json!(null))] {
+            let mut other = hold.clone();
+            other[key] = value;
+            let refused = count_tokens(Json(other)).await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+}

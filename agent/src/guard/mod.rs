@@ -403,7 +403,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         }
         false => None,
     };
-    let committed = Committed::from_settings(s).await?;
+    let committed = Committed::from_settings(s, aid.doc.commitment).await?;
     let host_key = host_key.or_else(|| committed.as_ref().map(|c| c.committer.operator.clone()));
 
     let model_id = match &s.model_id {
@@ -919,7 +919,7 @@ impl Run<'_> {
             None => match (&self.committed, &duty) {
                 (Some(c), Some(duty)) => {
                     let mut notary = s.notary.clone();
-                    notary.commit = Some(c.session(duty, 0, &slot_dir));
+                    notary.commit = Some(c.session(duty, 0, &slot_dir)?);
                     AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
                 }
                 _ => crate::build_prover(s)?,
@@ -1122,6 +1122,11 @@ impl Run<'_> {
             }
         };
         let void = envelope.is_none();
+        if let Some(c) = &self.committed {
+            let answer = if void { "void" } else { &block_text };
+            let events = &c.committer.events;
+            events.log("decide", json!({ "data": answer }));
+        }
         if let (None, Some(p), Some(t), Some(_)) =
             (&looped, &prepared, &self.trace, &self.committed)
         {

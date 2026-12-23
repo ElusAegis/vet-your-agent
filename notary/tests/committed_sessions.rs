@@ -7,8 +7,10 @@
 //! TLSNotary release) if set, else this crate's `notary` without any GUARD
 //! option, which speaks the same protocol. Needs the `openssl` tool.
 
-use ai_passport::commit::session::{connect_drand, CommitSession, Committer, SlotClock};
-use ai_passport::commit::{insert_parameter, metadata, remove_value, Evidence};
+use ai_passport::commit::events::EventLog;
+use ai_passport::commit::random::{connect_drand, BeaconNode, Random, Source};
+use ai_passport::commit::session::{CommitSession, Committer, SlotClock};
+use ai_passport::commit::{hold, insert_parameter, metadata, remove_value, Evidence};
 use ai_passport::fetch::{notarised_get, parse_https_url, request_bytes, Extractor};
 use ai_passport::notary::{NotarySignature, EXTRA_ROOT_CA_ENV};
 use ai_passport::session_label::chain::{selector, RpcChainView};
@@ -38,6 +40,8 @@ const SLOT_SECS: u64 = 5;
 const LEAD_SECS: u64 = 4;
 /// From a slot to its drand round.
 const ROUND_DELAY: u64 = 1;
+/// From the slot of the block after a commitment to the request.
+const SETTLE_SECS: u64 = 2;
 const API_KEY: &str = "sk-local-test";
 const REPLY: &str = "a reply without any decision";
 /// This model answers with something that is no message at all.
@@ -45,6 +49,10 @@ const PAGE_MODEL: &str = "page-model";
 const PAGE: &str = "Service page";
 /// This one is overloaded.
 const BUSY_MODEL: &str = "busy-model";
+/// And this one already for the hold request.
+const BUSY_HOLD_MODEL: &str = "busy-hold-model";
+/// Its server knows no HEAD, which is as good as any other answer.
+const HEAD_REPLY: &str = "HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 7\r\n\r\n";
 
 struct Process(Child);
 
@@ -109,6 +117,8 @@ fn tls_dir() -> &'static Path {
 #[derive(Clone, Debug)]
 struct Seen {
     handshake: Instant,
+    /// Empty if there was none.
+    hold: Vec<u8>,
     /// Of the request, and its unix time.
     first_byte: Option<(Instant, u64)>,
     request: Vec<u8>,
@@ -138,45 +148,79 @@ async fn tls_server(seen: Arc<Mutex<Vec<Seen>>>) -> u16 {
             let mut tls = acceptor.accept(tcp).await.unwrap();
             let mut s = Seen {
                 handshake: Instant::now(),
+                hold: Vec::new(),
                 first_byte: None,
                 request: Vec::new(),
             };
-            let mut buf = [0u8; 4096];
-            while !complete(&s.request) {
-                match tls.read(&mut buf).await {
-                    Ok(n) if n > 0 => {
-                        s.first_byte
-                            .get_or_insert_with(|| (Instant::now(), unix_now()));
-                        s.request.extend_from_slice(&buf[..n]);
-                    }
-                    _ => break,
+            loop {
+                s.request = read_request(&mut tls, &mut s.first_byte).await;
+                let (reply, last) = reply_to(&s.request);
+                tls.write_all(reply.as_bytes()).await.ok();
+                if last {
+                    break;
                 }
+                s.hold = std::mem::take(&mut s.request);
+                s.first_byte = None;
             }
-            if complete(&s.request) {
-                let body = match s.request.starts_with(b"GET ") {
-                    true => json!({"ethereum": {"usd": 2500.12}}).to_string(),
-                    _ if contains(&s.request, PAGE_MODEL) => PAGE.to_string(),
-                    false => json!({
-                        "content": [{"type": "text", "text": REPLY}],
-                        "stop_reason": "end_turn",
-                    })
-                    .to_string(),
-                };
-                let status = match contains(&s.request, BUSY_MODEL) {
-                    true => "429 Too Many Requests",
-                    false => "200 OK",
-                };
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                tls.write_all(reply.as_bytes()).await.unwrap();
-                tls.shutdown().await.ok();
-            }
+            tls.shutdown().await.ok();
             seen.lock().unwrap().push(s);
         }
     });
     port
+}
+
+/// A whole request, or nothing.
+async fn read_request(
+    tls: &mut (impl AsyncReadExt + Unpin),
+    first_byte: &mut Option<(Instant, u64)>,
+) -> Vec<u8> {
+    let (mut request, mut buf) = (Vec::new(), [0; 4096]);
+    while !complete(&request) {
+        match tls.read(&mut buf).await {
+            Ok(n) if n > 0 => {
+                first_byte.get_or_insert_with(|| (Instant::now(), unix_now()));
+                request.extend_from_slice(&buf[..n]);
+            }
+            _ => return Vec::new(),
+        }
+    }
+    request
+}
+
+/// The reply, and whether the connection ends after it.
+fn reply_to(request: &[u8]) -> (String, bool) {
+    if request.is_empty() {
+        return (String::new(), true);
+    }
+    if request.starts_with(b"HEAD / ") {
+        return (HEAD_REPLY.into(), false);
+    }
+    let hold = request.starts_with(b"POST /v1/messages/count_tokens ");
+    let body = if hold {
+        json!({"input_tokens": 8}).to_string()
+    } else if request.starts_with(b"GET ") {
+        json!({"ethereum": {"usd": 2500.12}}).to_string()
+    } else if contains(request, PAGE_MODEL) {
+        PAGE.to_string()
+    } else {
+        json!({
+            "content": [{"type": "text", "text": REPLY}],
+            "stop_reason": "end_turn",
+        })
+        .to_string()
+    };
+    let busy = contains(request, if hold { BUSY_HOLD_MODEL } else { BUSY_MODEL });
+    let status = match busy {
+        true => "429 Too Many Requests",
+        false => "200 OK",
+    };
+    let connection = if hold { "keep-alive" } else { "close" };
+    let reply = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: {connection}\r\n\r\n{body}",
+        body.len()
+    );
+    (reply, !hold)
 }
 
 fn contains(bytes: &[u8], text: &str) -> bool {
@@ -212,6 +256,8 @@ enum Fate {
     /// It never gets into a block.
     Dropped,
     Reverted,
+    /// Its block is replaced by one without it when the next slot starts.
+    Orphaned,
 }
 
 struct Tx {
@@ -227,17 +273,59 @@ struct Chain {
     genesis: u64,
     fates: Vec<Fate>,
     txs: Vec<Tx>,
+    /// Where its session log takes random values from.
+    random: Random,
+    /// The block after a commitment appears so many seconds late, ...
+    late: u64,
+    /// ... and another one takes its place so many seconds into its slot.
+    replaced: Option<u64>,
 }
 
 impl Chain {
+    /// The number of the current slot, and the seconds since it started.
+    fn slot(&self) -> (u64, u64) {
+        let secs = unix_now() - self.genesis;
+        (secs / SLOT_SECS, secs % SLOT_SECS)
+    }
+
+    fn after_commitment(&self, n: u64) -> bool {
+        self.txs.iter().any(|t| t.block + 1 == n)
+    }
+
     fn head(&self) -> u64 {
-        (unix_now() - self.genesis) / SLOT_SECS
+        let (n, secs) = self.slot();
+        n - u64::from(self.after_commitment(n) && secs < self.late)
+    }
+
+    fn hash(&self, n: u64) -> [u8; 32] {
+        let (slot, secs) = self.slot();
+        let orphaned = |t: &Tx| t.fate == Fate::Orphaned && t.block == n && slot > n;
+        let replaced = |secs_in| self.after_commitment(n) && (slot, secs) >= (n, secs_in);
+        let other = self.txs.iter().any(orphaned) || self.replaced.is_some_and(replaced);
+        keccak256(format!("block {n} {other}").as_bytes())
+    }
+
+    /// Of the beacon block with execution block `n`.
+    fn root(&self, n: u64) -> [u8; 32] {
+        keccak256(&self.hash(n))
+    }
+
+    /// The random value of the commitment in block `n`, drand aside.
+    fn next_value(&self, n: u64) -> [u8; 32] {
+        match self.random {
+            Random::Beacon => self.root(n + 1),
+            _ => self.hash(n + 1),
+        }
     }
 
     fn answer(&mut self, method: &str, params: &Value) -> Value {
         let hex = |n: u64| json!(format!("0x{n:x}"));
-        let mined = |t: &&Tx, head: u64| t.fate != Fate::Dropped && t.block <= head;
         let head = self.head();
+        let mined = |t: &&Tx, head: u64| match t.fate {
+            Fate::Dropped => false,
+            Fate::Orphaned => t.block == head,
+            _ => t.block <= head,
+        };
         match method {
             "eth_getBlockByNumber" => {
                 let tag = params[0].as_str().unwrap();
@@ -245,7 +333,8 @@ impl Chain {
                 let txs = self.txs.iter().filter(|t| mined(t, head) && t.block == n);
                 let hashes: Vec<_> = txs.map(|t| hex0x(&keccak256(&t.raw))).collect();
                 json!({
-                    "number": hex(n), "timestamp": hex(self.genesis + n * SLOT_SECS),
+                    "number": hex(n), "hash": hex0x(&self.hash(n)), "parentHash": hex0x(&self.hash(n - 1)),
+                    "timestamp": hex(self.genesis + n * SLOT_SECS),
                     "baseFeePerGas": hex(1_000_000_000), "transactions": hashes,
                 })
             }
@@ -285,19 +374,23 @@ impl Chain {
         let slot_time = u64::from_be_bytes(arg(3)[24..].try_into().unwrap());
         assert_eq!(slot_time, self.genesis + t.block * SLOT_SECS, "sent late");
         let word = |v: u64| format!("{v:064x}");
-        // One round per second from `genesis` on.
-        let round = word(slot_time + ROUND_DELAY - self.genesis + 1);
-        let event = "Committed(address,uint256,uint32,bytes32,uint64)";
+        let at = match self.random {
+            // One round per second from `genesis` on.
+            Random::Drand => slot_time + ROUND_DELAY - self.genesis + 1,
+            _ => t.block,
+        };
+        let source = word(self.random as u64) + &word(at);
+        let event = "Committed(address,uint256,uint32,bytes32,uint8,uint64)";
         let data = [arg(1), arg(2)].concat();
         json!({
-            "status": if t.fate == Fate::Mined { "0x1" } else { "0x0" },
+            "status": if t.fate == Fate::Reverted { "0x0" } else { "0x1" },
             "gasUsed": "0x15f90",
             "logs": [{
                 "address": hex0x(&SESSION_LOG),
                 "topics": [
                     hex0x(&keccak256(event.as_bytes())), hex0x(arg(0)), format!("0x{}", word(QUESTION)),
                 ],
-                "data": format!("0x{}{round}", hex::encode(data)),
+                "data": format!("0x{}{source}", hex::encode(data)),
             }],
         })
     }
@@ -306,14 +399,36 @@ impl Chain {
 async fn serve_chain(chain: Arc<Mutex<Chain>>) -> String {
     let rpc = move |Json(q): Json<Value>| async move {
         let method = q["method"].as_str().unwrap();
-        // The session log's refusal, asked for after a reverted transaction.
+        let mut chain = chain.lock().unwrap();
         if method == "eth_call" {
-            return Json(json!({"id": 1, "error": {"code": 3, "message": "AlreadyCommitted"}}));
+            let revert = |why| json!({"id": 1, "error": {"code": 3, "message": why}});
+            let data = q["params"][0]["data"].as_str().unwrap();
+            if !data.starts_with(&hex0x(&selector("randomness(address,uint256,uint32)"))) {
+                // Asked for after a reverted transaction.
+                return Json(revert("AlreadyCommitted"));
+            }
+            // As on chain: a block's root is there from the next block on.
+            let n = chain.txs.last().unwrap().block;
+            return Json(match chain.head() > n + 1 {
+                true => json!({"id": 1, "result": hex0x(&chain.next_value(n))}),
+                false => revert("RandomUnavailable"),
+            });
         }
-        let result = chain.lock().unwrap().answer(method, &q["params"]);
+        let result = chain.answer(method, &q["params"]);
         Json(json!({"id": 1, "result": result}))
     };
     serve(Router::new().fallback(rpc)).await
+}
+
+async fn serve_beacon_node(chain: Arc<Mutex<Chain>>) -> String {
+    let header = move |UrlPath(slot): UrlPath<u64>| async move {
+        let chain = chain.lock().unwrap();
+        let root = hex0x(&chain.root(slot));
+        let known = slot <= chain.head();
+        let header = json!({"data": {"root": root, "canonical": true}});
+        known.then_some(Json(header)).ok_or(StatusCode::NOT_FOUND)
+    };
+    serve(Router::new().route("/eth/v1/beacon/headers/{slot}", get(header))).await
 }
 
 /// As api.drand.sh: `<url>/<chain hash>/...`.
@@ -346,6 +461,11 @@ struct Harness {
 
 impl Harness {
     async fn new(name: &str) -> Self {
+        Self::with(name, Random::Drand, false).await
+    }
+
+    /// `beacon_node`: whether there is one.
+    async fn with(name: &str, random: Random, beacon_node: bool) -> Self {
         // Before the children start: they need the CA.
         tls_dir();
         let dir =
@@ -376,24 +496,38 @@ impl Harness {
             genesis,
             fates: Vec::new(),
             txs: Vec::new(),
+            random,
+            late: 0,
+            replaced: None,
         }));
         let rpc = serve_chain(chain.clone()).await;
         let (drand_url, drand) = serve_drand(genesis).await;
         let refused = connect_drand(&drand_url, &drand.hash, false).await;
         assert!(refused.is_err(), "a beacon that anyone can sign");
+        let source = match random {
+            Random::Drand => connect_drand(&drand_url, &drand.hash, true).await.unwrap(),
+            Random::Blockhash => Source::Blockhash,
+            Random::Beacon if beacon_node => {
+                let url = serve_beacon_node(chain.clone()).await;
+                Source::Beacon(Some(BeaconNode::new(&url).unwrap()))
+            }
+            Random::Beacon => Source::Beacon(None),
+        };
         let committer = Arc::new(Committer {
             chain_id: 31337,
             account: ACCOUNT,
             operator: Arc::new(operator()),
             session_log: SESSION_LOG,
             rpc: RpcChainView::new(&rpc).unwrap(),
-            drand: connect_drand(&drand_url, &drand.hash, true).await.unwrap(),
+            source,
             clock: SlotClock {
                 genesis,
                 slot_secs: SLOT_SECS,
                 lead_secs: LEAD_SECS,
+                settle_secs: SETTLE_SECS,
             },
             min_priority_fee: 2_000_000_000,
+            events: EventLog::new(Some(dir.join("events.jsonl"))),
         });
         let seen = Arc::new(Mutex::new(Vec::new()));
         Harness {
@@ -422,6 +556,7 @@ impl Harness {
                 step,
                 last_slot_time: unix_now() + 300,
                 dir: self.dir.clone(),
+                hold: None,
             }))
             .build()
             .unwrap()
@@ -471,36 +606,55 @@ impl Harness {
     }
 
     /// What holds for every committed step: the server got the value in
-    /// its place, after the drand round was out, and
-    /// all of it follows from the presentation. Returns the bytes sent.
+    /// its place, after the random value was out, and all of it follows from
+    /// the presentation. Returns the request that the server got.
     fn check(&self, step: u32, presentation: &Path) -> Vec<u8> {
-        let p = inspect_presentation(presentation).unwrap();
+        let mut p = inspect_presentation(presentation).unwrap();
         let e = self.evidence(step);
-        e.check(&p.handshake.unwrap()).unwrap();
-        remove_value(&p.sent, &e.value).unwrap();
-        let drand = std::fs::read(self.dir.join(format!("drand-{step}.json"))).unwrap();
-        let drand: Value = serde_json::from_slice(&drand).unwrap();
-        assert_eq!(drand["round"], e.drand_round);
-        assert_eq!(drand["sigG1"].as_str().unwrap().len(), 2 + 256);
-
         let seen = self.seen.lock().unwrap()[(step + e.misses) as usize].clone();
         remove_value(&seen.request, &e.value).unwrap();
-        let hidden = API_KEY.len();
+
+        // Everything is shown but the API key's value in each request.
+        let all = [&seen.hold[..], &seen.request].concat();
+        assert_eq!(p.sent.len(), all.len());
+        let keys = String::from_utf8_lossy(&all).matches(API_KEY).count();
+        let is_page = seen.request.starts_with(b"GET ");
+        let holds = usize::from(e.random != Random::Drand);
+        assert_eq!(keys, if is_page { 0 } else { 1 + holds });
+        let hidden = API_KEY.len() * keys;
         let shown: usize = p.sent_disclosed.iter().map(|r| r.len()).sum();
-        assert_eq!(p.sent.len(), seen.request.len());
-        if seen.request.starts_with(b"GET ") {
-            assert_eq!(p.sent, seen.request);
-        } else {
-            // Everything but the API key's value.
-            assert_eq!(shown, p.sent.len() - hidden);
-            let differ = p.sent.iter().zip(&seen.request).filter(|(a, b)| a != b);
-            assert_eq!(differ.count(), hidden);
+        assert_eq!(shown, all.len() - hidden);
+        let differ = p.sent.iter().zip(&all).filter(|(a, b)| a != b);
+        assert_eq!(differ.count(), hidden);
+        assert_eq!(p.recv_disclosed, std::slice::from_ref(&(0..p.recv.len())));
+        match holds {
+            0 => assert!(seen.hold.is_empty()),
+            _ => assert_eq!(seen.hold, hold::request(&seen.request).unwrap()),
         }
 
+        e.take_out(&mut p).unwrap();
+        assert_eq!(
+            p.sent.len(),
+            remove_value(&seen.request, &e.value).unwrap().len()
+        );
+        assert!(p.recv.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert_eq!(contains(&p.recv, "2500.12"), is_page);
+        assert!(!contains(&p.recv, "input_tokens"));
+
         let (first_byte, at) = seen.first_byte.unwrap();
-        let published = self.drand.round_time(e.drand_round);
-        assert_eq!(published, e.slot_time + ROUND_DELAY);
-        assert!(at >= published, "a request byte before the drand round");
+        if e.random == Random::Drand {
+            let drand = std::fs::read(self.dir.join(format!("drand-{step}.json"))).unwrap();
+            let drand: Value = serde_json::from_slice(&drand).unwrap();
+            let published = self.drand.round_time(drand["round"].as_u64().unwrap());
+            assert_eq!(published, e.slot_time + ROUND_DELAY);
+            assert!(at >= published, "a request byte before the drand round");
+            assert_eq!(drand["sigG1"].as_str().unwrap().len(), 2 + 256);
+        } else {
+            let value = self.chain.lock().unwrap().next_value(e.block_number);
+            assert_eq!(e.randomness, value, "not the value of the contract");
+            let settled = e.slot_time + SLOT_SECS + SETTLE_SECS;
+            assert!(at >= settled, "a request byte before the block settled");
+        }
         println!(
             "step {step}: request {} ms after the handshake, {:?}",
             (first_byte - seen.handshake).as_millis(),
@@ -547,6 +701,18 @@ async fn fetch_and_model_call_are_committed_first() {
     h.check(2, &presentation);
     let p = inspect_presentation(&presentation).unwrap();
     assert!(contains(&p.recv, PAGE));
+
+    let events = std::fs::read_to_string(h.dir.join("events.jsonl")).unwrap();
+    let events: Vec<Value> = events
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kinds: Vec<_> = events[..6].iter().map(|e| e["kind"].as_str()).collect();
+    let expected = ["connect", "commit", "random", "request", "reply", "signed"];
+    assert_eq!(kinds, expected.map(Some));
+    assert_eq!(events[4]["bytes"], fetch.response_len);
+    assert_eq!(events[2]["data"]["V"], hex0x(&value));
+    assert_eq!(events[6]["step"], 1);
 
     // A refusal of the API is no answer, and the step stays bound to it.
     for why in ["429", "never retried"] {
@@ -611,5 +777,100 @@ async fn refused_commitment_sends_nothing() {
     assert!(seen.first_byte.is_none() && seen.request.is_empty());
     assert!(!h.dir.join("commitment-0.json").exists());
     assert!(!h.dir.join("step-0.json").exists());
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+/// A fetch and a model call, held open until the next block gives the value.
+async fn both_wait_for_the_next_block(h: &Harness) {
+    let fetch = h.fetch(0).await.unwrap();
+    assert_eq!(fetch.extracted.text, "2500.12");
+    let sent = h.check(0, &fetch.presentation);
+    assert_eq!(h.check(0, &fetch.full_presentation), sent);
+    assert_eq!(
+        remove_value(&sent, &h.evidence(0).value).unwrap(),
+        fetch.request
+    );
+    let presentation = h.model_call(1, "local-model").await.unwrap();
+    h.check(1, &presentation);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn value_is_the_next_block_hash() {
+    let h = Harness::with("blockhash", Random::Blockhash, false).await;
+    both_wait_for_the_next_block(&h).await;
+
+    // The hold request is refused: no evidence, and no second try.
+    for why in [
+        "the hold request was answered with HTTP 429",
+        "never retried",
+    ] {
+        let e = h.model_call(2, BUSY_HOLD_MODEL).await.unwrap_err();
+        assert!(format!("{e:#}").contains(why), "{e:#}");
+    }
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn value_is_the_next_beacon_root() {
+    let h = Harness::with("beacon", Random::Beacon, true).await;
+    both_wait_for_the_next_block(&h).await;
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_log_tells_the_beacon_root_a_block_later() {
+    let h = Harness::with("beacon-log", Random::Beacon, false).await;
+    let fetch = h.fetch(0).await.unwrap();
+    h.check(0, &fetch.presentation);
+    assert!(sent_at(&h, 0) >= h.evidence(0).slot_time + 2 * SLOT_SECS);
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+/// When the first byte of the request on connection `n` arrived.
+fn sent_at(h: &Harness, n: usize) -> u64 {
+    h.seen.lock().unwrap()[n].first_byte.unwrap().1
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orphaned_commitment_costs_only_the_connection() {
+    let h = Harness::with("orphaned", Random::Blockhash, false).await;
+    h.chain.lock().unwrap().fates = vec![Fate::Orphaned];
+    let fetch = h.fetch(0).await.unwrap();
+    h.check(0, &fetch.presentation);
+    assert_eq!(h.evidence(0).misses, 1);
+    let seen = h.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert!(!seen[0].hold.is_empty() && seen[0].request.is_empty());
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replaced_next_block_gives_the_new_value() {
+    let h = Harness::with("replaced", Random::Blockhash, false).await;
+    h.chain.lock().unwrap().replaced = Some(1);
+    let fetch = h.fetch(0).await.unwrap();
+    // `check` compares with the value of the new block.
+    h.check(0, &fetch.presentation);
+    assert_eq!(h.evidence(0).misses, 0);
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_next_block_needs_one_on_top() {
+    let h = Harness::with("late", Random::Blockhash, false).await;
+    h.chain.lock().unwrap().late = SETTLE_SECS + 1;
+    let fetch = h.fetch(0).await.unwrap();
+    h.check(0, &fetch.presentation);
+    assert!(sent_at(&h, 0) >= h.evidence(0).slot_time + 2 * SLOT_SECS);
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_source_than_the_aid_names_stops_the_step() {
+    let h = Harness::with("source", Random::Beacon, true).await;
+    h.chain.lock().unwrap().random = Random::Blockhash;
+    let e = format!("{:#}", h.fetch(0).await.unwrap_err());
+    assert!(e.contains("from source 2, but the AID says Beacon"), "{e}");
+    assert!(!h.dir.join("commitment-0.json").exists());
     std::fs::remove_dir_all(&h.dir).unwrap();
 }

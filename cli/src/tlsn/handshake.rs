@@ -145,7 +145,7 @@ pub struct Tap<S> {
 pub struct Gate(Arc<AtomicBool>);
 
 impl Gate {
-    pub fn open(self) {
+    pub fn open(&self) {
         self.0.store(true, Ordering::Release);
     }
 }
@@ -249,7 +249,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tap<S> {
             self.sent = true;
             if let Some(finished) = self.finished {
                 info!(
-                    "first request byte {} ms after the TLS handshake",
+                    "first application byte {} ms after the TLS handshake",
                     finished.elapsed().as_millis()
                 );
             }

@@ -875,26 +875,44 @@ what attesters cannot derive. Flags: `--trace-verifier`, `--observe-witness`
 
 `[guard] sessions = "committed"` runs a slot with a notary that has no GUARD
 code: no client random, no extensions, no session log. The byte formats are
-section 2 of guard `docs/SESSIONS.md`.
+section 3 of guard `docs/SESSIONS.md`. The AID must be a `guard-aid/1.2`, which
+is a 1.1 plus the rules of the commitments (section 2 there):
+
+```json
+"commitment": { "type": "ethereum", "every": "step", "random": "beacon", "firstStepSecs": 120, "stepSecs": 90 }
+```
+
+`random` is the source of the random value: `beacon` or `blockhash` (the block
+after the commitment) or `drand`. If the `Committed` event names another one,
+the agent stops before it sends the request.
 
 For every notarised step (model call or fetch) the prover
 
 1. sets up the MPC session with the notary, and picks the first L1 slot, with
-   start time `T`, that is at least `connect_lead_secs` ahead;
+   start time `T`, that is at least `connect_lead_secs` ahead. If the next block
+   gives the random value, it skips the last slot of an epoch: the first blocks
+   of an epoch are replaced more often;
 2. connects to the server at `T - connect_lead_secs`, and reads both randoms
    and the server's ephemeral key from the TLS handshake. No application byte
-   can leave before step 5;
+   can leave before that. With `beacon` and `blockhash` it then sends the hold
+   request, a token count or `HEAD /`, so that the server keeps the connection.
+   Its reply is read, and checked, only when the connection is over;
 3. sends `commit(account, step, c, T)` to the `SessionLog` with the operator's
    key. It counts only in the block with timestamp `T`;
-4. waits for the drand round that the `Committed` event names, and checks its
-   signature;
+4. waits for the random value. `drand`: the round that the `Committed` event
+   names, with its signature checked. Else the value of the block after the
+   commitment's, `settle_secs` into that block's slot. If the block came later
+   than that, one more block must build on it. Both blocks are read again right
+   before the request leaves;
 5. sends the request with V where such requests hold random text anyway: in
    `metadata.user_id` of a model call, or in a last query parameter `_=V` of a
    fetch.
 
 If the block at `T` lacks the commitment, that is a miss: the connection is
-dropped and the step starts over with a new one, as long as the duty's
-deadline leaves 30 s and `zk_proving_secs`. Nothing was sent, so this is safe.
+dropped and the step starts over with a new one, as long as the AID's windows
+allow it and the duty's deadline leaves 60 s and `zk_proving_secs`. The same
+goes for a commitment whose block is replaced before the request leaves. The
+request was not sent, so this is safe.
 Once a commitment is on chain, its step is never tried on another connection:
 a 429, a 5xx, a dropped connection or a failed fetch then ends the slot with an
 error, and without a proof.
@@ -904,12 +922,15 @@ Each step leaves in the slot directory:
 | File | Holds |
 |---|---|
 | `commitment-<k>.try-<n>.json` | salt, randoms, key and transaction of try `n`, written before the transaction is sent. A later run reads from the chain whether one of them landed |
-| `commitment-<k>.json` | the evidence for the importer, written before the request is sent: the fields of the commitment, the drand round, the transaction, `misses`, `timings` in ms |
-| `drand-<k>.json` | `round` and `sigG1`, the arguments of `DrandBeacon.submit(uint64,bytes)`. The agent does not send it: the round must be on chain before the proof is |
+| `commitment-<k>.json` | the evidence for the importer, written before the request is sent: the fields of the commitment, `random`, `randomness`, the transaction, `misses`, `timings` in ms |
+| `drand-<k>.json` | with `drand` only: `round` and `sigG1`, the arguments of `DrandBeacon.submit(uint64,bytes)`. The agent does not send it: the round must be on chain before the proof is |
 
-A step takes one or two slots (12 to 24 s), so `maxStalenessSecs` and
-`maxDecisionAgeSecs` must cover that for `maxSteps` steps. The server waits about
-10 s for the request (with a lead of 3 s); api.anthropic.com gives up after 15 s.
+The next commitment comes two or three slots after the last one (one or two
+with `drand`), and one more without `beacon_url`; `maxStalenessSecs` and
+`maxDecisionAgeSecs` must cover that for `maxSteps` steps. The notary's limit on
+received bytes must leave 2 KB for the reply to the hold request. With `drand`
+the server waits about 10 s for the request (with a lead of 3 s), without a hold
+request; api.anthropic.com gives up after 15 s.
 
 The slot is the account's duty in the provider pool (`dutyOf`); without one the
 agent opens nothing. The AID needs a `trace.context` step that reads the
@@ -935,17 +956,21 @@ GUARD_HOST_KEY=0x... agent --config agent.toml
 sessions = "committed"
 pool = "0x..."
 session_log = "0x..."
-drand_url = "https://api.drand.sh"
-drand_chain_hash = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"
 slot_genesis = 1606824023  # mainnet
-# slot_secs = 12, connect_lead_secs = 3, min_priority_fee_gwei = 2
+beacon_url = "http://127.0.0.1:5052"  # random = "beacon"; without it a step waits for one more block
+# slot_secs = 12, connect_lead_secs = 3, settle_secs = 4, min_priority_fee_gwei = 2
+# event_log = "events.jsonl"  # one JSON line per event, for a live view
+# random = "drand":
+# drand_url = "https://api.drand.sh"
+# drand_chain_hash = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"
 ```
 
 - Give the operator's key to one running agent only, and use it for nothing
   else: another transaction from it can take the commitment's nonce.
 - `drand-local`'s test chain is refused without `--allow-test-beacon`.
 - `scripts/e2e-committed.sh` runs all of it on anvil and prints the times of
-  every commitment; `BENCH=1 REPEAT=4 LEAD=2` only measures.
+  every commitment; `BENCH=1 REPEAT=4 LEAD=2` only measures, and
+  `RANDOM_FROM=blockhash` or `drand` takes another random value.
 
 ## Running it
 

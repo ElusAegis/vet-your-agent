@@ -31,7 +31,7 @@
 //! result too large) are results with `ok = false` and a fixed error text.
 
 use crate::config::notary::NotaryConfig;
-use crate::tlsn::commit::{insert_parameter, VALUE_LEN};
+use crate::tlsn::commit::{hold, insert_parameter, VALUE_LEN};
 use crate::tlsn::disclosure::partition;
 use crate::tlsn::notarise::notarise_session_ranges;
 use crate::tlsn::save_proof::{save_full, save_ranges};
@@ -504,9 +504,10 @@ pub fn check_complete(recv: &[u8]) -> Result<()> {
 /// Run one notarised GET of `url` under `nc` (with a GUARD step label in
 /// `nc.guard_session`, if any): the request capacity is the request's size,
 /// the response capacity `nc.max_total_recv` (a larger response fails the
-/// session). The commitments partition the request and the whole response.
-/// Writes the presentation to `out`, and the private one that opens every
-/// commitment to `full_out` whatever `full` says (see [`save_full`]).
+/// session), both without the hold exchange of a committed session. The
+/// commitments partition the request and the whole response. Writes the
+/// presentation to `out`, and the private one that opens every commitment to
+/// `full_out` whatever `full` says (see [`save_full`]).
 /// `connect` overrides the TCP address (tests, local stand-ins); TLS always
 /// checks `url.host`. `full`: disclose the whole response in `out` too, and
 /// refuse one that is not complete ([`check_complete`]).
@@ -526,6 +527,12 @@ pub async fn notarised_get(
     let mut nc = nc.clone();
     nc.max_total_sent = request.len() + nc.commit.as_ref().map_or(0, |_| VALUE_LEN);
     nc.max_decrypted_online = nc.max_decrypted_online.min(nc.max_total_recv);
+    let max_response = nc.max_total_recv;
+    if nc.commit.is_some() {
+        // Nothing is read before the server closes the connection.
+        (nc.defer_decryption, nc.max_decrypted_online) = (true, 0);
+        hold::add(&mut nc, &request)?;
+    }
     let (session, mut conn) = setup_tls_via(
         &nc,
         &url.host,
@@ -558,27 +565,39 @@ pub async fn notarised_get(
         conn.close().await.ok();
         Ok::<_, anyhow::Error>(resp)
     };
-    let response = tokio::time::timeout(RESPONSE_TIMEOUT, io)
+    let mut received = tokio::time::timeout(RESPONSE_TIMEOUT, io)
         .await
         .context("the server did not answer in time")??;
+    let hold = nc.commit.as_ref().and_then(|c| c.hold.as_ref());
+    let after_hold = hold.map_or(Ok(0), |hold| hold::reply_end(hold, &received))?;
+    let response = received.split_off(after_hold);
+    anyhow::ensure!(
+        response.len() <= max_response,
+        "response exceeds {max_response} bytes (maxResponseBytes)"
+    );
     let mut extracted = extract(&response, ex, max_result_bytes);
     if full {
         check_complete(&response)
             .with_context(|| format!("GET https://{}{}", url.authority, url.target))?;
         extracted.recv_ranges = std::iter::once(0..response.len()).collect();
     }
-    let sent: Vec<Range<usize>> = std::iter::once(0..sent_bytes.len()).collect();
-    let committed = partition(&extracted.recv_ranges, response.len());
+    // The hold exchange is disclosed too.
+    let sent_len = hold.map_or(0, Vec::len) + sent_bytes.len();
+    let sent: Vec<Range<usize>> = std::iter::once(0..sent_len).collect();
+    let shifted = extracted.recv_ranges.iter();
+    let shifted = shifted.map(|r| r.start + after_hold..r.end + after_hold);
+    let shown = merge_ranges(std::iter::once(0..after_hold).chain(shifted).collect());
+    let recv_len = after_hold + response.len();
+    let committed = partition(&shown, recv_len);
     let (attestation, secrets) = notarise_session_ranges(session, sent.clone(), committed)
         .await
         .context("notarising the fetch")?;
     let notarised_len = secrets.transcript().received().len();
     anyhow::ensure!(
-        notarised_len == response.len(),
-        "read {} response bytes, but the notarised transcript has {notarised_len}",
-        response.len()
+        notarised_len == recv_len,
+        "read {recv_len} response bytes, but the notarised transcript has {notarised_len}"
     );
-    save_ranges(out, &attestation, &secrets, &sent, &extracted.recv_ranges)?;
+    save_ranges(out, &attestation, &secrets, &sent, &shown)?;
     save_full(full_out, &attestation, &secrets)?;
     Ok(FetchOutcome {
         presentation: out.to_path_buf(),

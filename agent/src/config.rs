@@ -239,20 +239,29 @@ pub struct GuardSection {
     /// Committed sessions: the SessionLog contract, which takes a commitment
     /// per notarised step
     pub session_log: Option<String>,
-    /// Committed sessions: a drand HTTP API; rounds are read from
+    /// Committed sessions whose AID takes the random value from drand: a
+    /// drand HTTP API; rounds are read from
     /// `<drand_url>/<drand_chain_hash>/public/<round>`
     pub drand_url: Option<String>,
-    /// Committed sessions: the drand chain of the SessionLog's rounds
+    /// Likewise: the drand chain of the SessionLog's rounds
     pub drand_chain_hash: Option<String>,
-    /// Committed sessions: the time of any slot of the chain
+    /// Committed sessions whose AID takes it from the beacon chain: the HTTP
+    /// API of a beacon node. Default: the SessionLog, one block later
+    pub beacon_url: Option<String>,
+    /// Committed sessions: when the beacon chain's slot 0 started
     pub slot_genesis: Option<u64>,
     /// Committed sessions: seconds per slot (default 12)
     pub slot_secs: Option<u64>,
     /// Committed sessions: how long before its slot a connection is opened
     /// (default 3)
     pub connect_lead_secs: Option<u64>,
+    /// Committed sessions with a random value from the next block: how long
+    /// after that block's slot starts the request may leave (default 4)
+    pub settle_secs: Option<u64>,
     /// Committed sessions: least priority fee of a commitment (default 2)
     pub min_priority_fee_gwei: Option<u64>,
+    /// Committed sessions: append what happens to this file, for a live view
+    pub event_log: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

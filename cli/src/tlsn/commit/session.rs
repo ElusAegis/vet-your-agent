@@ -1,50 +1,53 @@
-//! Commits to a connection in the block of one L1 slot, and takes the value
-//! of the request from the drand round that the contract names.
+//! Commits to a connection in the block of one L1 slot `T`, and waits for the
+//! random value that comes out after it.
 //!
 //! A commitment counts only in the block with timestamp `T`. If that block
-//! lacks it, nothing was sent and nothing is on chain, so the step starts
-//! over with a new connection. Once it is on chain, the step is bound to that
-//! connection and never tried again.
+//! lacks it, or is replaced by one that does, then no request was sent and
+//! nothing is on chain, so the step starts over with a new connection. Else
+//! the step is bound to that connection and never tried again.
 
+use super::events::EventLog;
+use super::random::{drand_round, Random, Source};
 use super::{evidence_file, save_new, Evidence, Handshake, Opening, Timings};
 use crate::tlsn::onchain::g1_eip2537;
 use crate::tlsn::session_label::chain::{
-    decode_u64, selector, signed_eip1559_tx, BlockHead, Receipt, RpcChainView, TxFees,
+    decode_u64, selector, signed_eip1559_tx, BlockHead, NodeError, Receipt, RpcChainView, TxFees,
 };
-use crate::tlsn::session_label::drand::{ChainInfo, DrandClient, VerifiedBeacon, QUICKNET_HASH};
 use crate::tlsn::session_label::{hex0x, keccak256, SessionSigner};
 use alloy_primitives::U256;
 use anyhow::{bail, ensure, Context, Result};
 use rand::TryRngCore;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 const COMMIT_SIG: &str = "commit(address,uint32,bytes32,uint64)";
-const COMMITTED_SIG: &str = "Committed(address,uint256,uint32,bytes32,uint64)";
+const COMMITTED_SIG: &str = "Committed(address,uint256,uint32,bytes32,uint8,uint64)";
+const RANDOMNESS_SIG: &str = "randomness(address,uint256,uint32)";
 /// Gas cannot be estimated: outside block `T` the call reverts.
 const COMMIT_GAS: u64 = 300_000;
 /// Nonce and fees are read this long before connecting.
 const FEES_LEAD: Duration = Duration::from_millis(700);
-const POLL: Duration = Duration::from_millis(200);
-/// api.anthropic.com closes a connection that waits longer for a request.
+pub(super) const POLL: Duration = Duration::from_millis(200);
+/// api.anthropic.com closes a connection that waits longer for its first
+/// request.
 const MAX_IDLE: Duration = Duration::from_secs(15);
-/// How late a drand round may be.
-const DRAND_PATIENCE: Duration = Duration::from_secs(30);
-/// A round further after the slot is one of another chain than the contract's.
-const MAX_ROUND_DELAY: u64 = 60;
+/// How long to look for something that the chain should show.
+const PATIENCE: Duration = Duration::from_secs(120);
+/// The first blocks of an epoch are replaced seven times as often as others.
+const EPOCH_SLOTS: u64 = 32;
 
 /// Unix time.
-fn now() -> Duration {
+pub(super) fn now() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock after 1970")
 }
 
-async fn sleep_until(unix: Duration) {
+pub(super) async fn sleep_until(unix: Duration) {
     tokio::time::sleep(unix.saturating_sub(now())).await;
 }
 
@@ -111,39 +114,30 @@ pub async fn read_operator(
 /// The L1 slots: one starts at `genesis + k * slot_secs`.
 #[derive(Clone, Copy, Debug)]
 pub struct SlotClock {
+    /// Of the beacon chain, if R comes from the next block.
     pub genesis: u64,
     pub slot_secs: u64,
     /// The connection is opened this long before the slot it commits in.
     pub lead_secs: u64,
+    /// The request leaves this long after the slot of the block that gives R
+    /// starts: once most attesters have voted for that block.
+    pub settle_secs: u64,
 }
 
 impl SlotClock {
-    /// The first slot that leaves the lead, and time to read the fees.
-    fn target(&self, now: Duration) -> u64 {
+    /// The first slot that leaves the lead, and time to read the fees. If R
+    /// comes from the next block, not the last slot of an epoch.
+    fn target(&self, now: Duration, random: Random) -> u64 {
         let earliest = now + FEES_LEAD + Duration::from_secs(self.lead_secs);
         let earliest = earliest.as_secs() + u64::from(earliest.subsec_nanos() > 0);
-        let slots = earliest
+        let mut slots = earliest
             .saturating_sub(self.genesis)
             .div_ceil(self.slot_secs);
+        if random.from_next_block() && (slots + 1).is_multiple_of(EPOCH_SLOTS) {
+            slots += 1;
+        }
         self.genesis + slots * self.slot_secs
     }
-}
-
-/// The drand chain `hash` served at `<url>/<hash>`.
-pub async fn connect_drand(url: &str, hash: &str, allow_test_beacon: bool) -> Result<DrandClient> {
-    let hash = hash.trim_start_matches("0x").to_ascii_lowercase();
-    let pinned = (hash == QUICKNET_HASH).then(ChainInfo::quicknet);
-    let base = format!("{}/{hash}", url.trim_end_matches('/'));
-    let drand = DrandClient::connect(&base, pinned).await?;
-    ensure!(
-        drand.info.hash.eq_ignore_ascii_case(&hash),
-        "{base} serves drand chain {}",
-        drand.info.hash
-    );
-    drand
-        .info
-        .check_test_beacon(allow_test_beacon, "--allow-test-beacon")?;
-    Ok(drand)
 }
 
 /// Where the steps of an account are committed.
@@ -154,10 +148,11 @@ pub struct Committer {
     pub operator: Arc<SessionSigner>,
     pub session_log: [u8; 20],
     pub rpc: RpcChainView,
-    pub drand: DrandClient,
+    pub source: Source,
     pub clock: SlotClock,
     /// Least priority fee, in wei.
     pub min_priority_fee: u64,
+    pub events: EventLog,
 }
 
 impl std::fmt::Debug for Committer {
@@ -176,11 +171,14 @@ pub struct CommitSession {
     pub last_slot_time: u64,
     /// Where the files of the step go: the slot directory.
     pub dir: PathBuf,
+    /// `None` here: whoever knows the request adds it ([`super::hold::add`]).
+    pub hold: Option<Vec<u8>>,
 }
 
 /// A committed connection.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Committed {
+    pub session: CommitSession,
     pub handshake: Handshake,
     pub value: [u8; 32],
 }
@@ -215,8 +213,21 @@ pub(crate) struct Try {
 #[derive(Debug)]
 pub(crate) struct Landed {
     block_number: u64,
+    block_hash: [u8; 32],
     gas_used: u64,
-    round: u64,
+    /// The [`Random`] that the contract will use, ...
+    random: u64,
+    /// ... and with drand, the round.
+    at: u64,
+}
+
+/// A random value, first read `at` this time.
+struct Revealed {
+    landed: Landed,
+    randomness: [u8; 32],
+    at: Instant,
+    /// Of the drand round or the block.
+    number: u64,
 }
 
 /// What the chain says about a [`Try`].
@@ -238,6 +249,12 @@ pub(crate) struct Stages {
 impl CommitSession {
     pub fn evidence_file(&self) -> PathBuf {
         self.dir.join(evidence_file(self.step))
+    }
+
+    /// Adds an event of this step to the event log.
+    pub(crate) fn event(&self, kind: &str, mut fields: Value) {
+        fields["step"] = self.step.into();
+        self.committer.events.log(kind, fields);
     }
 
     fn try_file(&self, n: usize) -> PathBuf {
@@ -276,11 +293,12 @@ impl CommitSession {
     pub(crate) async fn next_target(&self, tries: &[Try]) -> Result<Target> {
         let clock = &self.committer.clock;
         loop {
-            let time = clock.target(now());
+            let time = clock.target(now(), self.committer.source.random());
             ensure!(
                 time <= self.last_slot_time,
-                "step {}: no slot is left to commit in before the deadline",
-                self.step
+                "step {}: the next slot, {time}, is too late to commit in: the last one is {}",
+                self.step,
+                self.last_slot_time
             );
             let connect_at = Duration::from_secs(time - clock.lead_secs);
             sleep_until(connect_at - FEES_LEAD).await;
@@ -378,9 +396,19 @@ impl CommitSession {
     /// Waits for the block of the try's slot; `None` if the slot was missed.
     async fn settle(&self, t: &Try) -> Result<Option<Landed>> {
         sleep_until(Duration::from_secs(t.slot_time)).await;
+        let started = Instant::now();
+        let random = self.committer.source.random();
         loop {
             match self.look(t).await {
-                Ok(Seen::Landed(landed)) => return Ok(Some(landed)),
+                Ok(Seen::Landed(landed)) => {
+                    ensure!(
+                        landed.random == random as u64,
+                        "the session log takes the random value from source {}, but the AID says {random:?}: they \
+                         have other rules",
+                        landed.random
+                    );
+                    return Ok(Some(landed));
+                }
                 Ok(Seen::Missed) => return Ok(None),
                 Ok(Seen::Refused(why)) => {
                     bail!(
@@ -393,7 +421,7 @@ impl CommitSession {
                 Err(e) => warn!("looking for commitment {}: {e:#}", t.tx_hash),
             }
             ensure!(
-                now().as_secs() <= self.last_slot_time + self.committer.clock.slot_secs,
+                started.elapsed() < PATIENCE,
                 "the chain does not show whether commitment {} is in the block at {}",
                 t.tx_hash,
                 t.slot_time
@@ -430,107 +458,209 @@ impl CommitSession {
                 .await;
             return Ok(Seen::Refused(why.unwrap_or("it reverted".into())));
         }
-        Ok(match committed_round(&receipt, &t.opening) {
-            Some(round) => Seen::Landed(Landed {
+        Ok(match committed_event(&receipt, &t.opening) {
+            Some((random, at)) => Seen::Landed(Landed {
                 block_number: block.number,
+                block_hash: block.hash,
                 gas_used: receipt.gas_used,
-                round,
+                random,
+                at,
             }),
             None => Seen::Refused("no Committed event with this commitment".into()),
         })
     }
 
-    /// Waits for the drand round, and saves the evidence of the step. The
-    /// request may be sent once this returns.
+    /// Waits for the random value, and saves the evidence of the step. The
+    /// request must be sent once this returns. `None` if the commitment is
+    /// gone after all: then the connection is of no use.
     pub(crate) async fn reveal(
         &self,
         this: &Try,
         landed: Landed,
         misses: u32,
         stages: &Stages,
-    ) -> Result<Committed> {
-        let since = |t: Instant| t.elapsed().as_millis() as u64;
-        let connect_to_commitment = since(stages.connected);
+    ) -> Result<Option<Committed>> {
+        let c = &self.committer;
+        let connect_to_commitment = stages.connected.elapsed().as_millis() as u64;
         info!(
-            "step {}: committed in block {} (slot {}), {connect_to_commitment} ms after connecting; drand round {}",
-            self.step, landed.block_number, this.slot_time, landed.round
+            "step {}: committed in block {} (slot {}), {connect_to_commitment} ms after connecting",
+            self.step, landed.block_number, this.slot_time
         );
-        let beacon = self.round(landed.round, this.slot_time).await?;
-        let connect_to_drand = since(stages.connected);
-        let drand_randomness = beacon.randomness();
-        let value = this.opening.value(&drand_randomness);
-        save_new(
-            &self.dir.join(format!("drand-{}.json", self.step)),
-            &json!({
-                "round": beacon.round,
-                "sigG1": hex0x(&g1_eip2537(&beacon.signature)?),
+        let commitment = this.opening.commitment();
+        self.event(
+            "commit",
+            json!({
+                "t": this.slot_time * 1000, "block": landed.block_number, "tx": this.tx_hash,
+                "gas": landed.gas_used, "data": {"c": hex0x(&commitment)},
             }),
-        )?;
+        );
+        let revealed = match &c.source {
+            Source::Drand(drand) => {
+                let beacon = drand_round(drand, landed.at, this.slot_time).await?;
+                save_new(
+                    &self.dir.join(format!("drand-{}.json", self.step)),
+                    &json!({
+                        "round": beacon.round,
+                        "sigG1": hex0x(&g1_eip2537(&beacon.signature)?),
+                    }),
+                )?;
+                Revealed {
+                    landed,
+                    randomness: beacon.randomness(),
+                    at: Instant::now(),
+                    number: beacon.round,
+                }
+            }
+            _ => match self.next_block(this).await? {
+                Some(revealed) => revealed,
+                None => return Ok(None),
+            },
+        };
+        let random = c.source.random();
+        let randomness = revealed.randomness;
+        let value = this.opening.value(&randomness);
+        let since = |t: Instant| t.elapsed().as_millis() as u64;
         let timings = Timings {
             mpc_setup: stages.mpc_setup.as_millis() as u64,
             handshake: (stages.handshake_done - stages.connected).as_millis() as u64,
             connect_to_commitment,
-            connect_to_drand,
+            connect_to_random: (revealed.at - stages.connected).as_millis() as u64,
             connect_to_request: since(stages.connected),
             idle: since(stages.handshake_done),
         };
+        self.event(
+            "random",
+            json!({
+                "t": now().as_millis() as u64 - since(revealed.at),
+                "data": {
+                    "source": random, "value": hex0x(&randomness), "V": hex0x(&value),
+                    (if random.from_next_block() { "block" } else { "round" }): revealed.number,
+                },
+            }),
+        );
         save_new(
             &self.evidence_file(),
             &Evidence {
                 opening: this.opening.clone(),
-                commitment: this.opening.commitment(),
+                commitment,
                 slot_time: this.slot_time,
-                drand_round: beacon.round,
-                drand_randomness,
+                random,
+                randomness,
                 value,
-                drand_signature: beacon.signature,
                 tx_hash: this.tx_hash.clone(),
-                block_number: landed.block_number,
-                gas_used: landed.gas_used,
+                block_number: revealed.landed.block_number,
+                gas_used: revealed.landed.gas_used,
                 misses,
                 timings,
             },
         )?;
         info!(
-            "step {}: MPC setup {} ms, handshake {} ms, drand {} ms and request {} ms after connecting, idle {} ms, \
-             {misses} miss(es)",
+            "step {}: MPC setup {} ms, handshake {} ms, random value {} ms and request {} ms after connecting, idle \
+             {} ms, {misses} miss(es)",
             self.step,
             timings.mpc_setup,
             timings.handshake,
-            timings.connect_to_drand,
+            timings.connect_to_random,
             timings.connect_to_request,
             timings.idle
         );
-        if stages.handshake_done.elapsed() > MAX_IDLE {
+        if self.hold.is_none() && stages.handshake_done.elapsed() > MAX_IDLE {
             warn!(
                 "the server waited more than {} s for the request; it may have closed the connection",
                 MAX_IDLE.as_secs()
             );
         }
-        Ok(Committed {
+        Ok(Some(Committed {
+            session: self.clone(),
             handshake: this.opening.handshake,
             value,
-        })
+        }))
     }
 
-    async fn round(&self, round: u64, slot_time: u64) -> Result<VerifiedBeacon> {
-        let drand = &self.committer.drand;
-        let due = drand.info.round_time(round);
-        ensure!(
-            (slot_time..=slot_time + MAX_ROUND_DELAY).contains(&due),
-            "drand round {round} is due at {due}, but the slot was {slot_time}: the session log uses another drand \
-             chain than drand_chain_hash"
-        );
-        sleep_until(Duration::from_secs(due)).await;
+    /// The value that comes from the block after the commitment's, once the
+    /// request may be sent (guard `docs/SESSIONS.md` section 4, "When blocks
+    /// change"). `None` if the commitment's block was replaced.
+    async fn next_block(&self, this: &Try) -> Result<Option<Revealed>> {
+        let started = Instant::now();
+        // The value, the hashes of the two blocks, and when they were first read.
+        let mut first: Option<([[u8; 32]; 3], Instant, Duration)> = None;
         loop {
-            match drand.fetch(Some(round)).await {
-                Ok(beacon) => return Ok(beacon),
-                Err(e) if now() > Duration::from_secs(due) + DRAND_PATIENCE => {
-                    return Err(e.context(format!("drand round {round}")))
+            let Some(landed) = self.settle(this).await? else {
+                return Ok(None);
+            };
+            match self.read_next_block(&this.opening, &landed).await {
+                Ok(Some((next, head, randomness))) => {
+                    let settled =
+                        Duration::from_secs(next.timestamp + self.committer.clock.settle_secs);
+                    let read = [randomness, landed.block_hash, next.hash];
+                    match first {
+                        // Read twice, the second time right before the request.
+                        Some((same, at, seen)) if same == read => {
+                            let on_time = seen <= settled || head.number > next.number;
+                            if on_time && now() >= settled {
+                                return Ok(Some(Revealed {
+                                    landed,
+                                    randomness,
+                                    at,
+                                    number: next.number,
+                                }));
+                            }
+                        }
+                        _ => first = Some((read, Instant::now(), now())),
+                    }
+                    sleep_until(settled).await;
                 }
-                Err(_) => tokio::time::sleep(POLL).await,
+                Ok(None) => {}
+                Err(e) => warn!("reading the block after the commitment: {e:#}"),
             }
+            ensure!(
+                started.elapsed() < PATIENCE,
+                "no block gave the random value within {} s",
+                PATIENCE.as_secs()
+            );
+            tokio::time::sleep(POLL).await;
         }
+    }
+
+    /// The block on top of the commitment's, the latest one, and the random
+    /// value. `None` while one of them is missing.
+    async fn read_next_block(
+        &self,
+        o: &Opening,
+        landed: &Landed,
+    ) -> Result<Option<(BlockHead, BlockHead, [u8; 32])>> {
+        let c = &self.committer;
+        let head = c.rpc.block_head(None).await?;
+        if head.number <= landed.block_number {
+            return Ok(None);
+        }
+        let next = c.rpc.block_head(Some(landed.block_number + 1)).await?;
+        if next.parent_hash != landed.block_hash {
+            return Ok(None);
+        }
+        let randomness = match &c.source {
+            Source::Beacon(Some(node)) => {
+                let slot = (next.timestamp - c.clock.genesis) / c.clock.slot_secs;
+                node.root(slot).await?
+            }
+            Source::Beacon(None) => {
+                let args = [
+                    word(&o.account),
+                    o.question.to_be_bytes(),
+                    word(&o.step.to_be_bytes()),
+                ];
+                let call = c
+                    .rpc
+                    .call_with(&c.session_log, RANDOMNESS_SIG, &args, head.number);
+                match call.await {
+                    Err(e) if e.downcast_ref().is_some_and(NodeError::is_revert) => None,
+                    r => Some(r?.as_slice().try_into().context("randomness()")?),
+                }
+            }
+            Source::Blockhash => Some(next.hash),
+            Source::Drand(_) => bail!("drand rounds come from no block"),
+        };
+        Ok(randomness.map(|r| (next, head, r)))
     }
 }
 
@@ -544,8 +674,8 @@ fn calldata(o: &Opening, slot_time: u64) -> Vec<u8> {
     [&selector(COMMIT_SIG)[..], &args.concat()].concat()
 }
 
-/// The drand round in the `Committed` event for `o`.
-fn committed_round(receipt: &Receipt, o: &Opening) -> Option<u64> {
+/// Source and position of the random value in the `Committed` event for `o`.
+fn committed_event(receipt: &Receipt, o: &Opening) -> Option<(u64, u64)> {
     let topics = [
         keccak256(COMMITTED_SIG.as_bytes()),
         word(&o.account),
@@ -554,13 +684,15 @@ fn committed_round(receipt: &Receipt, o: &Opening) -> Option<u64> {
     .map(|t| hex0x(&t));
     receipt.logs.iter().find_map(|log| {
         let data = hex::decode(log.data.trim_start_matches("0x")).ok()?;
-        let (step, rest) = data.split_first_chunk::<32>()?;
-        let (c, round) = rest.split_first_chunk::<32>()?;
+        let words: Vec<_> = data.chunks(32).collect();
+        let [step, c, random, at] = words[..] else {
+            return None;
+        };
         (log.address.eq_ignore_ascii_case(&hex0x(&o.session_log))
             && log.topics == topics
-            && *step == word(&o.step.to_be_bytes())
-            && *c == o.commitment())
-        .then(|| decode_u64(round).ok())?
+            && step == word(&o.step.to_be_bytes())
+            && c == o.commitment())
+        .then(|| Some((decode_u64(random).ok()?, decode_u64(at).ok()?)))?
     })
 }
 
@@ -574,7 +706,9 @@ mod tests {
             genesis: 1_000,
             slot_secs: 12,
             lead_secs: 3,
+            settle_secs: 4,
         };
+        let target = |millis, random| clock.target(Duration::from_millis(millis), random);
         // Slots at 1000, 1012, 1024; 3.7 s are needed before one.
         for (millis, slot) in [
             (0, 1_000),
@@ -584,7 +718,17 @@ mod tests {
             (1_008_301, 1_024),
             (1_012_000, 1_024),
         ] {
-            assert_eq!(clock.target(Duration::from_millis(millis)), slot);
+            assert_eq!(target(millis, Random::Drand), slot);
+            assert_eq!(target(millis, Random::Beacon), slot);
+        }
+        // Slot 32 is the first of an epoch: none that needs its block commits in slot 31.
+        let slot = |k: u64| 1_000 + 12 * k;
+        let before = |k: u64| (slot(k) - 5) * 1_000;
+        for k in [30, 31, 32, 63, 64] {
+            assert_eq!(target(before(k), Random::Drand), slot(k));
+            let next = k + u64::from(k == 31 || k == 63);
+            assert_eq!(target(before(k), Random::Beacon), slot(next));
+            assert_eq!(target(before(k), Random::Blockhash), slot(next));
         }
     }
 }

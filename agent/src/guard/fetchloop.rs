@@ -1507,7 +1507,7 @@ impl Run<'_> {
             nc.guard_session = Some(g);
         }
         if let (Some(c), Some(duty)) = (&self.committed, x.duty) {
-            nc.commit = Some(c.session(duty, n, x.slot_dir));
+            nc.commit = Some(c.session(duty, n, x.slot_dir)?);
         }
         Ok(nc)
     }
