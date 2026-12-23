@@ -37,6 +37,8 @@ derive_builder = { version = "0.12" }
 futures = { version = "0.3" }
 p256 = { version = "0.13" }
 ring = { version = "0.17" }
+rustls-pki-types = { version = "1.12" }
+rustls-webpki = { version = "0.103" }
 serde = { version = "1.0" }
 thiserror = { version = "1.0" }
 tracing = { version = "0.1" }

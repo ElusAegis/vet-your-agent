@@ -30,7 +30,7 @@ use ai_passport::session_label::{
 };
 use ai_passport::{http_response::response_body, ApiProvider, Disclosure};
 use anyhow::Result;
-use common::{roots, Exchange};
+use common::{Exchange, RSA_SERVER};
 use std::sync::Arc;
 use std::time::Instant;
 use tlsn::attestation::presentation::Presentation;
@@ -122,7 +122,7 @@ fn policy() -> NotaryPolicy {
         max_recv_data: 16384,
         signing_key: NOTARY_KEY,
         signatures: vec![NotarySignature::Secp256k1Eth],
-        root_store: roots(),
+        root_store: RSA_SERVER.roots(),
         replay_cache: None,
         max_streams: DEFAULT_MAX_STREAMS,
         session_timeout: DEFAULT_SESSION_TIMEOUT,
@@ -174,6 +174,7 @@ async fn run(
                 .max_recv_data(16384)
                 .max_recv_data_online(16384)
                 .build()?,
+            server: RSA_SERVER,
             request: hyper::Request::get("/guard")
                 .header("host", SERVER_DOMAIN)
                 .header("connection", "close")
@@ -242,7 +243,7 @@ async fn notary_client_random_ends_up_in_the_presentation() {
     // Stock tlsn-attestation verification (server cert chain, the server's
     // signature over client_random || server_random || key, commitments).
     let verifier = CryptoProvider {
-        cert: ServerCertVerifier::new(&roots()).unwrap(),
+        cert: ServerCertVerifier::new(&RSA_SERVER.roots()).unwrap(),
         ..Default::default()
     };
     let out = presentation.verify(&verifier).unwrap();
@@ -327,6 +328,7 @@ async fn run_plain_with(
                 .max_recv_data(16384)
                 .max_recv_data_online(16384)
                 .build()?,
+            server: RSA_SERVER,
             request: hyper::Request::get("/guard")
                 .header("host", SERVER_DOMAIN)
                 .header("connection", "close")
@@ -521,7 +523,7 @@ async fn chunked_presentation(disclosure: Disclosure) -> PartialTranscript {
     let json = std::fs::read_to_string(path).unwrap();
     std::fs::remove_dir_all(&dir).ok();
     let verifier = CryptoProvider {
-        cert: ServerCertVerifier::new(&roots()).unwrap(),
+        cert: ServerCertVerifier::new(&RSA_SERVER.roots()).unwrap(),
         ..Default::default()
     };
     let presentation: Presentation = serde_json::from_str(&json).unwrap();
