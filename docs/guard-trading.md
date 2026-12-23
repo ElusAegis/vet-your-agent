@@ -1,5 +1,9 @@
 # VeriTrade in GUARD mode
 
+> **Attester removed (22 Dec 2026).** The GUARD repository's `guard-attester` is gone; its SP1 slot proof
+> (`ZkSlotVerifier`, guard `docs/ZK-SLOT.md`, `scripts/demo-zk.sh`) is the main check. "Attester" below means a
+> Profile A/B validator.
+
 The sample agent (`agent/`) can run as the trading agent of the VET paper's
 VeriTrade case study: once per *slot* it makes one authenticated portfolio
 decision, proven with a TLSNotary Web Proof of the model call, and emits it as
@@ -927,7 +931,8 @@ and the user text).
 Everything above runs the prover and the notary on one machine, which gives
 optimistic numbers: an MPC-TLS session is chatty and moves a few hundred MB
 from prover to notary. The guard repository's measurement harness
-(`scripts/bench-session.sh`, docs/DEMO.md "Measuring") puts a userspace network
+(`scripts/bench-session.sh`, docs/DEMO.md "Measuring"; removed with the attester on 22 Dec 2026, only
+`scripts/netem-proxy.py` is left) put a userspace network
 emulator (`scripts/netem-proxy.py`: one-way delay, shared bandwidth cap and
 jitter per direction; no root, macOS and Linux) between the agent and the
 notary's MPC-TLS port and feed, with profiles `lan` (0.5 ms one way, 1 Gbit/s),

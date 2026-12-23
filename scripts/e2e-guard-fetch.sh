@@ -11,12 +11,13 @@
 #   slot 101: same with the zk tool sma (Noir sma_v1, zk/sma/prove.sh; the proof is checked with
 #             SmaVerifier.verify on anvil) after the account stored slot 100's memory (setMemory, standing in for
 #             the outcome landing), and a refused fetch (host not allowed) as a status=error step
-#   then:     the notary's feed lists the admitted steps; re-admitting a step is refused; guard-attester (guard
-#             repo) checks each slot's bundle + presentations offline and agrees on traceRoot / inputCommitment.
+#   then:     the notary's feed lists the admitted steps; re-admitting a step is refused. (The guard-attester
+#             cross-check was removed with the attester, 22 Dec 2026; the guard repo's SP1 slot program checks
+#             these bundles: guard scripts/demo-zk.sh.)
 #
 #   scripts/e2e-guard-fetch.sh [BIN_DIR]    # default: target/release
-#   GUARD_REPO (default ../guard): forge artifacts (forge build), zk/sma/prove.sh, attester/target/release
-#   NO_ZK=1: skip slot 101's zk tool (no nargo/bb); NO_ATTESTER=1: skip the attester
+#   GUARD_REPO (default ../guard): forge artifacts (forge build), zk/sma/prove.sh
+#   NO_ZK=1: skip slot 101's zk tool (no nargo/bb)
 #   needs Foundry (anvil, cast, forge), jq, openssl
 set -euo pipefail
 
@@ -297,28 +298,6 @@ if [ "${NO_ZK:-0}" != 1 ]; then
   echo "    decided: buy ($(jq -r '.chosenCandidate' "$M")); memory \"$(jq -r '.trace.newMemory' "$M")\""
 fi
 
-if [ "${NO_ATTESTER:-0}" != 1 ]; then
-  echo "=== guard-attester (offline) over each slot's bundle and step presentations"
-  ATT="$GUARD_REPO/attester/target/release/guard-attester"
-  [ -x "$ATT" ] || die "build the attester: (cd $GUARD_REPO/attester && cargo build --release)"
-  for slot in 100 $([ "${NO_ZK:-0}" != 1 ] && echo 101); do
-    D=out/slot-$slot
-    P0=$(jq -r '.presentations[0]' "$D/manifest.json")
-    "$ATT" attest --offline --presentation "$D/$P0" --aid aid.json --trace-bundle "$D/trace-bundle.json" \
-      --session-start "$D/session-start-31337-$ACCOUNT-$slot.json" \
-      --drand-chain drand-info.json --allow-test-beacon --profile a --key "$DEPLOYER_PK" \
-      --verifier 0x0000000000000000000000000000000000000001 --generation 1 > "attest-$slot.json" 2> "attest-$slot.err" \
-      || { cat "attest-$slot.err"; die "attester refused slot $slot"; }
-    A_IC=$(jq -r .trace.inputCommitment "attest-$slot.json")
-    [ "$A_IC" = "$(jq -r .trace.inputCommitment "$D/manifest.json")" ] \
-      && [ "$(jq -r .trace.traceRoot "attest-$slot.json")" = "$(jq -r .trace.traceRoot "$D/manifest.json")" ] \
-      && jq -e '.trace.admission.chained and (.trace.loopSteps | length) == 7' "attest-$slot.json" > /dev/null \
-      || { jq .trace "attest-$slot.json" | head -60; die "slot $slot: the attester disagrees"; }
-    echo "    slot $slot: attested ($(jq -r '[.trace.loopSteps[].kind] | join(",")' "attest-$slot.json"));" \
-      "admission chained over $(jq '.trace.admission.steps | length' "attest-$slot.json") notarised steps;" \
-      "traceRoot and inputCommitment ($A_IC) match the agent's"
-  done
-fi
 echo "=== a second run of slot 100 is refused"
 if timeout 120 "$BIN_DIR/agent" --config agent.toml --slot 100 --force > agent-100-again.log 2>&1; then
   die "slot 100 ran twice"

@@ -1,5 +1,9 @@
 # GUARD trace v2 in the agent: proven fetches, multi-step slots, local tools
 
+> **Attester removed (22 Dec 2026).** The GUARD repository's `guard-attester` is gone; its SP1 slot proof
+> (`ZkSlotVerifier`, guard `docs/ZK-SLOT.md`, `scripts/demo-zk.sh`) is the main check. "Attester" below means a
+> Profile A/B validator.
+
 Trace v2 (normative spec: guard `docs/FETCH.md`) keeps trace v1's prefix (memory, `chain.read`, `oracle`; see
 `guard-trace.md`) and adds a **loop**: the model asks for data, the agent gets it in a provable way, and the
 conversation continues until a reply carries the ```` ```guard ```` decision.
@@ -13,8 +17,8 @@ conversation continues until a reply carries the ```` ```guard ```` decision.
 
 | Step | How it is proven | Who checks it |
 |---|---|---|
-| `model` (kind 6) | TLSNotary presentation of the model API call (the whole conversation so far) | attesters |
-| `fetch` (kind 5) | TLSNotary presentation of `GET <url>` to an allowed host, status line + extracted bytes disclosed | attesters |
+| `model` (kind 6) | TLSNotary presentation of the model API call (the whole conversation so far) | GUARD's SP1 slot program (or Profile A/B validators) |
+| `fetch` (kind 5) | TLSNotary presentation of `GET <url>` to an allowed host, status line + extracted bytes disclosed | GUARD's SP1 slot program (or Profile A/B validators) |
 | `compute` (kind 3) | `eth_call(target, calldata)` at the trace block; the contract re-runs it | `TraceVerifier` |
 | `zk` (kind 4) | Noir `sma_v1` proof from `--zk-prover`; `SmaVerifier.verify` on chain | `TraceVerifier` |
 
@@ -25,8 +29,8 @@ the outcome commits to every step and to the memory it writes.
 
 ```bash
 cargo build --release -p agent -p notary -p model-server -p ai-passport
-(cd ../guard && forge build && cd attester && cargo build --release)   # contracts + the independent attester
-scripts/e2e-guard-fetch.sh            # NO_ZK=1 without nargo/bb, NO_ATTESTER=1 without the attester
+(cd ../guard && forge build)          # contracts
+scripts/e2e-guard-fetch.sh            # NO_ZK=1 without nargo/bb
 ```
 
 It starts anvil (a stand-in GuardAccount, the guard repo's `TraceVerifier`, `GuardMath` and `SmaVerifier`),
@@ -38,8 +42,8 @@ drand-local, a notary with `--session-log` over TLS, the stand-in model server a
 - the account stores slot 100's memory (`setMemory`, standing in for the outcome landing);
 - slot 101: lower price, the market fetch goes to a host the AID does not allow (a `status=error` step with no
   session), `zk sma` with a real Noir proof (verified with `SmaVerifier.verify` on anvil), decision from memory;
-- `guard-attester attest --offline --trace-bundle ..` accepts both slots and derives the same `traceRoot` and
-  `inputCommitment`; a second run of slot 100 is refused by the notary.
+- a second run of slot 100 is refused by the notary. (The guard-attester cross-check of both slots was removed with
+  the attester on 22 Dec 2026; guard's `scripts/demo-zk.sh` checks such slots with the SP1 slot program.)
 
 By hand, an agent run is the trace v1 command plus the AID's `fetch` section and, for `zk` tools, the prover:
 
@@ -220,9 +224,10 @@ target?, data?, seen?, verifier?, publicInputs?, publicOutputs?, proof?, toolId,
 
 ## Spec choices and deviations
 
-- **Formats follow the guard attester** (`attester/src/trace_loop.rs`, which checks this agent's output in the e2e
-  run): model steps are named `model`; fetch steps by the URL's host (no port); the bundle's notary step key is
-  `step`; refused-fetch error texts are the attester's (`bad url`, not `invalid call`).
+- **Formats follow GUARD's slot program** (`zk/rules`, which checks this agent's output in GUARD's
+  `scripts/demo-zk.sh`; first written to match the removed attester's `attester/src/trace_loop.rs`): model steps are
+  named `model`; fetch steps by the URL's host (no port); the bundle's notary step key is `step`; refused-fetch error
+  texts are the program's (`bad url`, not `invalid call`).
 - **StepRequest has two more fields than FETCH.md**: `host` (must be step 0's host) and `expiry` (bounds replay of
   a signed request). The notary signs a `StepStart` the prover saves, like v1.x starts.
 - **Fetch steps never parse HTTP in the prover's notarisation (audit B7)**: the commitments are `extract`'s
@@ -250,7 +255,9 @@ target?, data?, seen?, verifier?, publicInputs?, publicOutputs?, proof?, toolId,
 `GUARD_SIMULATE_HOST_ATTACK` makes the agent act like a host that patched it, on the slot's first notarised fetch:
 `fetch-url=<https url>` fetches that URL instead of the one the model asked for, `fetch-result=<text>` tells the
 model (and the bundle) that text instead of the extracted result. The host runs the agent, so this adds no power;
-it saves guard's `TRACE=2 scripts/demo-trace.sh` (attacks v3, v4) a second binary. Honest attesters refuse both.
+it saves GUARD's `scripts/demo-zk.sh` (attack (z6), `fetch-result`) a second binary. GUARD's slot program refuses
+both: no statement can be proven. (`scripts/demo-trace.sh`, attacks v3 and v4, used it too; it was removed with the
+attester on 22 Dec 2026.)
 
 ## Stand-ins
 
