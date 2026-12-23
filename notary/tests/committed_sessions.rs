@@ -8,7 +8,7 @@
 //! option, which speaks the same protocol. Needs the `openssl` tool.
 
 use ai_passport::commit::session::{connect_drand, CommitSession, Committer, SlotClock};
-use ai_passport::commit::{header_line, insert_header_line, Evidence};
+use ai_passport::commit::{insert_parameter, metadata, remove_value, Evidence};
 use ai_passport::fetch::{notarised_get, parse_https_url, request_bytes, Extractor};
 use ai_passport::notary::{NotarySignature, EXTRA_ROOT_CA_ENV};
 use ai_passport::session_label::chain::{selector, RpcChainView};
@@ -470,22 +470,21 @@ impl Harness {
         Evidence::read(&self.dir.join(format!("commitment-{step}.json"))).unwrap()
     }
 
-    /// What holds for every committed step: the server got the header line
-    /// directly after the request line, after the drand round was out, and
+    /// What holds for every committed step: the server got the value in
+    /// its place, after the drand round was out, and
     /// all of it follows from the presentation. Returns the bytes sent.
     fn check(&self, step: u32, presentation: &Path) -> Vec<u8> {
         let p = inspect_presentation(presentation).unwrap();
         let e = self.evidence(step);
         e.check(&p.handshake.unwrap()).unwrap();
-        e.check_sent(&p.sent).unwrap();
+        remove_value(&p.sent, &e.value).unwrap();
         let drand = std::fs::read(self.dir.join(format!("drand-{step}.json"))).unwrap();
         let drand: Value = serde_json::from_slice(&drand).unwrap();
         assert_eq!(drand["round"], e.drand_round);
         assert_eq!(drand["sigG1"].as_str().unwrap().len(), 2 + 256);
 
         let seen = self.seen.lock().unwrap()[(step + e.misses) as usize].clone();
-        let line_end = seen.request.windows(2).position(|w| w == b"\r\n").unwrap() + 2;
-        assert!(seen.request[line_end..].starts_with(header_line(&e.value).as_bytes()));
+        remove_value(&seen.request, &e.value).unwrap();
         let hidden = API_KEY.len();
         let shown: usize = p.sent_disclosed.iter().map(|r| r.len()).sum();
         assert_eq!(p.sent.len(), seen.request.len());
@@ -528,17 +527,18 @@ async fn fetch_and_model_call_are_committed_first() {
     assert_eq!(fetch.extracted.text, "2500.12");
     let sent = h.check(0, &fetch.presentation);
     assert_eq!(h.check(0, &fetch.full_presentation), sent);
-    // The pinned bytes, and only the header line more.
+    // The pinned bytes, and only the parameter more.
     let url = format!("https://localhost:{}/price?ids=ethereum", h.server_port);
     let pinned = request_bytes(&parse_https_url(&url).unwrap());
     assert_eq!(fetch.request, pinned);
     let value = h.evidence(0).value;
-    assert_eq!(sent, insert_header_line(&pinned, &value).unwrap());
+    assert_eq!(sent, insert_parameter(&pinned, &value).unwrap());
 
     let presentation = h.model_call(1, "local-model").await.unwrap();
     let sent = h.check(1, &presentation);
-    let head = "POST /v1/messages HTTP/1.1\r\nx-guard-commitment: 0x";
-    assert!(sent.starts_with(head.as_bytes()));
+    let sent = String::from_utf8_lossy(&sent);
+    assert!(sent.contains(&metadata(&h.evidence(1).value)));
+    assert!(!sent.contains("x-guard"));
     let p = inspect_presentation(&presentation).unwrap();
     assert!(contains(&p.recv, REPLY));
 

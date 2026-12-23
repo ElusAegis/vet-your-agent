@@ -38,7 +38,8 @@
 //! A GUARD request (any message carrying a `GUARD-CONTEXT` line) must have
 //! the v1.1 shape, on both `/v1/messages` and `/v1/chat/completions`, or the
 //! mock answers 400 (see [`check_request`]): top-level keys only `model`,
-//! `system`, `messages`, `max_tokens`, `temperature` (and `stream: false`);
+//! `system`, `messages`, `max_tokens`, `temperature` (and `stream: false`,
+//! and on `/v1/messages` a `metadata` with a string `user_id` only);
 //! `temperature` and `max_tokens` present; the system prompt as `system`
 //! (Anthropic) or one leading system message (OpenAI); exactly one user
 //! message whose content is a string or a single text block (trace v2 loop:
@@ -77,6 +78,7 @@ const ALLOWED_KEYS: &[&str] = &[
     "max_tokens",
     "temperature",
     "stream",
+    "metadata",
 ];
 
 fn content_text(c: &Value) -> Option<&str> {
@@ -106,6 +108,14 @@ pub fn check_request(req: &Value, shape: Shape) -> Result<Vec<String>, String> {
     }
     if obj.get("stream").is_some_and(|s| s != &Value::Bool(false)) {
         return Err("GUARD request: stream must be false or absent".into());
+    }
+    if let Some(m) = obj.get("metadata") {
+        let one = m.as_object().is_some_and(|m| m.len() == 1);
+        if shape != Shape::Anthropic || !one || !m["user_id"].is_string() {
+            return Err(
+                "GUARD request: metadata may only hold a string user_id, on /v1/messages".into(),
+            );
+        }
     }
     if !obj.get("temperature").is_some_and(Value::is_number) {
         return Err("GUARD request: temperature (number) is required".into());
@@ -777,6 +787,12 @@ mod tests {
                 .as_array_mut()
                 .unwrap()
                 .push(serde_json::json!({"role": "assistant", "content": "x"})),
+            Shape::Anthropic
+        ));
+        let user_id = |r: &mut Value| r["metadata"] = serde_json::json!({"user_id": "ab"});
+        assert!(!bad(&user_id, Shape::Anthropic));
+        assert!(bad(
+            &|r| r["metadata"] = serde_json::json!({"user_id": "ab", "x": 1}),
             Shape::Anthropic
         ));
         assert!(bad(&|_| {}, Shape::OpenAi)); // top-level system on the OpenAI route

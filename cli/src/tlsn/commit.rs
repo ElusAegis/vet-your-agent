@@ -5,7 +5,7 @@
 //! ```text
 //! TLS handshake -> c = hash(salt, both randoms, server key) -> c on L1 in slot T
 //!   -> a drand round after T -> V = hash(round, question, account, step, c, salt)
-//!   -> request with `x-guard-commitment: V`
+//!   -> request with V in `metadata.user_id` (model) or `_=V` (GET)
 //! ```
 //!
 //! The server picks its random and a new ephemeral key for each connection,
@@ -18,16 +18,16 @@
 pub mod session;
 
 use super::session_label::client_acks::write_new_synced;
-use super::session_label::{addr_hex, hex0x, hex_bytes};
+use super::session_label::{addr_hex, hex_bytes};
 use alloy_primitives::U256;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub const HEADER_NAME: &str = "x-guard-commitment";
-/// `x-guard-commitment: 0x<64 hex>\r\n`.
-pub const HEADER_LINE_LEN: usize = HEADER_NAME.len() + 2 + 66 + 2;
+/// What a request with a value has more than the pinned one, at most: [`metadata`], and one more
+/// digit of the content length.
+pub const VALUE_LEN: usize = 91;
 
 const COMMIT_TAG: &[u8; 16] = b"GUARD-COMMIT-v1\0";
 const VALUE_TAG: &[u8; 16] = b"GUARD-VALUE-v1\0\0";
@@ -112,19 +112,56 @@ mod decimal {
     }
 }
 
-pub fn header_line(value: &[u8; 32]) -> String {
-    format!("{HEADER_NAME}: {}\r\n", hex0x(value))
+/// The member of a model request's body that holds the value. It follows
+/// `messages`, where the sorted keys of the body have it.
+pub fn metadata(value: &[u8; 32]) -> String {
+    format!(r#""metadata":{{"user_id":"{}"}},"#, hex::encode(value))
 }
 
-/// `request` with the header line directly after its request line.
-pub fn insert_header_line(request: &[u8], value: &[u8; 32]) -> Result<Vec<u8>> {
-    let at = after_request_line(request).context("the request has no request line")?;
-    let (first, rest) = request.split_at(at);
-    Ok([first, header_line(value).as_bytes(), rest].concat())
+/// The last query parameter of a GET, which holds the value.
+fn parameter(target: &[u8], value: &[u8; 32]) -> String {
+    let joint = if target.contains(&b'?') { '&' } else { '?' };
+    format!("{joint}_={}", hex::encode(value))
 }
 
-fn after_request_line(request: &[u8]) -> Option<usize> {
-    Some(request.windows(2).position(|w| w == b"\r\n")? + 2)
+/// The GET `request` with the value at the end of its target.
+pub fn insert_parameter(request: &[u8], value: &[u8; 32]) -> Result<Vec<u8>> {
+    let end = find(request, b" HTTP/1.1\r\n").context("the request has no request line")?;
+    let (target, rest) = request.split_at(end);
+    Ok([target, parameter(target, value).as_bytes(), rest].concat())
+}
+
+/// The pinned request that `sent` was made from: without the value, which
+/// must stand in its place.
+pub fn remove_value(sent: &[u8], value: &[u8; 32]) -> Result<Vec<u8>> {
+    const WHY: &str = "the request does not carry the commitment in its place";
+    if sent.starts_with(b"GET ") {
+        let end = find(sent, b" HTTP/1.1\r\n").context(WHY)?;
+        let start = end.checked_sub(parameter(b"", value).len()).context(WHY)?;
+        let pinned = [&sent[..start], &sent[end..]].concat();
+        ensure!(insert_parameter(&pinned, value)? == sent, WHY);
+        return Ok(pinned);
+    }
+    let member = metadata(value);
+    let place = [b"}],", member.as_bytes(), br#""model":"#].concat();
+    let start = find(sent, &place).context(WHY)? + 3;
+    let body = find(sent, b"\r\n\r\n").context(WHY)? + 4;
+    let name = b"\r\ncontent-length: ";
+    let digits = find(&sent[..body], name).context(WHY)? + name.len();
+    let digits_end = digits + find(&sent[digits..], b"\r\n").context(WHY)?;
+    ensure!(body < start, WHY);
+    let length = sent.len() - body - member.len();
+    Ok([
+        &sent[..digits],
+        length.to_string().as_bytes(),
+        &sent[digits_end..start],
+        &sent[start + member.len()..],
+    ]
+    .concat())
+}
+
+fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
+    bytes.windows(what.len()).position(|w| w == what)
 }
 
 /// Milliseconds.
@@ -198,16 +235,6 @@ impl Evidence {
         );
         Ok(())
     }
-
-    /// `sent` (the notarised request) carries the value where it belongs.
-    pub fn check_sent(&self, sent: &[u8]) -> Result<()> {
-        let at = after_request_line(sent).unwrap_or(sent.len());
-        ensure!(
-            sent[at..].starts_with(header_line(&self.value).as_bytes()),
-            "the request does not carry the commitment after its request line"
-        );
-        Ok(())
-    }
 }
 
 fn save_new(path: &Path, v: &impl Serialize) -> Result<()> {
@@ -216,6 +243,7 @@ fn save_new(path: &Path, v: &impl Serialize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::session_label::hex0x;
     use super::*;
     use serde_json::{json, Value};
 
@@ -268,24 +296,36 @@ mod tests {
             let randomness = hex::decode(&s["drandRandomness"].as_str().unwrap()[2..]).unwrap();
             let value = o.value(&randomness.try_into().unwrap());
             assert_eq!(hex0x(&value), s["value"]);
-            assert_eq!(header_line(&value), s["headerLine"]);
+            assert_eq!(metadata(&value), s["metadata"]);
+            assert_eq!(parameter(b"GET /p", &value), s["parameter"]);
+            assert_eq!(parameter(b"GET /p?a=b", &value), s["parameterAfterQuery"]);
         }
     }
 
     #[test]
-    fn header_line_follows_the_request_line() {
-        let line = header_line(&[0xab; 32]);
-        assert_eq!(line.len(), HEADER_LINE_LEN);
-        assert_eq!(
-            line,
-            format!("x-guard-commitment: 0x{}\r\n", "ab".repeat(32))
-        );
-        let sent = insert_header_line(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", &[0xab; 32]).unwrap();
-        assert_eq!(
-            String::from_utf8(sent).unwrap(),
-            format!("GET / HTTP/1.1\r\n{line}Host: h\r\n\r\n")
-        );
-        assert!(insert_header_line(b"GET /", &[0; 32]).is_err());
+    fn value_goes_in_and_out_of_a_request() {
+        let v = [0xab; 32];
+        let ab = "ab".repeat(32);
+        assert_eq!(VALUE_LEN, metadata(&v).len() + 1);
+        for (target, joint) in [("/", "?"), ("/p?a=b", "&"), ("/p?", "&")] {
+            let get = |t: &str| format!("GET {t} HTTP/1.1\r\nHost: h\r\n\r\n").into_bytes();
+            let sent = insert_parameter(&get(target), &v).unwrap();
+            assert_eq!(sent, get(&format!("{target}{joint}_={ab}")));
+            assert_eq!(remove_value(&sent, &v).unwrap(), get(target));
+            assert!(remove_value(&sent, &[0; 32]).is_err());
+            assert!(remove_value(&get(target), &v).is_err());
+        }
+        assert!(insert_parameter(b"GET /", &v).is_err());
+
+        let post = |member: &str| {
+            let body = format!(r#"{{"max_tokens":9,"messages":[{{}}],{member}"model":"m"}}"#);
+            let n = body.len();
+            format!("POST / HTTP/1.1\r\ncontent-length: {n}\r\nx: y\r\n\r\n{body}").into_bytes()
+        };
+        let sent = post(&metadata(&v));
+        assert_eq!(remove_value(&sent, &v).unwrap(), post(""));
+        assert!(remove_value(&sent, &[0; 32]).is_err());
+        assert!(remove_value(&post(""), &v).is_err());
     }
 
     #[test]
@@ -348,10 +388,5 @@ mod tests {
         let mut forged = e.clone();
         forged.value[0] ^= 1;
         assert!(forged.check(&attested).is_err());
-
-        let sent = insert_header_line(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", &e.value).unwrap();
-        e.check_sent(&sent).unwrap();
-        assert!(forged.check_sent(&sent).is_err());
-        assert!(e.check_sent(b"GET /").is_err());
     }
 }

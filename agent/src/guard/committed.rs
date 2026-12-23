@@ -11,7 +11,7 @@ use crate::settings::Settings;
 use ai_passport::commit::session::{
     connect_drand, read_duty, read_operator, CommitSession, Committer, Duty, SlotClock,
 };
-use ai_passport::commit::{evidence_file, Evidence};
+use ai_passport::commit::{evidence_file, remove_value, Evidence};
 use ai_passport::fetch::check_complete;
 use ai_passport::session_label::{hex0x, parse_address, ChainView, RpcChainView, SessionSigner};
 use ai_passport::PresentationSummary;
@@ -171,18 +171,27 @@ pub(super) fn check_context(duty: &Duty, block: u64, not_before: u64, deadline: 
     Ok(())
 }
 
-/// What an importer would refuse in step `n`'s presentation.
-pub(super) fn step_problems(dir: &Path, n: u32, sum: &PresentationSummary) -> Vec<String> {
+/// Checks the commitment of notary step `n` and takes its value out of
+/// `sum.sent`, so that everything after sees the pinned request. Returns what
+/// an importer would refuse.
+pub(super) fn take_value(dir: &Path, n: u32, sum: &mut PresentationSummary) -> Vec<String> {
     let mut p = Vec::new();
     let checked = Evidence::read(&dir.join(evidence_file(n))).and_then(|e| {
         let attested = sum
             .handshake
             .context("no server identity in the presentation")?;
         e.check(&attested)?;
-        e.check_sent(&sum.sent)
+        remove_value(&sum.sent, &e.value)
     });
-    if let Err(e) = checked {
-        p.push(format!("notary step {n}: {e:#}"));
+    match checked {
+        Ok(pinned) => {
+            // The API key, the only hidden range, comes before the value.
+            if let Some(last) = sum.sent_disclosed.last_mut() {
+                last.end = pinned.len();
+            }
+            sum.sent = pinned;
+        }
+        Err(e) => p.push(format!("notary step {n}: {e:#}")),
     }
     if !sum.guard_sessions.is_empty() || !sum.guard_steps.is_empty() {
         p.push(format!("notary step {n}: unexpected GUARD extension"));

@@ -31,7 +31,7 @@
 //! result too large) are results with `ok = false` and a fixed error text.
 
 use crate::config::notary::NotaryConfig;
-use crate::tlsn::commit::{insert_header_line, HEADER_LINE_LEN};
+use crate::tlsn::commit::{insert_parameter, VALUE_LEN};
 use crate::tlsn::disclosure::partition;
 use crate::tlsn::notarise::notarise_session_ranges;
 use crate::tlsn::save_proof::{save_full, save_ranges};
@@ -451,7 +451,7 @@ pub struct FetchOutcome {
     /// page: never publish it.
     pub full_presentation: PathBuf,
     /// The request bytes of [`request_bytes`]. A committed session sends them
-    /// with its header line inserted.
+    /// with its value inserted (`crate::tlsn::commit::parameter`).
     pub request: Vec<u8>,
     /// The whole response (only `extracted.recv_ranges` are disclosed).
     pub response_len: usize,
@@ -524,7 +524,7 @@ pub async fn notarised_get(
     let t0 = std::time::Instant::now();
     let request = request_bytes(url);
     let mut nc = nc.clone();
-    nc.max_total_sent = request.len() + nc.commit.as_ref().map_or(0, |_| HEADER_LINE_LEN);
+    nc.max_total_sent = request.len() + nc.commit.as_ref().map_or(0, |_| VALUE_LEN);
     nc.max_decrypted_online = nc.max_decrypted_online.min(nc.max_total_recv);
     let (session, mut conn) = setup_tls_via(
         &nc,
@@ -533,7 +533,7 @@ pub async fn notarised_get(
     )
     .await?;
     let sent_bytes = match &session.committed {
-        Some(c) => insert_header_line(&request, &c.value)?,
+        Some(c) => insert_parameter(&request, &c.value)?,
         None => request.clone(),
     };
     let cap = nc.max_total_recv;

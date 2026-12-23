@@ -1172,8 +1172,11 @@ impl Run<'_> {
                             fo.extracted.text = t.clone();
                             attack = None;
                         }
-                        let sum = inspect_presentation(&out)
+                        let mut sum = inspect_presentation(&out)
                             .with_context(|| format!("checking {}", out.display()))?;
+                        if self.committed.is_some() {
+                            problems.extend(super::committed::take_value(x.slot_dir, n, &mut sum));
+                        }
                         problems.extend(self.step_problems(&x, &sum, n, &prev_att, &u.host));
                         if sum.attestation_hash != fo.attestation_hash {
                             problems.push(format!("notary step {n}: attestation hash mismatch"));
@@ -1255,8 +1258,11 @@ impl Run<'_> {
             std::fs::rename(file, &out)
                 .with_context(|| format!("moving {} to {}", file.display(), out.display()))?;
             std::fs::remove_dir_all(&proofs).ok();
-            let sum = inspect_presentation(&out)
+            let mut sum = inspect_presentation(&out)
                 .with_context(|| format!("checking {}", out.display()))?;
+            if self.committed.is_some() {
+                problems.extend(super::committed::take_value(x.slot_dir, n, &mut sum));
+            }
             problems.extend(self.step_problems(&x, &sum, n, &prev_att, &aid_model.server));
             conversation.push(("user", user.clone()));
             let expected: Vec<(&str, &str)> =
@@ -1469,9 +1475,7 @@ impl Run<'_> {
                     "notary step {n}: the TLS client random is not the step's derived value"
                 )),
             }
-        } else if self.committed.is_some() {
-            p.extend(super::committed::step_problems(x.slot_dir, n, sum));
-        } else if !sum.guard_steps.is_empty() {
+        } else if self.committed.is_none() && !sum.guard_steps.is_empty() {
             p.push(format!("notary step {n}: unexpected guard.step.v1"));
         }
         p

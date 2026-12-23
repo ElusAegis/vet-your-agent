@@ -15,7 +15,7 @@ use crate::providers::budget::ExpectedChannelOverhead;
 use crate::providers::message::ChatMessage;
 use crate::providers::message::ChatMessageRole::{Assistant, User};
 use crate::providers::Provider;
-use crate::tlsn::commit::HEADER_LINE_LEN;
+use crate::tlsn::commit::VALUE_LEN;
 use anyhow::Result;
 use tracing::debug;
 
@@ -177,8 +177,8 @@ pub fn estimate_single_shot_capacity(
 
     // Get overhead estimates for the provider based on expected sizes
     let expected_overhead = prove_config.provider.expected_overhead();
-    let request_overhead = expected_overhead.request_overhead()
-        + base_config.commit.as_ref().map_or(0, |_| HEADER_LINE_LEN);
+    let request_overhead =
+        expected_overhead.request_overhead() + base_config.commit.as_ref().map_or(0, |_| VALUE_LEN);
     let response_overhead = expected_overhead.response_overhead();
 
     let user_msg_with_overhead = max_request + ChatMessage::overhead(User);

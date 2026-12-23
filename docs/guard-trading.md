@@ -888,7 +888,9 @@ For every notarised step (model call or fetch) the prover
    key. It counts only in the block with timestamp `T`;
 4. waits for the drand round that the `Committed` event names, and checks its
    signature;
-5. sends the request with `x-guard-commitment: 0x<V>` as the first header.
+5. sends the request with V where such requests hold random text anyway: in
+   `metadata.user_id` of a model call, or in a last query parameter `_=V` of a
+   fetch.
 
 If the block at `T` lacks the commitment, that is a miss: the connection is
 dropped and the step starts over with a new one, as long as the duty's

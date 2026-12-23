@@ -7,8 +7,6 @@ use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::message::ChatMessage;
 use crate::providers::Provider;
-use crate::tlsn::commit::HEADER_NAME;
-use crate::tlsn::session_label::hex0x;
 use crate::ui::io_input::{get_new_user_message, notify_response};
 use crate::ui::spinner::with_spinner_future;
 use crate::utils::with_optional_timeout;
@@ -18,7 +16,7 @@ use http_body_util::BodyExt;
 use hyper::client::conn::http1::SendRequest;
 use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST};
 use hyper::{Method, Request, StatusCode};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tracing::{debug, trace, warn};
 
 /// Execute a single interaction round (user input -> model response).
@@ -29,7 +27,7 @@ use tracing::{debug, trace, warn};
 /// * `messages` - Accumulated conversation messages (modified in place)
 /// * `close_connection` - Whether to send `Connection: close` header
 /// * `budget` - Byte budget for tracking send/receive limits (includes shared overhead state)
-/// * `commitment` - Value of a commit-first session: the first header of the request
+/// * `commitment` - Value of a commit-first session, for `metadata.user_id`
 ///
 /// # Returns
 /// * `Ok(true)` - Stop the interaction loop (user typed "exit" or empty input)
@@ -172,13 +170,17 @@ fn generate_request_with_limit(
         obj.insert("temperature".to_string(), Value::Number(t.clone()));
     }
 
+    // The keys of the body are sorted: this one goes between `messages` and `model`.
+    if let (Some(value), Some(obj)) = (commitment, json_body.as_object_mut()) {
+        obj.insert(
+            "metadata".to_string(),
+            json!({ "user_id": hex::encode(value) }),
+        );
+    }
+
     let chat_endpoint = config.provider.chat_endpoint();
 
     let mut builder = Request::builder().method(Method::POST).uri(chat_endpoint);
-    // hyper sends the headers in this order.
-    if let Some(value) = commitment {
-        builder = builder.header(HEADER_NAME, hex0x(value));
-    }
     builder = builder
         .header(HOST, config.provider.domain.as_str())
         .header(ACCEPT_ENCODING, "identity")

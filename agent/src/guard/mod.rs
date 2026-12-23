@@ -957,8 +957,11 @@ impl Run<'_> {
 
         // Re-check the presentation the way the attester will (spec v1.1 rules 2, 3, 5, 7).
         let mut problems = Vec::new();
-        let summary = inspect_presentation(presentation)
+        let mut summary = inspect_presentation(presentation)
             .with_context(|| format!("checking {}", presentation.display()))?;
+        if self.committed.is_some() {
+            problems.extend(committed::take_value(&slot_dir, 0, &mut summary));
+        }
         fetchloop::append_model_call(&slot_dir, 0, &reply, &summary.recv);
         let notary_key = hex0x(&summary.notary_key);
         if !self
@@ -990,10 +993,7 @@ impl Run<'_> {
         ));
         problems.extend(check_session_time(&ctx, summary.time, freshness));
         let reply = match self.committed {
-            Some(_) => {
-                problems.extend(committed::step_problems(&slot_dir, 0, &summary));
-                committed::finished_reply(reply, &summary.recv)?
-            }
+            Some(_) => committed::finished_reply(reply, &summary.recv)?,
             None => reply,
         };
         // v1.4: the host's ack bundle instead of a notary SessionStart.
