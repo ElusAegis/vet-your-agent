@@ -135,11 +135,14 @@ pub fn read(body: &str, local: &[String]) -> Read {
     let block = |fence: &str, v: &str| format!("```{fence}\n{v}\n```");
     let text = match call {
         Call::Decision(d) => {
+            // Backticks only occur inside JSON strings here; written as \u0060 they decode to the
+            // same text, and the agent's fence reader cannot stop inside the memory
+            // (recheck 14, Medium 2).
             return Read {
-                text: block("guard", d),
+                text: block("guard", &d.replace('`', "\\u0060")),
                 echo: None,
                 void: None,
-            }
+            };
         }
         Call::Fetch(v) => block("guard-fetch", &v.to_string()),
         Call::Tool(v) => block("guard-tool", &v.to_string()),
@@ -237,14 +240,31 @@ fn decide(input: &Value) -> Result<String, &'static str> {
     {
         return Err(want);
     }
-    let plain = !gas.is_empty()
-        && gas.bytes().all(|b| b.is_ascii_digit())
-        && (gas == "0" || !gas.starts_with('0'));
+    // The proof's intent rules (guard zk/core parser/decision.rs), so that a decision it voids is
+    // void here too (recheck 14, Low 4).
+    let plain = |t: &str| {
+        !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) && (t == "0" || !t.starts_with('0'))
+    };
+    let hex0x = |t: &str, len: Option<usize>| {
+        t.strip_prefix("0x").is_some_and(|h| {
+            h.bytes().all(|b| b.is_ascii_hexdigit())
+                && h.len() % 2 == 0
+                && len.is_none_or(|n| h.len() == n)
+        })
+    };
+    const U256_MAX: &str =
+        "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    if !plain(value) || value.len() > 78 || (value.len() == 78 && value > U256_MAX) {
+        return Err("value is not a plain decimal 256-bit integer");
+    }
+    if !hex0x(target, Some(40)) || !hex0x(data, None) {
+        return Err("target or data is not 0x-prefixed hex");
+    }
     let gas: u64 = gas
         .parse()
         .ok()
-        .filter(|_| plain)
-        .ok_or("gasLimit is not a plain decimal 64-bit integer")?;
+        .filter(|g| plain(gas) && *g > 0)
+        .ok_or("gasLimit is not a positive plain decimal 64-bit integer")?;
     let mut d =
         json!({"intent": {"data": data, "gasLimit": gas, "target": target, "value": value}});
     if let Some(m) = memory {
@@ -289,6 +309,45 @@ mod tests {
         json!({"type": "tool_use", "id": id, "name": name, "input": input})
     }
 
+    const TARGET: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// Recheck 14: decisions the proof voids are void here, and a memory with backticks reads
+    /// back whole through the agent's fence reader.
+    #[test]
+    fn decisions_follow_the_proof() {
+        let decide =
+            |input: Value| read(&reply("tool_use", json!([call("t", DECIDE, input)])), &[]);
+        let ok = json!({"target": TARGET, "value": "0", "data": "0x", "gasLimit": "1"});
+        assert!(decide(ok.clone()).void.is_none());
+        let max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+        let mut edits = vec![
+            ("value", "01".to_owned()),
+            ("value", format!("{max}0")),
+            ("value", max.replace("935", "936")),
+            ("gasLimit", "0".into()),
+            ("target", TARGET.replace("0x", "0X")),
+            ("target", "0xaa".into()),
+            ("data", "0x1".into()),
+        ];
+        edits.push(("value", "".into()));
+        for (k, v) in edits {
+            let mut input = ok.clone();
+            input[k] = json!(v);
+            assert!(decide(input).void.is_some(), "{k}={v}");
+        }
+        let mut big = ok.clone();
+        big["value"] = json!(max);
+        assert!(decide(big).void.is_none());
+        for memory in ["a ``` b", "```guard x", "BASE=1"] {
+            let mut input = ok.clone();
+            input["memory"] = json!(memory);
+            let r = decide(input);
+            let (_, _, m) =
+                crate::guard::envelope::Envelope::from_reply_with_memory(&r.text, true).unwrap();
+            assert_eq!(m.as_deref(), Some(memory));
+        }
+    }
+
     #[test]
     fn readings_match_the_proof() {
         let local = vec!["sma".to_owned()];
@@ -317,13 +376,13 @@ mod tests {
                 json!([call(
                     "t",
                     DECIDE,
-                    json!({"target": "0xaa", "value": "0",
+                    json!({"target": TARGET, "value": "0",
                 "data": "0x12", "gasLimit": "400000", "memory": "m"})
                 )]),
             ),
             &local,
         );
-        assert_eq!(r.text, "```guard\n{\"intent\":{\"data\":\"0x12\",\"gasLimit\":400000,\"target\":\"0xaa\",\"value\":\"0\"},\"memory\":\"m\"}\n```");
+        assert_eq!(r.text, format!("```guard\n{{\"intent\":{{\"data\":\"0x12\",\"gasLimit\":400000,\"target\":\"{TARGET}\",\"value\":\"0\"}},\"memory\":\"m\"}}\n```"));
         assert_eq!(r.echo, None);
         let r = read(
             &reply("tool_use", json!([call("t", NO_ACTION, json!({}))])),
@@ -346,7 +405,7 @@ mod tests {
                 json!([call(
                     "t",
                     DECIDE,
-                    json!({"target": "0xaa", "value": "0", "data": "0x", "gasLimit": "01"})
+                    json!({"target": TARGET, "value": "0", "data": "0x", "gasLimit": "01"})
                 )]),
             ),
             (
