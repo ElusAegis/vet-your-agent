@@ -60,7 +60,8 @@ pub struct AidCommitment {
     pub random: Random,
     /// From the draw to the first commitment.
     pub first_step_secs: u32,
-    /// From each commitment to the next.
+    /// From each commitment to the next. With one commitment for a run: from
+    /// it to the first model reply, and from each model reply to the next.
     pub step_secs: u32,
 }
 
@@ -81,14 +82,15 @@ enum CommitmentUnit {
 }
 
 impl AidCommitment {
+    /// One commitment for the whole run: that of the model connection.
+    pub fn whole_run(&self) -> bool {
+        self.every == CommitmentUnit::Run
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.kind == CommitmentKind::Ethereum,
             "type \"witnesses\" is reserved, only \"ethereum\" works"
-        );
-        ensure!(
-            self.every == CommitmentUnit::Step,
-            "every \"run\" is reserved, only \"step\" works"
         );
         ensure!(
             self.first_step_secs > 0 && self.step_secs > 0,
@@ -431,6 +433,11 @@ mod tests {
         assert!(parse(AID_VERSION, Value::Null).is_ok());
         assert!(parse(AID_VERSION, good.clone()).is_err());
         assert!(parse(AID_VERSION_COMMITTED, Value::Null).is_err());
+        assert!(!c.whole_run());
+        let mut run = good.clone();
+        run["every"] = json!("run");
+        let run = parse(AID_VERSION_COMMITTED, run).unwrap();
+        assert!(run.doc.commitment.unwrap().whole_run());
         for random in ["blockhash", "drand"] {
             let mut c = good.clone();
             c["random"] = json!(random);
@@ -438,7 +445,7 @@ mod tests {
         }
         for (key, value, why) in [
             ("type", json!("witnesses"), "reserved"),
-            ("every", json!("run"), "reserved"),
+            ("every", json!("slot"), "unknown variant"),
             ("type", json!("solana"), "unknown variant"),
             ("random", json!("dice"), "unknown variant"),
             ("firstStepSecs", json!(0), "positive"),

@@ -180,31 +180,9 @@ pub fn response_usage(recv: &[u8]) -> Option<Value> {
     usage.is_object().then_some(usage)
 }
 
-/// Check a presentation of one GUARD model call: rule 3 (only the auth header
-/// value undisclosed) and rule 2 (exactly one request, of the right shape, and
-/// exactly one response).
-pub fn presentation_problems(
-    s: &PresentationSummary,
-    auth_headers: &[&str],
-    path: &str,
-    shape: ApiShape,
-    model: &AidModel,
-    system: &str,
-    user: &str,
-) -> Vec<String> {
-    conversation_presentation_problems(
-        s,
-        auth_headers,
-        path,
-        shape,
-        model,
-        system,
-        &[("user", user)],
-    )
-}
-
-/// As [`presentation_problems`] for a request carrying the conversation
-/// `expected` (trace v2 loop steps).
+/// Check a presentation of one GUARD model call with the conversation
+/// `expected`: rule 3 (only the auth header value undisclosed) and rule 2
+/// (exactly one request, of the right shape, and exactly one response).
 pub fn conversation_presentation_problems(
     s: &PresentationSummary,
     auth_headers: &[&str],
@@ -379,14 +357,14 @@ pub(crate) mod tests {
         let at = sent.find("secret").unwrap();
         let m = model();
         let check = |s: &PresentationSummary| {
-            presentation_problems(
+            conversation_presentation_problems(
                 s,
                 &["x-api-key"],
                 "/v1/messages",
                 ApiShape::Anthropic,
                 &m,
                 "SYS",
-                "U",
+                &[("user", "U")],
             )
         };
         assert_eq!(check(&summary(&sent, at..at + 6)), Vec::<String>::new());

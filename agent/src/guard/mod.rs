@@ -41,7 +41,7 @@ use crate::guard::context::{
 use crate::guard::envelope::Envelope;
 use crate::guard::eth::{hex0x, selector, Address};
 use crate::guard::market::{Market, MarketData};
-use crate::guard::request::{presentation_problems, response_usage, ApiShape};
+use crate::guard::request::{conversation_presentation_problems, response_usage, ApiShape};
 use crate::guard::trace::{HostText, MemoryStore, TraceInputs, TraceOutcome, TracePlan};
 use crate::portfolio::PortfolioState;
 use crate::settings::Settings;
@@ -57,7 +57,7 @@ use ai_passport::{
     GuardSession, InputSource, NotaryMode, PresentationSummary, ProveConfig, Prover, ProverKind,
     Provider, TlsSingleShotProver, BYTES_PER_TOKEN,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -666,6 +666,43 @@ impl Run<'_> {
         }
     }
 
+    /// What an importer would refuse in the presentation of one model call with
+    /// the conversation `expected`.
+    fn call_problems(
+        &self,
+        ctx: &GuardContext,
+        sum: &PresentationSummary,
+        auth_headers: &[&str],
+        shape: ApiShape,
+        expected: &[(&str, &str)],
+    ) -> Vec<String> {
+        let (aid, mut problems) = (&self.aid.doc, Vec::new());
+        let notary_key = hex0x(&sum.notary_key);
+        if !aid.notary_keys.iter().any(|k| same_key(k, &notary_key)) {
+            problems.push(format!("notary key {notary_key} is not in aid.notaryKeys"));
+        }
+        if same_key(&notary_key, TEST_NOTARY_PUBKEY) && !self.s.insecure_test_notary {
+            problems.push("presentation is signed by TLSNotary's public test key".into());
+        }
+        if sum.server_name != aid.model.server {
+            problems.push(format!(
+                "presentation server {} is not aid.model.server {}",
+                sum.server_name, aid.model.server
+            ));
+        }
+        problems.extend(conversation_presentation_problems(
+            sum,
+            auth_headers,
+            &aid.model.path,
+            shape,
+            &aid.model,
+            &self.system_prompt,
+            expected,
+        ));
+        problems.extend(check_session_time(ctx, sum.time, &aid.freshness));
+        problems
+    }
+
     async fn slot(&self, slot: u64, tools: &[Arc<dyn Tool>]) -> Result<PathBuf> {
         let s = self.s;
         let g = &s.guard;
@@ -931,72 +968,60 @@ impl Run<'_> {
             },
         };
         let t_model = std::time::Instant::now();
-        let presentations = match with_input_source(source, prover.run(&config)).await {
-            Ok(p) => p,
-            Err(e) => {
-                match (label, &self.host_key, &s.client_acks) {
-                    (Some(label), Some(hk), None) => {
-                        self.after_failed_session(&slot_dir, &label, &hk.address, &e)
-                            .await
-                    }
-                    (Some(label), Some(_), Some(c)) if c.reuse.is_none() => {
-                        self.after_failed_client_acks(&slot_dir, &label, &e).await
-                    }
-                    _ => {}
-                }
-                return Err(e);
+        let committed_run = self.committed.as_ref().filter(|c| c.whole_run());
+        let run = match committed_run.zip(duty.as_ref()) {
+            Some((c, duty)) => {
+                let (nc, aid) = (&s.notary, &self.aid.doc);
+                let run = c.open_run(duty, &slot_dir, nc, aid, &config, &user);
+                Some(run.await?)
             }
+            None => None,
+        };
+        let mut problems = Vec::new();
+        let (mut presentations, reply, mut summary) = if let Some(run) = &run {
+            let call = run.lock().await.model_call(0, &config, &user).await?;
+            let summary = committed::unsigned(&call);
+            (Vec::new(), call.reply, summary)
+        } else {
+            let presentations = match with_input_source(source, prover.run(&config)).await {
+                Ok(p) => p,
+                Err(e) => {
+                    match (label, &self.host_key, &s.client_acks) {
+                        (Some(label), Some(hk), None) => {
+                            self.after_failed_session(&slot_dir, &label, &hk.address, &e)
+                                .await
+                        }
+                        (Some(label), Some(_), Some(c)) if c.reuse.is_none() => {
+                            self.after_failed_client_acks(&slot_dir, &label, &e).await
+                        }
+                        _ => {}
+                    }
+                    return Err(e);
+                }
+            };
+            let reply = reply
+                .lock()
+                .unwrap()
+                .take()
+                .context("the model returned no reply")?;
+            let [presentation] = presentations.as_slice() else {
+                bail!(
+                    "expected one presentation for slot {slot}, got {}",
+                    presentations.len()
+                );
+            };
+            // Re-check the presentation the way the attester will (spec v1.1 rules 2, 3, 5, 7).
+            let mut summary = inspect_presentation(presentation)
+                .with_context(|| format!("checking {}", presentation.display()))?;
+            if self.committed.is_some() {
+                problems.extend(committed::take_value(&slot_dir, 0, false, &mut summary));
+            }
+            let expected = [("user", user.as_str())];
+            problems.extend(self.call_problems(&ctx, &summary, &auth_headers, shape, &expected));
+            (presentations, reply, summary)
         };
         let model_notary_ms = t_model.elapsed().as_millis() as u64;
-        let reply = reply
-            .lock()
-            .unwrap()
-            .take()
-            .context("the model returned no reply")?;
-        let [presentation] = presentations.as_slice() else {
-            bail!(
-                "expected one presentation for slot {slot}, got {}",
-                presentations.len()
-            );
-        };
-
-        // Re-check the presentation the way the attester will (spec v1.1 rules 2, 3, 5, 7).
-        let mut problems = Vec::new();
-        let mut summary = inspect_presentation(presentation)
-            .with_context(|| format!("checking {}", presentation.display()))?;
-        if self.committed.is_some() {
-            problems.extend(committed::take_value(&slot_dir, 0, &mut summary));
-        }
         fetchloop::append_model_call(&slot_dir, 0, &reply, &summary.recv);
-        let notary_key = hex0x(&summary.notary_key);
-        if !self
-            .aid
-            .doc
-            .notary_keys
-            .iter()
-            .any(|k| same_key(k, &notary_key))
-        {
-            problems.push(format!("notary key {notary_key} is not in aid.notaryKeys"));
-        }
-        if same_key(&notary_key, TEST_NOTARY_PUBKEY) && !s.insecure_test_notary {
-            problems.push("presentation is signed by TLSNotary's public test key".into());
-        }
-        if summary.server_name != aid_model.server {
-            problems.push(format!(
-                "presentation server {} is not aid.model.server {}",
-                summary.server_name, aid_model.server
-            ));
-        }
-        problems.extend(presentation_problems(
-            &summary,
-            &auth_headers,
-            &aid_model.path,
-            shape,
-            aid_model,
-            &self.system_prompt,
-            &user,
-        ));
-        problems.extend(check_session_time(&ctx, summary.time, freshness));
         let reply = match self.committed {
             Some(_) => committed::finished_reply(reply, &summary.recv)?,
             None => reply,
@@ -1056,12 +1081,11 @@ impl Run<'_> {
 
         // Trace v2: the loop of notarised model calls, fetches and local
         // tools, until a reply carries the ```guard block.
-        let mut presentations = presentations.clone();
         let mut reply = reply;
         let t_loop = std::time::Instant::now();
         let looped = match (&self.aid.doc.fetch, &prepared, &self.trace) {
             (Some(_), Some(p), Some(t)) => {
-                let p0 = presentations[0].clone();
+                let p0 = presentations.first().cloned();
                 let out = self
                     .run_loop(fetchloop::LoopInput {
                         slot_dir: &slot_dir,
@@ -1071,7 +1095,8 @@ impl Run<'_> {
                         start: session_start.as_ref().map(|c| c.start.clone()),
                         user0: &user,
                         reply0: reply.clone(),
-                        presentation0: &p0,
+                        presentation0: p0.as_deref(),
+                        run: run.as_ref(),
                         summary0: &summary,
                         model_ms0: model_notary_ms,
                         prefix_steps: p.plan.steps.len() as u32,
@@ -1082,7 +1107,7 @@ impl Run<'_> {
                     .with_context(|| format!("trace v2 loop of slot {slot}"))?;
                 problems.extend(out.problems.iter().cloned());
                 reply = out.reply.clone();
-                presentations.extend(out.presentations.iter().skip(1).cloned());
+                presentations.extend(out.presentations.iter().skip(p0.iter().len()).cloned());
                 let root = fetchloop::trace_root(&p.trace_head, &out.steps);
                 Some((out, root))
             }
@@ -1090,6 +1115,35 @@ impl Run<'_> {
             _ => None,
         };
         let loop_ms = t_loop.elapsed().as_millis() as u64;
+        // The model calls of a run get their presentation and their checks now.
+        if let Some(run) = run {
+            let lo = looped.as_ref().map(|(lo, _)| lo);
+            let only = [("user", user.clone())];
+            let conversation = lo.map_or(&only[..], |lo| &lo.conversation);
+            let conversation: Vec<_> = conversation.iter().map(|(r, c)| (*r, &c[..])).collect();
+            let pages = lo.map_or(Vec::new(), |lo| lo.page_steps());
+            let mut calls = committed::finish_run(run, &slot_dir, &auth_headers, &pages).await?;
+            ensure!(
+                calls.len() == conversation.len().div_ceil(2),
+                "{} model calls are notarised, the run made {}",
+                calls.len(),
+                conversation.len().div_ceil(2)
+            );
+            for (k, sum) in calls.iter().enumerate() {
+                let expected = &conversation[..=2 * k];
+                let found = self.call_problems(&ctx, sum, &auth_headers, shape, expected);
+                problems.extend(found.iter().map(|e| format!("model call {}: {e}", k + 1)));
+            }
+            summary = calls.swap_remove(0);
+            for page in &presentations {
+                if inspect_presentation(page)?.notary_key != summary.notary_key {
+                    let page = page.display();
+                    problems.push(format!("{page}: another notary key than the model calls'"));
+                }
+            }
+            presentations.insert(0, slot_dir.join(ai_passport::commit::run::RUN_FILE));
+        }
+        let notary_key = hex0x(&summary.notary_key);
 
         // Trace v1: memory written by the reply and the outcome's commitment
         // (v2: over the loop's traceRoot).

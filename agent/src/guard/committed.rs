@@ -2,8 +2,12 @@
 //! `docs/SESSIONS.md`). The host commits to each connection on L1 before it
 //! sends the request; the notary is any TLSNotary notary, and no session is
 //! labelled. The slot is the account's duty in the provider pool.
+//!
+//! With `every = "run"` there is one commitment, to the connection that carries
+//! all model calls (section 9 there). Its presentation exists only once the run
+//! is over, so its checks come last.
 
-use super::aid::{AidCommitment, AID_VERSION_COMMITTED};
+use super::aid::{AidCommitment, AidDoc, AID_VERSION_COMMITTED};
 use super::context::GuardContext;
 use super::fetchloop::http_body;
 use super::required;
@@ -11,17 +15,24 @@ use super::DEFAULT_HOST_KEY_ENV;
 use crate::settings::Settings;
 use ai_passport::commit::events::EventLog;
 use ai_passport::commit::random::{connect_drand, BeaconNode, Random, Source};
+use ai_passport::commit::run::{
+    model_calls, ModelCall, RunConnection, RunLimits, SharedRun, RUN_FILE,
+};
 use ai_passport::commit::session::{
     read_duty, read_operator, CommitSession, Committer, Duty, SlotClock,
 };
-use ai_passport::commit::{evidence_file, Evidence};
+use ai_passport::commit::{evidence_file, page_evidence_file, Evidence, PageEvidence};
 use ai_passport::fetch::check_complete;
 use ai_passport::session_label::{hex0x, parse_address, ChainView, RpcChainView, SessionSigner};
-use ai_passport::PresentationSummary;
+use ai_passport::{
+    inspect_presentation, NotaryConfig, PresentationSummary, ProveConfig, BYTES_PER_TOKEN,
+};
 use anyhow::{ensure, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::Mutex;
+use tracing::{info, warn};
 
 const DEFAULT_SLOT_SECS: u64 = 12;
 const DEFAULT_CONNECT_LEAD_SECS: u64 = 3;
@@ -111,6 +122,38 @@ pub(super) struct Committed {
     pub committer: Arc<Committer>,
 }
 
+/// Bytes of a model request without its key and its messages, at most.
+const REQUEST_HEAD: usize = 512;
+/// Of the hold request or an announcement, without the key.
+const COUNT_REQUEST: usize = 512;
+/// Of a reply without the model's text. 1.2 to 1.6 KB on api.anthropic.com.
+const REPLY_HEAD: usize = 2048;
+/// Of a `GUARD-RESULT` message without the result.
+const RESULT_FRAME: usize = 256;
+/// Between agent and notary, per byte of [`RunLimits`].
+const TRAFFIC_PER_BYTE: usize = 125_000;
+
+/// The most that the model connection of a run can carry within the limits of
+/// `aid`: `maxSteps` model calls, each with all of the conversation before it.
+/// A page in place of a model call needs less. `first`: a model call with the
+/// system prompt and the first user message, as sent. JSON escapes at most
+/// double the results of pages and tools.
+fn run_limits(aid: &AidDoc, first: usize, key: usize) -> RunLimits {
+    let (steps, pages, result) = match &aid.fetch {
+        Some(f) => (f.max_steps, f.max_fetches_per_slot, f.max_result_bytes),
+        None => (1, 0, 0),
+    };
+    let steps = steps as usize;
+    let pages = (pages as usize).min((steps - 1) / 2);
+    let text = aid.model.max_tokens as usize * BYTES_PER_TOKEN as usize;
+    let grows = text + 2 * result as usize + RESULT_FRAME;
+    RunLimits {
+        sent: COUNT_REQUEST + key + steps * (first + key) + steps * (steps - 1) / 2 * grows,
+        received: REPLY_HEAD + steps * (REPLY_HEAD + text),
+        requests: 1 + steps + pages,
+    }
+}
+
 impl Committed {
     pub async fn from_settings(s: &Settings, rules: Option<AidCommitment>) -> Result<Option<Self>> {
         let Some(o) = Options::read(s, rules)? else {
@@ -197,6 +240,107 @@ impl Committed {
             run: None,
         })
     }
+
+    pub fn whole_run(&self) -> bool {
+        self.rules.whole_run()
+    }
+
+    /// Opens the model connection of a run and commits to it. `config` is the
+    /// first model call, with the message `user`; `nc` limits what the
+    /// connection may carry.
+    pub async fn open_run(
+        &self,
+        duty: &Duty,
+        dir: &Path,
+        nc: &NotaryConfig,
+        aid: &AidDoc,
+        config: &ProveConfig,
+        user: &str,
+    ) -> Result<SharedRun> {
+        let mut nc = nc.clone();
+        nc.commit = Some(self.session(duty, 0, dir)?);
+        // As JSON: escapes make text longer.
+        let system = json!([config.system_prompt, user]).to_string();
+        let key = std::env::var("MODEL_API_KEY").map_or(0, |k| k.len());
+        let needed = run_limits(aid, REQUEST_HEAD + system.len(), key);
+        let limits = RunLimits {
+            sent: needed.sent.min(nc.max_total_sent),
+            received: needed.received.min(nc.max_total_recv),
+            ..needed
+        };
+        info!(
+            "  one connection for the run: room for {} bytes sent and {} received in {} requests, about {} MB of \
+             traffic with the notary before it is opened",
+            limits.sent,
+            limits.received,
+            limits.requests,
+            (limits.sent + limits.received) * TRAFFIC_PER_BYTE / 1_000_000
+        );
+        if limits != needed {
+            warn!(
+                "  the AID allows runs of {} bytes sent and {} received, but [notary] max_sent_kib and max_recv_kib \
+                 end them earlier: a longer run fails after its commitment",
+                needed.sent, needed.received
+            );
+        }
+        let run = RunConnection::open(&nc, config, limits, self.rules.step_secs).await?;
+        Ok(Arc::new(Mutex::new(run)))
+    }
+
+    /// Page step `step`, to be announced on the model connection `run`.
+    pub fn page_session(
+        &self,
+        duty: &Duty,
+        step: u32,
+        dir: &Path,
+        run: &SharedRun,
+    ) -> CommitSession {
+        CommitSession {
+            committer: self.committer.clone(),
+            question: duty.question,
+            step,
+            // Nothing of it goes on chain.
+            last_slot_time: 0,
+            dir: dir.to_path_buf(),
+            hold: None,
+            run: Some(run.clone()),
+        }
+    }
+}
+
+/// Ends a run and returns its model calls, each as the presentation of a
+/// session of its own would show it. `pages`: the notary steps of its pages.
+pub(super) async fn finish_run(
+    run: SharedRun,
+    dir: &Path,
+    auth_headers: &[&str],
+    pages: &[u32],
+) -> Result<Vec<PresentationSummary>> {
+    let run = Arc::into_inner(run).context("the run still has an open page")?;
+    let file = dir.join(RUN_FILE);
+    run.into_inner().finish(auth_headers, &file).await?;
+    model_calls(&inspect_presentation(&file)?, dir, pages)
+        .with_context(|| format!("checking {}", file.display()))
+}
+
+/// What the open connection of a run shows of a model call. Nothing is signed
+/// yet, so all that the notary says is empty.
+pub(super) fn unsigned(call: &ModelCall) -> PresentationSummary {
+    PresentationSummary {
+        notary_key: Vec::new(),
+        signature_alg: String::new(),
+        server_name: String::new(),
+        time: 0,
+        sent: call.sent.clone(),
+        recv: call.recv.clone(),
+        sent_disclosed: Vec::new(),
+        recv_disclosed: Vec::new(),
+        guard_sessions: Vec::new(),
+        guard_steps: Vec::new(),
+        client_random: None,
+        handshake: None,
+        attestation_hash: [0; 32],
+    }
 }
 
 /// A slot that is drawn again has another block, so another directory.
@@ -219,11 +363,19 @@ pub(super) fn check_context(duty: &Duty, block: u64, not_before: u64, deadline: 
 
 /// Checks notary step `n` against its commitment and leaves the pinned
 /// request and its reply in `sum`, for everything after. Returns what an
-/// importer would refuse.
-pub(super) fn take_value(dir: &Path, n: u32, sum: &mut PresentationSummary) -> Vec<String> {
+/// importer would refuse. `of_run`: it is a page of a run.
+pub(super) fn take_value(
+    dir: &Path,
+    n: u32,
+    of_run: bool,
+    sum: &mut PresentationSummary,
+) -> Vec<String> {
     let mut p = Vec::new();
-    let evidence = Evidence::read(&dir.join(evidence_file(n)));
-    if let Err(e) = evidence.and_then(|e| e.take_out(sum)) {
+    let taken = match of_run {
+        true => PageEvidence::read(&dir.join(page_evidence_file(n))).and_then(|e| e.take_out(sum)),
+        false => Evidence::read(&dir.join(evidence_file(n))).and_then(|e| e.take_out(sum)),
+    };
+    if let Err(e) = taken {
         p.push(format!("notary step {n}: {e:#}"));
     }
     if !sum.guard_sessions.is_empty() || !sum.guard_steps.is_empty() {
@@ -276,6 +428,31 @@ mod tests {
         }
         let whole = response(&anthropic("max_tokens"));
         assert!(finished_reply("text".into(), &whole[..whole.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn run_limits_cover_the_longest_run_of_the_aid() {
+        let mut aid: AidDoc = serde_json::from_value(json!({
+            "version": "guard-aid/1.2", "name": "a", "systemPromptSha256": "", "notaryKeys": [],
+            "model": {"server": "s", "path": "/", "model": "m", "temperature": 0, "maxTokens": 300,
+                "authHeaderValueLength": 10},
+            "freshness": {"maxStalenessSecs": 1, "maxDecisionAgeSecs": 1}, "actions": {"targets": []},
+            "fetch": {"allow": ["h"], "maxFetchesPerSlot": 3, "maxSteps": 5, "maxResponseBytes": 4096,
+                "maxResultBytes": 1000, "extract": ["json"], "disclose": "full"},
+        }))
+        .unwrap();
+        // Each model call holds all replies and results before it.
+        let grows = 300 * 7 + 2 * 1000 + RESULT_FRAME;
+        let limits = RunLimits {
+            sent: COUNT_REQUEST + 100 + 5 * (4000 + 100) + (1 + 2 + 3 + 4) * grows,
+            received: REPLY_HEAD + 5 * (REPLY_HEAD + 300 * 7),
+            // The hold request, five model calls, two announcements.
+            requests: 8,
+        };
+        assert_eq!(run_limits(&aid, 4000, 100), limits);
+        aid.fetch = None;
+        let one = run_limits(&aid, 4000, 100);
+        assert_eq!((one.requests, one.sent), (2, COUNT_REQUEST + 4200));
     }
 
     #[test]

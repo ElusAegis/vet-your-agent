@@ -30,6 +30,7 @@ use super::eth::{hex0x, keccak256, Address};
 use super::request::{conversation_presentation_problems, response_usage};
 use super::trace::{step_hash, tool_id};
 use super::{OneShot, Run};
+use ai_passport::commit::run::{SharedRun, RUN_FILE};
 use ai_passport::commit::session::Duty;
 use ai_passport::fetch::{
     dechunk, notarised_get, parse_https_url, request_bytes, Extractor, FetchUrl,
@@ -1014,7 +1015,10 @@ pub(super) struct LoopInput<'a> {
     pub start: Option<SessionStart>,
     pub user0: &'a str,
     pub reply0: String,
-    pub presentation0: &'a Path,
+    /// `None` in a run with one commitment, whose model calls get theirs
+    /// together at the end.
+    pub presentation0: Option<&'a Path>,
+    pub run: Option<&'a SharedRun>,
     pub summary0: &'a PresentationSummary,
     pub model_ms0: u64,
     /// Steps in the v1 prefix.
@@ -1032,9 +1036,20 @@ pub(super) struct LoopOutcome {
     /// call that the slot can follow.
     pub void: Option<String>,
     pub steps: Vec<LoopStep>,
+    /// The conversation: each odd number of messages from the start was the
+    /// input of a model call.
+    pub conversation: Vec<(&'static str, String)>,
     /// Step presentations (`step-<s>.presentation.tlsn`), in order.
     pub presentations: Vec<PathBuf>,
     pub problems: Vec<String>,
+}
+
+impl LoopOutcome {
+    /// The notary steps of its pages.
+    pub fn page_steps(&self) -> Vec<u32> {
+        let pages = self.steps.iter().filter(|s| s.kind == KIND_FETCH);
+        pages.filter_map(|s| s.notary_step).collect()
+    }
 }
 
 /// One step result: (kind label, result text, ok, step).
@@ -1053,10 +1068,16 @@ impl Run<'_> {
         let mut presentations = Vec::new();
 
         // Step 0 as the first loop entry.
-        let p0 = x.slot_dir.join(step_file(0));
-        std::fs::copy(x.presentation0, &p0)
-            .with_context(|| format!("copying the step-0 presentation to {}", p0.display()))?;
-        presentations.push(p0);
+        let model_file = |n| match x.run {
+            Some(_) => RUN_FILE.to_string(),
+            None => step_file(n),
+        };
+        if let Some(presentation0) = x.presentation0 {
+            let p0 = x.slot_dir.join(step_file(0));
+            std::fs::copy(presentation0, &p0)
+                .with_context(|| format!("copying the step-0 presentation to {}", p0.display()))?;
+            presentations.push(p0);
+        }
         let (ih, oh) = model_hashes(x.summary0)?;
         let mut steps = vec![LoopStep {
             index: x.prefix_steps + 1,
@@ -1068,7 +1089,7 @@ impl Run<'_> {
             input_hash: ih,
             output_hash: oh,
             notary_step: Some(0),
-            record: json!({"presentation": step_file(0), "ms": x.model_ms0}),
+            record: json!({"presentation": model_file(0), "ms": x.model_ms0}),
         }];
         let mut prev_att = x.summary0.attestation_hash;
         let mut notarised = 1u32;
@@ -1175,7 +1196,12 @@ impl Run<'_> {
                         let mut sum = inspect_presentation(&out)
                             .with_context(|| format!("checking {}", out.display()))?;
                         if self.committed.is_some() {
-                            problems.extend(super::committed::take_value(x.slot_dir, n, &mut sum));
+                            problems.extend(super::committed::take_value(
+                                x.slot_dir,
+                                n,
+                                x.run.is_some(),
+                                &mut sum,
+                            ));
                         }
                         problems.extend(self.step_problems(&x, &sum, n, &prev_att, &u.host));
                         if sum.attestation_hash != fo.attestation_hash {
@@ -1233,53 +1259,63 @@ impl Run<'_> {
             let proofs = x.slot_dir.join(format!(".step-{n}"));
             let (config, auth_headers, shape) =
                 self.model_config(&proofs, history.clone(), &user)?;
-            let nc = self.step_notary(&x, n, prev_att, 0)?;
-            let reply_slot = Arc::new(Mutex::new(None));
-            let source = OneShot {
-                message: Some(ChatMessage::user(&user)),
-                reply: reply_slot.clone(),
-            };
-            let prover = AgentProver::TlsSingleShot(TlsSingleShotProver::new(nc));
+            conversation.push(("user", user.clone()));
             info!("  [{index}] notarised model call (step {n})");
             let t0 = std::time::Instant::now();
-            let files = with_input_source(source, prover.run(&config))
-                .await
-                .with_context(|| format!("notarised model call (step {n})"))?;
-            let ms = t0.elapsed().as_millis() as u64;
-            let next = reply_slot
-                .lock()
-                .unwrap()
-                .take()
-                .context("the model returned no reply")?;
-            let [file] = files.as_slice() else {
-                bail!("expected one presentation at step {n}, got {}", files.len());
+            let (next, sum) = if let Some(run) = x.run {
+                let call = run.lock().await.model_call(n, &config, &user).await;
+                let call = call.with_context(|| format!("model call (step {n})"))?;
+                let sum = super::committed::unsigned(&call);
+                (call.reply, sum)
+            } else {
+                let nc = self.step_notary(&x, n, prev_att, 0)?;
+                let reply_slot = Arc::new(Mutex::new(None));
+                let source = OneShot {
+                    message: Some(ChatMessage::user(&user)),
+                    reply: reply_slot.clone(),
+                };
+                let prover = AgentProver::TlsSingleShot(TlsSingleShotProver::new(nc));
+                let files = with_input_source(source, prover.run(&config))
+                    .await
+                    .with_context(|| format!("notarised model call (step {n})"))?;
+                let next = reply_slot
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .context("the model returned no reply")?;
+                let [file] = files.as_slice() else {
+                    bail!("expected one presentation at step {n}, got {}", files.len());
+                };
+                let out = x.slot_dir.join(step_file(n));
+                std::fs::rename(file, &out)
+                    .with_context(|| format!("moving {} to {}", file.display(), out.display()))?;
+                std::fs::remove_dir_all(&proofs).ok();
+                let mut sum = inspect_presentation(&out)
+                    .with_context(|| format!("checking {}", out.display()))?;
+                if self.committed.is_some() {
+                    let taken = super::committed::take_value(x.slot_dir, n, false, &mut sum);
+                    problems.extend(taken);
+                }
+                problems.extend(self.step_problems(&x, &sum, n, &prev_att, &aid_model.server));
+                let expected: Vec<(&str, &str)> =
+                    conversation.iter().map(|(r, c)| (*r, c.as_str())).collect();
+                problems.extend(
+                    conversation_presentation_problems(
+                        &sum,
+                        &auth_headers,
+                        &aid_model.path,
+                        shape,
+                        aid_model,
+                        &self.system_prompt,
+                        &expected,
+                    )
+                    .into_iter()
+                    .map(|e| format!("notary step {n}: {e}")),
+                );
+                presentations.push(out);
+                (next, sum)
             };
-            let out = x.slot_dir.join(step_file(n));
-            std::fs::rename(file, &out)
-                .with_context(|| format!("moving {} to {}", file.display(), out.display()))?;
-            std::fs::remove_dir_all(&proofs).ok();
-            let mut sum = inspect_presentation(&out)
-                .with_context(|| format!("checking {}", out.display()))?;
-            if self.committed.is_some() {
-                problems.extend(super::committed::take_value(x.slot_dir, n, &mut sum));
-            }
-            problems.extend(self.step_problems(&x, &sum, n, &prev_att, &aid_model.server));
-            conversation.push(("user", user.clone()));
-            let expected: Vec<(&str, &str)> =
-                conversation.iter().map(|(r, c)| (*r, c.as_str())).collect();
-            problems.extend(
-                conversation_presentation_problems(
-                    &sum,
-                    &auth_headers,
-                    &aid_model.path,
-                    shape,
-                    aid_model,
-                    &self.system_prompt,
-                    &expected,
-                )
-                .into_iter()
-                .map(|e| format!("notary step {n}: {e}")),
-            );
+            let ms = t0.elapsed().as_millis() as u64;
             let (ih, oh) = model_hashes(&sum)?;
             append_model_call(x.slot_dir, n, &next, &sum.recv);
             let next = match self.committed {
@@ -1298,11 +1334,10 @@ impl Run<'_> {
                 input_hash: ih,
                 output_hash: oh,
                 notary_step: Some(n),
-                record: json!({"presentation": step_file(n), "ms": ms, "usage": response_usage(&sum.recv)}),
+                record: json!({"presentation": model_file(n), "ms": ms, "usage": response_usage(&sum.recv)}),
             });
             prev_att = sum.attestation_hash;
             notarised += 1;
-            presentations.push(out);
             history.push(ChatMessage::user(&user));
             history.push(ChatMessage::assistant(&next));
             conversation.push(("assistant", next.clone()));
@@ -1314,6 +1349,7 @@ impl Run<'_> {
         Ok(LoopOutcome {
             reply,
             void,
+            conversation,
             steps,
             presentations,
             problems,
@@ -1444,7 +1480,8 @@ impl Run<'_> {
         server: &str,
     ) -> Vec<String> {
         let mut p = Vec::new();
-        if sum.notary_key != x.summary0.notary_key {
+        // That of a run is known only at its end.
+        if x.run.is_none() && sum.notary_key != x.summary0.notary_key {
             p.push(format!("notary step {n}: another notary key than step 0's"));
         }
         if sum.server_name != server {
@@ -1507,7 +1544,10 @@ impl Run<'_> {
             nc.guard_session = Some(g);
         }
         if let (Some(c), Some(duty)) = (&self.committed, x.duty) {
-            nc.commit = Some(c.session(duty, n, x.slot_dir)?);
+            nc.commit = Some(match x.run {
+                Some(run) => c.page_session(duty, n, x.slot_dir, run),
+                None => c.session(duty, n, x.slot_dir)?,
+            });
         }
         Ok(nc)
     }
