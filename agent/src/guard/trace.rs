@@ -1784,9 +1784,13 @@ impl TraceOutcome {
             // Rendered next slot inside the block as a JSON string, which
             // does not escape the markers: the block would no longer occur
             // exactly once and every later slot would be refused.
-            if m.contains("GUARD-TRACE-BEGIN") || m.contains("GUARD-TRACE-END") {
+            // The proof's check_new_memory list: GUARD-CONTEXT too (recheck 14).
+            if ["GUARD-TRACE-BEGIN", "GUARD-TRACE-END", "GUARD-CONTEXT"]
+                .iter()
+                .any(|marker| m.contains(marker))
+            {
                 problems.push(
-                    "the reply's memory contains a GUARD-TRACE marker (it would break the next slots' block)"
+                    "the reply's memory contains a GUARD marker (it would break the next slots' block)"
                         .to_string(),
                 );
             }
