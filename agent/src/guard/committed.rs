@@ -194,6 +194,7 @@ impl Committed {
             last_slot_time: window_end.min(deadline),
             dir: dir.to_path_buf(),
             hold: None,
+            run: None,
         })
     }
 }

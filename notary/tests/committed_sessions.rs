@@ -32,6 +32,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[path = "committed/run.rs"]
+mod run;
+
 const SESSION_LOG: [u8; 20] = [0x5e; 20];
 const ACCOUNT: [u8; 20] = [0xa1; 20];
 const QUESTION: u64 = 7;
@@ -51,6 +54,10 @@ const PAGE: &str = "Service page";
 const BUSY_MODEL: &str = "busy-model";
 /// And this one already for the hold request.
 const BUSY_HOLD_MODEL: &str = "busy-hold-model";
+/// The server closes the connection after a call to this model.
+const CLOSING_MODEL: &str = "closing-model";
+/// A page whose server closes the connection instead of a reply.
+const BROKEN_PAGE: &str = "GET /broken";
 /// Its server knows no HEAD, which is as good as any other answer.
 const HEAD_REPLY: &str = "HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 7\r\n\r\n";
 
@@ -122,6 +129,8 @@ struct Seen {
     /// Of the request, and its unix time.
     first_byte: Option<(Instant, u64)>,
     request: Vec<u8>,
+    /// Every request with its reply, the hold request included.
+    exchanges: Vec<(Vec<u8>, String)>,
 }
 
 /// Answers a GET as a price API does and a POST as the Messages API does.
@@ -145,28 +154,40 @@ async fn tls_server(seen: Arc<Mutex<Vec<Seen>>>) -> u16 {
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
-            let mut tls = acceptor.accept(tcp).await.unwrap();
-            let mut s = Seen {
-                handshake: Instant::now(),
-                hold: Vec::new(),
-                first_byte: None,
-                request: Vec::new(),
-            };
-            loop {
-                s.request = read_request(&mut tls, &mut s.first_byte).await;
-                let (reply, last) = reply_to(&s.request);
-                tls.write_all(reply.as_bytes()).await.ok();
-                if last {
-                    break;
-                }
-                s.hold = std::mem::take(&mut s.request);
-                s.first_byte = None;
-            }
-            tls.shutdown().await.ok();
-            seen.lock().unwrap().push(s);
+            tokio::spawn(serve_connection(acceptor.clone(), tcp, seen.clone()));
         }
     });
     port
+}
+
+async fn serve_connection(
+    acceptor: tokio_rustls::TlsAcceptor,
+    tcp: tokio::net::TcpStream,
+    seen: Arc<Mutex<Vec<Seen>>>,
+) {
+    let mut tls = acceptor.accept(tcp).await.unwrap();
+    let mut s = Seen {
+        handshake: Instant::now(),
+        hold: Vec::new(),
+        first_byte: None,
+        request: Vec::new(),
+        exchanges: Vec::new(),
+    };
+    loop {
+        s.request = read_request(&mut tls, &mut s.first_byte).await;
+        let (reply, last) = reply_to(&s.request);
+        tls.write_all(reply.as_bytes()).await.ok();
+        if !s.request.is_empty() {
+            s.exchanges.push((s.request.clone(), reply));
+        }
+        if last {
+            break;
+        }
+        s.hold = std::mem::take(&mut s.request);
+        s.first_byte = None;
+    }
+    tls.shutdown().await.ok();
+    seen.lock().unwrap().push(s);
 }
 
 /// A whole request, or nothing.
@@ -189,7 +210,7 @@ async fn read_request(
 
 /// The reply, and whether the connection ends after it.
 fn reply_to(request: &[u8]) -> (String, bool) {
-    if request.is_empty() {
+    if request.is_empty() || contains(request, BROKEN_PAGE) {
         return (String::new(), true);
     }
     if request.starts_with(b"HEAD / ") {
@@ -214,13 +235,16 @@ fn reply_to(request: &[u8]) -> (String, bool) {
         true => "429 Too Many Requests",
         false => "200 OK",
     };
-    let connection = if hold { "keep-alive" } else { "close" };
+    let text = String::from_utf8_lossy(request).to_ascii_lowercase();
+    let close = text.contains("connection: close") || contains(request, CLOSING_MODEL) && !hold;
+    let date = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT");
+    let id: u64 = rand::random();
     let reply = format!(
         "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-         connection: {connection}\r\n\r\n{body}",
+         date: {date}\r\nrequest-id: req_{id:016x}\r\n\r\n{body}",
         body.len()
     );
-    (reply, !hold)
+    (reply, close)
 }
 
 fn contains(bytes: &[u8], text: &str) -> bool {
@@ -557,6 +581,7 @@ impl Harness {
                 last_slot_time: unix_now() + 300,
                 dir: self.dir.clone(),
                 hold: None,
+                run: None,
             }))
             .build()
             .unwrap()
@@ -578,7 +603,14 @@ impl Harness {
     }
 
     async fn model_call(&self, step: u32, model: &str) -> anyhow::Result<PathBuf> {
-        let config = ProveConfig::builder()
+        let source = VecInputSource::new(vec!["What now?".to_string()]);
+        let prover = TlsSingleShotProver::new(self.notary(step));
+        let files = with_input_source(source, prover.run(&self.model(model)?)).await?;
+        Ok(files[0].clone())
+    }
+
+    fn model(&self, model: &str) -> anyhow::Result<ProveConfig> {
+        Ok(ProveConfig::builder()
             .provider(
                 ApiProvider::builder()
                     .kind("anthropic")?
@@ -594,11 +626,7 @@ impl Harness {
             .disclosure(Disclosure::AllButAuthHeader)
             .max_request_bytes(512u32)
             .max_response_bytes(512u32)
-            .build()?;
-        let source = VecInputSource::new(vec!["What now?".to_string()]);
-        let prover = TlsSingleShotProver::new(self.notary(step));
-        let files = with_input_source(source, prover.run(&config)).await?;
-        Ok(files[0].clone())
+            .build()?)
     }
 
     fn evidence(&self, step: u32) -> Evidence {

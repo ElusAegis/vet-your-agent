@@ -116,15 +116,19 @@ async fn get_response_with_sizes(
 
     let total_len = ChannelBudget::calculate_response_size(&headers, &payload);
 
-    let message = match read_message(&payload, config) {
-        Err(e) if committed => {
-            warn!("the reply holds no message: {e:#}");
-            ChatMessage::assistant("")
-        }
-        message => message?,
+    let message = match committed {
+        true => message_or_empty(&payload, config),
+        false => read_message(&payload, config)?,
     };
 
     Ok((message, total_len))
+}
+
+pub fn message_or_empty(payload: &[u8], config: &ProveConfig) -> ChatMessage {
+    read_message(payload, config).unwrap_or_else(|e| {
+        warn!("the reply holds no message: {e:#}");
+        ChatMessage::assistant("")
+    })
 }
 
 fn read_message(payload: &[u8], config: &ProveConfig) -> Result<ChatMessage> {
@@ -161,6 +165,25 @@ fn generate_request_with_limit(
 
     debug!("budget: max_tokens for response = {:?}", max_tokens);
 
+    let request = request_head(config, close_connection)
+        .body(chat_body(config, messages, max_tokens, commitment))
+        .context("Error building the request")?;
+
+    // Get total length of the request and check against budget
+    let total_len = ChannelBudget::calculate_request_size(&request);
+    budget
+        .check_request_fits(total_len)
+        .context("Request exceeds available budget")?;
+
+    Ok((request, total_len))
+}
+
+fn chat_body(
+    config: &ProveConfig,
+    messages: &[ChatMessage],
+    max_tokens: Option<u32>,
+    commitment: Option<&[u8; 32]>,
+) -> String {
     let mut json_body = config
         .provider
         .build_chat_body(&config.model_id, messages, max_tokens);
@@ -178,18 +201,7 @@ fn generate_request_with_limit(
             json!({ "user_id": hex::encode(value) }),
         );
     }
-
-    let request = request_head(config, close_connection)
-        .body(json_body.to_string())
-        .context("Error building the request")?;
-
-    // Get total length of the request and check against budget
-    let total_len = ChannelBudget::calculate_request_size(&request);
-    budget
-        .check_request_fits(total_len)
-        .context("Request exceeds available budget")?;
-
-    Ok((request, total_len))
+    json_body.to_string()
 }
 
 fn request_head(config: &ProveConfig, close_connection: bool) -> request::Builder {
@@ -221,9 +233,25 @@ fn request_head(config: &ProveConfig, close_connection: bool) -> request::Builde
 /// follow it, as hyper writes it, but only the model in its body.
 pub fn pinned_head(config: &ProveConfig) -> Result<Vec<u8>> {
     let body = json!({"model": config.model_id}).to_string();
+    request_bytes(config, true, &body)
+}
+
+/// A model call on the connection of a run: the pinned request without its
+/// `connection: close` line, in the bytes that hyper would write.
+pub fn keep_alive_request(
+    config: &ProveConfig,
+    messages: &[ChatMessage],
+    commitment: Option<&[u8; 32]>,
+) -> Result<Vec<u8>> {
+    let body = chat_body(config, messages, config.max_tokens, commitment);
+    request_bytes(config, false, &body)
+}
+
+fn request_bytes(config: &ProveConfig, connection_line: bool, body: &str) -> Result<Vec<u8>> {
     let request = request_head(config, true).body(())?;
     let mut bytes = format!("POST {} HTTP/1.1\r\n", request.uri()).into_bytes();
-    for (name, value) in request.headers() {
+    let headers = request.headers().iter();
+    for (name, value) in headers.filter(|(name, _)| connection_line || *name != CONNECTION) {
         bytes.extend([name.as_str().as_bytes(), b": ", value.as_bytes(), b"\r\n"].concat());
     }
     bytes.extend(format!("content-length: {}\r\n\r\n{body}", body.len()).into_bytes());

@@ -35,6 +35,10 @@ pub struct NotaryConfig {
     /// Maximum total number of bytes decrypted in the online phase
     #[builder(default = "0")]
     pub max_decrypted_online: usize,
+    /// TLS records that each side can send. `None`: tlsn's estimate, which is
+    /// for one exchange.
+    #[builder(default)]
+    pub max_records: Option<usize>,
     /// Network optimization strategy
     #[builder(default)]
     pub network_optimization: NetworkSetting,

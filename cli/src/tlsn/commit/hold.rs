@@ -25,6 +25,18 @@ pub const MAX_REPLY: usize = 4096;
 
 /// The hold request that goes before `next`, with or without its value.
 pub fn request(next: &[u8]) -> Result<Vec<u8>> {
+    request_with(next, "Hello")
+}
+
+/// The request that names the page connection of `commitment` on the model
+/// connection of a run (guard `docs/SESSIONS.md` section 9): the hold request
+/// of `model_call`, with the commitment as its message.
+pub(super) fn announcement(model_call: &[u8], commitment: &[u8; 32]) -> Result<Vec<u8>> {
+    ensure!(model_call.starts_with(b"POST "), "not a model call");
+    request_with(model_call, &hex::encode(commitment))
+}
+
+fn request_with(next: &[u8], message: &str) -> Result<Vec<u8>> {
     let end = find(next, b"\r\n\r\n").context("the request has no head")?;
     let head = std::str::from_utf8(&next[..end])?;
     let (first, headers) = head.split_once("\r\n").context("no header")?;
@@ -37,8 +49,8 @@ pub fn request(next: &[u8]) -> Result<Vec<u8>> {
     };
     let path = path.strip_suffix(" HTTP/1.1").context("not HTTP/1.1")?;
     let next: Value = serde_json::from_slice(&next[end + 4..]).context("the request's body")?;
-    let hello = json!([{"content": "Hello", "role": "user"}]);
-    let body = json!({"messages": hello, "model": next["model"]}).to_string();
+    let messages = json!([{"content": message, "role": "user"}]);
+    let body = json!({"messages": messages, "model": next["model"]}).to_string();
     let mut request = format!("POST {path}/count_tokens HTTP/1.1\r\n");
     for line in headers {
         match line.starts_with("content-length: ") {
@@ -51,10 +63,11 @@ pub fn request(next: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Gives the session its hold request and the room for it, if the source of
-/// its random value needs one. `next` is the request that follows.
+/// its random value needs one. `next` is the request that follows. A page of a
+/// run has none: its request leaves right after the announcement.
 pub fn add(nc: &mut NotaryConfig, next: &[u8]) -> Result<()> {
     if let Some(c) = &mut nc.commit {
-        if c.committer.source.random().from_next_block() {
+        if c.run.is_none() && c.committer.source.random().from_next_block() {
             let hold = request(next)?;
             nc.max_total_sent += hold.len();
             nc.max_total_recv += MAX_REPLY;
@@ -100,7 +113,7 @@ pub fn strip(sum: &mut PresentationSummary) -> Result<()> {
 }
 
 /// `ranges` of what is left without the first `n` bytes.
-fn cut(ranges: &mut Vec<Range<usize>>, n: usize) {
+pub(super) fn cut(ranges: &mut Vec<Range<usize>>, n: usize) {
     for r in ranges.iter_mut() {
         *r = r.start.saturating_sub(n)..r.end.saturating_sub(n);
     }
@@ -211,6 +224,12 @@ mod tests {
             assert_eq!(String::from_utf8(hold).unwrap(), PAGE_HOLD);
         }
         assert!(request(b"").is_err());
+        let announced = announcement(MODEL.as_bytes(), &[0xab; 32]).unwrap();
+        let expected = MODEL_HOLD
+            .replace("Hello", &"ab".repeat(32))
+            .replace("content-length: 60", "content-length: 119");
+        assert_eq!(String::from_utf8(announced).unwrap(), expected);
+        assert!(announcement(PAGE.as_bytes(), &[0xab; 32]).is_err());
         // The vectors of the SP1 program.
         let vectors: Value =
             serde_json::from_str(include_str!("../../../fixtures/session-v3.json")).unwrap();

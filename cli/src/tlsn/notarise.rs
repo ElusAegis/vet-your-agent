@@ -77,7 +77,7 @@ async fn notarise_with(
         .run(async { Ok(prover_task.await.context("prover task panicked")??) })
         .await?;
 
-    if let Some(c) = &committed {
+    if let Some(c) = committed.as_ref().filter(|c| !c.replies_logged) {
         let received = prover.transcript().received();
         let hold = c.session.hold.as_ref();
         let hold = hold.map_or(Ok(0), |hold| reply_end(hold, received))?;

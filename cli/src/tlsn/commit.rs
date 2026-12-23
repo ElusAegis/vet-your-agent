@@ -15,10 +15,13 @@
 //! This module has the byte formats and the evidence file; [`session`] sends
 //! the commitment and waits for the random value, [`random`] has the sources
 //! of that value, and [`hold`] the request that keeps the connection open.
+//! With one commitment for a whole run, [`run`] has the model connection and
+//! how a page connection is announced on it.
 
 pub mod events;
 pub mod hold;
 pub mod random;
+pub mod run;
 pub mod session;
 
 use super::session_label::client_acks::write_new_synced;
@@ -37,6 +40,7 @@ pub const VALUE_LEN: usize = 91;
 
 const COMMIT_TAG: &[u8; 16] = b"GUARD-COMMIT-v1\0";
 const VALUE_TAG: &[u8; 16] = b"GUARD-VALUE-v1\0\0";
+const PAGE_TAG: &[u8; 16] = b"GUARD-PAGE-v1\0\0\0";
 
 /// An uncompressed secp256r1 point, `0x04 || x || y`.
 pub type ServerKey = [u8; 65];
@@ -51,6 +55,20 @@ pub struct Handshake {
     pub server_random: [u8; 32],
     #[serde(with = "hex_bytes")]
     pub server_key: ServerKey,
+}
+
+impl Handshake {
+    /// `c`: names this connection without showing it to its server.
+    fn commitment(&self, salt: &[u8; 32]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(COMMIT_TAG)
+            .chain_update(salt)
+            .chain_update(self.client_random)
+            .chain_update(self.server_random)
+            .chain_update(self.server_key)
+            .finalize()
+            .into()
+    }
 }
 
 /// A notarised step of a question, and the connection it runs on.
@@ -76,15 +94,7 @@ pub struct Opening {
 impl Opening {
     /// `c`, which goes on chain.
     pub fn commitment(&self) -> [u8; 32] {
-        let h = &self.handshake;
-        Sha256::new()
-            .chain_update(COMMIT_TAG)
-            .chain_update(self.salt)
-            .chain_update(h.client_random)
-            .chain_update(h.server_random)
-            .chain_update(h.server_key)
-            .finalize()
-            .into()
+        self.handshake.commitment(&self.salt)
     }
 
     /// `V`, which the request carries.
@@ -218,8 +228,7 @@ pub fn evidence_file(step: u32) -> String {
 
 impl Evidence {
     pub fn read(path: &Path) -> Result<Self> {
-        let json = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        serde_json::from_slice(&json).with_context(|| format!("parsing {}", path.display()))
+        read_json(path)
     }
 
     /// The hashes follow from the other fields, and the commitment is to the
@@ -248,13 +257,81 @@ impl Evidence {
         if self.random.from_next_block() {
             hold::strip(sum)?;
         }
-        sum.sent = remove_value(&sum.sent, &self.value)?;
-        // The API key, the only hidden range, comes before the value.
-        if let Some(last) = sum.sent_disclosed.last_mut() {
-            last.end = sum.sent.len();
-        }
-        Ok(())
+        take_value(sum, &self.value)
     }
+}
+
+/// Leaves the pinned request in `sum`, whose request carries `value`.
+fn take_value(sum: &mut PresentationSummary, value: &[u8; 32]) -> Result<()> {
+    sum.sent = remove_value(&sum.sent, value)?;
+    // The API key, the only hidden range, comes before the value.
+    if let Some(last) = sum.sent_disclosed.last_mut() {
+        last.end = sum.sent.len();
+    }
+    Ok(())
+}
+
+/// `page-<step>.json`: a page connection of a run, and its announcement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageEvidence {
+    pub step: u32,
+    #[serde(with = "hex_bytes")]
+    pub salt: [u8; 32],
+    #[serde(flatten)]
+    pub handshake: Handshake,
+    #[serde(with = "hex_bytes")]
+    pub commitment: [u8; 32],
+    /// SHA-256 of the raw HTTP response to the announcement.
+    #[serde(with = "hex_bytes")]
+    pub announced_reply: [u8; 32],
+    #[serde(with = "hex_bytes")]
+    pub value: [u8; 32],
+}
+
+pub fn page_evidence_file(step: u32) -> String {
+    format!("page-{step}.json")
+}
+
+impl PageEvidence {
+    fn new(step: u32, salt: [u8; 32], handshake: Handshake, announced_reply: [u8; 32]) -> Self {
+        let commitment = handshake.commitment(&salt);
+        let value = Sha256::new()
+            .chain_update(PAGE_TAG)
+            .chain_update(commitment)
+            .chain_update(salt)
+            .chain_update(announced_reply);
+        Self {
+            step,
+            salt,
+            handshake,
+            commitment,
+            announced_reply,
+            value: value.finalize().into(),
+        }
+    }
+
+    pub fn read(path: &Path) -> Result<Self> {
+        read_json(path)
+    }
+
+    /// Checks that `sum` is a session of this page, and leaves the pinned
+    /// request in it.
+    pub fn take_out(&self, sum: &mut PresentationSummary) -> Result<()> {
+        let attested = sum
+            .handshake
+            .context("no server identity in the presentation")?;
+        ensure!(
+            *self == Self::new(self.step, self.salt, attested, self.announced_reply),
+            "the announcement is of another connection, or its value does not recompute"
+        );
+        take_value(sum, &self.value)
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let json = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_slice(&json).with_context(|| format!("parsing {}", path.display()))
 }
 
 fn save_new(path: &Path, v: &impl Serialize) -> Result<()> {

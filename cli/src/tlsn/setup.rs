@@ -1,7 +1,9 @@
 use super::commit::hold::AfterHold;
+use super::commit::run::SharedRun;
 use super::commit::session::{CommitSession, Committed, Stages};
+use super::commit::Handshake;
 pub use super::connection::PeerConnection;
-use super::handshake::Tap;
+use super::handshake::{Gate, Tap};
 use super::notary::{
     notarize, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
 };
@@ -24,12 +26,12 @@ use k256::{pkcs8::DecodePrivateKey, SecretKey};
 use serde_json::json;
 use std::future::IntoFuture;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tlsn::config::prover::ProverConfig;
 use tlsn::config::tls::TlsClientConfig;
 use tlsn::config::tls_commit::mpc::MpcTlsConfig;
 use tlsn::connection::ServerName;
-use tlsn::prover::{state, Prover};
+use tlsn::prover::{state, Prover, TlsConnection};
 use tlsn::{Mpc, Session, SessionHandle};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -86,7 +88,7 @@ pub async fn setup_tls(
     nc: &NotaryConfig,
     domain: &str,
     port: u16,
-) -> Result<(ProverSession, tlsn::prover::TlsConnection)> {
+) -> Result<(ProverSession, TlsConnection)> {
     setup_tls_via(nc, domain, (domain, port)).await
 }
 
@@ -97,15 +99,20 @@ pub async fn setup_tls_via(
     nc: &NotaryConfig,
     domain: &str,
     connect: (&str, u16),
-) -> Result<(ProverSession, tlsn::prover::TlsConnection)> {
+) -> Result<(ProverSession, TlsConnection)> {
     if let Some(c) = &nc.commit {
         anyhow::ensure!(
             nc.guard_session.is_none(),
             "a session is either labelled by the notary or committed to by the host, not both"
         );
-        return setup_committed(nc, c, domain, connect)
-            .await
-            .with_context(|| format!("committing step {}", c.step));
+        return match &c.run {
+            Some(run) => setup_announced(nc, c, run, domain, connect)
+                .await
+                .with_context(|| format!("the page connection of step {}", c.step)),
+            None => setup_committed(nc, c, domain, connect)
+                .await
+                .with_context(|| format!("committing step {}", c.step)),
+        };
     }
     // Connect to the notary and start a session over that connection.
     // v1.4: the host collects the witness acks BEFORE it connects to the
@@ -204,12 +211,16 @@ async fn setup_mpc(
     notary_io: BoxedNotaryIo,
     client_random: Option<[u8; 32]>,
 ) -> Result<MpcSession> {
-    let mpc_config = MpcTlsConfig::builder()
+    let mut mpc_config = MpcTlsConfig::builder()
         .max_sent_data(nc.max_total_sent)
         .max_recv_data(nc.max_total_recv)
         .max_recv_data_online(nc.max_decrypted_online)
         .defer_decryption_from_start(nc.defer_decryption)
-        .network(nc.network_optimization)
+        .network(nc.network_optimization);
+    if let Some(n) = nc.max_records {
+        mpc_config = mpc_config.max_sent_records(n).max_recv_records_online(n);
+    }
+    let mpc_config = mpc_config
         .build()
         .context("Error building MPC-TLS configuration")?;
     let (driver, mut handle) = Session::new(notary_io).split();
@@ -250,6 +261,114 @@ fn tls_config(domain: &str) -> Result<TlsClientConfig> {
         .build()?)
 }
 
+/// A TLS connection after its handshake. Only the hold request may pass before
+/// the gate opens for good.
+struct Opened {
+    tls: TlsConnection,
+    /// Aborts the prover, and so closes the connection, if dropped.
+    prover: AbortOnDropHandle<tlsn::Result<Prover<state::Committed>>>,
+    gate: Gate,
+    handshake: Handshake,
+}
+
+async fn open_gated(
+    prover: Prover<state::CommitAccepted<Mpc>>,
+    domain: &str,
+    connect: (&str, u16),
+) -> Result<Opened> {
+    let (tap, handshake, gate) = Tap::new(connect_server(connect).await?);
+    let (tls, prover) = prover
+        .connect(tls_config(domain)?, Box::new(tap) as BoxedNotaryIo)
+        .context("Error connecting Prover to server")?;
+    let mut prover = AbortOnDropHandle::new(tokio::spawn(prover.into_future()));
+    let Ok(handshake) = handshake.await else {
+        // The handshake failed, and the prover knows why.
+        (&mut prover).await??;
+        anyhow::bail!("the connection to the server ended in the TLS handshake");
+    };
+    Ok(Opened {
+        tls,
+        prover,
+        gate,
+        handshake: handshake?,
+    })
+}
+
+/// How long a page's server may take for the TLS handshake.
+const PAGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Opens a page connection of a run and announces it on the model connection,
+/// whose reply gives the value for the page's request.
+async fn setup_announced(
+    nc: &NotaryConfig,
+    c: &CommitSession,
+    run: &SharedRun,
+    domain: &str,
+    connect: (&str, u16),
+) -> Result<(ProverSession, TlsConnection)> {
+    let started = Instant::now();
+    let notary_io = connect_notary_io(nc).await?;
+    let mut mpc = setup_mpc(nc, notary_io, None).await?;
+    let mpc_setup = started.elapsed();
+    let connected = Instant::now();
+    let open = mpc.connection.run(open_gated(mpc.prover, domain, connect));
+    let opened = tokio::time::timeout(PAGE_HANDSHAKE_TIMEOUT, open)
+        .await
+        .context("the page's server took too long for the TLS handshake")??;
+    c.event(
+        "connect",
+        json!({"site": domain, "data": {
+            "mpcSetupMs": mpc_setup.as_millis() as u64, "handshakeMs": connected.elapsed().as_millis() as u64,
+        }}),
+    );
+    let announced = async { run.lock().await.announce(c, opened.handshake).await };
+    let value = mpc
+        .connection
+        .run(announced)
+        .await
+        .context("announcing the page connection")?;
+    opened.gate.open();
+    c.event("request", json!({"site": domain}));
+    let committed = Committed {
+        session: c.clone(),
+        handshake: opened.handshake,
+        value,
+        replies_logged: false,
+    };
+    let session = committed_session(
+        nc,
+        domain,
+        mpc.handle,
+        mpc.connection,
+        opened.prover,
+        committed,
+    );
+    Ok((session, opened.tls))
+}
+
+fn committed_session(
+    nc: &NotaryConfig,
+    domain: &str,
+    handle: SessionHandle,
+    connection: PeerConnection<BoxedNotaryIo>,
+    prover: AbortOnDropHandle<tlsn::Result<Prover<state::Committed>>>,
+    committed: Committed,
+) -> ProverSession {
+    ProverSession {
+        prover_task: prover.detach(),
+        handle,
+        connection,
+        server_name: domain.to_string(),
+        signature: nc.signature,
+        session_start: None,
+        step_start: None,
+        client_acks: None,
+        expect_receipt: false,
+        receipt_dir: None,
+        committed: Some(committed),
+    }
+}
+
 /// Opens connections until one is committed to on L1 (see
 /// [`super::commit::session`]). At most the hold request was sent on it.
 async fn setup_committed(
@@ -257,7 +376,7 @@ async fn setup_committed(
     c: &CommitSession,
     domain: &str,
     connect: (&str, u16),
-) -> Result<(ProverSession, tlsn::prover::TlsConnection)> {
+) -> Result<(ProverSession, TlsConnection)> {
     anyhow::ensure!(
         c.hold.is_some() == c.committer.source.random().from_next_block(),
         "a hold request goes with a random value from the next block, and only with that"
@@ -272,21 +391,7 @@ async fn setup_committed(
         let target = mpc.connection.run(c.next_target(&tries)).await?;
 
         let connected = Instant::now();
-        let open = async {
-            let (tap, handshake, gate) = Tap::new(connect_server(connect).await?);
-            let (tls, prover) = mpc
-                .prover
-                .connect(tls_config(domain)?, Box::new(tap) as BoxedNotaryIo)
-                .context("Error connecting Prover to server")?;
-            // Aborts the prover, and so closes the connection, if dropped.
-            let mut prover = AbortOnDropHandle::new(tokio::spawn(prover.into_future()));
-            let Ok(handshake) = handshake.await else {
-                // The handshake failed, and the prover knows why.
-                (&mut prover).await??;
-                anyhow::bail!("the connection to the server ended in the TLS handshake");
-            };
-            Ok((tls, prover, gate, handshake?))
-        };
+        let open = open_gated(mpc.prover, domain, connect);
         let opened = tokio::time::timeout(target.left(), mpc.connection.run(open)).await;
         let Ok(opened) = opened else {
             misses += 1;
@@ -296,7 +401,12 @@ async fn setup_committed(
             );
             continue;
         };
-        let (mut tls, prover, gate, handshake) = opened?;
+        let Opened {
+            mut tls,
+            prover,
+            gate,
+            handshake,
+        } = opened?;
         let stages = Stages {
             mpc_setup,
             connected,
@@ -334,19 +444,7 @@ async fn setup_committed(
         };
         gate.open();
         c.event("request", json!({"site": domain}));
-        let session = ProverSession {
-            prover_task: prover.detach(),
-            handle: mpc.handle,
-            connection: mpc.connection,
-            server_name: domain.to_string(),
-            signature: nc.signature,
-            session_start: None,
-            step_start: None,
-            client_acks: None,
-            expect_receipt: false,
-            receipt_dir: None,
-            committed: Some(committed),
-        };
+        let session = committed_session(nc, domain, mpc.handle, mpc.connection, prover, committed);
         return Ok((session, tls));
     }
 }
@@ -508,7 +606,7 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<Connected> {
 /// Attempts at a step's admission (audit B5), and the first wait between
 /// them (doubling: 1, 2, 4 s).
 pub const STEP_ADMIT_ATTEMPTS: u32 = 4;
-pub const STEP_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+pub const STEP_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
 /// One attempt at a step's admission on a new notary connection. A
 /// connection that cannot be made is retryable.

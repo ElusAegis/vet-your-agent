@@ -8,6 +8,7 @@
 
 use super::events::EventLog;
 use super::random::{drand_round, Random, Source};
+use super::run::SharedRun;
 use super::{evidence_file, save_new, Evidence, Handshake, Opening, Timings};
 use crate::tlsn::onchain::g1_eip2537;
 use crate::tlsn::session_label::chain::{
@@ -173,6 +174,9 @@ pub struct CommitSession {
     pub dir: PathBuf,
     /// `None` here: whoever knows the request adds it ([`super::hold::add`]).
     pub hold: Option<Vec<u8>>,
+    /// Of a page in a run with one commitment: its model connection, where the
+    /// page connection is announced. Nothing goes on chain then.
+    pub run: Option<SharedRun>,
 }
 
 /// A committed connection.
@@ -181,6 +185,8 @@ pub struct Committed {
     pub session: CommitSession,
     pub handshake: Handshake,
     pub value: [u8; 32],
+    /// The event log has the replies already: those of a run, as they came.
+    pub replies_logged: bool,
 }
 
 /// The slot a connection is opened for, and the transaction's terms.
@@ -574,6 +580,7 @@ impl CommitSession {
             session: self.clone(),
             handshake: this.opening.handshake,
             value,
+            replies_logged: false,
         }))
     }
 
