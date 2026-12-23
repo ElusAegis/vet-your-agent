@@ -9,7 +9,7 @@ use ai_passport::notary::{
 };
 use ai_passport::Disclosure;
 use anyhow::{Context, Result};
-use common::Exchange;
+use common::{Exchange, RSA_SERVER};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,7 +37,7 @@ fn policy(max_streams: usize) -> NotaryPolicy {
         max_recv_data: MAX_RECV,
         signing_key: [0x4e; 32],
         signatures: vec![NotarySignature::Secp256k1Eth],
-        root_store: common::roots(),
+        root_store: RSA_SERVER.roots(),
         replay_cache: None,
         max_streams,
         session_timeout: DEFAULT_SESSION_TIMEOUT,
@@ -53,6 +53,7 @@ fn full_exchange() -> Result<Exchange> {
             .max_recv_data(MAX_RECV)
             .defer_decryption_from_start(true)
             .build()?,
+        server: RSA_SERVER,
         request: hyper::Request::get("/")
             .header("host", SERVER_DOMAIN)
             .header("connection", "close")

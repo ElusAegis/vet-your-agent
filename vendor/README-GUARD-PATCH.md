@@ -71,11 +71,19 @@ that fails before the reply must not be receipted).
 - `tlsn`: `Verifier<CommitStart<_>>::accept_with_follower_hooks(client_random, check, server_data)`;
   `accept_with_client_random_policy(cr, check)` is that with no hook. Proxy-TLS is rejected when any is set.
 
-Without the new calls behaviour is byte-for-byte that of upstream (same wire protocol, same `VERSION`).
+Server signature algorithm (a bug fix, not a session feature):
+- `tlsn-mpc-tls`: `leader.rs` takes the hash from the algorithm that verified the ServerKeyExchange signature and the
+  curve from the leaf certificate's key. Upstream records P-256 for every ECDSA key, so a presentation from a server
+  with a P-384 key fails with "invalid server signature". The label selects the check and cannot weaken it: a
+  verifier refuses a label that does not fit the certificate's key.
+
+Without the new calls, and for a server without a P-384 key, behaviour is byte-for-byte that of upstream (same wire
+protocol, same `VERSION`).
 
 Manifests: workspace dependencies were spelled out (`workspace = true` cannot cross workspaces): sibling
 tlsn crates point at the same git tag, mpz crates at the same rev, crates.io crates at the same version
-requirements; dev-dependencies, `[lints]` and the `tests/` directory were dropped (not built here).
+requirements; `tlsn-mpc-tls` also declares `rustls-webpki` and `rustls-pki-types` to read the leaf's key, as `tlsn`
+does; dev-dependencies, `[lints]` and the `tests/` directory were dropped (not built here).
 `Cargo.lock` keeps every resolved version; only `source` of `tlsn` and `tlsn-mpc-tls` disappears.
 
 ## Security notes

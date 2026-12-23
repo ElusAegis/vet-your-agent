@@ -1,5 +1,4 @@
-//! An in-process MPC-TLS prover and a TLS 1.2 server with tlsn's test
-//! certificate for `test-server.io`.
+//! An in-process MPC-TLS prover and a TLS 1.2 server for `test-server.io`.
 
 use ai_passport::notary::{NotaryIo, NotarySignature};
 use ai_passport::session_label::SessionStart;
@@ -19,14 +18,35 @@ use tlsn::{Session, SessionConfig};
 use tlsn_server_fixture_certs::{CA_CERT_DER, SERVER_CERT_DER, SERVER_DOMAIN, SERVER_KEY_DER};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
-pub fn roots() -> RootCertStore {
-    RootCertStore {
-        roots: vec![CertificateDer(CA_CERT_DER.to_vec())],
+/// The DER certificate and PKCS#8 key of a server, and the root it chains to.
+#[derive(Clone, Copy)]
+pub struct ServerIdentity {
+    pub cert: &'static [u8],
+    pub key: &'static [u8],
+    pub root: &'static [u8],
+}
+
+/// tlsn's test server, with an RSA key.
+pub const RSA_SERVER: ServerIdentity = ServerIdentity {
+    cert: SERVER_CERT_DER,
+    key: SERVER_KEY_DER,
+    root: CA_CERT_DER,
+};
+
+impl ServerIdentity {
+    pub fn roots(&self) -> RootCertStore {
+        RootCertStore {
+            roots: vec![CertificateDer(self.root.to_vec())],
+        }
     }
 }
 
 /// One TLS 1.2 HTTP exchange: read a request, write each part of `reply`, close.
-async fn tls_server(sock: tokio::io::DuplexStream, reply: Vec<String>) -> Result<()> {
+async fn tls_server(
+    sock: tokio::io::DuplexStream,
+    server: ServerIdentity,
+    reply: Vec<String>,
+) -> Result<()> {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -34,9 +54,9 @@ async fn tls_server(sock: tokio::io::DuplexStream, reply: Vec<String>) -> Result
     .with_no_client_auth()
     .with_single_cert(
         vec![rustls::pki_types::CertificateDer::from(
-            SERVER_CERT_DER.to_vec(),
+            server.cert.to_vec(),
         )],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(SERVER_KEY_DER.to_vec().into()),
+        rustls::pki_types::PrivateKeyDer::Pkcs8(server.key.to_vec().into()),
     )?;
     let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(config))
         .accept(sock)
@@ -61,6 +81,7 @@ async fn tls_server(sock: tokio::io::DuplexStream, reply: Vec<String>) -> Result
 /// One HTTP exchange to run through MPC-TLS.
 pub struct Exchange {
     pub mpc: MpcTlsConfig,
+    pub server: ServerIdentity,
     pub request: hyper::Request<String>,
     /// The raw response, one TLS write per part. Empty: the server closes
     /// without answering.
@@ -86,10 +107,10 @@ pub async fn exchange<S: NotaryIo>(
         None => prover.commit(exchange.mpc).await?,
     };
     let (server_io, server_sock) = tokio::io::duplex(1 << 16);
-    let server = tokio::spawn(tls_server(server_sock, exchange.reply));
+    let server = tokio::spawn(tls_server(server_sock, exchange.server, exchange.reply));
     let tls = TlsClientConfig::builder()
         .server_name(ServerName::Dns(SERVER_DOMAIN.try_into()?))
-        .root_store(roots())
+        .root_store(exchange.server.roots())
         .build()?;
     let (conn, prover) = prover.connect(tls, server_io.compat())?;
     let prover_task = tokio::spawn(prover.into_future());

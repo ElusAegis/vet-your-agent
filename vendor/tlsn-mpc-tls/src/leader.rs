@@ -20,21 +20,22 @@ use mpz_ot::{
     },
 };
 use mpz_share_conversion::{ShareConversionReceiver, ShareConversionSender};
+use p256::pkcs8::{ObjectIdentifier, der::Decode, spki::SubjectPublicKeyInfoRef};
 use serio::SinkExt;
 use tls_core::{
     cert::ServerCertDetails,
     ke::ServerKxDetails,
-    key::PublicKey,
+    key::{Certificate, PublicKey},
     msgs::{
         base::Payload,
         enums::{ContentType, NamedGroup},
-        handshake::Random,
+        handshake::{DigitallySignedStruct, Random},
         message::{OpaqueMessage, PlainMessage},
     },
     verify::verify_sig_determine_alg,
 };
 use tlsn_core::{
-    connection::{CertBinding, CertBindingV1_2, ServerSignature, TlsVersion},
+    connection::{CertBinding, CertBindingV1_2, ServerSignature, SignatureAlgorithm, TlsVersion},
     transcript::TlsTranscript,
     webpki::CertificateDer,
 };
@@ -705,15 +706,14 @@ impl MpcTlsLeader {
         sig_msg.extend_from_slice(&hs.server_random.0);
         sig_msg.extend_from_slice(hs.server_kx_details.kx_params());
 
-        let server_signature_alg = verify_sig_determine_alg(
+        let server_signature_alg = server_signature_alg(
             &hs.server_cert_details.cert_chain()[0],
             &sig_msg,
             hs.server_kx_details.kx_sig(),
-        )
-        .expect("only supported signature should have been accepted");
+        )?;
 
         let server_signature = ServerSignature {
-            alg: server_signature_alg.into(),
+            alg: server_signature_alg,
             sig: hs.server_kx_details.kx_sig().sig.0.clone(),
         };
 
@@ -845,4 +845,39 @@ impl std::fmt::Display for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(self, f)
     }
+}
+
+/// GUARD patch: verifies the server's signature of the key exchange and
+/// returns its algorithm, with the curve of the leaf certificate's key.
+fn server_signature_alg(
+    leaf: &Certificate,
+    message: &[u8],
+    signature: &DigitallySignedStruct,
+) -> Result<SignatureAlgorithm, MpcTlsError> {
+    let alg = verify_sig_determine_alg(leaf, message, signature).map_err(MpcTlsError::hs)?;
+
+    // `verify_sig_determine_alg` names P-256 for an ECDSA key on any curve.
+    Ok(match alg.into() {
+        SignatureAlgorithm::ECDSA_NISTP256_SHA256 if has_p384_key(leaf)? => {
+            SignatureAlgorithm::ECDSA_NISTP384_SHA256
+        }
+        SignatureAlgorithm::ECDSA_NISTP256_SHA384 if has_p384_key(leaf)? => {
+            SignatureAlgorithm::ECDSA_NISTP384_SHA384
+        }
+        alg => alg,
+    })
+}
+
+/// GUARD patch: whether the certificate's key is on P-384. Fails for a key
+/// that is not on a named curve.
+fn has_p384_key(cert: &Certificate) -> Result<bool, MpcTlsError> {
+    const SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+
+    let cert = rustls_pki_types::CertificateDer::from(cert.0.as_slice());
+    let cert = webpki::EndEntityCert::try_from(&cert).map_err(MpcTlsError::hs)?;
+    let key = cert.subject_public_key_info();
+    let key = SubjectPublicKeyInfoRef::from_der(&key).map_err(MpcTlsError::hs)?;
+    let curve = key.algorithm.parameters_oid().map_err(MpcTlsError::hs)?;
+
+    Ok(curve == SECP384R1)
 }

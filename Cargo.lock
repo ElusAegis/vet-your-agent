@@ -5288,6 +5288,8 @@ dependencies = [
  "pin-project-lite",
  "rand 0.10.3",
  "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "serio",
  "thiserror 1.0.69",
