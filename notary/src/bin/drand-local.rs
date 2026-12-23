@@ -6,6 +6,8 @@
 //!   GET /public/latest   the latest round {round, randomness, signature}
 //!   GET /public/<round>  that round (404 before it is due)
 //!
+//! and all of it under /<chain hash> too, as drand's relays do.
+//!
 //! Anyone who knows the secret can sign any round: never use it where the
 //! real quicknet (https://api.drand.sh/52db9ba7...) is reachable.
 
@@ -86,10 +88,13 @@ async fn main() -> Result<()> {
         beacon.info.genesis_time,
         beacon.info.public_key
     );
-    let app = Router::new()
+    let api = Router::new()
         .route("/info", get(info_h))
         .route("/public/latest", get(latest))
-        .route("/public/{round}", get(round))
+        .route("/public/{round}", get(round));
+    let app = api
+        .clone()
+        .nest(&format!("/{}", beacon.info.hash), api)
         .with_state(beacon);
     axum::serve(listener, app).await?;
     Ok(())

@@ -354,7 +354,7 @@ pub(crate) mod tests {
             guard_steps: vec![],
             attestation_hash: [0; 32],
             client_random: None,
-            server_key: None,
+            handshake: None,
             notary_key: vec![],
             signature_alg: String::new(),
             server_name: "s".into(),

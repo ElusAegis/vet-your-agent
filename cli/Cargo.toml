@@ -20,7 +20,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 
 # --- Async Runtime & Utilities ---
 tokio = { workspace = true, features = ["time", "sync"] }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["compat", "rt"] }
 futures = { workspace = true }
 
 # --- Time & Data ---

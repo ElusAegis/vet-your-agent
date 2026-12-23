@@ -1,0 +1,43 @@
+{
+  "account": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "chainId": 31337,
+  "commitmentsHash": "0x57dacb3529437c6f19bf65be5840726cedd20bdf8414e130985c3cbacca316ac",
+  "note": "Written by zk/session/tests/vectors.rs. Keys, randoms and drand values are fixed bytes, not real ones.",
+  "question": "11248566309812931928793734646388138217655420956479549847109674",
+  "sessionLog": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+  "steps": [
+    {
+      "clientRandom": "0xdfe1df326adb9f58e33e1e624f737b5918495aba3cf4f10c02fac4fe763ac36c",
+      "commitment": "0x4c06a51167dce1f2938addd88ba7842103fb7d0829c90f48bf8c630c4e987701",
+      "drandRandomness": "0xe5af1f123de28d347b4312ab6f8c99fc5b6390ba9bad0958629722af28d68de6",
+      "headerLine": "x-guard-commitment: 0x2443efdf0fbab858928a1a48d4a8b64b0acf5f3e935a2ada3808796daab9bd33\r\n",
+      "salt": "0x085c9a71c9b8b418fb5120aab7029c7e6e1e0798e99d81b0c6c7b139711628fe",
+      "serverKey": "0x04000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "serverRandom": "0xd8f66b7976e7ab82fb32b778c628a0af910dffcc7479dd0b9d4f617e4529eab2",
+      "step": 0,
+      "value": "0x2443efdf0fbab858928a1a48d4a8b64b0acf5f3e935a2ada3808796daab9bd33"
+    },
+    {
+      "clientRandom": "0xdfc60c5bb4e48a2cc8dbf9ece175edecc4c46ddfaa2954a3cae984d5f41e78d0",
+      "commitment": "0xcec777bfd679fcdf91ae72c4e8e8a583be9a2e193fa5d21472eb2b1426b4971a",
+      "drandRandomness": "0xf0e8a995338462dc0f3e438153e01aecc8c7ef0d30955910acb54e75fb0105e7",
+      "headerLine": "x-guard-commitment: 0xf2fa1ccf89928c626354ab1db977b3728e9ec6c7b46d377d7d6ea4206c1c99d8\r\n",
+      "salt": "0x228399432561dda3990e01da138adc54b71597818e6f9240eb78c8cd5d5f6193",
+      "serverKey": "0x040102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+      "serverRandom": "0x53e5257553d0838272d39e508a657824e42bdb02e508d88890b79b43191c8566",
+      "step": 1,
+      "value": "0xf2fa1ccf89928c626354ab1db977b3728e9ec6c7b46d377d7d6ea4206c1c99d8"
+    },
+    {
+      "clientRandom": "0x01c11574964a3fcd2c8e7527e52906aaa1325d39da11db8a281100fdd25b995a",
+      "commitment": "0x4f901800f8444631ddf9457143e847acf53af9fbad4ae6c0d0922ba31b5905bf",
+      "drandRandomness": "0xad275685a6cec93ad27d26ca37e541c27a20c23981d08f3026c977d5f5d988e7",
+      "headerLine": "x-guard-commitment: 0xb3b42145cd205b7caa3ded653113eb3459791ccb0888bbb2ef0cfd3ec96dbe04\r\n",
+      "salt": "0x65bbae012f4ee2fcc2683c9a66a997851f8bab0d8c29ca2426780253d5c80b1c",
+      "serverKey": "0x0402030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041",
+      "serverRandom": "0x6296f1f52bf84165fad6ecab02cff4b063cc67f9b0e039e78acedb49a7c13d90",
+      "step": 2,
+      "value": "0xb3b42145cd205b7caa3ded653113eb3459791ccb0888bbb2ef0cfd3ec96dbe04"
+    }
+  ]
+}

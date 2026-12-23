@@ -196,7 +196,18 @@ impl std::fmt::Display for NodeError {
 
 impl std::error::Error for NodeError {}
 
+/// What a commitment needs from a block.
+#[derive(Clone, Debug)]
+pub struct BlockHead {
+    pub number: u64,
+    pub timestamp: u64,
+    pub base_fee: u64,
+    /// Transaction hashes, `0x` hex.
+    pub transactions: Vec<String>,
+}
+
 /// [`ChainView`] over a JSON-RPC endpoint.
+#[derive(Debug)]
 pub struct RpcChainView {
     url: String,
     client: reqwest::Client,
@@ -239,6 +250,62 @@ impl RpcChainView {
         resp.get("result")
             .cloned()
             .with_context(|| format!("{method}: no result"))
+    }
+
+    /// The block `number`, or the latest one.
+    pub async fn block_head(&self, number: Option<u64>) -> Result<BlockHead> {
+        let tag = number.map_or("latest".into(), |n| format!("0x{n:x}"));
+        let b = self
+            .rpc("eth_getBlockByNumber", json!([tag, false]))
+            .await?;
+        if b.is_null() {
+            bail!("the node has no block {tag}");
+        }
+        let transactions = b["transactions"].as_array().context("block transactions")?;
+        Ok(BlockHead {
+            number: hex_u64(&b["number"], "block number")?,
+            timestamp: hex_u64(&b["timestamp"], "block timestamp")?,
+            base_fee: hex_u64(&b["baseFeePerGas"], "baseFeePerGas")?,
+            transactions: transactions
+                .iter()
+                .map(|t| t.as_str().map(str::to_string))
+                .collect::<Option<_>>()
+                .context("block transactions")?,
+        })
+    }
+
+    /// `eth_maxPriorityFeePerGas`, in wei.
+    pub async fn priority_fee(&self) -> Result<u64> {
+        let what = "eth_maxPriorityFeePerGas";
+        hex_u64(&self.rpc(what, json!([])).await?, what)
+    }
+
+    /// The receipt of transaction `hash`, if it is mined.
+    pub async fn receipt(&self, hash: &str) -> Result<Option<Receipt>> {
+        let r = self.rpc("eth_getTransactionReceipt", json!([hash])).await?;
+        if r.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(Receipt {
+            succeeded: r["status"].as_str() == Some("0x1"),
+            gas_used: hex_u64(&r["gasUsed"], "gasUsed")?,
+            logs: serde_json::from_value(r["logs"].clone()).context("receipt logs")?,
+        }))
+    }
+
+    /// Why a call of `from` fails at `block`; `None` if it does not.
+    pub async fn revert_reason(
+        &self,
+        from: &[u8; 20],
+        to: &[u8; 20],
+        data: &[u8],
+        block: u64,
+    ) -> Option<String> {
+        let call = json!({"from": hex0x(from), "to": hex0x(to), "data": hex0x(data)});
+        let r = self
+            .rpc("eth_call", json!([call, format!("0x{block:x}")]))
+            .await;
+        r.err().map(|e| format!("{e:#}"))
     }
 
     /// `eth_call` of a no-argument function at `block`.
@@ -342,6 +409,62 @@ pub fn signed_legacy_tx(
     Ok(rlp_list(&signed))
 }
 
+/// A transaction receipt.
+#[derive(Clone, Debug)]
+pub struct Receipt {
+    pub succeeded: bool,
+    pub gas_used: u64,
+    pub logs: Vec<Log>,
+}
+
+/// An event; `0x` hex.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Log {
+    pub address: String,
+    pub topics: Vec<String>,
+    pub data: String,
+}
+
+/// Nonce, fees (wei) and gas limit of an EIP-1559 transaction.
+#[derive(Clone, Copy, Debug)]
+pub struct TxFees {
+    pub nonce: u64,
+    pub priority_fee: u64,
+    pub max_fee: u64,
+    pub gas: u64,
+}
+
+/// A signed EIP-1559 transaction calling `to` with `data`, without value or
+/// access list.
+pub fn signed_eip1559_tx(
+    signer: &super::SessionSigner,
+    chain_id: u64,
+    fees: &TxFees,
+    to: &[u8; 20],
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    let mut fields = Vec::new();
+    for n in [
+        chain_id,
+        fees.nonce,
+        fees.priority_fee,
+        fees.max_fee,
+        fees.gas,
+    ] {
+        rlp_uint(&n.to_be_bytes(), &mut fields);
+    }
+    rlp_bytes(to, &mut fields);
+    rlp_uint(&[], &mut fields);
+    rlp_bytes(data, &mut fields);
+    fields.extend(rlp_list(&[]));
+    let typed = |fields: &[u8]| [&[2], &rlp_list(fields)[..]].concat();
+    let sig = signer.sign_digest(&keccak256(&typed(&fields)))?;
+    rlp_uint(&[sig[64] - 27], &mut fields);
+    rlp_uint(&sig[..32], &mut fields);
+    rlp_uint(&sig[32..64], &mut fields);
+    Ok(typed(&fields))
+}
+
 /// A sent transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SentTx {
@@ -417,15 +540,18 @@ impl RpcChainView {
     /// Broadcast a [`PreparedTx`]; its hash is known before (persist it
     /// first: a crash after the broadcast then still knows the nonce).
     pub async fn send_prepared(&self, tx: &PreparedTx) -> Result<()> {
+        self.send_raw(&tx.raw).await
+    }
+
+    /// Broadcast a signed transaction.
+    pub async fn send_raw(&self, raw: &[u8]) -> Result<()> {
         let hash = self
-            .rpc("eth_sendRawTransaction", json!([hex0x(&tx.raw)]))
+            .rpc("eth_sendRawTransaction", json!([hex0x(raw)]))
             .await?;
         let hash = hash.as_str().context("eth_sendRawTransaction: no hash")?;
-        if !hash.eq_ignore_ascii_case(&tx.sent.hash) {
-            bail!(
-                "eth_sendRawTransaction returned {hash}, the signed transaction is {}",
-                tx.sent.hash
-            );
+        let signed = hex0x(&keccak256(raw));
+        if !hash.eq_ignore_ascii_case(&signed) {
+            bail!("eth_sendRawTransaction returned {hash}, the signed transaction is {signed}");
         }
         Ok(())
     }
@@ -621,6 +747,28 @@ mod tests {
     }
 
     use super::*;
+
+    /// Against `cast mktx` with the same key and fields.
+    #[test]
+    fn eip1559_transaction_is_the_one_cast_signs() {
+        let k = super::super::SessionSigner::new(&[0x46; 32]).unwrap();
+        let mut args = [[0u8; 32], [0; 32], [0x11; 32], [0; 32]];
+        args[0][12..].fill(0xa1);
+        args[1][31] = 2;
+        args[3][24..].copy_from_slice(&1_766_000_012u64.to_be_bytes());
+        let signature = "commit(address,uint32,bytes32,uint64)";
+        let data = [&selector(signature)[..], &args.concat()].concat();
+        let fees = TxFees {
+            nonce: 9,
+            priority_fee: 2_000_000_000,
+            max_fee: 40_000_000_000,
+            gas: 300_000,
+        };
+        assert_eq!(
+            hex0x(&signed_eip1559_tx(&k, 31337, &fees, &[0x35; 20], &data).unwrap()),
+            "0x02f8f3827a690984773594008509502f9000830493e094353535353535353535353535353535353535353580b8844c0ca2af000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a100000000000000000000000000000000000000000000000000000000000000021111111111111111111111111111111111111111111111111111111111111111000000000000000000000000000000000000000000000000000000006943058cc080a0e28c995ec14418af3e1cf7a6be097f888c4108419a37ea88ecec04cc792d0aa0a00fb395ef2a0782f3dd747fdda52b4c9700e5e18c5d215d83bd2bb1cfd679be6a"
+        );
+    }
 
     #[test]
     fn selectors_and_decoding() {

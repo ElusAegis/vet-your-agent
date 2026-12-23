@@ -403,8 +403,8 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         }
         false => None,
     };
-    let committed = Committed::from_settings(s)?;
-    let host_key = host_key.or_else(|| committed.as_ref().map(|c| c.operator.clone()));
+    let committed = Committed::from_settings(s).await?;
+    let host_key = host_key.or_else(|| committed.as_ref().map(|c| c.committer.operator.clone()));
 
     let model_id = match &s.model_id {
         Some(m) if m != &aid.doc.model.model => {
@@ -667,10 +667,7 @@ impl Run<'_> {
         let aid_model = &self.aid.doc.model;
         let freshness = &self.aid.doc.freshness;
         let duty = match &self.committed {
-            Some(c) => {
-                let url = required(&g.rpc_url, "rpc_url")?;
-                Some(c.duty(url, &self.own_label(slot)?).await?)
-            }
+            Some(c) => Some(c.duty(slot).await?),
             None => None,
         };
         let slot_dir = match &duty {
@@ -919,13 +916,13 @@ impl Run<'_> {
                 notary.guard_session = Some(g);
                 AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
             }
-            None => match &self.committed {
-                Some(c) => {
+            None => match (&self.committed, &duty) {
+                (Some(c), Some(duty)) => {
                     let mut notary = s.notary.clone();
-                    notary.commit = Some(c.session(own_label, ctx.block.number, 0, &slot_dir));
+                    notary.commit = Some(c.session(duty, 0, &slot_dir));
                     AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
                 }
-                None => crate::build_prover(s)?,
+                _ => crate::build_prover(s)?,
             },
         };
         let t_model = std::time::Instant::now();
@@ -1064,6 +1061,7 @@ impl Run<'_> {
                     .run_loop(fetchloop::LoopInput {
                         slot_dir: &slot_dir,
                         ctx: &ctx,
+                        duty: duty.as_ref(),
                         label,
                         start: session_start.as_ref().map(|c| c.start.clone()),
                         user0: &user,

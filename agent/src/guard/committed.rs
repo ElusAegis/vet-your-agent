@@ -1,6 +1,6 @@
 //! `[guard] sessions = "committed"`: commit-first sessions (guard
-//! `docs/SESSIONS.md`). The host gets each connection signed before it sends
-//! the request; the notary is any TLSNotary notary, and no session is
+//! `docs/SESSIONS.md`). The host commits to each connection on L1 before it
+//! sends the request; the notary is any TLSNotary notary, and no session is
 //! labelled. The slot is the account's duty in the provider pool.
 
 use super::context::GuardContext;
@@ -8,31 +8,43 @@ use super::fetchloop::http_body;
 use super::required;
 use super::DEFAULT_HOST_KEY_ENV;
 use crate::settings::Settings;
-use ai_passport::commit::{check_sent_request, read_duty, CommitSession, Duty};
+use ai_passport::commit::session::{
+    connect_drand, read_duty, read_operator, CommitSession, Committer, Duty, SlotClock,
+};
+use ai_passport::commit::{evidence_file, Evidence};
 use ai_passport::fetch::check_complete;
-use ai_passport::session_label::{hex0x, parse_address, ChainView, RpcChainView};
-use ai_passport::session_label::{SessionLabel, SessionSigner};
+use ai_passport::session_label::{hex0x, parse_address, ChainView, RpcChainView, SessionSigner};
 use ai_passport::PresentationSummary;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(super) struct Committed {
+const DEFAULT_SLOT_SECS: u64 = 12;
+const DEFAULT_CONNECT_LEAD_SECS: u64 = 3;
+const DEFAULT_MIN_PRIORITY_FEE_GWEI: u64 = 2;
+/// From a commitment to the attestation: the drand round, the reply and the
+/// notary's work.
+const STEP_SECS: u64 = 30;
+
+/// The `[guard]` settings of committed sessions.
+#[derive(Debug)]
+struct Options {
     pool: [u8; 20],
-    signers: Vec<String>,
-    threshold: usize,
-    /// The account's operator in the pool.
-    pub operator: Arc<SessionSigner>,
+    session_log: [u8; 20],
+    drand_url: String,
+    drand_chain_hash: String,
+    clock: SlotClock,
+    min_priority_fee: u64,
 }
 
-impl Committed {
-    pub fn from_settings(s: &Settings) -> Result<Option<Self>> {
+impl Options {
+    fn read(s: &Settings) -> Result<Option<Self>> {
         let g = &s.guard;
         if g.sessions.is_none() {
             ensure!(
-                g.signers.is_none() && g.threshold.is_none() && g.pool.is_none(),
-                "[guard] signers, threshold and pool need sessions = \"committed\""
+                g.pool.is_none() && g.session_log.is_none(),
+                "[guard] pool and session_log need sessions = \"committed\""
             );
             return Ok(None);
         }
@@ -40,61 +52,102 @@ impl Committed {
             !s.notary_session_label && s.client_acks.is_none(),
             "committed sessions run without a session label: remove [notary] session_label"
         );
-        let signers = required(&g.signers, "signers")?.clone();
-        let threshold = *required(&g.threshold, "threshold")?;
+        let address = |v: &Option<String>, key: &'static str| {
+            parse_address(required(v, key)?).with_context(|| format!("[guard] {key}"))
+        };
+        let clock = SlotClock {
+            genesis: *required(&g.slot_genesis, "slot_genesis")?,
+            slot_secs: g.slot_secs.unwrap_or(DEFAULT_SLOT_SECS),
+            lead_secs: g.connect_lead_secs.unwrap_or(DEFAULT_CONNECT_LEAD_SECS),
+        };
         ensure!(
-            threshold > 0 && threshold <= signers.len(),
-            "[guard] threshold = {threshold} with {} signer(s)",
-            signers.len()
+            (1..=clock.slot_secs).contains(&clock.lead_secs),
+            "[guard] connect_lead_secs = {} is not between 1 and slot_secs = {}",
+            clock.lead_secs,
+            clock.slot_secs
         );
-        let var = g.host_key_env.as_deref().unwrap_or(DEFAULT_HOST_KEY_ENV);
+        let gwei = g
+            .min_priority_fee_gwei
+            .unwrap_or(DEFAULT_MIN_PRIORITY_FEE_GWEI);
         Ok(Some(Self {
-            pool: parse_address(required(&g.pool, "pool")?).context("[guard] pool")?,
-            signers,
-            threshold,
-            operator: Arc::new(
-                SessionSigner::from_env(var)
-                    .context("committed sessions need the key of the account's operator")?,
-            ),
+            pool: address(&g.pool, "pool")?,
+            session_log: address(&g.session_log, "session_log")?,
+            drand_url: required(&g.drand_url, "drand_url")?.clone(),
+            drand_chain_hash: required(&g.drand_chain_hash, "drand_chain_hash")?.clone(),
+            clock,
+            min_priority_fee: gwei
+                .checked_mul(1_000_000_000)
+                .context("[guard] min_priority_fee_gwei")?,
+        }))
+    }
+}
+
+pub(super) struct Committed {
+    pool: [u8; 20],
+    /// Kept free at the end of the window, for the proof.
+    proving_secs: u64,
+    pub committer: Arc<Committer>,
+}
+
+impl Committed {
+    pub async fn from_settings(s: &Settings) -> Result<Option<Self>> {
+        let Some(o) = Options::read(s)? else {
+            return Ok(None);
+        };
+        let g = &s.guard;
+        let var = g.host_key_env.as_deref().unwrap_or(DEFAULT_HOST_KEY_ENV);
+        let operator = SessionSigner::from_env(var)
+            .context("committed sessions need the key of the account's operator")?;
+        let account = required(&g.account, "account")?;
+        Ok(Some(Self {
+            pool: o.pool,
+            proving_secs: g.zk_proving_secs.unwrap_or(0),
+            committer: Arc::new(Committer {
+                chain_id: *required(&g.chain_id, "chain_id")?,
+                account: parse_address(account).context("[guard] account")?,
+                operator: Arc::new(operator),
+                session_log: o.session_log,
+                rpc: RpcChainView::new(required(&g.rpc_url, "rpc_url")?)?,
+                drand: connect_drand(&o.drand_url, &o.drand_chain_hash, s.allow_test_beacon)
+                    .await
+                    .context("[guard] drand_url")?,
+                clock: o.clock,
+                min_priority_fee: o.min_priority_fee,
+            }),
         }))
     }
 
-    /// The duty for `label`; an error if there is none.
-    pub async fn duty(&self, rpc_url: &str, label: &SessionLabel) -> Result<Duty> {
-        let chain = RpcChainView::new(rpc_url)?;
-        let block = chain.block_number().await?;
-        let duty = read_duty(&chain, &self.pool, &label.account, block)
+    /// The account's duty, which must be for `slot`; an error if there is
+    /// none.
+    pub async fn duty(&self, slot: u64) -> Result<Duty> {
+        let c = &self.committer;
+        let account = hex0x(&c.account);
+        let block = c.rpc.block_number().await?;
+        let duty = read_duty(&c.rpc, &self.pool, &c.account, block)
             .await?
-            .with_context(|| {
-                format!(
-                    "{} owes no answer in the pool: no session opened",
-                    hex0x(&label.account)
-                )
-            })?;
+            .with_context(|| format!("{account} owes no answer in the pool: no session opened"))?;
         ensure!(
-            duty.slot == label.slot,
-            "the duty is slot {}, not {}",
-            duty.slot,
-            label.slot
+            duty.slot == slot,
+            "the duty is slot {}, not {slot}",
+            duty.slot
+        );
+        let operator = read_operator(&c.rpc, &self.pool, &c.account, block).await?;
+        ensure!(
+            operator == c.operator.address,
+            "the operator of {account} is {}, but the key is that of {}",
+            hex0x(&operator),
+            hex0x(&c.operator.address)
         );
         Ok(duty)
     }
 
-    /// Notary step `step` of the slot, run in `dir`.
-    pub fn session(
-        &self,
-        label: SessionLabel,
-        block_number: u64,
-        step: u32,
-        dir: &Path,
-    ) -> CommitSession {
+    /// Notary step `step` of `duty`, run in `dir`.
+    pub fn session(&self, duty: &Duty, step: u32, dir: &Path) -> CommitSession {
         CommitSession {
-            label,
-            block_number,
+            committer: self.committer.clone(),
+            question: duty.question,
             step,
-            operator: self.operator.clone(),
-            signers: self.signers.clone(),
-            threshold: self.threshold,
+            last_slot_time: duty.deadline.saturating_sub(self.proving_secs + STEP_SECS),
             dir: dir.to_path_buf(),
         }
     }
@@ -121,11 +174,13 @@ pub(super) fn check_context(duty: &Duty, block: u64, not_before: u64, deadline: 
 /// What an importer would refuse in step `n`'s presentation.
 pub(super) fn step_problems(dir: &Path, n: u32, sum: &PresentationSummary) -> Vec<String> {
     let mut p = Vec::new();
-    let file = dir.join(format!("commitment-{n}.json"));
-    let checked = sum
-        .server_key
-        .context("no server identity in the presentation")
-        .and_then(|key| check_sent_request(&file, &key, &sum.sent));
+    let checked = Evidence::read(&dir.join(evidence_file(n))).and_then(|e| {
+        let attested = sum
+            .handshake
+            .context("no server identity in the presentation")?;
+        e.check(&attested)?;
+        e.check_sent(&sum.sent)
+    });
     if let Err(e) = checked {
         p.push(format!("notary step {n}: {e:#}"));
     }
@@ -183,35 +238,43 @@ mod tests {
 
     #[test]
     fn settings_are_all_or_nothing() {
-        let var = "GUARD_TEST_COMMITTED_KEY";
-        std::env::set_var(var, format!("0x{}", "48".repeat(32)));
         let read = |notary: &str, guard: &str| {
-            let toml = format!(
-                "mode = \"guard\"\n[notary]\n{notary}\n[guard]\nhost_key_env = \"{var}\"\n{guard}"
-            );
+            let toml = format!("mode = \"guard\"\n[notary]\n{notary}\n[guard]\n{guard}");
             let file = crate::config::AgentConfig::parse(&toml).unwrap();
             let s = Settings::resolve(&Default::default(), &file, None).unwrap();
-            Committed::from_settings(&s).map(|c| c.map(|c| c.threshold))
+            Options::read(&s)
         };
-        let pool = format!(
-            "pool = \"0x{}\"\nsigners = [\"http://a\", \"http://b\"]\n",
-            "a2".repeat(20)
-        );
-        let on = format!("sessions = \"committed\"\n{pool}");
-        assert_eq!(read("", "").unwrap(), None);
-        assert_eq!(read("", &format!("{on}threshold = 2")).unwrap(), Some(2));
-        assert!(read("", &format!("{pool}threshold = 2")).is_err());
-        assert!(read("", &on).is_err());
-        for t in [0, 3] {
-            assert!(read("", &format!("{on}threshold = {t}")).is_err());
+        assert!(read("", "").unwrap().is_none());
+        let pool = format!("pool = \"0x{}\"", "a2".repeat(20));
+        assert!(read("", &pool).is_err());
+        let log = format!("session_log = \"0x{}\"", "a5".repeat(20));
+        let lines = [
+            "sessions = \"committed\"",
+            &pool,
+            &log,
+            "drand_url = \"https://api.drand.sh\"",
+            "drand_chain_hash = \"52db\"",
+            "slot_genesis = 1606824023",
+        ];
+        let all = lines.join("\n");
+        let o = read("", &all).unwrap().unwrap();
+        assert_eq!((o.clock.slot_secs, o.clock.lead_secs), (12, 3));
+        assert_eq!(o.min_priority_fee, 2_000_000_000);
+        for left_out in 0..lines.len() {
+            let mut some = lines.to_vec();
+            some.remove(left_out);
+            assert!(read("", &some.join("\n")).is_err(), "{}", lines[left_out]);
         }
-        let labelled = "session_label = true";
-        assert!(read(labelled, &format!("{on}threshold = 2")).is_err());
+        for lead in [0, 13] {
+            assert!(read("", &format!("{all}\nconnect_lead_secs = {lead}")).is_err());
+        }
+        assert!(read("session_label = true", &all).is_err());
     }
 
     #[test]
     fn context_must_be_the_duty() {
         let duty = Duty {
+            question: Default::default(),
             slot: 7,
             block_number: 90,
             time: 1000,

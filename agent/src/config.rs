@@ -234,12 +234,25 @@ pub struct GuardSection {
     /// Commit-first sessions (guard docs/SESSIONS.md). Unset: sessions as the
     /// notary admits them
     pub sessions: Option<Sessions>,
-    /// Committed sessions: base URLs of the signers (`POST <url>/sign`)
-    pub signers: Option<Vec<String>>,
-    /// Committed sessions: signatures needed per step
-    pub threshold: Option<usize>,
     /// Committed sessions: the ProviderPool contract, which names the duty
     pub pool: Option<String>,
+    /// Committed sessions: the SessionLog contract, which takes a commitment
+    /// per notarised step
+    pub session_log: Option<String>,
+    /// Committed sessions: a drand HTTP API; rounds are read from
+    /// `<drand_url>/<drand_chain_hash>/public/<round>`
+    pub drand_url: Option<String>,
+    /// Committed sessions: the drand chain of the SessionLog's rounds
+    pub drand_chain_hash: Option<String>,
+    /// Committed sessions: the time of any slot of the chain
+    pub slot_genesis: Option<u64>,
+    /// Committed sessions: seconds per slot (default 12)
+    pub slot_secs: Option<u64>,
+    /// Committed sessions: how long before its slot a connection is opened
+    /// (default 3)
+    pub connect_lead_secs: Option<u64>,
+    /// Committed sessions: least priority fee of a commitment (default 2)
+    pub min_priority_fee_gwei: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

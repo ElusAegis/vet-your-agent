@@ -30,6 +30,7 @@ use super::eth::{hex0x, keccak256, Address};
 use super::request::{conversation_presentation_problems, response_usage};
 use super::trace::{step_hash, tool_id};
 use super::{OneShot, Run};
+use ai_passport::commit::session::Duty;
 use ai_passport::fetch::{
     dechunk, notarised_get, parse_https_url, request_bytes, Extractor, FetchUrl,
 };
@@ -1005,6 +1006,8 @@ pub fn full_step_file(s: u32) -> String {
 pub(super) struct LoopInput<'a> {
     pub slot_dir: &'a Path,
     pub ctx: &'a GuardContext,
+    /// Committed sessions: what the slot answers.
+    pub duty: Option<&'a Duty>,
     /// The session label (None: no labels, dev mode).
     pub label: Option<SessionLabel>,
     /// Step 0's SessionStart (with a label).
@@ -1025,8 +1028,8 @@ pub(super) struct LoopInput<'a> {
 pub(super) struct LoopOutcome {
     /// The final reply (with the ```guard block).
     pub reply: String,
-    /// Committed sessions: why the final reply is neither a call nor a
-    /// decision.
+    /// Committed sessions: why the final reply is neither a decision nor a
+    /// call that the slot can follow.
     pub void: Option<String>,
     pub steps: Vec<LoopStep>,
     /// Step presentations (`step-<s>.presentation.tlsn`), in order.
@@ -1090,7 +1093,7 @@ impl Run<'_> {
                 )
             });
             // Committed sessions: such a reply ends the slot, as does a call
-            // that no tool can answer.
+            // that no tool can answer or that the limits leave no room for.
             let call = match call.and_then(|c| match (&self.committed, &c) {
                 (Some(_), Reply::Tool(tc, _)) => check_tool_call(&tools, tc).map(|()| c),
                 _ => Ok(c),
@@ -1102,100 +1105,110 @@ impl Run<'_> {
                 call => call?,
             };
             let index = x.prefix_steps + 1 + steps.len() as u32;
-            let (kind_label, result_text, ok, step): CallDone = match call {
-                Reply::Final => break,
-                Reply::Fetch(fc, v) => {
+            let allowed = match &call {
+                Reply::Fetch(fc, _) => {
                     fetches += 1;
-                    let allowed = preflight(policy, &fc, fetches).and_then(|u| {
+                    Some(preflight(policy, fc, fetches).and_then(|u| {
                         match policy.urls == FetchUrls::Any || url_in_trace(x.user0, &fc.url) {
                             true => Ok(u),
                             false => Err((Some(u), refusals::URL)),
                         }
-                    });
-                    match allowed {
-                        Err((u, err)) => {
-                            info!("  [{index}] fetch {} refused: {err}", fc.url);
-                            let mut st = refused_fetch(index, u.as_ref(), &fc.url, err);
-                            st.record = json!({"request": v});
-                            ("fetch", err.to_string(), false, st)
-                        }
-                        Ok(mut u) => {
-                            if let Some(HostAttack::FetchUrl(au)) = &attack {
-                                u = parse_https_url(au).context("attack url")?;
-                                warn!(
-                                    "  [{index}] simulated attack: fetching {au} instead of {}",
-                                    fc.url
-                                );
-                                attack = None;
-                            }
-                            ensure_room(&steps, cap, notarised + 2, policy.max_steps)?;
-                            let n = notarised;
-                            let out = x.slot_dir.join(step_file(n));
-                            let nc =
-                                self.step_notary(&x, n, prev_att, policy.max_response_bytes)?;
-                            let connect = self.fetch_connect(&u)?;
-                            info!("  [{index}] notarised fetch {} (step {n})", fc.url);
-                            let fo = notarised_get(
-                                &nc,
-                                &u,
-                                &fc.extract.extractor(),
-                                policy.max_result_bytes as usize,
-                                policy.disclose == FetchDisclose::Full,
-                                &out,
-                                &x.slot_dir.join(full_step_file(n)),
-                                connect.as_ref().map(|(h, p)| (h.as_str(), *p)),
-                            )
-                            .await
-                            .with_context(|| format!("notarised fetch of {} (step {n})", fc.url))?;
-                            let mut fo = fo;
-                            if let Some(HostAttack::FetchResult(t)) = &attack {
-                                warn!(
-                                    "  [{index}] simulated attack: result {:?} replaced by {t:?}",
-                                    fo.extracted.text
-                                );
-                                fo.extracted.text = t.clone();
-                                attack = None;
-                            }
-                            let sum = inspect_presentation(&out)
-                                .with_context(|| format!("checking {}", out.display()))?;
-                            problems.extend(self.step_problems(&x, &sum, n, &prev_att, &u.host));
-                            if sum.attestation_hash != fo.attestation_hash {
-                                problems
-                                    .push(format!("notary step {n}: attestation hash mismatch"));
-                            }
-                            prev_att = fo.attestation_hash;
-                            notarised += 1;
-                            presentations.push(out);
-                            info!(
-                                "  [{index}] {}: {} ({} ms, {} response bytes)",
-                                if fo.extracted.ok { "ok" } else { "error" },
-                                fo.extracted.text.chars().take(80).collect::<String>(),
-                                fo.session_ms,
-                                fo.response_len
-                            );
-                            let st = LoopStep {
-                                index,
-                                kind: KIND_FETCH,
-                                name: u.host.clone(),
-                                ok: fo.extracted.ok,
-                                result: Some(fo.extracted.text.clone()),
-                                tool_id: tool_id(&u.host),
-                                input_hash: keccak256(&fo.request),
-                                output_hash: keccak256(fo.extracted.text.as_bytes()),
-                                notary_step: Some(n),
-                                record: json!({
-                                    "request": v,
-                                    "presentation": step_file(n),
-                                    "responseBytes": fo.response_len,
-                                    "ms": fo.session_ms,
-                                }),
-                            };
-                            ("fetch", fo.extracted.text, fo.extracted.ok, st)
-                        }
-                    }
+                    }))
                 }
+                _ => None,
+            };
+            if !matches!(call, Reply::Final) {
+                // The next model call, and the fetch if it goes out.
+                let sessions = if matches!(allowed, Some(Ok(_))) { 2 } else { 1 };
+                match ensure_room(&steps, cap, notarised + sessions, policy.max_steps) {
+                    Err(e) if self.committed.is_some() => {
+                        void = Some(format!("{e:#}"));
+                        break;
+                    }
+                    room => room?,
+                }
+            }
+            let (kind_label, result_text, ok, step): CallDone = match call {
+                Reply::Final => break,
+                Reply::Fetch(fc, v) => match allowed.expect("planned above") {
+                    Err((u, err)) => {
+                        info!("  [{index}] fetch {} refused: {err}", fc.url);
+                        let mut st = refused_fetch(index, u.as_ref(), &fc.url, err);
+                        st.record = json!({"request": v});
+                        ("fetch", err.to_string(), false, st)
+                    }
+                    Ok(mut u) => {
+                        if let Some(HostAttack::FetchUrl(au)) = &attack {
+                            u = parse_https_url(au).context("attack url")?;
+                            warn!(
+                                "  [{index}] simulated attack: fetching {au} instead of {}",
+                                fc.url
+                            );
+                            attack = None;
+                        }
+                        let n = notarised;
+                        let out = x.slot_dir.join(step_file(n));
+                        let nc = self.step_notary(&x, n, prev_att, policy.max_response_bytes)?;
+                        let connect = self.fetch_connect(&u)?;
+                        info!("  [{index}] notarised fetch {} (step {n})", fc.url);
+                        let fo = notarised_get(
+                            &nc,
+                            &u,
+                            &fc.extract.extractor(),
+                            policy.max_result_bytes as usize,
+                            policy.disclose == FetchDisclose::Full,
+                            &out,
+                            &x.slot_dir.join(full_step_file(n)),
+                            connect.as_ref().map(|(h, p)| (h.as_str(), *p)),
+                        )
+                        .await
+                        .with_context(|| format!("notarised fetch of {} (step {n})", fc.url))?;
+                        let mut fo = fo;
+                        if let Some(HostAttack::FetchResult(t)) = &attack {
+                            warn!(
+                                "  [{index}] simulated attack: result {:?} replaced by {t:?}",
+                                fo.extracted.text
+                            );
+                            fo.extracted.text = t.clone();
+                            attack = None;
+                        }
+                        let sum = inspect_presentation(&out)
+                            .with_context(|| format!("checking {}", out.display()))?;
+                        problems.extend(self.step_problems(&x, &sum, n, &prev_att, &u.host));
+                        if sum.attestation_hash != fo.attestation_hash {
+                            problems.push(format!("notary step {n}: attestation hash mismatch"));
+                        }
+                        prev_att = fo.attestation_hash;
+                        notarised += 1;
+                        presentations.push(out);
+                        info!(
+                            "  [{index}] {}: {} ({} ms, {} response bytes)",
+                            if fo.extracted.ok { "ok" } else { "error" },
+                            fo.extracted.text.chars().take(80).collect::<String>(),
+                            fo.session_ms,
+                            fo.response_len
+                        );
+                        let st = LoopStep {
+                            index,
+                            kind: KIND_FETCH,
+                            name: u.host.clone(),
+                            ok: fo.extracted.ok,
+                            result: Some(fo.extracted.text.clone()),
+                            tool_id: tool_id(&u.host),
+                            input_hash: keccak256(&fo.request),
+                            output_hash: keccak256(fo.extracted.text.as_bytes()),
+                            notary_step: Some(n),
+                            record: json!({
+                                "request": v,
+                                "presentation": step_file(n),
+                                "responseBytes": fo.response_len,
+                                "ms": fo.session_ms,
+                            }),
+                        };
+                        ("fetch", fo.extracted.text, fo.extracted.ok, st)
+                    }
+                },
                 Reply::Tool(tc, v) => {
-                    ensure_room(&steps, cap, notarised + 1, policy.max_steps)?;
                     let tool = tools
                         .iter()
                         .find(|t| t.name() == tc.name)
@@ -1212,7 +1225,6 @@ impl Run<'_> {
             steps.push(step);
 
             // The next model call: the conversation so far + the result.
-            ensure_room(&steps, cap + 1, notarised + 1, policy.max_steps)?;
             let n = notarised;
             let index = x.prefix_steps + 1 + steps.len() as u32;
             let proofs = x.slot_dir.join(format!(".step-{n}"));
@@ -1490,9 +1502,8 @@ impl Run<'_> {
             });
             nc.guard_session = Some(g);
         }
-        if let Some(c) = &self.committed {
-            let label = self.own_label(x.ctx.slot)?;
-            nc.commit = Some(c.session(label, x.ctx.block.number, n, x.slot_dir));
+        if let (Some(c), Some(duty)) = (&self.committed, x.duty) {
+            nc.commit = Some(c.session(duty, n, x.slot_dir));
         }
         Ok(nc)
     }

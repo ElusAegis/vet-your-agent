@@ -2,16 +2,20 @@
 # Local end-to-end run of commit-first sessions (guard docs/SESSIONS.md, docs/guard-trading.md "Committed sessions")
 # against an UNMODIFIED TLSNotary notary (stock-notary/):
 #
-#   a JSON-RPC stub (stand-in account, provider pool, slot clock, verifier config, one compute tool), two guard-signers
-#   (threshold 2), stock-notary, the stand-in model server and guard-price-stub over HTTPS (throw-away CA).
+#   anvil with 12 s slots and stand-in contracts (scripts/committed-stub), drand-local with a round 1, 4, 7 and 10 s
+#   into each slot, stock-notary, the stand-in model server and guard-price-stub over HTTPS (throw-away CA).
 #
-#   slot 100: model -> fetch -> model -> fetch -> model -> compute (local) -> model -> guard block + memory
-#   slot 101: the same loop, but the model's guard block is no valid decision: the slot ends "void", exit code 0
-#   then:     slot 101 again is refused; with no duty in the pool nothing is opened
+#   slot 100: model -> fetch -> model -> fetch -> model -> compute (local) -> model -> guard block + memory; run REPEAT
+#             times (slots 100, 101, ...)
+#   then:     the same loop, but the model's guard block is no valid decision: the slot ends "void", exit code 0
+#   then:     maxSteps leaves no room for the model's second fetch: void too; its first commitment misses its slot
+#   then:     that slot again is refused; with no duty in the pool nothing is opened
+#   at last:  the times and misses of all commitments
 #
 #   scripts/e2e-committed.sh [BIN_DIR]      # default: target/release
+#   REPEAT=1 LEAD=3 (connect_lead_secs) BENCH=1 (only the first slots)
 #   STOCK_NOTARY_BIN: default stock-notary/target/release/stock-notary (cd stock-notary && cargo build --release)
-#   KEEP_E2E=1 keeps the work directory; needs python3, jq, openssl, curl
+#   KEEP_E2E=1 keeps the work directory; needs python3, jq, openssl, curl and Foundry (anvil, cast, forge)
 set -euo pipefail
 
 BIN_DIR="$(cd "${1:-target/release}" && pwd)"
@@ -21,9 +25,11 @@ WORK="$(mktemp -d)"
 MODEL_PORT="${MODEL_PORT:-3455}"
 DATA_PORT="${DATA_PORT:-7444}"
 NOTARY_PORT="${NOTARY_PORT:-7060}"
-SIGNER_PORT="${SIGNER_PORT:-7061}" # and the next one
+DRAND_PORT="${DRAND_PORT:-8082}"
 RPC_PORT="${RPC_PORT:-8548}"
-for t in python3 jq openssl curl; do command -v "$t" > /dev/null || { echo "needs $t"; exit 1; }; done
+LEAD="${LEAD:-3}"
+REPEAT="${REPEAT:-1}"
+for t in python3 jq openssl curl anvil cast forge; do command -v "$t" > /dev/null || { echo "needs $t"; exit 1; }; done
 [ -x "$STOCK_NOTARY_BIN" ] || { echo "no $STOCK_NOTARY_BIN: cd stock-notary && cargo build --release"; exit 1; }
 PIDS=()
 cleanup() {
@@ -42,7 +48,7 @@ wait_port() {
 }
 die() { echo "FAIL: $*" >&2; exit 1; }
 
-echo "=== setup: CA, model server, data stub (HTTPS), chain stub, stock notary, two signers"
+echo "=== setup: CA, model server, data stub (HTTPS), stock notary, anvil, drand"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -keyout ca.key -out ca.pem -days 2 -subj "/CN=VET e2e CA" \
   -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" 2>/dev/null
@@ -60,88 +66,46 @@ MODEL_SERVER_TLS_CERT=fullchain.pem MODEL_SERVER_TLS_KEY=server.key \
 "$BIN_DIR/guard-price-stub" --listen "127.0.0.1:$DATA_PORT" --usd 2500.12 --yes 0.62 \
   --tls-cert fullchain.pem --tls-key server.key > data-stub.log 2>&1 & PIDS+=($!)
 
-ACCOUNT=0x00000000000000000000000000000000000000a1
-POOL=0x00000000000000000000000000000000000000a2 # also the slot clock
-VERIFIER=0x00000000000000000000000000000000000000a3
-MATH=0x00000000000000000000000000000000000000a4
 DEX=0x00000000000000000000000000000000000000d1
 export GUARD_HOST_KEY=0x4848484848484848484848484848484848484848484848484848484848484848
-OPERATOR=1999bec693cfc3ffa9727070f9e2b8091ec563bf # its address
-WINDOW=600
-# chain.json: {slot, block, time, owed, planHash}. Selectors: cast sig.
-cat > chain.py <<'PY'
-import json, sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-port, operator, verifier, window = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
-word = lambda v: (v if isinstance(v, str) else format(v, "x")).rjust(64, "0")
-block_hash = lambda n: "0x" + word(format(0xB10C0000 + n, "x"))
-
-
-def call(data, c):
-    sel, args = data[2:10], data[10:]
-    due = [1, c["slot"], c["block"], c["time"], c["time"] + window] if c["owed"] else [0] * 5
-    words = {
-        "448bdfd7": [c["slot"]],  # nextSlot()
-        "79502c55": [0, 0, 0, verifier[2:]] + [0] * 8,  # config()
-        "0e68ec95": ["dead", c["planHash"][2:], 300, 1024, 0, 0, 0],  # TraceVerifier.config(address)
-        "f007a360": [0],  # memoryRoot(address)
-        "b228c8c1": [c["slot"], c["block"], c["time"]],  # clock(address)
-        "44c2a66e": due,  # dutyOf(address)
-        "636f35d3": [operator],  # operatorOf(address)
-        "2e405215": [0],  # pctChange(int256,int256): the mock model passes the same price twice
-    }.get(sel)
-    return None if words is None else "0x" + "".join(map(word, words))
-
-
-class Rpc(BaseHTTPRequestHandler):
-    def do_POST(self):
-        q = json.loads(self.rfile.read(int(self.headers["content-length"])))
-        c, m, p = json.load(open("chain.json")), q["method"], q["params"]
-        out = {"jsonrpc": "2.0", "id": q["id"]}
-        if m == "eth_call":
-            r = call(p[0].get("data") or p[0]["input"], c)
-        elif m == "eth_getBlockByNumber":
-            n = c["block"] if p[0] == "latest" else int(p[0], 16)
-            r = {"number": hex(n), "hash": block_hash(n), "timestamp": hex(c["time"])}
-        else:
-            r = {"eth_chainId": "0x7a69", "eth_blockNumber": hex(c["block"]), "eth_getCode": "0x", "eth_getLogs": []}.get(m)
-        out.update({"error": {"code": 3, "message": "execution reverted"}} if r is None else {"result": r})
-        body = json.dumps(out).encode()
-        self.send_response(200)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *a):
-        pass
-
-
-ThreadingHTTPServer(("127.0.0.1", port), Rpc).serve_forever()
-PY
-PLAN=0x00
-set_chain() { # SLOT OWED: the pool opened SLOT now
-  jq -n --argjson slot "$1" --argjson owed "$2" --argjson time "$(date +%s)" --arg plan "$PLAN" \
-    '{slot: $slot, block: (4000 + $slot), time: $time, owed: $owed, planHash: $plan}' > chain.new
-  mv chain.new chain.json
-}
-set_chain 100 true
+OPERATOR=0x1999bec693cfc3ffa9727070f9e2b8091ec563bf # its address
+DEPLOYER_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 # anvil's first
+WINDOW=900
 RPC="http://127.0.0.1:$RPC_PORT"
-python3 chain.py "$RPC_PORT" "$OPERATOR" "$VERIFIER" "$WINDOW" > chain.log 2>&1 & PIDS+=($!)
+# Blocks have the time of their slot, and are made up to a second after it starts, as on L1.
+anvil --port "$RPC_PORT" --block-time 12 --quiet > anvil.log 2>&1 & PIDS+=($!)
 wait_port "$RPC_PORT"
+cast rpc --rpc-url "$RPC" anvil_setBlockTimestampInterval 12 > /dev/null
+cast rpc --rpc-url "$RPC" anvil_setBalance "$OPERATOR" 0xde0b6b3a7640000 > /dev/null
+SLOT_GENESIS=$(cast block 0 -f timestamp --rpc-url "$RPC")
+DRAND_GENESIS=$((SLOT_GENESIS + 1 - 1200))
+"$BIN_DIR/drand-local" --listen "127.0.0.1:$DRAND_PORT" --period 3 --genesis "$DRAND_GENESIS" --write-info drand.json \
+  > drand.log 2>&1 & PIDS+=($!)
+wait_port "$DRAND_PORT"
+deploy() { # CONTRACT ARGS...
+  local name="$1"; shift
+  forge create --root "$WORK" --contracts "$WORK/contracts" --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" --broadcast \
+    --json "contracts/Stub.sol:$name" ${1:+--constructor-args "$@"} 2> forge.log | jq -r .deployedTo
+}
+mkdir contracts && cp "$REPO/scripts/committed-stub/Stub.sol" contracts/
+POOL=$(deploy PoolStub) || { cat forge.log; die "deploying the pool stub"; }
+SESSION_LOG=$(deploy SessionLogStub "$POOL" "$DRAND_GENESIS" 3) || { cat forge.log; die "deploying the session log stub"; }
+ACCOUNT=$POOL VERIFIER=$POOL MATH=$POOL # one contract plays them all
+PLAN=0x$(printf '%064d' 0)
+open_slot() { # SLOT: the pool asks for it; sets SLOT_DIR
+  local receipt
+  receipt=$(cast send --json --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$POOL" 'open(uint64,uint64,address,bytes32)' \
+    "$1" "$WINDOW" "$OPERATOR" "$PLAN")
+  SLOT_DIR="out/slot-$1-block-$(($(jq -r .blockNumber <<< "$receipt")))"
+}
 
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp256k1 -out notary.key 2>/dev/null
 NOTARY_PUB="0x$(openssl ec -in notary.key -pubout -conv_form compressed -outform DER 2>/dev/null | tail -c 33 | od -An -v -tx1 | tr -d ' \n')"
 "$STOCK_NOTARY_BIN" --listen "127.0.0.1:$NOTARY_PORT" --signing-key notary.key > notary.log 2>&1 & PIDS+=($!)
-for i in 0 1; do
-  GUARD_SIGNER_KEY="0x$(openssl rand -hex 32)" "$BIN_DIR/guard-signer" --listen "127.0.0.1:$((SIGNER_PORT + i))" \
-    --log "signer-$i.jsonl" --rpc "$RPC" --chain-id 31337 --pool "$POOL" > "signer-$i.log" 2>&1 & PIDS+=($!)
-done
-for p in "$MODEL_PORT" "$DATA_PORT" "$NOTARY_PORT" "$SIGNER_PORT" "$((SIGNER_PORT + 1))"; do wait_port "$p"; done
+for p in "$MODEL_PORT" "$DATA_PORT" "$NOTARY_PORT"; do wait_port "$p"; done
 
-configure() { # NAME CANDIDATE-JSON -> NAME.txt, NAME.aid.json, NAME.toml
-  sed -e "s/@MAX_STEPS@/8/; s/@MAX_FETCHES@/3/; s/@DATA_HOST@/localhost:$DATA_PORT/; s/@MEMORY_BYTES@/1024/" \
+configure() { # NAME CANDIDATE-JSON MAX-STEPS -> NAME.txt, NAME.aid.json, NAME.toml
+  sed -e "s/@MAX_STEPS@/$3/; s/@MAX_FETCHES@/3/; s/@DATA_HOST@/localhost:$DATA_PORT/; s/@MEMORY_BYTES@/1024/" \
     -e "s|^CANDIDATE buy .*|CANDIDATE buy $2|; s/@BUY_USDC@/25/" -e '/^GUARD-TOOL sma /d' \
     "$REPO/agent/guard/system-prompt.zk.txt" > "$1.txt"
   cat > "$1.aid.json" <<JSON
@@ -150,13 +114,13 @@ configure() { # NAME CANDIDATE-JSON -> NAME.txt, NAME.aid.json, NAME.toml
  "systemPromptSha256":"0x$(sha256sum "$1.txt" | cut -d' ' -f1)",
  "tools":[{"name":"pct_change","kind":"compute","target":"$MATH","signature":"pctChange(int256,int256)","selector":"0x2e405215"}],
  "notaryKeys":["$NOTARY_PUB"],
- "freshness":{"maxStalenessSecs":120,"maxDecisionAgeSecs":$WINDOW},
+ "freshness":{"maxStalenessSecs":$WINDOW,"maxDecisionAgeSecs":$WINDOW},
  "actions":{"targets":["$DEX"],"calls":[{"target":"$DEX","selector":"0xfe029156"}]},
  "trace":{"version":"guard.trace.v1","memory":{"maxBytes":1024},"hostText":"none",
    "context":{"step":"clock","blockWord":1,"timeWord":2},"steps":[
    {"name":"clock","kind":"chain.read","target":"$POOL","data":"0xb228c8c1<account>","toleranceBps":0,
     "words":[{"index":0,"format":"uint"},{"index":1,"format":"uint"},{"index":2,"format":"uint"}]}]},
- "fetch":{"allow":["localhost:$DATA_PORT"],"maxFetchesPerSlot":3,"maxSteps":8,"maxResponseBytes":4096,"extract":["json","text"],"disclose":"full"}}
+ "fetch":{"allow":["localhost:$DATA_PORT"],"maxFetchesPerSlot":3,"maxSteps":$3,"maxResponseBytes":4096,"extract":["json","text"],"disclose":"full"}}
 JSON
   cat > "$1.toml" <<TOML
 mode = "guard"
@@ -201,59 +165,109 @@ rpc_url = "$RPC"
 trace_verifier = "$VERIFIER"
 out_dir = "out"
 sessions = "committed"
-signers = ["http://127.0.0.1:$SIGNER_PORT", "http://127.0.0.1:$((SIGNER_PORT + 1))"]
-threshold = 2
 pool = "$POOL"
+session_log = "$SESSION_LOG"
+drand_url = "http://127.0.0.1:$DRAND_PORT"
+drand_chain_hash = "$(jq -r .hash drand.json)"
+slot_genesis = $SLOT_GENESIS
+connect_lead_secs = $LEAD
 TOML
 }
 W() { printf '%064x' "$1"; }
 SWAP="0xfe029156$(W 0xc1)$(W 0xe1)$(W 25000000)$(W 1)" # swap(USDC, WETH, 25 USDC, minOut 1)
-configure good "{\"intent\":{\"data\":\"$SWAP\",\"gasLimit\":200000,\"target\":\"$DEX\",\"value\":\"0\"}}"
-configure void '{"intent":{"target":"the exchange"}}'
-"$BIN_DIR/agent" --config good.toml --print-plan 2> print-plan.err | sed -n '/^{/,$p' > plan.json || { cat print-plan.err; die "print-plan"; }
-PLAN=$(jq -r .planHash plan.json)
+configure good "{\"intent\":{\"data\":\"$SWAP\",\"gasLimit\":200000,\"target\":\"$DEX\",\"value\":\"0\"}}" 8
+configure void '{"intent":{"target":"the exchange"}}' 8
+configure short '{"intent":{"target":"the exchange"}}' 4
+open_slot 99 # a duty to plan with
+plan_hash() { # CONFIG -> PLAN
+  "$BIN_DIR/agent" --config "$1.toml" --allow-test-beacon --print-plan 2> print-plan.err | sed -n '/^{/,$p' > plan.json \
+    || { cat print-plan.err; die "print-plan"; }
+  PLAN=$(jq -r .planHash plan.json)
+}
 
 run_slot() { # SLOT CONFIG
   local t0 r=0; t0=$(date +%s%N)
-  RUST_LOG=info timeout 600 "$BIN_DIR/agent" --config "$2.toml" --slot "$1" > "agent-$1.log" 2>&1 || r=$?
-  [ "$r" = 0 ] || { tail -40 "agent-$1.log"; tail -5 notary.log signer-0.log; die "agent slot $1: exit $r"; }
+  RUST_LOG=info timeout 900 "$BIN_DIR/agent" --config "$2.toml" --allow-test-beacon --slot "$1" > "agent-$1.log" 2>&1 || r=$?
+  [ "$r" = 0 ] || { tail -40 "agent-$1.log"; tail -5 notary.log; die "agent slot $1: exit $r"; }
   echo "    agent run: $(( ($(date +%s%N) - t0) / 1000000 )) ms"
-  grep -oE "(TLS handshake with the server|first request byte).*" "agent-$1.log" | sed 's/^/      /'
 }
-check_slot() { # SLOT VOID: bundle, manifest, presentations and commitments of notary steps 0..4
-  local d="out/slot-$1-block-$((4000 + $1))" s
-  jq -e --argjson v "$2" '.void == $v and (.loop | length) == 7' "$d/trace-bundle.json" > /dev/null || die "slot $1 bundle"
-  jq -e --argjson v "$2" '.void == $v and .accepted and (.envelope == null) == $v' "$d/manifest.json" > /dev/null \
-    || { jq '.accepted, .problems, .envelope' "$d/manifest.json"; die "slot $1 manifest"; }
-  [ "$(jq -r '[.loop[].kind] | join(",")' "$d/trace-bundle.json")" = model,fetch,model,fetch,model,compute,model ] || die "loop"
-  for s in 0 1 2 3 4 5; do
-    [ -s "$d/step-$s.presentation.tlsn" ] || die "slot $1: no presentation of step $s"
-    jq -e --argjson s "$s" --argjson slot "$1" '.step == $s and .slot == $slot and (.signatures | length) == 262' \
-      "$d/commitment-$s.json" > /dev/null || die "slot $1: commitment of step $s"
+check_slot() { # VOID LOOP: bundle, manifest, presentations and commitments of SLOT_DIR
+  local d="$SLOT_DIR" s=0 kind
+  jq -e --argjson v "$1" '.void == $v' "$d/trace-bundle.json" > /dev/null || die "$d: bundle"
+  jq -e --argjson v "$1" '.void == $v and .accepted and (.envelope == null) == $v' "$d/manifest.json" > /dev/null \
+    || { jq '.accepted, .problems, .envelope' "$d/manifest.json"; die "$d: manifest"; }
+  [ "$(jq -r '[.loop[].kind] | join(",")' "$d/trace-bundle.json")" = "$2" ] || die "$d: loop"
+  for kind in ${2//,/ }; do
+    [ "$kind" != compute ] || continue
+    [ -s "$d/step-$s.presentation.tlsn" ] || die "$d: no presentation of step $s"
+    # The first commitment on chain, and the round, are those of the files.
+    jq -r '.account, .question, .step, .commitment, .drandRound' "$d/commitment-$s.json" > c.txt
+    { read -r account; read -r question; read -r step; read -r c; read -r round; } < c.txt
+    [ "$step" = "$s" ] || die "$d: step $s"
+    [ "$(cast call --rpc-url "$RPC" "$SESSION_LOG" 'commitments(address,uint256,uint32)(bytes32,uint64)' \
+      "$account" "$question" "$s" | cut -d' ' -f1 | xargs)" = "$c $round" ] || die "$d: commitment of step $s"
+    jq -e --argjson r "$round" '.round == $r and (.sigG1 | length) == 258' "$d/drand-$s.json" > /dev/null || die "$d: drand $s"
+    s=$((s + 1))
   done
+  [ ! -e "$d/commitment-$s.json" ] || die "$d: more than $s steps"
 }
+report() { # the commitments of all slots
+  python3 - "$LEAD" <<'PY'
+import glob, json, statistics, sys
 
-echo "=== slot 100: 6 notarised steps, each committed first"
-set_chain 100 true
-run_slot 100 good
-check_slot 100 false
+rows = [json.load(open(f)) for f in sorted(glob.glob("out/slot-*/commitment-*[0-9].json")) if ".try-" not in f]
+keys = ["mpcSetup", "handshake", "connectToCommitment", "connectToDrand", "connectToRequest", "idle"]
+print("    slotTime    step " + " ".join(f"{k:>20}" for k in keys) + "  misses     gas")
+for r in rows:
+    print(f"    {r['slotTime']} {r['step']:>5} " + " ".join(f"{r['timings'][k]:>20}" for k in keys), f"{r['misses']:>7} {r['gasUsed']:>7}")
+for name, f in [("median", statistics.median), ("max", max)]:
+    print(f"    {name:>16} " + " ".join(f"{f([r['timings'][k] for r in rows]):>20.0f}" for k in keys))
+misses = sum(r["misses"] for r in rows)
+print(f"    connect_lead_secs {sys.argv[1]}: {len(rows)} commitments, {misses} misses in {len(rows) + misses} tries (times in ms)")
+PY
+}
+phase() { # how long after the start of its slot the next block is there
+  local n; n=$(cast block-number --rpc-url "$RPC")
+  while [ "$(cast block-number --rpc-url "$RPC")" = "$n" ]; do sleep 0.02; done
+  echo "    block of slot $(cast block latest -f timestamp --rpc-url "$RPC") seen at $(date +%s.%3N)"
+}
+FULL=model,fetch,model,fetch,model,compute,model
 
-echo "=== slot 101: the final reply is no valid decision: void"
-set_chain 101 true
-run_slot 101 void
-check_slot 101 true
+echo "=== $REPEAT slot(s) from 100: 6 notarised steps each, connect_lead_secs $LEAD"
+phase
+plan_hash good
+for ((i = 0; i < REPEAT; i++)); do
+  open_slot $((100 + i))
+  run_slot $((100 + i)) good
+  check_slot false $FULL
+done
+phase
+if [ "${BENCH:-0}" = 1 ]; then report; exit 0; fi
 
-echo "=== refused: slot 101 again; a slot without a duty"
-if timeout 60 "$BIN_DIR/agent" --config void.toml --slot 101 --force > again.log 2>&1; then die "slot 101 ran twice"; fi
+echo "=== the final reply is no valid decision: void"
+open_slot 201
+run_slot 201 void
+check_slot true $FULL
+
+echo "=== no room for the second fetch within maxSteps: void; the first commitment misses its slot"
+plan_hash short
+open_slot 202
+( # once the first commitment is about to be sent: a block that is too expensive for it
+  until [ -e "$SLOT_DIR/commitment-0.try-0.json" ]; do sleep 0.05; done
+  cast rpc --rpc-url "$RPC" anvil_setNextBlockBaseFeePerGas 0x174876e800
+) > /dev/null &
+run_slot 202 short
+[ "$(jq .misses "$SLOT_DIR/commitment-0.json")" = 1 ] || die "slot 202: expected one miss at step 0"
+check_slot true model,fetch,model
+grep -q "no room left" agent-202.log || die "slot 202 is void for another reason"
+
+echo "=== refused: that slot again; a slot without a duty"
+if timeout 60 "$BIN_DIR/agent" --config short.toml --allow-test-beacon --slot 202 --force > again.log 2>&1; then die "slot 202 ran twice"; fi
 grep -q "cannot run again" again.log || { tail again.log; die "expected the refusal of --force"; }
 issued=$(grep -c "attestation issued" notary.log)
-set_chain 102 false
-if timeout 60 "$BIN_DIR/agent" --config good.toml --slot 102 > none.log 2>&1; then die "a slot ran without a duty"; fi
+cast send --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$POOL" 'close()' > /dev/null
+if timeout 60 "$BIN_DIR/agent" --config good.toml --allow-test-beacon --slot 203 > none.log 2>&1; then die "a slot ran without a duty"; fi
 grep -q "owes no answer" none.log || { tail none.log; die "expected: no duty"; }
 [ "$(grep -c "attestation issued" notary.log)" = "$issued" ] || die "a session was opened without a duty"
-for i in 0 1; do
-  curl -sf "http://127.0.0.1:$((SIGNER_PORT + i))/commitments" > "c$i.json"
-  [ "$(jq length "c$i.json")" = "$(wc -l < "signer-$i.jsonl")" ] || die "signer $i: /commitments and its log differ"
-done
-echo "    $issued attestations by the stock notary, $(jq length c0.json) commitments per signer"
+report
 echo "=== all committed-session cases passed"

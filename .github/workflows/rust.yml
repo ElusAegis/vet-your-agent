@@ -87,5 +87,7 @@ jobs:
       - name: Build the unmodified TLSNotary notary
         run: cargo build --release --locked --manifest-path stock-notary/Cargo.toml
 
+      - uses: foundry-rs/foundry-toolchain@v1
+
       - name: Run e2e of committed sessions
         run: scripts/e2e-committed.sh target/release

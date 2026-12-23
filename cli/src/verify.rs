@@ -1,4 +1,5 @@
 use crate::config::VerifyConfig;
+use crate::tlsn::commit::Handshake;
 use crate::tlsn::session_label::{self, SessionExtension};
 use anyhow::{Context, Result};
 use dialoguer::console::style;
@@ -156,8 +157,8 @@ pub struct PresentationSummary {
     /// (`CertBindingV1_2`), verified by tlsn-attestation; None without an
     /// identity proof.
     pub client_random: Option<[u8; 32]>,
-    /// The server's ephemeral key in the same proof (`0x04 || x || y`).
-    pub server_key: Option<[u8; 65]>,
+    /// Both randoms and the server's ephemeral key in the same proof.
+    pub handshake: Option<Handshake>,
     /// Session label v1.5: decoded `guard.step.v1` extensions (none at step 0).
     pub guard_steps: Vec<session_label::StepExtension>,
     /// `keccak256(BCS(header))` of the attestation (the next step's
@@ -184,10 +185,22 @@ pub fn presentation_client_random(presentation: &Presentation) -> Result<Option<
     binding_bytes(presentation, &["client_random"])
 }
 
-/// The server's ephemeral key in the same proof, as in the TLS
-/// ServerKeyExchange (`0x04 || x || y`). The same condition holds.
-pub fn presentation_server_key(presentation: &Presentation) -> Result<Option<[u8; 65]>> {
-    binding_bytes(presentation, &["server_ephemeral_key", "key"])
+/// Both randoms and the server's ephemeral key in the same proof. The same
+/// condition holds.
+fn presentation_handshake(presentation: &Presentation) -> Result<Option<Handshake>> {
+    let values = (
+        binding_bytes(presentation, &["client_random"])?,
+        binding_bytes(presentation, &["server_random"])?,
+        binding_bytes(presentation, &["server_ephemeral_key", "key"])?,
+    );
+    Ok(match values {
+        (Some(client_random), Some(server_random), Some(server_key)) => Some(Handshake {
+            client_random,
+            server_random,
+            server_key,
+        }),
+        _ => None,
+    })
 }
 
 fn binding_bytes<const N: usize>(
@@ -225,7 +238,7 @@ pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummar
         serde_json::from_str(&text).context("decoding presentation")?;
     let notary_key = presentation.verifying_key().data.clone();
     let client_random = presentation_client_random(&presentation)?;
-    let server_key = presentation_server_key(&presentation)?;
+    let handshake = presentation_handshake(&presentation)?;
     let attestation_hash = session_label::presentation_attestation_hash(
         &serde_json::to_value(&presentation).context("serialising presentation")?,
     )?;
@@ -263,7 +276,7 @@ pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummar
             .map(|e| session_label::StepExtension::abi_decode(&e.value))
             .collect::<Result<_>>()?,
         client_random,
-        server_key,
+        handshake,
         attestation_hash,
     })
 }

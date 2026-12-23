@@ -192,11 +192,12 @@ async fn notarise_with(
         let CertBinding::V1_2(b) = tls_transcript.certificate_binding() else {
             anyhow::bail!("a committed session needs a TLS 1.2 certificate binding");
         };
+        let h = &c.handshake;
         anyhow::ensure!(
-            b.server_ephemeral_key.key == c.server_key,
-            "the TLS session used server key {}, but the signers signed {}",
-            hex0x(&b.server_ephemeral_key.key),
-            hex0x(&c.server_key)
+            b.client_random == h.client_random
+                && b.server_random == h.server_random
+                && b.server_ephemeral_key.key == h.server_key,
+            "the TLS session is not the one that was committed to"
         );
     }
     prover.close().await?;
