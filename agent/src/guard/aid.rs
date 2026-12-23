@@ -108,6 +108,26 @@ pub struct AidModel {
     pub temperature: serde_json::Number,
     /// Sent as `max_tokens`.
     pub max_tokens: u32,
+    /// How many request bytes a slot proof hides: the API key's.
+    pub auth_header_value_length: Option<u32>,
+}
+
+impl AidModel {
+    /// Refuses a key that no slot proof can hide. A provider must know this
+    /// before it joins: without a proof it loses its stake.
+    pub fn check_key(&self, key: &str) -> Result<()> {
+        // Other APIs put a word before the key.
+        let pinned = self
+            .auth_header_value_length
+            .filter(|_| self.path == "/v1/messages");
+        ensure!(
+            pinned.is_none_or(|n| n as usize == key.len()),
+            "MODEL_API_KEY has {} characters, but the AID works only with keys of {} (model.authHeaderValueLength)",
+            key.len(),
+            pinned.unwrap_or_default()
+        );
+        Ok(())
+    }
 }
 
 /// Freshness bounds (spec v1.1 rule 5), relative to the committed block's
@@ -552,6 +572,19 @@ mod tests {
         let mut bad = v;
         bad["fetch"]["maxSteps"] = 17.into();
         assert!(Aid::parse(&bad.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_key_must_have_the_pinned_length() {
+        let mut model: AidModel = serde_json::from_value(serde_json::json!({
+            "server": "s", "path": "/v1/messages", "model": "m", "temperature": 0,
+            "maxTokens": 1, "authHeaderValueLength": 3,
+        }))
+        .unwrap();
+        model.check_key("key").unwrap();
+        assert!(model.check_key("long key").is_err());
+        model.auth_header_value_length = None;
+        model.check_key("long key").unwrap();
     }
 
     #[test]

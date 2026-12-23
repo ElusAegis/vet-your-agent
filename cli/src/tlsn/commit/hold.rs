@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
 /// Room for the reply. Heads with a content security policy pass 1 KB.
-pub const MAX_REPLY: usize = 2048;
+pub const MAX_REPLY: usize = 4096;
 
 /// The hold request that goes before `next`, with or without its value.
 pub fn request(next: &[u8]) -> Result<Vec<u8>> {

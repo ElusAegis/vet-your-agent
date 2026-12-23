@@ -229,7 +229,8 @@ fn trace_setup(
 }
 
 /// `--print-plan`: the AID trace plan for `[guard] account` as JSON (plan
-/// hash for `TraceVerifier.configure`, toolIds, step inputs).
+/// hash for `TraceVerifier.configure`, toolIds, step inputs). With
+/// `MODEL_API_KEY` set it also checks that the AID allows a key of its length.
 pub fn print_plan(s: &Settings) -> Result<()> {
     let aid = Aid::load(required(&s.guard.aid, "aid")?)?;
     let t = aid
@@ -237,6 +238,9 @@ pub fn print_plan(s: &Settings) -> Result<()> {
         .trace
         .as_ref()
         .context("the AID has no trace section")?;
+    if let Ok(key) = std::env::var("MODEL_API_KEY") {
+        aid.doc.model.check_key(&key)?;
+    }
     let account = Address::parse(required(&s.guard.account, "account")?)?;
     let mut d = t.plan(&account).context("aid.trace")?.describe(&account);
     d["aidHash"] = json!(aid.hash_hex());
@@ -592,6 +596,7 @@ impl Run<'_> {
         let s = self.s;
         let aid_model = &self.aid.doc.model;
         let api_key = std::env::var("MODEL_API_KEY").context("MODEL_API_KEY not set")?;
+        aid_model.check_key(&api_key)?;
         let provider = ai_passport::ApiProvider::builder()
             .kind(&s.model_provider)?
             .domain(s.api_domain.clone())
@@ -1094,7 +1099,12 @@ impl Run<'_> {
                     looped.as_ref().map_or(&p.trace_head, |(_, root)| root),
                     &p.mem_root_prev,
                     memory,
-                    p.max_memory_bytes,
+                    // The slot program knows only the fixed limit. The contract drops a note over
+                    // the account's own limit, and the answer still counts.
+                    match self.committed {
+                        Some(_) => trace::MAX_MEMORY_BYTES,
+                        None => p.max_memory_bytes,
+                    },
                 )
             })
         };

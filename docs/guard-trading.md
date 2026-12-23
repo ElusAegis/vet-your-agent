@@ -928,7 +928,7 @@ Each step leaves in the slot directory:
 The next commitment comes two or three slots after the last one (one or two
 with `drand`), and one more without `beacon_url`; `maxStalenessSecs` and
 `maxDecisionAgeSecs` must cover that for `maxSteps` steps. The notary's limit on
-received bytes must leave 2 KB for the reply to the hold request. With `drand`
+received bytes must leave 4 KB for the reply to the hold request. With `drand`
 the server waits about 10 s for the request (with a lead of 3 s), without a hold
 request; api.anthropic.com gives up after 15 s.
 
