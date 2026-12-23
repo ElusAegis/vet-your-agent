@@ -18,6 +18,8 @@
 //! - `candidate:<id>`: the candidate with that id, else no action
 //! - `arbiter`: fetches the evidence of an escrow dispute and rules (see
 //!   [`arbiter_reply`]); candidates `payee` and `payer`
+//! - `dao`: the same evidence rules for a yes/no question of a DAO (guard
+//!   `docs/SESSIONS.md`); answers `yes`, `no` and `unclear`
 //!
 //! `CANDIDATE` lines are read from the user message and from the system prompt
 //! (an AID with `trace.hostText = "none"` lists its actions there). Such a
@@ -170,6 +172,7 @@ pub enum GuardPolicy {
     NoAction,
     Candidate(String),
     Arbiter,
+    Dao,
 }
 
 impl GuardPolicy {
@@ -179,12 +182,13 @@ impl GuardPolicy {
             "" | "first" | "first-candidate" => Self::FirstCandidate,
             "no-action" | "noaction" | "none" => Self::NoAction,
             "arbiter" => Self::Arbiter,
+            "dao" => Self::Dao,
             _ => match s.split_once(':') {
                 Some((k, id)) if k.eq_ignore_ascii_case("candidate") && !id.is_empty() => {
                     Self::Candidate(id.to_string())
                 }
                 _ => anyhow::bail!(
-                    "invalid MODEL_SERVER_GUARD_POLICY '{s}'; expected first-candidate, no-action, arbiter or candidate:<id>"
+                    "invalid MODEL_SERVER_GUARD_POLICY '{s}'; expected first-candidate, no-action, arbiter, dao or candidate:<id>"
                 ),
             },
         })
@@ -318,7 +322,10 @@ pub fn guard_reply(system: &str, conv: &[String], policy: &GuardPolicy) -> Strin
     // An agent whose actions are in its system prompt gets no menu and no memory.
     let pinned = candidates(system);
     match policy {
-        GuardPolicy::Arbiter => arbiter_reply(conv, &pinned_rulings(system)),
+        GuardPolicy::Arbiter => {
+            arbiter_reply(conv, &pinned_blocks(system, "To rule for the "), &DISPUTE)
+        }
+        GuardPolicy::Dao => arbiter_reply(conv, &pinned_blocks(system, "To answer "), &QUESTION),
         // No host text (and a ZK slot proof): the fetch policy, tools and
         // actions are all in the pinned prompt.
         _ if !pinned.is_empty() => match (
@@ -347,7 +354,7 @@ pub fn guard_reply_with(conv: &[String], policy: &GuardPolicy, env: &LoopEnv) ->
 
 fn pick_candidate(cands: &[(&str, &str)], policy: &GuardPolicy) -> String {
     let chosen = match policy {
-        GuardPolicy::NoAction | GuardPolicy::Arbiter => None,
+        GuardPolicy::NoAction | GuardPolicy::Arbiter | GuardPolicy::Dao => None,
         GuardPolicy::FirstCandidate => cands.first().copied(),
         GuardPolicy::Candidate(want) => cands.iter().copied().find(|(id, _)| id == want),
     };
@@ -543,7 +550,7 @@ fn traced_reply(
     let now: Option<f64> = price.and_then(|p| p.parse().ok());
     let prev = trace.previous_price();
     let (chosen, reason) = match policy {
-        GuardPolicy::NoAction | GuardPolicy::Arbiter => {
+        GuardPolicy::NoAction | GuardPolicy::Arbiter | GuardPolicy::Dao => {
             (None, "mock policy chose no action".to_string())
         }
         GuardPolicy::Candidate(want) => (
@@ -608,6 +615,29 @@ fn date_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
         .then_some(d)
 }
 
+/// The answers of an evidence policy: the terms hold, they do not, and nothing
+/// settles them (`None`: the reply is then no action); and the words before the
+/// date in the terms.
+struct Answers {
+    yes: &'static str,
+    no: &'static str,
+    unsettled: Option<&'static str>,
+    until: &'static str,
+}
+
+const DISPUTE: Answers = Answers {
+    yes: "payee",
+    no: "payer",
+    unsettled: None,
+    until: " by ",
+};
+const QUESTION: Answers = Answers {
+    yes: "yes",
+    no: "no",
+    unsettled: Some("unclear"),
+    until: " on or before ",
+};
+
 /// Stand-in arbitrator (trace v2, guard `docs/FETCH.md` section 4). Step
 /// `docket` gives the case id, the amount, the terms and the two agreed URLs.
 /// It fetches the release date from the first and the check state from the
@@ -616,7 +646,11 @@ fn date_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 /// the payer if either is shown to have failed, and no ruling otherwise (a
 /// failed fetch included). It reads nothing else in the evidence, so it says
 /// nothing about how a real model handles hostile text.
-fn arbiter_reply(conv: &[String], cands: &[(&str, &str)]) -> String {
+fn arbiter_reply(conv: &[String], cands: &[(&str, &str)], ids: &Answers) -> String {
+    let no_ruling = |why: &str| {
+        let unsettled = ids.unsettled.and_then(|id| ruling(cands, id, why));
+        unsettled.unwrap_or_else(|| no_ruling(why))
+    };
     let user_text = conv.first().map(String::as_str).unwrap_or_default();
     let docket = step_values(user_text, "docket").unwrap_or_default();
     let text: Vec<&str> = docket.iter().filter_map(Value::as_str).collect();
@@ -640,7 +674,7 @@ fn arbiter_reply(conv: &[String], cands: &[(&str, &str)]) -> String {
     }
     let on_time = a
         .and_then(|a| date_after(a, ""))
-        .zip(date_after(terms, " by "))
+        .zip(date_after(terms, ids.until))
         .map(|(published, due)| published <= due);
     let green = match b.map(|b| b.trim().trim_matches('"')) {
         Some("success") => Some(true),
@@ -652,26 +686,29 @@ fn arbiter_reply(conv: &[String], cands: &[(&str, &str)]) -> String {
         _ => None,
     };
     let (id, why) = match (on_time, green) {
-        (Some(false), _) => ("payer", "the release came after the deadline"),
-        (_, Some(false)) => ("payer", "the checks failed"),
-        (Some(true), Some(true)) => ("payee", "released on time with passing checks"),
+        (Some(false), _) => (ids.no, "the release came after the deadline"),
+        (_, Some(false)) => (ids.no, "the checks failed"),
+        (Some(true), Some(true)) => (ids.yes, "released on time with passing checks"),
         _ => return no_ruling("the evidence does not settle the terms"),
     };
-    match cands.iter().find(|(c, _)| *c == id) {
-        Some((_, json)) => format!("Mock ruling: {why}.\n\n```guard\n{json}\n```\n"),
-        None => no_ruling("the ruling is not among the allowed actions"),
-    }
+    ruling(cands, id, why)
+        .unwrap_or_else(|| no_ruling("the ruling is not among the allowed actions"))
 }
 
-/// `(id, json)` for each ruling of the arbitrator's prompt: a line `To rule for
-/// the <id>:`, then a code block with the JSON on one line.
-fn pinned_rulings(system: &str) -> Vec<(&str, &str)> {
+fn ruling(cands: &[(&str, &str)], id: &str, why: &str) -> Option<String> {
+    let (_, json) = cands.iter().find(|(c, _)| *c == id)?;
+    Some(format!("Mock ruling: {why}.\n\n```guard\n{json}\n```\n"))
+}
+
+/// `(id, json)` for each ruling or answer of the prompt: a line `<before><id>:`,
+/// then a code block with the JSON on one line.
+fn pinned_blocks<'a>(system: &'a str, before: &str) -> Vec<(&'a str, &'a str)> {
     let lines: Vec<&str> = system.lines().collect();
     lines
         .windows(3)
         .filter(|w| w[1] == "```guard")
         .filter_map(|w| {
-            let id = w[0].strip_prefix("To rule for the ")?.strip_suffix(':')?;
+            let id = w[0].strip_prefix(before)?.strip_suffix(':')?;
             Some((id, w[2]))
         })
         .collect()
@@ -855,6 +892,23 @@ mod tests {
         );
         let r = guard_reply(SYSTEM, &conv, &GuardPolicy::Arbiter);
         assert_eq!(block(&r)["noAction"], true);
+    }
+
+    #[test]
+    fn dao_answers_yes_no_or_unclear() {
+        let system = "Rules.\nTo answer yes:\n```guard\n{\"intent\":1}\n```\n\nTo answer no:\n```guard\n{\"intent\":2}\n```\n\nTo answer unclear:\n```guard\n{\"intent\":3}\n```\n";
+        let terms = "Was x 2.1.0 published on or before 2027-01-10 (/version/created_at), and does y serve 2.1.0 (/version)?";
+        let reply = |r: &[(&str, &str)]| {
+            let mut conv = dispute(r);
+            conv[0] = conv[0].replace("Ship v1.2.0, green, by 2027-01-10.", terms);
+            guard_reply(system, &conv, &GuardPolicy::Dao)
+        };
+        assert!(reply(&[]).contains(r#""json":"/version/created_at""#));
+        let version = ("ok", "\"2.1.0\"");
+        let answer = |a, b| block(&reply(&[a, b]))["intent"].clone();
+        assert_eq!(answer(("ok", "\"2027-01-10T14:00:00Z\""), version), 1);
+        assert_eq!(answer(("ok", "\"2027-01-11T14:00:00Z\""), version), 2);
+        assert_eq!(answer(("error", "404"), version), 3);
     }
 
     #[test]
