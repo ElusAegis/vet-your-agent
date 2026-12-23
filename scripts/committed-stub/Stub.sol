@@ -70,26 +70,39 @@ contract PoolStub {
 
 /// The commitment rules of `SessionLog` (section 3).
 contract SessionLogStub {
-    event Committed(address indexed account, uint256 indexed question, uint32 step, bytes32 c, uint64 round);
+    enum Random {
+        Unset,
+        Beacon,
+        BlockHash,
+        Drand
+    }
+
+    event Committed(
+        address indexed account, uint256 indexed question, uint32 step, bytes32 c, Random random, uint64 at
+    );
 
     error NotOperator();
     error NoDuty();
     error WrongSlot();
     error AlreadyCommitted();
+    error RandomUnavailable();
 
     PoolStub internal immutable pool;
     uint64 internal immutable genesis;
     uint64 internal immutable period;
+    Random internal immutable source;
 
     struct Commitment {
         bytes32 c;
-        uint64 round;
+        uint64 time;
+        uint64 at;
+        Random random;
     }
 
     mapping(address => mapping(uint256 => mapping(uint32 => Commitment))) public commitments;
 
-    constructor(PoolStub pool_, uint64 drandGenesis, uint64 drandPeriod) {
-        (pool, genesis, period) = (pool_, drandGenesis, drandPeriod);
+    constructor(PoolStub pool_, uint64 drandGenesis, uint64 drandPeriod, Random source_) {
+        (pool, genesis, period, source) = (pool_, drandGenesis, drandPeriod, source_);
     }
 
     function commit(address account, uint32 step, bytes32 c, uint64 slotTime) external {
@@ -100,7 +113,15 @@ contract SessionLogStub {
         if (commitments[account][question][step].c != 0) revert AlreadyCommitted();
         // The first round published at or after slotTime + 6.
         uint64 round = (slotTime + 6 - genesis + period - 1) / period + 1;
-        commitments[account][question][step] = Commitment(c, round);
-        emit Committed(account, question, step, c, round);
+        uint64 at = source == Random.Drand ? round : uint64(block.number);
+        commitments[account][question][step] = Commitment(c, slotTime, at, source);
+        emit Committed(account, question, step, c, source, at);
+    }
+
+    /// Not for drand. Anvil has no beacon chain: the root is a hash of the block hash.
+    function randomness(address account, uint256 question, uint32 step) external view returns (bytes32) {
+        bytes32 r = blockhash(commitments[account][question][step].at + 1);
+        if (r == 0 || source == Random.Drand) revert RandomUnavailable();
+        return source == Random.Beacon ? keccak256(abi.encode(r)) : r;
     }
 }

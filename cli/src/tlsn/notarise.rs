@@ -1,14 +1,16 @@
+use super::commit::hold::reply_end;
 use super::disclosure::{
     commit_selective, full_disclosure_ranges, parse_transcript, request_disclosure_ranges,
     Disclosure,
 };
 use super::session_label::{
-    eth_address, hex0x, SessionExtension, SessionStart, StepExtension, StepStart, EXTENSION_ID,
-    STEP_EXTENSION_ID,
+    attestation_hash, eth_address, hex0x, SessionExtension, SessionStart, StepExtension, StepStart,
+    EXTENSION_ID, STEP_EXTENSION_ID,
 };
 use super::setup::ProverSession;
 use anyhow::{anyhow, Context, Result};
 use futures::{AsyncReadExt, AsyncWriteExt};
+use serde_json::json;
 use tlsn::attestation::request::{Request as AttestationRequest, RequestConfig};
 use tlsn::attestation::{Attestation, CryptoProvider, Secrets};
 use tlsn::config::prove::ProveConfig;
@@ -75,6 +77,15 @@ async fn notarise_with(
         .run(async { Ok(prover_task.await.context("prover task panicked")??) })
         .await?;
 
+    if let Some(c) = &committed {
+        let received = prover.transcript().received();
+        let hold = c.session.hold.as_ref();
+        let hold = hold.map_or(Ok(0), |hold| reply_end(hold, received))?;
+        let bytes = received.len() - hold;
+        c.session
+            .event("reply", json!({"site": server_name, "bytes": bytes}));
+    }
+
     // HttpTranscript is !Send, so keep it out of scope across awaits.
     let transcript_commit = {
         let mut builder = TranscriptCommitConfig::builder(prover.transcript());
@@ -106,11 +117,11 @@ async fn notarise_with(
                 // model-call path parses (and so refuses) a malformed reply.
                 let (sent, recv) = match ranges {
                     Some(r) => r,
+                    None if committed.is_some() => {
+                        request_disclosure_ranges(prover.transcript(), auth_headers)?
+                    }
                     None => {
-                        let d = match &committed {
-                            Some(_) => request_disclosure_ranges(prover.transcript(), auth_headers),
-                            None => full_disclosure_ranges(prover.transcript(), auth_headers),
-                        }?;
+                        let d = full_disclosure_ranges(prover.transcript(), auth_headers)?;
                         (d.sent, d.recv)
                     }
                 };
@@ -266,6 +277,12 @@ async fn notarise_with(
     if let Some(start) = &session_start {
         check_session_start(&attestation, start)?;
         check_step(&attestation, step_start.as_ref())?;
+    }
+
+    if let Some(c) = &committed {
+        let hash = hex0x(&attestation_hash(&attestation)?);
+        c.session
+            .event("signed", json!({"data": {"attestation": hash}}));
     }
 
     debug!("Notarization complete!");

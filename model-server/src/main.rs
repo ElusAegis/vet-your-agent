@@ -20,7 +20,10 @@
 //!   with an empty `thinking` block, as models that think by default do
 //!
 //! Routes: `GET /v1/models`, `POST /v1/chat/completions` (OpenAI shape) and
-//! `POST /v1/messages` (Anthropic Messages shape; accepts `x-api-key`).
+//! `POST /v1/messages` (Anthropic Messages shape; accepts `x-api-key`), and
+//! `POST /v1/messages/count_tokens` for the hold request of a committed
+//! session. As api.anthropic.com, the server closes a connection that says
+//! nothing for 15 s after the TLS handshake, but not one that has had a reply.
 
 mod chunked;
 mod config;
@@ -37,7 +40,9 @@ use axum::http::Method;
 use axum::middleware::{from_fn_with_state, map_response};
 use axum::routing::{get, post};
 use axum::Router;
+use axum_server::tls_rustls::RustlsAcceptor;
 use std::sync::Arc;
+use std::time::Duration;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::info;
@@ -45,10 +50,13 @@ use tracing_subscriber::{fmt, EnvFilter};
 
 use chunked::send_chunked;
 use config::Config;
-use handlers::{chat_completions, list_models, messages, AppState};
+use handlers::{chat_completions, count_tokens, list_models, messages, AppState};
 use middleware::require_api_key;
-use tls::rustls_config_from_paths;
+use tls::{rustls_config_from_paths, CloseSilent};
 use types::demo_models;
+
+/// Of a new connection.
+const MAX_SILENCE: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -83,15 +91,17 @@ async fn main() -> Result<()> {
         .route("/v1/models", get(list_models))
         .with_state(state.clone());
 
-    // Chat completions route is protected by API key
-    let mut protected = Router::new()
+    let mut completions = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
-        .with_state(state.clone())
-        .route_layer(from_fn_with_state(config.clone(), require_api_key));
+        .with_state(state.clone());
     if config.chunked {
-        protected = protected.layer(map_response(send_chunked));
+        completions = completions.layer(map_response(send_chunked));
     }
+    // These routes are protected by API key
+    let protected = completions
+        .route("/v1/messages/count_tokens", post(count_tokens))
+        .route_layer(from_fn_with_state(config.clone(), require_api_key));
 
     let app = public
         .merge(protected)
@@ -101,7 +111,8 @@ async fn main() -> Result<()> {
     let tls = rustls_config_from_paths(&config.cert_path, &config.key_path).await?;
 
     info!("listening on https://{}", config.bind_addr);
-    axum_server::bind_rustls(config.bind_addr, tls)
+    axum_server::bind(config.bind_addr)
+        .acceptor(CloseSilent(RustlsAcceptor::new(tls), MAX_SILENCE))
         .serve(app.into_make_service())
         .await?;
 

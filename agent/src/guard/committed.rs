@@ -3,15 +3,18 @@
 //! sends the request; the notary is any TLSNotary notary, and no session is
 //! labelled. The slot is the account's duty in the provider pool.
 
+use super::aid::{AidCommitment, AID_VERSION_COMMITTED};
 use super::context::GuardContext;
 use super::fetchloop::http_body;
 use super::required;
 use super::DEFAULT_HOST_KEY_ENV;
 use crate::settings::Settings;
+use ai_passport::commit::events::EventLog;
+use ai_passport::commit::random::{connect_drand, BeaconNode, Random, Source};
 use ai_passport::commit::session::{
-    connect_drand, read_duty, read_operator, CommitSession, Committer, Duty, SlotClock,
+    read_duty, read_operator, CommitSession, Committer, Duty, SlotClock,
 };
-use ai_passport::commit::{evidence_file, remove_value, Evidence};
+use ai_passport::commit::{evidence_file, Evidence};
 use ai_passport::fetch::check_complete;
 use ai_passport::session_label::{hex0x, parse_address, ChainView, RpcChainView, SessionSigner};
 use ai_passport::PresentationSummary;
@@ -22,26 +25,31 @@ use std::sync::Arc;
 
 const DEFAULT_SLOT_SECS: u64 = 12;
 const DEFAULT_CONNECT_LEAD_SECS: u64 = 3;
+const DEFAULT_SETTLE_SECS: u64 = 4;
 const DEFAULT_MIN_PRIORITY_FEE_GWEI: u64 = 2;
-/// From a commitment to the attestation: the drand round, the reply and the
+/// From a commitment to the attestation: the random value, the reply and the
 /// notary's work.
-const STEP_SECS: u64 = 30;
+const STEP_SECS: u64 = 60;
 
 /// The `[guard]` settings of committed sessions.
 #[derive(Debug)]
 struct Options {
     pool: [u8; 20],
     session_log: [u8; 20],
-    drand_url: String,
-    drand_chain_hash: String,
+    rules: AidCommitment,
     clock: SlotClock,
     min_priority_fee: u64,
 }
 
 impl Options {
-    fn read(s: &Settings) -> Result<Option<Self>> {
+    /// `rules`: of the AID.
+    fn read(s: &Settings, rules: Option<AidCommitment>) -> Result<Option<Self>> {
         let g = &s.guard;
         if g.sessions.is_none() {
+            ensure!(
+                rules.is_none(),
+                "an AID with commitment needs [guard] sessions = \"committed\""
+            );
             ensure!(
                 g.pool.is_none() && g.session_log.is_none(),
                 "[guard] pool and session_log need sessions = \"committed\""
@@ -52,6 +60,9 @@ impl Options {
             !s.notary_session_label && s.client_acks.is_none(),
             "committed sessions run without a session label: remove [notary] session_label"
         );
+        let rules = rules.with_context(|| {
+            format!("committed sessions need a {AID_VERSION_COMMITTED} AID with commitment")
+        })?;
         let address = |v: &Option<String>, key: &'static str| {
             parse_address(required(v, key)?).with_context(|| format!("[guard] {key}"))
         };
@@ -59,6 +70,7 @@ impl Options {
             genesis: *required(&g.slot_genesis, "slot_genesis")?,
             slot_secs: g.slot_secs.unwrap_or(DEFAULT_SLOT_SECS),
             lead_secs: g.connect_lead_secs.unwrap_or(DEFAULT_CONNECT_LEAD_SECS),
+            settle_secs: g.settle_secs.unwrap_or(DEFAULT_SETTLE_SECS),
         };
         ensure!(
             (1..=clock.slot_secs).contains(&clock.lead_secs),
@@ -66,14 +78,23 @@ impl Options {
             clock.lead_secs,
             clock.slot_secs
         );
+        ensure!(
+            clock.settle_secs < clock.slot_secs,
+            "[guard] settle_secs = {} is not less than slot_secs = {}",
+            clock.settle_secs,
+            clock.slot_secs
+        );
+        if rules.random == Random::Drand {
+            required(&g.drand_url, "drand_url")?;
+            required(&g.drand_chain_hash, "drand_chain_hash")?;
+        }
         let gwei = g
             .min_priority_fee_gwei
             .unwrap_or(DEFAULT_MIN_PRIORITY_FEE_GWEI);
         Ok(Some(Self {
             pool: address(&g.pool, "pool")?,
             session_log: address(&g.session_log, "session_log")?,
-            drand_url: required(&g.drand_url, "drand_url")?.clone(),
-            drand_chain_hash: required(&g.drand_chain_hash, "drand_chain_hash")?.clone(),
+            rules,
             clock,
             min_priority_fee: gwei
                 .checked_mul(1_000_000_000)
@@ -84,23 +105,38 @@ impl Options {
 
 pub(super) struct Committed {
     pool: [u8; 20],
+    rules: AidCommitment,
     /// Kept free at the end of the window, for the proof.
     proving_secs: u64,
     pub committer: Arc<Committer>,
 }
 
 impl Committed {
-    pub async fn from_settings(s: &Settings) -> Result<Option<Self>> {
-        let Some(o) = Options::read(s)? else {
+    pub async fn from_settings(s: &Settings, rules: Option<AidCommitment>) -> Result<Option<Self>> {
+        let Some(o) = Options::read(s, rules)? else {
             return Ok(None);
         };
         let g = &s.guard;
+        let source = match o.rules.random {
+            Random::Beacon => {
+                let node = g.beacon_url.as_deref().map(BeaconNode::new);
+                Source::Beacon(node.transpose().context("[guard] beacon_url")?)
+            }
+            Random::Blockhash => Source::Blockhash,
+            Random::Drand => {
+                let url = required(&g.drand_url, "drand_url")?;
+                let hash = required(&g.drand_chain_hash, "drand_chain_hash")?;
+                let drand = connect_drand(url, hash, s.allow_test_beacon).await;
+                drand.context("[guard] drand_url")?
+            }
+        };
         let var = g.host_key_env.as_deref().unwrap_or(DEFAULT_HOST_KEY_ENV);
         let operator = SessionSigner::from_env(var)
             .context("committed sessions need the key of the account's operator")?;
         let account = required(&g.account, "account")?;
         Ok(Some(Self {
             pool: o.pool,
+            rules: o.rules,
             proving_secs: g.zk_proving_secs.unwrap_or(0),
             committer: Arc::new(Committer {
                 chain_id: *required(&g.chain_id, "chain_id")?,
@@ -108,11 +144,10 @@ impl Committed {
                 operator: Arc::new(operator),
                 session_log: o.session_log,
                 rpc: RpcChainView::new(required(&g.rpc_url, "rpc_url")?)?,
-                drand: connect_drand(&o.drand_url, &o.drand_chain_hash, s.allow_test_beacon)
-                    .await
-                    .context("[guard] drand_url")?,
+                source,
                 clock: o.clock,
                 min_priority_fee: o.min_priority_fee,
+                events: EventLog::new(g.event_log.clone()),
             }),
         }))
     }
@@ -142,14 +177,24 @@ impl Committed {
     }
 
     /// Notary step `step` of `duty`, run in `dir`.
-    pub fn session(&self, duty: &Duty, step: u32, dir: &Path) -> CommitSession {
-        CommitSession {
+    pub fn session(&self, duty: &Duty, step: u32, dir: &Path) -> Result<CommitSession> {
+        // As `SessionLog.commit` counts it.
+        let window_end = match step.checked_sub(1) {
+            None => duty.time + u64::from(self.rules.first_step_secs),
+            Some(previous) => {
+                let previous = Evidence::read(&dir.join(evidence_file(previous)))?;
+                previous.slot_time + u64::from(self.rules.step_secs)
+            }
+        };
+        let deadline = duty.deadline.saturating_sub(self.proving_secs + STEP_SECS);
+        Ok(CommitSession {
             committer: self.committer.clone(),
             question: duty.question,
             step,
-            last_slot_time: duty.deadline.saturating_sub(self.proving_secs + STEP_SECS),
+            last_slot_time: window_end.min(deadline),
             dir: dir.to_path_buf(),
-        }
+            hold: None,
+        })
     }
 }
 
@@ -171,27 +216,14 @@ pub(super) fn check_context(duty: &Duty, block: u64, not_before: u64, deadline: 
     Ok(())
 }
 
-/// Checks the commitment of notary step `n` and takes its value out of
-/// `sum.sent`, so that everything after sees the pinned request. Returns what
-/// an importer would refuse.
+/// Checks notary step `n` against its commitment and leaves the pinned
+/// request and its reply in `sum`, for everything after. Returns what an
+/// importer would refuse.
 pub(super) fn take_value(dir: &Path, n: u32, sum: &mut PresentationSummary) -> Vec<String> {
     let mut p = Vec::new();
-    let checked = Evidence::read(&dir.join(evidence_file(n))).and_then(|e| {
-        let attested = sum
-            .handshake
-            .context("no server identity in the presentation")?;
-        e.check(&attested)?;
-        remove_value(&sum.sent, &e.value)
-    });
-    match checked {
-        Ok(pinned) => {
-            // The API key, the only hidden range, comes before the value.
-            if let Some(last) = sum.sent_disclosed.last_mut() {
-                last.end = pinned.len();
-            }
-            sum.sent = pinned;
-        }
-        Err(e) => p.push(format!("notary step {n}: {e:#}")),
+    let evidence = Evidence::read(&dir.join(evidence_file(n)));
+    if let Err(e) = evidence.and_then(|e| e.take_out(sum)) {
+        p.push(format!("notary step {n}: {e:#}"));
     }
     if !sum.guard_sessions.is_empty() || !sum.guard_steps.is_empty() {
         p.push(format!("notary step {n}: unexpected GUARD extension"));
@@ -260,27 +292,41 @@ mod tests {
 
     #[test]
     fn settings_are_all_or_nothing() {
-        let read = |notary: &str, guard: &str| {
+        let rules = |random| {
+            serde_json::from_value(json!({
+                "type": "ethereum", "every": "step", "random": random, "firstStepSecs": 120, "stepSecs": 90,
+            }))
+            .unwrap()
+        };
+        let read_with = |rules, notary: &str, guard: &str| {
             let toml = format!("mode = \"guard\"\n[notary]\n{notary}\n[guard]\n{guard}");
             let file = crate::config::AgentConfig::parse(&toml).unwrap();
             let s = Settings::resolve(&Default::default(), &file, None).unwrap();
-            Options::read(&s)
+            Options::read(&s, rules)
         };
-        assert!(read("", "").unwrap().is_none());
+        let read = |notary: &str, guard: &str| read_with(Some(rules("drand")), notary, guard);
+        assert!(read_with(None, "", "").unwrap().is_none());
+        assert!(read("", "").is_err());
         let pool = format!("pool = \"0x{}\"", "a2".repeat(20));
-        assert!(read("", &pool).is_err());
+        assert!(read_with(None, "", &pool).is_err());
         let log = format!("session_log = \"0x{}\"", "a5".repeat(20));
         let lines = [
             "sessions = \"committed\"",
             &pool,
             &log,
+            "slot_genesis = 1606824023",
             "drand_url = \"https://api.drand.sh\"",
             "drand_chain_hash = \"52db\"",
-            "slot_genesis = 1606824023",
         ];
         let all = lines.join("\n");
         let o = read("", &all).unwrap().unwrap();
-        assert_eq!((o.clock.slot_secs, o.clock.lead_secs), (12, 3));
+        let c = o.clock;
+        assert_eq!((c.slot_secs, c.lead_secs, c.settle_secs), (12, 3, 4));
+        assert!(read_with(None, "", &all).is_err());
+        for random in ["beacon", "blockhash"] {
+            let without_drand = lines[..4].join("\n");
+            assert!(read_with(Some(rules(random)), "", &without_drand).is_ok());
+        }
         assert_eq!(o.min_priority_fee, 2_000_000_000);
         for left_out in 0..lines.len() {
             let mut some = lines.to_vec();
@@ -290,6 +336,7 @@ mod tests {
         for lead in [0, 13] {
             assert!(read("", &format!("{all}\nconnect_lead_secs = {lead}")).is_err());
         }
+        assert!(read("", &format!("{all}\nsettle_secs = 12")).is_err());
         assert!(read("session_label = true", &all).is_err());
     }
 

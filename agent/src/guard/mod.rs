@@ -230,7 +230,8 @@ fn trace_setup(
 }
 
 /// `--print-plan`: the AID trace plan for `[guard] account` as JSON (plan
-/// hash for `TraceVerifier.configure`, toolIds, step inputs).
+/// hash for `TraceVerifier.configure`, toolIds, step inputs). With
+/// `MODEL_API_KEY` set it also checks that the AID allows a key of its length.
 pub fn print_plan(s: &Settings) -> Result<()> {
     let aid = Aid::load(required(&s.guard.aid, "aid")?)?;
     let t = aid
@@ -238,6 +239,9 @@ pub fn print_plan(s: &Settings) -> Result<()> {
         .trace
         .as_ref()
         .context("the AID has no trace section")?;
+    if let Ok(key) = std::env::var("MODEL_API_KEY") {
+        aid.doc.model.check_key(&key)?;
+    }
     let account = Address::parse(required(&s.guard.account, "account")?)?;
     let mut d = t.plan(&account).context("aid.trace")?.describe(&account);
     d["aidHash"] = json!(aid.hash_hex());
@@ -404,7 +408,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         }
         false => None,
     };
-    let committed = Committed::from_settings(s).await?;
+    let committed = Committed::from_settings(s, aid.doc.commitment).await?;
     let host_key = host_key.or_else(|| committed.as_ref().map(|c| c.committer.operator.clone()));
 
     let model_id = match &s.model_id {
@@ -593,6 +597,7 @@ impl Run<'_> {
         let s = self.s;
         let aid_model = &self.aid.doc.model;
         let api_key = std::env::var("MODEL_API_KEY").context("MODEL_API_KEY not set")?;
+        aid_model.check_key(&api_key)?;
         let provider = ai_passport::ApiProvider::builder()
             .kind(&s.model_provider)?
             .domain(s.api_domain.clone())
@@ -924,7 +929,7 @@ impl Run<'_> {
             None => match (&self.committed, &duty) {
                 (Some(c), Some(duty)) => {
                     let mut notary = s.notary.clone();
-                    notary.commit = Some(c.session(duty, 0, &slot_dir));
+                    notary.commit = Some(c.session(duty, 0, &slot_dir)?);
                     AgentProver::TlsSingleShot(TlsSingleShotProver::new(notary))
                 }
                 _ => crate::build_prover(s)?,
@@ -1109,7 +1114,12 @@ impl Run<'_> {
                     looped.as_ref().map_or(&p.trace_head, |(_, root)| root),
                     &p.mem_root_prev,
                     memory,
-                    p.max_memory_bytes,
+                    // The slot program knows only the fixed limit. The contract drops a note over
+                    // the account's own limit, and the answer still counts.
+                    match self.committed {
+                        Some(_) => trace::MAX_MEMORY_BYTES,
+                        None => p.max_memory_bytes,
+                    },
                 )
             })
         };
@@ -1137,6 +1147,11 @@ impl Run<'_> {
             }
         };
         let void = envelope.is_none();
+        if let Some(c) = &self.committed {
+            let answer = if void { "void" } else { &block_text };
+            let events = &c.committer.events;
+            events.log("decide", json!({ "data": answer }));
+        }
         if let (None, Some(p), Some(t), Some(_)) =
             (&looped, &prepared, &self.trace, &self.committed)
         {
