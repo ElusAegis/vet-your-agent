@@ -304,6 +304,6 @@ if timeout 60 "$BIN_DIR/agent" --config good.toml --allow-test-beacon --slot 203
 grep -q "owes no answer" none.log || { tail none.log; die "expected: no duty"; }
 [ "$(grep -c "attestation issued" notary.log)" = "$issued" ] || die "a session was opened without a duty"
 jq -s -e --arg every "$EVERY" 'map(.kind) | unique - (if $every == "run" then ["announce"] else [] end)
-  == ["commit", "connect", "decide", "random", "reply", "request", "signed"]' events.jsonl > /dev/null || die "the event log"
+  == ["commit", "connect", "decide", "random", "reply", "request", "signed", "value"]' events.jsonl > /dev/null || die "the event log"
 report
 echo "=== all committed-session cases passed"
