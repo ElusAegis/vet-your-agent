@@ -5,16 +5,16 @@
 #   anvil with 12 s slots and stand-in contracts (scripts/committed-stub), drand-local with a round 1, 4, 7 and 10 s
 #   into each slot, stock-notary, the stand-in model server and guard-price-stub over HTTPS (throw-away CA).
 #
-#   slot 100: model -> fetch -> model -> fetch -> model -> compute (local) -> model -> guard block + memory; run REPEAT
+#   slot 100: model -> fetch -> model -> fetch -> model -> compute (local) -> model: buy, and a note; run REPEAT
 #             times (slots 100, 101, ...)
-#   then:     the same loop, but the model's guard block is no valid decision: the slot ends "void", exit code 0
+#   then:     the same loop, but the model ends with a word that the AID does not know: the slot ends "void", exit code 0
 #   then:     maxSteps leaves no room for the model's second fetch: void too; its first commitment misses its slot
 #   then:     that slot again is refused; with no duty in the pool nothing is opened
 #   at last:  the times and misses of all commitments
 #
 #   scripts/e2e-committed.sh [BIN_DIR]      # default: target/release
 #   REPEAT=1 LEAD=3 (connect_lead_secs) BENCH=1 (only the first slots)
-#   RANDOM_FROM=beacon (told by the session log), blockhash or drand: commitment.random of the AID
+#   RANDOM_FROM=beacon (told by the session log), blockhash or drand: run.commit.random of the AID
 #   STOCK_NOTARY_BIN: default stock-notary/target/release/stock-notary (cd stock-notary && cargo build --release)
 #   KEEP_E2E=1 keeps the work directory; needs python3, jq, openssl, curl and Foundry (anvil, cast, forge)
 set -euo pipefail
@@ -107,25 +107,26 @@ NOTARY_PUB="0x$(openssl ec -in notary.key -pubout -conv_form compressed -outform
 "$STOCK_NOTARY_BIN" --listen "127.0.0.1:$NOTARY_PORT" --signing-key notary.key > notary.log 2>&1 & PIDS+=($!)
 for p in "$MODEL_PORT" "$DATA_PORT" "$NOTARY_PORT"; do wait_port "$p"; done
 
-configure() { # NAME CANDIDATE-JSON MAX-STEPS -> NAME.txt, NAME.aid.json, NAME.toml
-  sed -e "s/@MAX_STEPS@/$3/; s/@MAX_FETCHES@/3/; s/@DATA_HOST@/localhost:$DATA_PORT/; s/@MEMORY_BYTES@/1024/" \
-    -e "s|^CANDIDATE buy .*|CANDIDATE buy $2|; s/@BUY_USDC@/25/" -e '/^GUARD-TOOL sma /d' \
-    "$REPO/agent/guard/system-prompt.zk.txt" > "$1.txt"
-  cat > "$1.aid.json" <<JSON
-{"version":"guard-aid/1.2","name":"committed-$1-e2e",
- "commitment":{"type":"ethereum","every":"step","random":"$RANDOM_FROM","firstStepSecs":180,"stepSecs":180},
- "model":{"server":"localhost","path":"/v1/messages","model":"demo-claude-guard","temperature":0,"maxTokens":1024,"authHeaderValueLength":10},
- "systemPromptSha256":"0x$(sha256sum "$1.txt" | cut -d' ' -f1)",
- "tools":[{"name":"pct_change","kind":"compute","target":"$MATH","signature":"pctChange(int256,int256)","selector":"0x2e405215"}],
- "notaryKeys":["$NOTARY_PUB"],
- "freshness":{"maxStalenessSecs":$WINDOW,"maxDecisionAgeSecs":$WINDOW},
- "actions":{"targets":["$DEX"],"calls":[{"target":"$DEX","selector":"0xfe029156"}]},
- "trace":{"version":"guard.trace.v1","memory":{"maxBytes":1024},"hostText":"none",
-   "context":{"step":"clock","blockWord":1,"timeWord":2},"steps":[
-   {"name":"clock","kind":"chain.read","target":"$POOL","data":"0xb228c8c1<account>","toleranceBps":0,
-    "words":[{"index":0,"format":"uint"},{"index":1,"format":"uint"},{"index":2,"format":"uint"}]}]},
- "fetch":{"allow":["localhost:$DATA_PORT"],"maxFetchesPerSlot":3,"maxSteps":$3,"maxResponseBytes":4096,"extract":["json","text"],"disclose":"full"}}
-JSON
+PRICE_PATH="/api/v3/simple/price?ids=ethereum&vs_currencies=usd" MARKET_PATH="/markets?limit=1&active=true&closed=false"
+configure() { # NAME BUY-WORD MAX-STEPS -> NAME.txt, NAME.aid.json, NAME.toml
+  local data="https://localhost:$DATA_PORT"
+  sed -e "s/@MAX_STEPS@/$3/; s/@MAX_PAGES@/3/; s/@NOTE_BYTES@/1024/; s|@PRICE_POINTER@|/ethereum/usd|" \
+    -e "s|@PRICE_URL@|$data${PRICE_PATH//&/\\&}|; s|@MARKET_URL@|$data${MARKET_PATH//&/\\&}|" \
+    "$REPO/agent/guard/aid2.trading.prompt.txt" > "$1.txt"
+  jq --arg name "committed-$1-e2e" --arg sha "0x$(sha256sum "$1.txt" | cut -d' ' -f1)" --arg notary "$NOTARY_PUB" \
+    --arg random "$RANDOM_FROM" --argjson window "$WINDOW" --argjson steps "$3" --arg word "$2" --arg pool "$POOL" \
+    --arg math "$MATH" --arg dex "$DEX" --arg site "localhost:$DATA_PORT" '
+      def tool(n): .tools[] | select(.name == n);
+      .name = $name
+      | .agent += {server: "localhost", apiKeyBytes: 10, systemPromptSha256: $sha}
+      | .agent.request += {model: "demo-claude-guard", max_tokens: 1024, temperature: 0}
+      | tool("clock").call.target = $pool
+      | tool("pct_change").call.target = $math
+      | tool("read_page").limits += {sites: [$site], pageBytes: 4096}
+      | tool("decide").definition.input_schema.properties.action.enum = [$word, "hold"]
+      | tool("decide").choices |= {($word): (.buy | .target = $dex), hold: null}
+      | .run += {maxSteps: $steps, firstStepSecs: 180, stepSecs: 180, deadlineSecs: $window, notaries: [$notary]}
+      | .run.commit.random = $random' "$REPO/agent/guard/aid2.trading.json" > "$1.aid.json"
   cat > "$1.toml" <<TOML
 mode = "guard"
 rounds = 1
@@ -178,11 +179,12 @@ event_log = "events.jsonl"
 connect_lead_secs = $LEAD
 TOML
 }
-W() { printf '%064x' "$1"; }
-SWAP="0xfe029156$(W 0xc1)$(W 0xe1)$(W 25000000)$(W 1)" # swap(USDC, WETH, 25 USDC, minOut 1)
-configure good "{\"intent\":{\"data\":\"$SWAP\",\"gasLimit\":200000,\"target\":\"$DEX\",\"value\":\"0\"}}" 8
-configure void '{"intent":{"target":"the exchange"}}' 8
-configure short '{"intent":{"target":"the exchange"}}' 4
+configure good buy 8
+configure void purchase 8 # the stand-in model says buy, which this AID does not know
+configure short buy 4
+# The note of the last run, whose hash the stub gives as the account's memory root.
+mkdir -p "out/memory/${POOL,,}"
+printf 'BASE=2400' > "out/memory/${POOL,,}/$(cast keccak BASE=2400).txt"
 open_slot 99 # a duty to plan with
 plan_hash() { # CONFIG -> PLAN
   "$BIN_DIR/agent" --config "$1.toml" --allow-test-beacon --print-plan 2> print-plan.err | sed -n '/^{/,$p' > plan.json \

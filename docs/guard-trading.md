@@ -875,11 +875,13 @@ what attesters cannot derive. Flags: `--trace-verifier`, `--observe-witness`
 
 `[guard] sessions = "committed"` runs a slot with a notary that has no GUARD
 code: no client random, no extensions, no session log. The byte formats are
-section 3 of guard `docs/SESSIONS.md`. The AID must be a `guard-aid/1.2`, which
-is a 1.1 plus the rules of the commitments (section 2 there):
+section 3 of guard `docs/SESSIONS.md`. The AID must be a `guard-aid/2` (guard
+`docs/AID.md`): the agent, its tools, and the run that connects them. Two
+examples are in `agent/guard/`: `aid2.trading.json` and `aid2.dao.json`, each
+with its prompt. The rules of the commitments are in `run`:
 
 ```json
-"commitment": { "type": "ethereum", "every": "step", "random": "beacon", "firstStepSecs": 120, "stepSecs": 90 }
+"commit": { "type": "ethereum", "every": "step", "random": "beacon" }, "firstStepSecs": 120, "stepSecs": 90
 ```
 
 `random` is the source of the random value: `beacon` or `blockhash` (the block
@@ -926,16 +928,16 @@ Each step leaves in the slot directory:
 | `drand-<k>.json` | with `drand` only: `round` and `sigG1`, the arguments of `DrandBeacon.submit(uint64,bytes)`. The agent does not send it: the round must be on chain before the proof is |
 
 The next commitment comes two or three slots after the last one (one or two
-with `drand`), and one more without `beacon_url`; `maxStalenessSecs` and
-`maxDecisionAgeSecs` must cover that for `maxSteps` steps. The notary's limit on
+with `drand`), and one more without `beacon_url`; `run.deadlineSecs`
+must cover that for `run.maxSteps` steps. The notary's limit on
 received bytes must leave 4 KB for the reply to the hold request. With `drand`
 the server waits about 10 s for the request (with a lead of 3 s), without a hold
 request; api.anthropic.com gives up after 15 s.
 
 The slot is the account's duty in the provider pool (`dutyOf`); without one the
-agent opens nothing. The AID needs a `trace.context` step that reads the
-duty's block and time (`clock(address)` of the pool), and the pool's deadline
-must be that time plus `maxDecisionAgeSecs`. The files are those of trace v1
+agent opens nothing. The tool that `run.startFrom` names must show the
+duty's `block` and `time` (`clock(address)` of the pool), and the pool's
+deadline must be that time plus `run.deadlineSecs`. The files are those of trace v1
 or v2, in `slot-<slot>-block-<block>/`, plus `"void"` in `trace-bundle.json`
 and `manifest.json`: a whole reply without a valid decision ends the slot with
 `"void": true`, no action and exit code 0. So does a valid call that the limits

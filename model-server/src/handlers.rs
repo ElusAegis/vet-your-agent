@@ -244,28 +244,17 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> 
     (StatusCode::OK, json_headers(), Json(resp)).into_response()
 }
 
-/// POST /v1/messages with `tools`: the stand-in's guard reply as one `tool_use` block
+/// POST /v1/messages with `tools`: the stand-in's reply with one `tool_use` block
 /// (see [`crate::native`]).
 async fn native_messages(state: &AppState, req: &Value) -> Response {
-    let (system, conv) = match crate::native::legacy(req) {
+    let mut content = match crate::native::reply(req) {
         Ok(c) => c,
         Err(e) => return bad_request(Shape::Anthropic, e),
     };
     let model = req["model"].as_str().unwrap_or("unknown").to_string();
     tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(&model))).await;
-    let text = guard_reply(&system, &conv, &state.guard_policy);
-    let mut content = crate::native::content(&text, conv.len());
-    // An AID whose decide tool asks for a reason gets one, as Claude gives it.
-    let wants_reason =
-        req["tools"].as_array().into_iter().flatten().any(|t| {
-            t["name"] == "decide" && t["input_schema"]["properties"].get("reason").is_some()
-        });
-    for b in content.iter_mut().filter(|b| b["name"] == "decide") {
-        if wants_reason {
-            b["input"]["reason"] = json!("Stand-in: the first source settles the question.");
-        }
-    }
-    let called = content.iter().any(|b| b["type"] == "tool_use");
+    let tokens = |v: &Value| v.to_string().len() / 4;
+    let usage = json!({"input_tokens": tokens(req), "output_tokens": tokens(&json!(content))});
     if state.thinking {
         content.insert(
             0,
@@ -278,9 +267,9 @@ async fn native_messages(state: &AppState, req: &Value) -> Response {
         "role": "assistant",
         "model": model,
         "content": content,
-        "stop_reason": if called { "tool_use" } else { "end_turn" },
+        "stop_reason": "tool_use",
         "stop_sequence": null,
-        "usage": {"input_tokens": conv.iter().map(|t| t.len() / 4).sum::<usize>(), "output_tokens": text.len() / 4},
+        "usage": usage,
     });
     (StatusCode::OK, json_headers(), Json(resp)).into_response()
 }

@@ -7,7 +7,7 @@
 //! GET <path?query as in the URL> HTTP/1.1\r\n
 //! Host: <authority as in the URL>\r\n
 //! Accept: application/json\r\n
-//! User-Agent: guard-fetch/1\r\n
+//! User-Agent: guard-fetch/1\r\n        (or the one of [`FetchUrl::user_agent`])
 //! Connection: close\r\n
 //! \r\n
 //! ```
@@ -46,6 +46,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// The `User-Agent` unless the caller sets another one.
 pub const USER_AGENT: &str = "guard-fetch/1";
 /// How long the server may take to answer (after the request was sent).
 pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -61,6 +62,8 @@ pub struct FetchUrl {
     pub authority: String,
     /// Path and query exactly as in the URL (`/` if empty).
     pub target: String,
+    /// Not from the URL: [`USER_AGENT`] unless the caller sets another one.
+    pub user_agent: String,
 }
 
 impl FetchUrl {
@@ -119,13 +122,23 @@ pub fn parse_https_url(url: &str) -> Result<FetchUrl> {
         port,
         authority: authority.to_string(),
         target,
+        user_agent: USER_AGENT.to_string(),
     })
 }
 
 /// The exact request bytes of a fetch.
 pub fn request_bytes(u: &FetchUrl) -> Vec<u8> {
+    request_as(u, &u.user_agent)
+}
+
+/// The request as a slot's trace hashes it: with [`USER_AGENT`], whatever was sent.
+pub fn traced_request(u: &FetchUrl) -> Vec<u8> {
+    request_as(u, USER_AGENT)
+}
+
+fn request_as(u: &FetchUrl, user_agent: &str) -> Vec<u8> {
     format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nUser-Agent: {user_agent}\r\nConnection: close\r\n\r\n",
         u.target, u.authority
     )
     .into_bytes()

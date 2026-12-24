@@ -32,7 +32,7 @@ use super::trace::{step_hash, tool_id};
 use super::{OneShot, Run};
 use ai_passport::commit::session::Duty;
 use ai_passport::fetch::{
-    dechunk, notarised_get, parse_https_url, request_bytes, Extractor, FetchUrl,
+    dechunk, notarised_get, parse_https_url, request_bytes, traced_request, Extractor, FetchUrl,
 };
 use ai_passport::session_label::observe::{dec_to_u256, Int256};
 use ai_passport::session_label::{derive_step_client_random, SessionLabel, SessionStart};
@@ -108,23 +108,27 @@ pub enum FetchUrls {
     Trace,
 }
 
-/// True if `url` is a JSON string value of a step line in `user0`'s block.
-/// A native first message (guard `docs/TOOL-CALLS.md`) has the neutral labels instead.
+/// True if `url` is a JSON string value that `user0`'s block shows: in a step line
+/// (`step 1 docket = 5,"https://..."`), or in a native first message (guard
+/// `docs/TOOL-CALLS.md`) alone after its name (`docket.source: "https://..."`).
 pub fn url_in_trace(user0: &str, url: &str) -> bool {
-    let (begin, end) = match user0.lines().any(|l| l == "GUARD-TRACE-BEGIN v1") {
-        true => ("GUARD-TRACE-BEGIN v1", "GUARD-TRACE-END"),
-        false => (super::native::BEGIN, super::native::END),
+    let native = !user0.lines().any(|l| l == "GUARD-TRACE-BEGIN v1");
+    let (begin, end) = match native {
+        false => ("GUARD-TRACE-BEGIN v1", "GUARD-TRACE-END"),
+        true => (super::native::BEGIN, super::native::END),
+    };
+    let values = |line: &str| {
+        let (_, values) = line.split_once(if native { ": " } else { " = " })?;
+        serde_json::from_str::<Vec<Value>>(&format!("[{values}]")).ok()
     };
     user0
         .lines()
         .skip_while(|l| *l != begin)
+        // The line after the label is the memory.
+        .skip(2)
         .take_while(|l| *l != end)
-        .filter(|l| l.starts_with("step "))
-        .filter_map(|l| l.split_once(" = "))
-        .any(|(_, vals)| {
-            serde_json::from_str::<Vec<Value>>(&format!("[{vals}]"))
-                .is_ok_and(|v| v.iter().any(|v| v.as_str() == Some(url)))
-        })
+        .filter_map(values)
+        .any(|v| v.iter().any(|v| v.as_str() == Some(url)))
 }
 
 /// The AID `fetch` section (FETCH.md section 3).
@@ -588,26 +592,30 @@ pub mod refusals {
 
 /// The pre-network decision on a fetch: the URL to fetch, or the parsed URL
 /// (if any) and the error text. `ordinal` counts this fetch (1-based,
-/// refused fetches included).
+/// refused fetches included); `agent`: the AID's own `User-Agent`, if any.
 pub fn preflight(
     policy: &AidFetch,
     call: &FetchCall,
     ordinal: u32,
-) -> std::result::Result<FetchUrl, (Option<FetchUrl>, &'static str)> {
-    let Ok(u) = parse_https_url(&call.url) else {
+    agent: Option<&str>,
+) -> std::result::Result<FetchUrl, (Option<Box<FetchUrl>>, &'static str)> {
+    let Ok(mut u) = parse_https_url(&call.url) else {
         return Err((None, refusals::BAD_URL));
     };
+    if let Some(agent) = agent {
+        u.user_agent = agent.to_owned();
+    }
     if !policy.allows_host(&u) {
-        return Err((Some(u), refusals::HOST));
+        return Err((Some(Box::new(u)), refusals::HOST));
     }
     if !policy.extract.iter().any(|e| e == call.extract.kind()) {
-        return Err((Some(u), refusals::EXTRACTOR));
+        return Err((Some(Box::new(u)), refusals::EXTRACTOR));
     }
     if ordinal > policy.max_fetches_per_slot {
-        return Err((Some(u), refusals::FETCH_LIMIT));
+        return Err((Some(Box::new(u)), refusals::FETCH_LIMIT));
     }
     if request_bytes(&u).len() > policy.max_request_bytes as usize {
-        return Err((Some(u), refusals::REQUEST_SIZE));
+        return Err((Some(Box::new(u)), refusals::REQUEST_SIZE));
     }
     Ok(u)
 }
@@ -920,7 +928,7 @@ pub fn refused_fetch(index: u32, url: Option<&FetchUrl>, raw_url: &str, error: &
         ok: false,
         result: Some(error.to_string()),
         input_hash: match url {
-            Some(u) => keccak256(&request_bytes(u)),
+            Some(u) => keccak256(&traced_request(u)),
             None => keccak256(raw_url.as_bytes()),
         },
         output_hash: keccak256(error.as_bytes()),
@@ -1082,9 +1090,9 @@ impl Run<'_> {
         let mut fetches = 0u32;
         // Native tool calls: messages are content blocks, and each reply with a call is repeated
         // as its raw content array (`echo`).
-        let local: Vec<String> = tools.iter().map(|t| t.name().to_owned()).collect();
         let mut echo = x.native0.as_ref().and_then(|r| r.echo.clone());
         let native = x.native0.is_some();
+        let table = self.tool_table();
         let said = |text: &str, echo: &Option<(String, String)>| match echo {
             Some((raw, _)) => (ChatMessage::assistant_raw(raw), raw.clone()),
             None => (ChatMessage::assistant(text), text.to_owned()),
@@ -1124,10 +1132,11 @@ impl Run<'_> {
             let allowed = match &call {
                 Reply::Fetch(fc, _) => {
                     fetches += 1;
-                    Some(preflight(policy, fc, fetches).and_then(|u| {
+                    let agent = native.then_some(table.user_agent.as_str());
+                    Some(preflight(policy, fc, fetches, agent).and_then(|u| {
                         match policy.urls == FetchUrls::Any || url_in_trace(x.user0, &fc.url) {
                             true => Ok(u),
-                            false => Err((Some(u), refusals::URL)),
+                            false => Err((Some(Box::new(u)), refusals::URL)),
                         }
                     }))
                 }
@@ -1149,13 +1158,16 @@ impl Run<'_> {
                 Reply::Fetch(fc, v) => match allowed.expect("planned above") {
                     Err((u, err)) => {
                         info!("  [{index}] fetch {} refused: {err}", fc.url);
-                        let mut st = refused_fetch(index, u.as_ref(), &fc.url, err);
+                        let mut st = refused_fetch(index, u.as_deref(), &fc.url, err);
                         st.record = json!({"request": v});
                         ("fetch", err.to_string(), false, st)
                     }
                     Ok(mut u) => {
                         if let Some(HostAttack::FetchUrl(au)) = &attack {
-                            u = parse_https_url(au).context("attack url")?;
+                            u = FetchUrl {
+                                user_agent: u.user_agent,
+                                ..parse_https_url(au).context("attack url")?
+                            };
                             warn!(
                                 "  [{index}] simulated attack: fetching {au} instead of {}",
                                 fc.url
@@ -1217,7 +1229,7 @@ impl Run<'_> {
                             ok: fo.extracted.ok,
                             result: Some(fo.extracted.text.clone()),
                             tool_id: tool_id(&u.host),
-                            input_hash: keccak256(&fo.request),
+                            input_hash: keccak256(&traced_request(&u)),
                             output_hash: keccak256(fo.extracted.text.as_bytes()),
                             notary_step: Some(n),
                             record: json!({
@@ -1318,7 +1330,7 @@ impl Run<'_> {
             append_model_call(x.slot_dir, n, &next, &sum.recv);
             let next = match (native, &self.committed) {
                 (true, _) => {
-                    let read = super::committed::finished_native(&next, &sum.recv, &local)
+                    let read = super::committed::finished_native(&next, &sum.recv, table)
                         .with_context(|| format!("notary step {n}"))?;
                     echo = read.echo.clone();
                     read.text
@@ -1686,7 +1698,13 @@ mod tests {
             assert!(!url_in_trace(t, bad), "{bad}");
         }
         // native slots: the same block under neutral labels
-        let n = super::super::native::neutral(t);
+        let names = super::super::native::Readings {
+            step: "docket".into(),
+            values: ["number", "question", "first", "second"]
+                .map(String::from)
+                .into(),
+        };
+        let n = super::super::native::neutral(t, &[names]).unwrap();
         assert!(url_in_trace(&n, "https://a/x,1") && url_in_trace(&n, "https://b/y"));
         assert!(!url_in_trace(&n, "https://h/") && !url_in_trace(&n, "https://m/"));
     }
@@ -1713,8 +1731,22 @@ mod tests {
             extract: ex,
         };
         let j = || ExtractSpec::Json("/a".into());
-        assert!(preflight(&p, &call("https://api.coingecko.com/v3?x=1", j()), 1).is_ok());
-        assert!(preflight(&p, &call("https://localhost:8443/m", j()), 2).is_ok());
+        assert!(preflight(&p, &call("https://api.coingecko.com/v3?x=1", j()), 1, None).is_ok());
+        // An AID's own User-Agent is sent, and counts; the trace hashes the plain request.
+        let agent = "Mozilla/5.0 (compatible)";
+        let c = call("https://api.coingecko.com/v3?x=1", j());
+        let u = preflight(&p, &c, 1, Some(agent)).unwrap();
+        let sent = String::from_utf8(request_bytes(&u)).unwrap();
+        assert!(sent.contains("\r\nUser-Agent: Mozilla/5.0 (compatible)\r\n"));
+        let plain = preflight(&p, &c, 1, None).unwrap();
+        assert_eq!(traced_request(&u), request_bytes(&plain));
+        let exact = AidFetch {
+            max_request_bytes: sent.len() as u32 - 1,
+            ..p.clone()
+        };
+        assert!(preflight(&exact, &c, 1, None).is_ok());
+        assert!(preflight(&exact, &c, 1, Some(agent)).is_err());
+        assert!(preflight(&p, &call("https://localhost:8443/m", j()), 2, None).is_ok());
         for (c, n, want) in [
             (call("https://evil.com/", j()), 1, refusals::HOST),
             (call("https://localhost/m", j()), 1, refusals::HOST),
@@ -1734,14 +1766,19 @@ mod tests {
                 refusals::REQUEST_SIZE,
             ),
         ] {
-            assert_eq!(preflight(&p, &c, n).unwrap_err().1, want);
+            assert_eq!(preflight(&p, &c, n, None).unwrap_err().1, want);
         }
         let mut text_only = p.clone();
         text_only.extract = vec!["text".into()];
         assert_eq!(
-            preflight(&text_only, &call("https://api.coingecko.com/", j()), 1)
-                .unwrap_err()
-                .1,
+            preflight(
+                &text_only,
+                &call("https://api.coingecko.com/", j()),
+                1,
+                None
+            )
+            .unwrap_err()
+            .1,
             refusals::EXTRACTOR
         );
         let r = refused_fetch(5, None, "http://x", refusals::BAD_URL);

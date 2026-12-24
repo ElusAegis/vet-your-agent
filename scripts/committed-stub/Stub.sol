@@ -58,7 +58,7 @@ contract PoolStub {
     }
 
     function memoryRoot(address) external pure returns (bytes32) {
-        return 0;
+        return keccak256("BASE=2400"); // scripts/e2e-committed.sh gives the agent the note
     }
 
     // A compute tool

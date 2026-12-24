@@ -22,6 +22,7 @@
 
 pub mod actions;
 pub mod aid;
+pub mod aid2;
 mod committed;
 pub mod context;
 pub mod envelope;
@@ -408,7 +409,8 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
         }
         false => None,
     };
-    let committed = Committed::from_settings(s, aid.doc.commitment).await?;
+    let committed =
+        Committed::from_settings(s, aid.doc.session.as_ref().map(|s| s.commitment)).await?;
     let host_key = host_key.or_else(|| committed.as_ref().map(|c| c.committer.operator.clone()));
 
     let model_id = match &s.model_id {
@@ -668,6 +670,13 @@ impl Run<'_> {
         })
     }
 
+    /// The tools of a session AID; empty for any other.
+    fn tool_table(&self) -> &native::ToolTable {
+        static NONE: std::sync::LazyLock<native::ToolTable> =
+            std::sync::LazyLock::new(Default::default);
+        self.aid.doc.session.as_ref().map_or(&NONE, |s| &s.tools)
+    }
+
     async fn block(&self) -> Result<Block> {
         let g = &self.s.guard;
         match (g.block_number, &g.block_hash, g.block_timestamp, &g.rpc_url) {
@@ -890,7 +899,7 @@ impl Run<'_> {
         // it, and the first message uses neutral labels.
         let native = aid_model.native.is_some();
         let user = match &self.aid.doc.fetch {
-            _ if native => native::neutral(&user),
+            _ if native => native::neutral(&user, &self.tool_table().readings)?,
             Some(f) if !self.fixed_prompt => format!(
                 "{}\n\n{}",
                 user.trim_end(),
@@ -1011,12 +1020,12 @@ impl Run<'_> {
             &user,
         ));
         problems.extend(check_session_time(&ctx, summary.time, freshness));
-        let local = fetchloop::loop_tools(&self.aid.doc.tools)?
-            .iter()
-            .map(|t| t.name().to_owned())
-            .collect::<Vec<_>>();
         let native0 = match native {
-            true => Some(committed::finished_native(&reply, &summary.recv, &local)?),
+            true => Some(committed::finished_native(
+                &reply,
+                &summary.recv,
+                self.tool_table(),
+            )?),
             false => None,
         };
         let reply = match (&native0, &self.committed) {

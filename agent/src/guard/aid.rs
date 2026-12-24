@@ -1,4 +1,5 @@
-//! Agent Identity Document (`guard-aid/1.1`, or `1.2` for committed sessions) and its hash.
+//! Agent Identity Document (`guard-aid/1.1`, or `guard-aid/2` for committed sessions, which
+//! [`super::aid2`] turns into the same form) and its hash.
 //!
 //! `aidHash = keccak256(JCS(aid))` with JCS = RFC 8785 canonical JSON.
 //! The canonicaliser here covers the JSON an AID contains: objects, arrays,
@@ -45,57 +46,28 @@ pub struct AidDoc {
     /// model-driven loop. Present: the slot runs the loop.
     #[serde(default)]
     pub fetch: Option<super::fetchloop::AidFetch>,
-    /// How each notarised step is committed on chain (guard docs/SESSIONS.md
-    /// section 2). Only a `guard-aid/1.2` has it.
-    #[serde(default)]
-    pub commitment: Option<AidCommitment>,
+    /// Only of a `guard-aid/2`.
+    #[serde(skip)]
+    pub session: Option<Session>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// What an AID of committed sessions says beyond the rest.
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub commitment: AidCommitment,
+    /// How a reply calls the tools.
+    pub tools: super::native::ToolTable,
+}
+
+/// How each notarised step is committed on chain (guard docs/SESSIONS.md
+/// section 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AidCommitment {
-    #[serde(rename = "type")]
-    kind: CommitmentKind,
-    every: CommitmentUnit,
     pub random: Random,
     /// From the draw to the first commitment.
     pub first_step_secs: u32,
     /// From each commitment to the next.
     pub step_secs: u32,
-}
-
-/// Who fixes a commitment.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum CommitmentKind {
-    Ethereum,
-    Witnesses,
-}
-
-/// What gets a commitment of its own.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum CommitmentUnit {
-    Step,
-    Run,
-}
-
-impl AidCommitment {
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            self.kind == CommitmentKind::Ethereum,
-            "type \"witnesses\" is reserved, only \"ethereum\" works"
-        );
-        ensure!(
-            self.every == CommitmentUnit::Step,
-            "every \"run\" is reserved, only \"step\" works"
-        );
-        ensure!(
-            self.first_step_secs > 0 && self.step_secs > 0,
-            "firstStepSecs and stepSecs must be positive"
-        );
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -194,8 +166,6 @@ pub struct AidCall {
 }
 
 pub const AID_VERSION: &str = "guard-aid/1.1";
-/// With `commitment`, and only with it.
-pub const AID_VERSION_COMMITTED: &str = "guard-aid/1.2";
 
 impl Aid {
     pub fn load(path: &Path) -> Result<Self> {
@@ -206,18 +176,16 @@ impl Aid {
 
     pub fn parse(text: &str) -> Result<Self> {
         let raw: Value = serde_json::from_str(text)?;
-        let doc: AidDoc = serde_json::from_value(raw.clone())?;
-        let (expected, field) = match &doc.commitment {
-            Some(c) => {
-                c.validate().context("aid.commitment")?;
-                (AID_VERSION_COMMITTED, "with")
-            }
-            None => (AID_VERSION, "without"),
+        let doc = if raw["version"] == super::aid2::VERSION {
+            super::aid2::lower(&raw)?
+        } else {
+            serde_json::from_value::<AidDoc>(raw.clone())?
         };
-        if doc.version != expected {
+        if doc.session.is_none() && doc.version != AID_VERSION {
             bail!(
-                "unsupported AID version '{}' (expected {expected} for an AID {field} commitment)",
-                doc.version
+                "unsupported AID version '{}' (expected {AID_VERSION} or {})",
+                doc.version,
+                super::aid2::VERSION
             );
         }
         for t in &doc.actions.targets {
@@ -410,56 +378,6 @@ mod tests {
             "freshness":{{"maxStalenessSecs":120,"maxDecisionAgeSecs":600}},
             "actions":{actions}}}"#
         )
-    }
-
-    #[test]
-    fn commitment_goes_with_version_1_2() {
-        let aid = aid_text("0x00", r#"{"targets":[]}"#);
-        let parse = |version: &str, commitment: Value| {
-            let mut v: Value = serde_json::from_str(&aid).unwrap();
-            v["version"] = json!(version);
-            if !commitment.is_null() {
-                v["commitment"] = commitment;
-            }
-            Aid::parse(&v.to_string()).map_err(|e| format!("{e:#}"))
-        };
-        let good = json!({
-            "type": "ethereum", "every": "step", "random": "beacon", "firstStepSecs": 120, "stepSecs": 90
-        });
-        let c = parse(AID_VERSION_COMMITTED, good.clone()).unwrap();
-        let c = c.doc.commitment.unwrap();
-        assert_eq!(
-            (c.random, c.first_step_secs, c.step_secs),
-            (Random::Beacon, 120, 90)
-        );
-        assert!(parse(AID_VERSION, Value::Null).is_ok());
-        assert!(parse(AID_VERSION, good.clone()).is_err());
-        assert!(parse(AID_VERSION_COMMITTED, Value::Null).is_err());
-        for random in ["blockhash", "drand"] {
-            let mut c = good.clone();
-            c["random"] = json!(random);
-            assert!(parse(AID_VERSION_COMMITTED, c).is_ok(), "{random}");
-        }
-        for (key, value, why) in [
-            ("type", json!("witnesses"), "reserved"),
-            ("every", json!("run"), "reserved"),
-            ("type", json!("solana"), "unknown variant"),
-            ("random", json!("dice"), "unknown variant"),
-            ("firstStepSecs", json!(0), "positive"),
-            ("stepSecs", json!(-1), "invalid value"),
-            ("seats", json!(3), "unknown field"),
-        ] {
-            let mut c = good.clone();
-            c[key] = value;
-            let e = parse(AID_VERSION_COMMITTED, c).unwrap_err();
-            assert!(e.contains(why), "{key}: {e}");
-        }
-        for key in ["type", "every", "random", "firstStepSecs", "stepSecs"] {
-            let mut c = good.clone();
-            c.as_object_mut().unwrap().remove(key);
-            let e = parse(AID_VERSION_COMMITTED, c).unwrap_err();
-            assert!(e.contains("missing field"), "{key}: {e}");
-        }
     }
 
     #[test]

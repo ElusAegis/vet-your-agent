@@ -3,9 +3,10 @@
 //! sends the request; the notary is any TLSNotary notary, and no session is
 //! labelled. The slot is the account's duty in the provider pool.
 
-use super::aid::{AidCommitment, AID_VERSION_COMMITTED};
+use super::aid::AidCommitment;
 use super::context::GuardContext;
 use super::fetchloop::http_body;
+use super::native::ToolTable;
 use super::required;
 use super::DEFAULT_HOST_KEY_ENV;
 use crate::settings::Settings;
@@ -49,7 +50,7 @@ impl Options {
         if g.sessions.is_none() {
             ensure!(
                 rules.is_none(),
-                "an AID with commitment needs [guard] sessions = \"committed\""
+                "an AID of committed sessions needs [guard] sessions = \"committed\""
             );
             ensure!(
                 g.pool.is_none() && g.session_log.is_none(),
@@ -62,7 +63,10 @@ impl Options {
             "committed sessions run without a session label: remove [notary] session_label"
         );
         let rules = rules.with_context(|| {
-            format!("committed sessions need a {AID_VERSION_COMMITTED} AID with commitment")
+            format!(
+                "committed sessions need an AID of version {}",
+                super::aid2::VERSION
+            )
         })?;
         let address = |v: &Option<String>, key: &'static str| {
             parse_address(required(v, key)?).with_context(|| format!("[guard] {key}"))
@@ -289,12 +293,12 @@ pub(super) fn finished_reply(reply: String, recv: &[u8]) -> Result<String> {
 pub(super) fn finished_native(
     body: &str,
     recv: &[u8],
-    local: &[String],
+    tools: &ToolTable,
 ) -> Result<super::native::Read> {
     if !super::native::finished(body) {
         check_complete(recv).context("the model's reply is not whole")?;
     }
-    Ok(super::native::read(body, local))
+    Ok(super::native::read(body, tools))
 }
 
 /// Tells how a slot ended without a decision.
@@ -330,11 +334,10 @@ mod tests {
 
     #[test]
     fn settings_are_all_or_nothing() {
-        let rules = |random| {
-            serde_json::from_value(json!({
-                "type": "ethereum", "every": "step", "random": random, "firstStepSecs": 120, "stepSecs": 90,
-            }))
-            .unwrap()
+        let rules = |random| AidCommitment {
+            random: serde_json::from_value(json!(random)).unwrap(),
+            first_step_secs: 120,
+            step_secs: 90,
         };
         let read_with = |rules, notary: &str, guard: &str| {
             let toml = format!("mode = \"guard\"\n[notary]\n{notary}\n[guard]\n{guard}");

@@ -1,0 +1,189 @@
+{
+  "version": "guard-aid/2",
+  "name": "dao-reviewer",
+  "chain": "eip155:31337",
+  "agent": {
+    "api": "anthropic-messages/2023-06-01",
+    "server": "api.anthropic.com",
+    "request": {
+      "model": "claude-haiku-5-5",
+      "max_tokens": 4096,
+      "temperature": 1,
+      "thinking": {
+        "type": "disabled"
+      },
+      "tool_choice": {
+        "type": "any"
+      }
+    },
+    "apiKeyBytes": 108,
+    "systemPromptSha256": "0x9b4d5a1f34806527a271f60ed7363d6011ea6f4212c5c1653a7bfa9c28695db9",
+    "proof": "notary"
+  },
+  "tools": [
+    {
+      "name": "docket",
+      "when": "start",
+      "does": "chain.read",
+      "call": {
+        "target": "0x4a679253410272dd5232b3ff7cf5dbb88f295319",
+        "function": "docket(address)",
+        "args": [
+          "<account>"
+        ]
+      },
+      "shows": [
+        {
+          "name": "question_number",
+          "word": 0,
+          "as": "uint"
+        },
+        {
+          "name": "amount",
+          "word": 1,
+          "as": "units(6)"
+        },
+        {
+          "name": "question",
+          "word": 2,
+          "as": "ascii(8)"
+        },
+        {
+          "name": "first_source",
+          "word": 10,
+          "as": "ascii(5)"
+        },
+        {
+          "name": "second_source",
+          "word": 15,
+          "as": "ascii(5)"
+        },
+        {
+          "name": "block",
+          "word": 20,
+          "as": "uint"
+        },
+        {
+          "name": "time",
+          "word": 21,
+          "as": "uint"
+        }
+      ],
+      "proof": "reread",
+      "ownerConfirms": "the docket of an account cannot change during a run"
+    },
+    {
+      "name": "read_page",
+      "when": "asked",
+      "does": "web.fetch",
+      "definition": {
+        "description": "Reads one value from one of the question's two sources.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "description": "The page address, starting with https://, copied exactly."
+            },
+            "pointer": {
+              "type": "string",
+              "description": "JSON pointer (RFC 6901) to the value; \"\" for the whole document."
+            }
+          },
+          "required": [
+            "url",
+            "pointer"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "userAgent": "Mozilla/5.0 (compatible)",
+      "limits": {
+        "sites": [
+          "crates.io",
+          "registry.npmjs.org"
+        ],
+        "linksFrom": "docket",
+        "calls": 3,
+        "requestBytes": 1024,
+        "pageBytes": 16384,
+        "resultBytes": 12288
+      },
+      "proof": "notary"
+    },
+    {
+      "name": "answer",
+      "when": "end",
+      "does": "chain.call",
+      "definition": {
+        "description": "Gives your final answer: first the reason, then the verdict.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": "string",
+              "description": "Two to four short sentences, at most 600 characters: the evidence that decided the question."
+            },
+            "verdict": {
+              "type": "string",
+              "description": "Your answer.",
+              "enum": [
+                "yes",
+                "no",
+                "unclear"
+              ]
+            }
+          },
+          "required": [
+            "reason",
+            "verdict"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "choices": {
+        "yes": {
+          "target": "0x9a676e781a523b5d0c0e43731313a708cb607508",
+          "function": "answer(uint8)",
+          "args": [
+            "1"
+          ],
+          "gas": 300000
+        },
+        "no": {
+          "target": "0x9a676e781a523b5d0c0e43731313a708cb607508",
+          "function": "answer(uint8)",
+          "args": [
+            "2"
+          ],
+          "gas": 300000
+        },
+        "unclear": {
+          "target": "0x9a676e781a523b5d0c0e43731313a708cb607508",
+          "function": "answer(uint8)",
+          "args": [
+            "3"
+          ],
+          "gas": 300000
+        }
+      }
+    }
+  ],
+  "run": {
+    "startFrom": "docket",
+    "maxSteps": 7,
+    "callsPerReply": 1,
+    "commit": {
+      "type": "ethereum",
+      "every": "step",
+      "random": "beacon"
+    },
+    "runsPerQuestion": 1,
+    "firstStepSecs": 120,
+    "stepSecs": 90,
+    "deadlineSecs": 1800,
+    "notaries": [
+      "0x0302062f50d47efdbe69aa2e1c49d84b9810c130b4c6729ec58b39ca6b0f0e3c28"
+    ]
+  }
+}
