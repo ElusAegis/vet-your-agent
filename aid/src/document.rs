@@ -331,7 +331,8 @@ pub struct Finish {
     /// The whole numbers that the model gives, by argument.
     #[serde(default)]
     pub numbers: BTreeMap<String, NumberRule>,
-    /// The arguments whose text goes into the call as its keccak256.
+    /// The arguments whose text goes into the call as its keccak256. One may have an enum: Claude is told the words, but
+    /// only the contract refuses another text.
     #[serde(default)]
     pub hashes: Vec<String>,
     /// The argument that becomes the note for the next run.
@@ -761,8 +762,9 @@ impl Finish {
         self.numbers.keys().chain(&self.hashes).map(|arg| &**arg)
     }
 
-    /// The argument whose words are the choices.
+    /// The argument whose words are the choices. `None` with one call for every answer.
     pub fn choice(&self) -> Option<&str> {
+        self.choices.as_ref()?;
         let mut arguments = self.definition.input_schema.properties.iter();
         let with_words = arguments.find(|(_, argument)| argument.words.is_some());
         with_words.map(|(name, _)| &**name)
