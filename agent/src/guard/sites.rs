@@ -9,8 +9,9 @@
 //! | `example.org/a/b/` | the addresses under this path |
 //! | `example.org/a/b` | this path alone |
 //!
-//! The host and the port must be written in their usual way ([`plain`]). The query is free. A path with `%`, `\`, `;`, an empty segment, `.` or `..` fits no rule with a path: a server
-//! may read it as another path (`..;` is `..` to some).
+//! The query is free. The host and the port must be written in their usual way ([`plain`]). A path with `%`, `\`, `;`,
+//! an empty segment, `.` or `..` fits no rule with a path: a server may read it as another path (`..;` is `..` to
+//! some).
 
 use ai_passport::fetch::parse_https_url;
 
