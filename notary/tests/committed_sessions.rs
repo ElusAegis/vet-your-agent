@@ -7,7 +7,7 @@
 
 use ai_passport::commit::events::EventLog;
 use ai_passport::commit::random::{connect_drand, Random, Source};
-use ai_passport::commit::session::{CommitSession, Committer, SlotClock};
+use ai_passport::commit::session::{CommitSession, Committer, LastCommitment, SlotClock};
 use ai_passport::commit::{hold, insert_parameter, metadata, remove_value, Evidence};
 use ai_passport::drand::{Beacon, ChainInfo, LocalBeacon, LOCAL_TEST_SECRET};
 use ai_passport::encoding::{hex0x, keccak256};
@@ -15,10 +15,11 @@ use ai_passport::eth::rpc::{selector, RpcChainView};
 use ai_passport::eth::SessionSigner;
 use ai_passport::fetch::{notarised_get, parse_https_url, request_bytes, Extractor};
 use ai_passport::notary::{NotarySignature, EXTRA_ROOT_CA_ENV};
+use ai_passport::setup::CommittedConnection;
 use ai_passport::utils::unix_now;
 use ai_passport::{
     inspect_presentation, with_input_source, ApiProvider, Disclosure, NotaryConfig, NotaryMode,
-    ProveConfig, Prover, TlsSingleShotProver, VecInputSource,
+    ProveConfig, TlsSingleShotProver, VecInputSource,
 };
 use axum::extract::Path as UrlPath;
 use axum::http::StatusCode;
@@ -272,6 +273,27 @@ struct Tx {
     fate: Fate,
 }
 
+impl Tx {
+    /// Argument `i` of its call of `commit`.
+    fn arg(&self, i: usize) -> &[u8] {
+        let call = selector("commit(address,uint32,bytes32,uint64)");
+        let at = self.raw.windows(4).position(|w| w == call).unwrap() + 4;
+        &self.raw[at + 32 * i..at + 32 * (i + 1)]
+    }
+
+    fn step(&self) -> u8 {
+        self.arg(1)[31]
+    }
+
+    fn is_mined(&self, head: u64) -> bool {
+        match self.fate {
+            Fate::Dropped => false,
+            Fate::Orphaned => self.block == head,
+            _ => self.block <= head,
+        }
+    }
+}
+
 /// L1 with a block at every slot, and the session log. Transactions go into
 /// the next block, in the order of `fates`, then `Mined`.
 struct Chain {
@@ -327,11 +349,7 @@ impl Chain {
     fn answer(&mut self, method: &str, params: &Value) -> Value {
         let hex = |n: u64| json!(format!("0x{n:x}"));
         let head = self.head();
-        let mined = |t: &&Tx, head: u64| match t.fate {
-            Fate::Dropped => false,
-            Fate::Orphaned => t.block == head,
-            _ => t.block <= head,
-        };
+        let mined = |t: &&Tx, head: u64| t.is_mined(head);
         match method {
             "eth_getBlockByNumber" => {
                 let tag = params[0].as_str().unwrap();
@@ -373,10 +391,17 @@ impl Chain {
         }
     }
 
+    /// Whether `step` is committed now.
+    fn has(&self, step: u8) -> bool {
+        let head = self.head();
+        let is = |t: &Tx| t.step() == step && t.fate != Fate::Reverted && t.is_mined(head);
+        self.txs.iter().any(is)
+    }
+
     fn receipt(&self, t: &Tx) -> Value {
-        let call = selector("commit(address,uint32,bytes32,uint64)");
-        let at = t.raw.windows(4).position(|w| w == call).unwrap() + 4;
-        let arg = |i: usize| &t.raw[at + 32 * i..at + 32 * (i + 1)];
+        let arg = |i: usize| t.arg(i);
+        // As on chain, steps are committed in order.
+        let in_order = t.step() == 0 || self.has(t.step() - 1);
         let slot_time = u64::from_be_bytes(arg(3)[24..].try_into().unwrap());
         assert_eq!(slot_time, self.genesis + t.block * SLOT_SECS, "sent late");
         let word = |v: u64| format!("{v:064x}");
@@ -389,7 +414,7 @@ impl Chain {
         let event = "Committed(bytes32,address,uint256,uint32,bytes32,uint8,uint64)";
         let data = [arg(1), arg(2)].concat();
         json!({
-            "status": if t.fate == Fate::Reverted { "0x0" } else { "0x1" },
+            "status": if t.fate == Fate::Reverted || !in_order { "0x0" } else { "0x1" },
             "gasUsed": "0x15f90",
             "logs": [{
                 "address": hex0x(&SESSION_LOG),
@@ -410,12 +435,18 @@ async fn serve_chain(chain: Arc<Mutex<Chain>>) -> String {
         if method == "eth_call" {
             let revert = |why| json!({"id": 1, "error": {"code": 3, "message": why}});
             let data = q["params"][0]["data"].as_str().unwrap();
+            let step = || u8::from_str_radix(&data[data.len() - 2..], 16).unwrap();
+            if data.starts_with(&hex0x(&selector("commitments(address,uint256,uint32)"))) {
+                let c = hex0x(&[u8::from(chain.has(step())); 128]);
+                return Json(json!({"id": 1, "result": c}));
+            }
             if !data.starts_with(&hex0x(&selector("randomness(address,uint256,uint32)"))) {
                 // Asked for after a reverted transaction.
                 return Json(revert("AlreadyCommitted"));
             }
             // As on chain: a block's root is there from the next block on.
-            let n = chain.txs.last().unwrap().block;
+            let of_step = |t: &&Tx| t.step() == step();
+            let n = chain.txs.iter().rfind(of_step).unwrap().block;
             return Json(match chain.head() > n + 1 {
                 true => json!({"id": 1, "result": hex0x(&chain.next_value(n))}),
                 false => revert("RandomUnavailable"),
@@ -518,6 +549,7 @@ impl Harness {
                 events.start(&dir.join("run.jsonl"), "", json!({"format": "guard-run/2"}));
                 events
             },
+            last_commitment: LastCommitment::default(),
         });
         let seen = Arc::new(Mutex::new(Vec::new()));
         Harness {
@@ -569,7 +601,44 @@ impl Harness {
     }
 
     async fn model_call(&self, step: u32, model: &str) -> anyhow::Result<PathBuf> {
-        let config = ProveConfig::builder()
+        self.model_call_on(step, model, None).await
+    }
+
+    async fn model_call_on(
+        &self,
+        step: u32,
+        model: &str,
+        early: Option<CommittedConnection>,
+    ) -> anyhow::Result<PathBuf> {
+        let source = VecInputSource::new(vec!["What now?".to_string()]);
+        let prover = TlsSingleShotProver::new(self.notary(step));
+        let config = self.call(model)?;
+        let run = prover.run_from(&config, early);
+        Ok(with_input_source(source, run).await?[0].clone())
+    }
+
+    /// A page as step 0, and a model call whose connection opens as soon as the page's is committed.
+    async fn page_and_early_call(&self) {
+        let early = async {
+            let last = &self.committer.last_commitment;
+            last.wait_for(QUESTION.to_string().parse().unwrap(), 0)
+                .await;
+            let prover = TlsSingleShotProver::new(self.notary(1));
+            prover
+                .connect_early(&self.call("local-model").unwrap())
+                .await
+        };
+        let (page, early) = tokio::join!(self.fetch(0), early);
+        self.check(0, &page.unwrap().presentation);
+        let early = Some(early.unwrap());
+        let reply = self.model_call_on(1, "local-model", early).await.unwrap();
+        self.check(1, &reply);
+        let (page, call) = (self.evidence(0), self.evidence(1));
+        assert!(call.slot_time > page.slot_time);
+    }
+
+    fn call(&self, model: &str) -> anyhow::Result<ProveConfig> {
+        Ok(ProveConfig::builder()
             .provider(
                 ApiProvider::builder()
                     .kind("anthropic")?
@@ -585,11 +654,7 @@ impl Harness {
             .disclosure(Disclosure::AllButAuthHeader)
             .max_request_bytes(512u32)
             .max_response_bytes(512u32)
-            .build()?;
-        let source = VecInputSource::new(vec!["What now?".to_string()]);
-        let prover = TlsSingleShotProver::new(self.notary(step));
-        let files = with_input_source(source, prover.run(&config)).await?;
-        Ok(files[0].clone())
+            .build()?)
     }
 
     fn evidence(&self, step: u32) -> Evidence {
@@ -834,6 +899,28 @@ async fn orphaned_commitment_costs_only_the_connection() {
     let seen = h.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
     assert!(!seen[0].hold.is_empty() && seen[0].request.is_empty());
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_connection_opens_while_the_page_waits() {
+    let h = Harness::with("early", Random::Beacon).await;
+    h.page_and_early_call().await;
+    let (page, call) = (h.evidence(0), h.evidence(1));
+    assert_eq!((page.misses, call.misses), (0, 0));
+    // At the latest: it may have waited for its slot after the set-up.
+    let set_up_from = call.slot_time - LEAD_SECS - call.timings.mpc_setup / 1000;
+    assert!(set_up_from < sent_at(&h, 0), "not early");
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+/// The block of the page's commitment is replaced, so the early one is refused: both start again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_connection_starts_again_with_the_page() {
+    let h = Harness::with("early-orphaned", Random::Blockhash).await;
+    h.chain.lock().unwrap().fates = vec![Fate::Orphaned];
+    h.page_and_early_call().await;
+    assert_eq!(h.evidence(0).misses, 1);
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
 

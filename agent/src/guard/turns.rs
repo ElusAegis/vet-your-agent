@@ -5,7 +5,7 @@ use super::committed::take_value;
 use super::eth::keccak256;
 use super::fetch::{connect_to, MAX_LOOP_STEPS};
 use super::local::{LocalTool, ToolKind};
-use super::model_call::{Conversation, ModelCall};
+use super::model_call::{Conversation, Early, ModelCall};
 use super::native::{self, wanted, Call, Reply, ToolUse};
 use super::run_file::{NO_DECISION, NO_ROOM};
 use super::slot::Slot;
@@ -92,7 +92,7 @@ impl Slot<'_> {
     pub async fn run_loop(&self) -> Result<Turns> {
         let mut conversation = Conversation::new(&self.user);
         let mut progress = Progress::new(self);
-        let first = self.next_reply(&mut progress, &conversation).await?;
+        let first = self.next_reply(&mut progress, &conversation, None).await?;
         let started = Instant::now();
         let (summary, first_ms) = (first.summary, first.ms);
         let (mut reply, mut end) = (first.reply, first.end);
@@ -106,11 +106,16 @@ impl Slot<'_> {
                 Ok(allowed) => allowed,
                 Err(void) => break Some(void),
             };
+            // Only after a page is it known before the step ends where the next connection goes.
+            let early = match &allowed {
+                Allowed::Fetch { .. } => self.next_connection(&progress, &conversation, used)?,
+                _ => None,
+            };
             let step = self.follow(&mut progress, allowed, used).await?;
             let blocks = self.answer(&mut progress, used, &step)?;
             conversation.answer(&used.content, blocks)?;
             progress.steps.push(step);
-            let next = self.next_reply(&mut progress, &conversation).await?;
+            let next = self.next_reply(&mut progress, &conversation, early).await?;
             (reply, end) = (next.reply, next.end);
         };
         if !progress.problems.is_empty() {
@@ -134,13 +139,14 @@ impl Slot<'_> {
         &self,
         progress: &mut Progress,
         conversation: &Conversation,
+        early: Option<Early>,
     ) -> Result<ModelCall> {
         let (index, n) = (progress.index(), progress.notarised());
         info!("  [{index}] notarised model call (step {n})");
         if let Some(told) = conversation.told() {
             self.run.tells_model(n, told);
         }
-        let mut call = self.ask_model(n, conversation).await?;
+        let mut call = self.ask_model(n, conversation, early).await?;
         let step = LoopStep::model(index, n, &call.summary, call.ms)?;
         progress.steps.push(step);
         progress.notarised_step(
@@ -150,6 +156,20 @@ impl Slot<'_> {
             &mut call.problems,
         );
         Ok(call)
+    }
+
+    /// Opens the connection of the model call that follows the page `used` asks for.
+    fn next_connection(
+        &self,
+        progress: &Progress,
+        conversation: &Conversation,
+        used: &ToolUse,
+    ) -> Result<Option<Early>> {
+        let longest = self.run.aid.fetch.result_bytes as usize;
+        let blocks = native::longest_results(&used.id, longest, progress.room);
+        let mut longest = conversation.clone();
+        longest.answer(&used.content, blocks)?;
+        self.connect_early(progress.notarised() + 1, &longest)
     }
 
     /// Whether the slot can follow `call`. If not, it ends there.

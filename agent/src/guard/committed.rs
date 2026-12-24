@@ -12,7 +12,7 @@ use crate::settings::Settings;
 use ai_passport::commit::events::EventLog;
 use ai_passport::commit::random::{connect_drand, Random, Source};
 use ai_passport::commit::session::{
-    read_duty, read_operator, CommitSession, Committer, Duty, SlotClock,
+    read_duty, read_operator, CommitSession, Committer, Duty, LastCommitment, SlotClock,
 };
 use ai_passport::commit::{evidence_file, Evidence};
 use ai_passport::encoding::{hex0x, parse_address};
@@ -130,6 +130,7 @@ impl Committed {
                 clock: o.clock,
                 min_priority_fee: o.min_priority_fee,
                 events: EventLog::default(),
+                last_commitment: LastCommitment::default(),
             }),
         })
     }
@@ -158,6 +159,12 @@ impl Committed {
         Ok(duty)
     }
 
+    /// Whether the next connection can wait for its request: only a hold
+    /// request keeps it open.
+    pub fn can_connect_early(&self) -> bool {
+        self.rules.random.from_next_block()
+    }
+
     /// Notary step `step` of `duty`, run in `dir`.
     pub fn session(&self, duty: &Duty, step: u32, dir: &Path) -> Result<CommitSession> {
         // As `SessionLog.commit` counts it.
@@ -165,18 +172,36 @@ impl Committed {
             None => duty.time + u64::from(self.rules.first_step_secs),
             Some(previous) => {
                 let previous = Evidence::read(&dir.join(evidence_file(previous)))?;
-                previous.slot_time + u64::from(self.rules.step_secs)
+                self.window_after(previous.slot_time)
             }
         };
+        Ok(self.session_until(window_end, duty, step, dir))
+    }
+
+    /// When the window ends of the step after one that is committed at `slot_time`.
+    fn window_after(&self, slot_time: u64) -> u64 {
+        slot_time + u64::from(self.rules.step_secs)
+    }
+
+    /// As [`Self::session`], as soon as the step before is committed, which
+    /// may still be running.
+    pub async fn early_session(&self, duty: &Duty, step: u32, dir: &Path) -> Result<CommitSession> {
+        let previous = step.checked_sub(1).context("no step comes before")?;
+        let last = &self.committer.last_commitment;
+        let window_end = self.window_after(last.wait_for(duty.question, previous).await);
+        Ok(self.session_until(window_end, duty, step, dir))
+    }
+
+    fn session_until(&self, window_end: u64, duty: &Duty, step: u32, dir: &Path) -> CommitSession {
         let deadline = duty.deadline.saturating_sub(self.proving_secs + STEP_SECS);
-        Ok(CommitSession {
+        CommitSession {
             committer: self.committer.clone(),
             question: duty.question,
             step,
             last_slot_time: window_end.min(deadline),
             dir: dir.to_path_buf(),
             hold: None,
-        })
+        }
     }
 }
 

@@ -22,10 +22,12 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 const COMMIT_SIG: &str = "commit(address,uint32,bytes32,uint64)";
 const COMMITTED_SIG: &str = "Committed(bytes32,address,uint256,uint32,bytes32,uint8,uint64)";
+const COMMITMENTS_SIG: &str = "commitments(address,uint256,uint32)";
 const RANDOMNESS_SIG: &str = "randomness(address,uint256,uint32)";
 /// Gas cannot be estimated: outside block `T` the call reverts. A commitment
 /// takes about 125,000, and about 300,000 once new storage costs more
@@ -175,6 +177,26 @@ pub struct Committer {
     /// Least priority fee, in wei.
     pub min_priority_fee: u64,
     pub events: EventLog,
+    pub last_commitment: LastCommitment,
+}
+
+/// The newest commitment on the chain: its question, its step and its slot's time.
+#[derive(Debug, Default)]
+pub struct LastCommitment(watch::Sender<Option<(U256, u32, u64)>>);
+
+impl LastCommitment {
+    /// Waits until `step` of `question` is committed, and returns its slot's time.
+    pub async fn wait_for(&self, question: U256, step: u32) -> u64 {
+        let mut last = self.0.subscribe();
+        loop {
+            match *last.borrow_and_update() {
+                Some((q, s, time)) if (q, s) == (question, step) => return time,
+                _ => {}
+            }
+            // The sender is in `self`, so this gives no error.
+            let _ = last.changed().await;
+        }
+    }
 }
 
 impl std::fmt::Debug for Committer {
@@ -266,6 +288,7 @@ pub(crate) struct Stages {
     pub mpc_setup: Duration,
     pub connected: Instant,
     pub handshake_done: Instant,
+    pub committed: Instant,
 }
 
 impl CommitSession {
@@ -411,7 +434,12 @@ impl CommitSession {
         if let Err(e) = c.rpc.send_raw(&raw).await {
             warn!("sending commitment {}: {e:#}", this.tx_hash);
         }
-        self.settle(&this).await
+        let landed = self.settle(&this).await?;
+        if landed.is_some() {
+            let last = Some((self.question, self.step, target.time));
+            c.last_commitment.0.send_replace(last);
+        }
+        Ok(landed)
     }
 
     /// Waits for the block of the try's slot; `None` if the slot was missed.
@@ -474,6 +502,9 @@ impl CommitSession {
             return Ok(Seen::NotYet);
         };
         if !receipt.succeeded {
+            if !self.follows_a_commitment(block.number).await? {
+                return Ok(Seen::Missed);
+            }
             let data = calldata(&t.opening, t.slot_time);
             let why = c
                 .rpc
@@ -493,6 +524,27 @@ impl CommitSession {
         })
     }
 
+    /// Whether the step before this one is on the chain at `block`. An early
+    /// connection can lose it, if its block is replaced.
+    async fn follows_a_commitment(&self, block: u64) -> Result<bool> {
+        let Some(previous) = self.step.checked_sub(1) else {
+            return Ok(true);
+        };
+        let c = &self.committer;
+        let args = [
+            word(&c.account),
+            self.question.to_be_bytes(),
+            word(&previous.to_be_bytes()),
+        ];
+        let out = c
+            .rpc
+            .call_with(&c.session_log, COMMITMENTS_SIG, &args, block)
+            .await?;
+        // (bytes22 c, uint40 time, uint32 at, uint8 random)
+        ensure!(out.len() == 128, "commitments(): {} bytes", out.len());
+        Ok(out[..32] != [0; 32])
+    }
+
     /// Waits for the random value, and saves the evidence of the step. The
     /// request must be sent once this returns. `None` if the commitment is
     /// gone after all: then the connection is of no use.
@@ -504,7 +556,7 @@ impl CommitSession {
         stages: &Stages,
     ) -> Result<Option<Committed>> {
         let c = &self.committer;
-        let connect_to_commitment = stages.connected.elapsed().as_millis() as u64;
+        let connect_to_commitment = (stages.committed - stages.connected).as_millis() as u64;
         info!(
             "step {}: committed in block {} (slot {}), {connect_to_commitment} ms after connecting",
             self.step, landed.block_number, this.slot_time

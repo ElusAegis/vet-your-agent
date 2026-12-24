@@ -11,20 +11,23 @@ use super::request::Expected;
 use super::slot::Slot;
 use super::step::{append_model_call, step_file};
 use crate::settings::Settings;
+use ai_passport::setup::CommittedConnection;
 use ai_passport::{
     inspect_presentation, request_len, with_input_source, ApiProvider, ChannelBudget, ChatMessage,
-    Disclosure, InputSource, PresentationSummary, ProveConfig, Prover, Provider,
-    TlsSingleShotProver, BYTES_PER_TOKEN,
+    Disclosure, InputSource, PresentationSummary, ProveConfig, Provider, TlsSingleShotProver,
+    BYTES_PER_TOKEN,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tracing::info;
+use tokio_util::task::AbortOnDropHandle;
+use tracing::{info, warn};
 
 /// The messages so far: as they are sent, and the contents that the
 /// presentation must show.
+#[derive(Clone)]
 pub(super) struct Conversation {
     messages: Vec<ChatMessage>,
     contents: Vec<(&'static str, Value)>,
@@ -137,30 +140,79 @@ pub(super) fn model_config(
     Ok((config, len))
 }
 
+/// The connection of a model call, opened while the step before it runs.
+pub(super) type Early = AbortOnDropHandle<Result<CommittedConnection>>;
+
+/// The connection, unless opening it failed: then the step opens another one,
+/// if none is committed yet.
+async fn opened(early: Option<Early>, n: u32) -> Option<CommittedConnection> {
+    match early?.await {
+        Ok(Ok(connection)) => return Some(connection),
+        Ok(Err(e)) => warn!("step {n}: no early connection: {e:#}"),
+        Err(e) => warn!("step {n}: no early connection: {e}"),
+    }
+    None
+}
+
 impl Slot<'_> {
-    /// Asks the model with `conversation` as notarised step `n`.
-    pub async fn ask_model(&self, n: u32, conversation: &Conversation) -> Result<ModelCall> {
-        let run = self.run;
-        let proofs = match n {
+    fn proofs_dir(&self, n: u32) -> PathBuf {
+        match n {
             0 => self.dir.clone(),
             _ => self.dir.join(format!(".step-{n}")),
-        };
+        }
+    }
+
+    /// As [`model_config`], for `conversation` as step `n`.
+    fn call_config(&self, n: u32, conversation: &Conversation) -> Result<(ProveConfig, usize)> {
+        let run = self.run;
         let api_key = std::env::var("MODEL_API_KEY").context("MODEL_API_KEY not set")?;
-        let (config, len) = model_config(
+        model_config(
             run.s,
             &run.aid.model,
             &run.aid.system_prompt,
             api_key,
-            &proofs,
+            &self.proofs_dir(n),
             &conversation.messages,
-        )?;
+        )
+    }
+
+    /// Opens and commits the connection of model call `n`, as soon as the step before it is
+    /// committed. `longest` is at least as long as the conversation to come. `None` if a
+    /// connection can't wait for its request.
+    pub fn connect_early(&self, n: u32, longest: &Conversation) -> Result<Option<Early>> {
+        let committed = Arc::clone(&self.run.committed);
+        if !committed.can_connect_early() {
+            return Ok(None);
+        }
+        let (config, _) = self.call_config(n, longest)?;
+        let mut notary = self.run.s.notary.clone();
+        let (duty, dir) = (self.duty, self.dir.clone());
+        let open = async move {
+            notary.commit = Some(committed.early_session(&duty, n, &dir).await?);
+            let prover = TlsSingleShotProver::new(notary);
+            prover.connect_early(&config).await
+        };
+        // On its own task: the proof of the page may not hold up the commitment.
+        Ok(Some(AbortOnDropHandle::new(tokio::spawn(open))))
+    }
+
+    /// Asks the model with `conversation` as notarised step `n`.
+    pub async fn ask_model(
+        &self,
+        n: u32,
+        conversation: &Conversation,
+        early: Option<Early>,
+    ) -> Result<ModelCall> {
+        let run = self.run;
+        let proofs = self.proofs_dir(n);
+        let (config, len) = self.call_config(n, conversation)?;
         info!("  model request {len} bytes, the session's send capacity");
         if n == 0 {
             // `check_sizes` checked the longest first request before the host joined.
             check_requests(&run.aid, len, run.s)?;
         }
         let started = Instant::now();
-        let (body, file) = self.prove(n, &config, conversation).await?;
+        let (body, file) = self.prove(n, &config, conversation, early).await?;
         let ms = started.elapsed().as_millis() as u64;
         let presentation = self.keep_presentation(n, &proofs, file)?;
 
@@ -189,7 +241,9 @@ impl Slot<'_> {
         n: u32,
         config: &ProveConfig,
         conversation: &Conversation,
+        early: Option<Early>,
     ) -> Result<(String, PathBuf)> {
+        let early = opened(early, n).await;
         let mut notary = self.run.s.notary.clone();
         notary.commit = Some(self.run.committed.session(&self.duty, n, &self.dir)?);
         let reply = Arc::default();
@@ -198,7 +252,7 @@ impl Slot<'_> {
             reply: Arc::clone(&reply),
         };
         let prover = TlsSingleShotProver::new(notary);
-        let files = with_input_source(source, prover.run(config))
+        let files = with_input_source(source, prover.run_from(config, early))
             .await
             .with_context(|| format!("notarised model call (step {n})"))?;
         let body = reply.lock().ok().and_then(|mut reply| reply.take());

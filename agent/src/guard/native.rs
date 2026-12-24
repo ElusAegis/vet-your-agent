@@ -11,6 +11,7 @@
 
 use super::duplicate_keys::has_duplicate_keys;
 use super::end_tool::{Decision, EndTool};
+use super::fetch::SHORT_RESULT;
 use super::local::LocalTool;
 use super::numbers::decimal;
 use ai_passport::fetch::Extractor;
@@ -333,6 +334,14 @@ pub fn results(id: &str, ok: bool, text: &str, max_result: usize, room: &mut usi
     json!([result, {"text": NEXT_TEXT, "type": "text"}])
 }
 
+/// At least as long as what [`results`] gives, whatever the call returns.
+pub fn longest_results(id: &str, max_result: usize, room: usize) -> Value {
+    let text = "x".repeat(max_result.min(room).max(SHORT_RESULT));
+    let result =
+        json!({"content": text, "is_error": true, "tool_use_id": id, "type": "tool_result"});
+    json!([result, {"text": NEXT_TEXT, "type": "text"}])
+}
+
 /// Whether the response is whole as the proof sees it: a JSON body, or a complete HTTP message.
 pub fn finished(body: &str) -> bool {
     serde_json::from_str::<Value>(body).is_ok()
@@ -345,6 +354,26 @@ mod tests {
     use crate::guard::eth::Address;
     use crate::guard::local::ToolKind;
     use crate::guard::Intent;
+
+    #[test]
+    fn no_result_is_longer_than_the_longest() {
+        let len = |v: Value| v.to_string().len();
+        for (max, room) in [(2048, 9000), (2048, 100), (64, 64), (12_288, 2048)] {
+            let longest = len(longest_results("toolu_1", max, room));
+            for text in [
+                "",
+                "short",
+                &"\"".repeat(max.min(room) / 2),
+                &"x".repeat(max),
+                TOO_LONG,
+            ] {
+                for ok in [true, false] {
+                    let given = results("toolu_1", ok, text, max, &mut room.clone());
+                    assert!(len(given) <= longest, "{max} {room} {ok}");
+                }
+            }
+        }
+    }
 
     fn reply(stop: &str, content: Value) -> String {
         json!({"id": "msg_01", "type": "message", "role": "assistant", "content": content,
