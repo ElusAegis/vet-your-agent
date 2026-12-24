@@ -260,10 +260,86 @@ pub fn print_plan(s: &Settings) -> Result<()> {
     if let Ok(key) = std::env::var("MODEL_API_KEY") {
         aid.doc.model.check_key(&key)?;
     }
+    if aid.doc.session.is_some() {
+        let prompt = required(&s.guard.system_prompt, "system_prompt")?;
+        let prompt = std::fs::read_to_string(prompt)
+            .with_context(|| format!("reading system prompt {}", prompt.display()))?;
+        aid.check_system_prompt(&prompt)?;
+        check_sizes(&aid.doc, &prompt, &s.notary)?;
+    }
     let account = Address::parse(required(&s.guard.account, "account")?)?;
     let mut d = t.plan(&account).context("aid.trace")?.describe(&account);
     d["aidHash"] = json!(aid.hash_hex());
     println!("{}", serde_json::to_string_pretty(&d)?);
+    Ok(())
+}
+
+/// Whether the connections that a committed-session AID allows fit what the
+/// notary takes. The slot checks its own bytes again, but by then the host is
+/// drawn and has a stake at risk, so `--print-plan` checks before it joins.
+/// The first message is not known yet: its bound counts text twice, for escapes.
+fn check_sizes(
+    doc: &aid::AidDoc,
+    system_prompt: &str,
+    notary: &ai_passport::NotaryConfig,
+) -> Result<()> {
+    let (Some(session), Some(fetch), Some(trace), Some(native)) =
+        (&doc.session, &doc.fetch, &doc.trace, &doc.model.native)
+    else {
+        return Ok(());
+    };
+    let readings: usize = session
+        .tools
+        .readings
+        .iter()
+        .map(|r| {
+            let names = r
+                .values
+                .iter()
+                .map(|v| r.step.len() + v.len())
+                .sum::<usize>();
+            names + 100 * r.values.len() // a number of 78 digits, its sign and the separators
+        })
+        .sum();
+    let words = trace
+        .steps
+        .iter()
+        .flat_map(|step| step.words.iter().flatten());
+    let text: usize = words
+        .map(|w| {
+            w.format
+                .parse::<trace::Format>()
+                .map_or(0, |f| f.span() * 32)
+        })
+        .sum();
+    // The request's head, its fixed members and V.
+    const FRAME: usize = 1024;
+    let first = FRAME
+        + serde_json::to_string(system_prompt)?.len()
+        + native.tools.to_string().len()
+        + readings
+        + 2 * (text + trace.memory.max_bytes as usize);
+    let room = notary.max_total_sent.saturating_sub(fetchloop::HOLD_ROOM);
+    let worst = fetch.worst_request(first, !session.tools.local.is_empty());
+    ensure!(
+        worst <= room,
+        "this AID allows a request to the model of about {worst} bytes, and the notary takes {room}: \
+         the AID needs a lower resultBytes, calls or maxSteps, or the notary a higher max_sent_kib"
+    );
+    ensure!(
+        fetch.max_request_bytes as usize <= room,
+        "this AID allows a page request of {} bytes, and the notary takes {room}",
+        fetch.max_request_bytes
+    );
+    // As `estimate_single_shot_capacity`: a fifth more than the reply and its head.
+    let reply = (2048 + doc.model.max_tokens as usize * BYTES_PER_TOKEN as usize) * 6 / 5;
+    let largest = reply.max(fetch.max_response_bytes as usize);
+    ensure!(
+        largest <= notary.max_total_recv,
+        "this AID allows a reply or page of about {largest} bytes, and the notary takes {} \
+         (max_recv_kib): it needs a lower max_tokens or pageBytes",
+        notary.max_total_recv
+    );
     Ok(())
 }
 
@@ -405,6 +481,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
             session.chain_id
         );
     }
+    check_sizes(&aid.doc, &system_prompt, &s.notary)?;
 
     if !matches!(s.prover, ProverKind::TlsSingleShot) {
         bail!(
@@ -977,16 +1054,10 @@ impl Run<'_> {
                 p.notary.commit.is_some(),
             )?;
             // No input the AID allows may take a later request past the notary's limit: the slot
-            // would be void, and a page author could cause it. Checked before the slot starts.
+            // would be void, and a page author could cause it. [`check_sizes`] estimates this before
+            // the host joins; here the first request is known exactly.
             if let (Some(first), Some(fetch)) = (config.send_bytes, &self.aid.doc.fetch) {
-                // Local tools the model can call: those the pinned tool list names.
-                let listed = |t: &Arc<dyn Tool>| {
-                    let tools = config.native.as_ref().map(|n| &n.tools);
-                    tools.and_then(|v| v.as_array()).is_some_and(|list| {
-                        list.iter().any(|d| d["name"].as_str() == Some(t.name()))
-                    })
-                };
-                let worst = fetch.worst_request(first, tools.iter().any(listed));
+                let worst = fetch.worst_request(first, !self.tool_table().local.is_empty());
                 let room = p.notary.max_total_sent.saturating_sub(fetchloop::HOLD_ROOM);
                 anyhow::ensure!(
                     worst <= room,
@@ -2171,6 +2242,57 @@ mod tests {
             TEST_NOTARY_PUBKEY,
         );
         assert!(check_notary_policy(&remote, &Aid::parse(&text).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_provider_learns_before_it_joins_that_a_request_can_be_too_large() {
+        let notary = settings(AgentArgs::default(), "[notary]\nmode = \"remote\"\n").notary;
+        for (text, prompt) in [
+            (
+                include_str!("../../guard/aid2.trading.json"),
+                include_str!("../../guard/aid2.trading.prompt.txt"),
+            ),
+            (
+                include_str!("../../guard/aid2.dao.json"),
+                include_str!("../../guard/aid2.dao.prompt.txt"),
+            ),
+        ] {
+            let check = |path: &str, new: serde_json::Value| {
+                let mut raw: serde_json::Value = serde_json::from_str(text).unwrap();
+                *raw.pointer_mut(path).unwrap() = new;
+                let aid = Aid::parse(&raw.to_string()).unwrap();
+                check_sizes(&aid.doc, prompt, &notary).map_err(|e| e.to_string())
+            };
+            let page = match text.contains("pct_change") {
+                true => "/tools/2/limits",
+                false => "/tools/1/limits",
+            };
+            check("/run/maxSteps", json!(7)).unwrap();
+            for (path, new, why) in [
+                ("/agent/request/max_tokens", json!(8192), "reply or page"),
+                (
+                    &*format!("{page}/pageBytes"),
+                    json!(70_000),
+                    "reply or page",
+                ),
+                (
+                    &*format!("{page}/resultBytes"),
+                    json!(20_000),
+                    "a request to the model",
+                ),
+                (
+                    &*format!("{page}/requestBytes"),
+                    json!(70_000),
+                    "a page request",
+                ),
+            ] {
+                let e = check(path, new).unwrap_err();
+                assert!(e.contains(why), "{path}: {e}");
+            }
+        }
+        // The trader's compute tool returns a value in one step, so its results count in full.
+        let aid = Aid::parse(include_str!("../../guard/aid2.trading.json")).unwrap();
+        assert!(!aid.doc.session.unwrap().tools.local.is_empty());
     }
 
     #[test]
