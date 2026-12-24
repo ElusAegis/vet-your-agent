@@ -9,7 +9,9 @@
 //!
 //! **Best for**: Getting attestations without TLSNotary overhead.
 
+use super::direct::connect;
 use super::Prover;
+use crate::config::prove::DEFAULT_PROOFS_DIR;
 use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::interaction::single_interaction_round;
@@ -20,18 +22,11 @@ use http_body_util::BodyExt;
 use hyper::client::conn::http1::SendRequest;
 use hyper::header::{ACCEPT, CONNECTION, HOST};
 use hyper::{Method, Request, StatusCode};
-use hyper_util::rt::TokioIo;
-use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 use tracing::{debug, info};
-
-const PROOFS_DIR: &str = "proofs";
 
 /// Configuration for the proxy server connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,49 +76,10 @@ impl ProxyProver {
         Self { proxy }
     }
 
-    /// Connect to the proxy server and return an HTTP sender.
     async fn connect(&self) -> Result<SendRequest<String>> {
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs supports the default TLS versions")
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-
-        let connector = TlsConnector::from(Arc::new(tls_config));
-
-        let tcp_stream = TcpStream::connect((&*self.proxy.host, self.proxy.port))
+        connect(&self.proxy.host, self.proxy.port)
             .await
-            .with_context(|| {
-                format!(
-                    "Failed to connect to proxy at {}:{}",
-                    self.proxy.host, self.proxy.port
-                )
-            })?;
-
-        let server_name =
-            ServerName::try_from(self.proxy.host.clone()).context("Invalid proxy server name")?;
-
-        let tls_stream = connector
-            .connect(server_name, tcp_stream)
-            .await
-            .context("Proxy TLS handshake failed")?;
-
-        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
-            .await
-            .context("HTTP handshake with proxy failed")?;
-
-        tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                debug!("Proxy connection closed: {}", e);
-            }
-        });
-
-        Ok(sender)
+            .context("Failed to connect to the proxy")
     }
 
     /// Fetch data from a target API through the proxy (for tools).
@@ -181,7 +137,10 @@ impl ProxyProver {
 
         // Optionally request attestation
         let attestation_path = if save_attestation {
-            Some(self.fetch_attestation(&mut sender, target_domain).await?)
+            info!("Requesting attestation from proxy for {}", target_domain);
+            let json = fetch_attestation(&mut sender, target_domain, &[]).await?;
+            let dir = Path::new(DEFAULT_PROOFS_DIR);
+            Some(write_attestation(dir, &json, target_domain, "tool")?)
         } else {
             None
         };
@@ -191,46 +150,6 @@ impl ProxyProver {
             body,
             attestation_path,
         })
-    }
-
-    /// Request an attestation from the proxy for a tool fetch.
-    async fn fetch_attestation(
-        &self,
-        sender: &mut SendRequest<String>,
-        target_domain: &str,
-    ) -> Result<PathBuf> {
-        info!("Requesting attestation from proxy for {}", target_domain);
-
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri("/__attest")
-            .header(HOST, target_domain)
-            .header(CONNECTION, "close")
-            .body(String::new())
-            .context("Failed to build attestation request")?;
-
-        let response = sender
-            .send_request(request)
-            .await
-            .context("Attestation request failed")?;
-
-        if response.status() != StatusCode::OK {
-            anyhow::bail!(
-                "Attestation request failed with status: {}",
-                response.status()
-            );
-        }
-
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .context("Failed to read attestation response")?
-            .to_bytes();
-
-        let json = String::from_utf8(body.to_vec()).context("Invalid UTF-8 in attestation")?;
-
-        save_attestation(Path::new(PROOFS_DIR), &json, target_domain, "tool")
     }
 }
 
@@ -259,35 +178,39 @@ impl Prover for ProxyProver {
             }
         }
 
-        let path = fetch_attestation_with_censoring(&mut sender, config).await?;
+        info!(target: "plain", "Requesting attestation from proxy...");
+        let censor = [
+            config.provider.request_censor_headers(),
+            config.provider.response_censor_headers(),
+        ]
+        .concat();
+        let json = fetch_attestation(&mut sender, &config.provider.domain, &censor).await?;
+        let domain = &config.provider.domain;
+        let path = write_attestation(config.proofs_dir(), &json, domain, "proxy")?;
         info!(target: "plain", "Attestation saved to: {}", path.display());
 
         Ok(vec![path])
     }
 }
 
-/// Fetch attestation for LLM prover (with header censoring for API keys).
-async fn fetch_attestation_with_censoring(
+/// Request the attestation of all that was sent over `sender`, with the values
+/// of the headers `censor` hidden.
+async fn fetch_attestation(
     sender: &mut SendRequest<String>,
-    config: &ProveConfig,
-) -> Result<PathBuf> {
-    let censor_headers: Vec<&str> = config
-        .provider
-        .request_censor_headers()
-        .iter()
-        .chain(config.provider.response_censor_headers().iter())
-        .copied()
-        .collect();
+    target_domain: &str,
+    censor: &[&str],
+) -> Result<String> {
+    debug!("Censoring headers: {:?}", censor);
 
-    info!(target: "plain", "Requesting attestation from proxy...");
-    debug!("Censoring headers: {:?}", censor_headers);
-
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method(Method::GET)
         .uri("/__attest")
-        .header(HOST, config.provider.domain.as_str())
-        .header("x-censor-headers", censor_headers.join(","))
-        .header(CONNECTION, "close")
+        .header(HOST, target_domain)
+        .header(CONNECTION, "close");
+    if !censor.is_empty() {
+        request = request.header("x-censor-headers", censor.join(","));
+    }
+    let request = request
         .body(String::new())
         .context("Failed to build attestation request")?;
 
@@ -310,24 +233,82 @@ async fn fetch_attestation_with_censoring(
         .context("Failed to read attestation response")?
         .to_bytes();
 
-    let json = String::from_utf8(body.to_vec()).context("Invalid UTF-8 in attestation")?;
-
-    save_attestation(config.proofs_dir(), &json, &config.provider.domain, "proxy")
+    String::from_utf8(body.into()).context("Invalid UTF-8 in attestation")
 }
 
-fn save_attestation(dir: &Path, json: &str, domain: &str, prefix: &str) -> Result<PathBuf> {
+/// Write `json` to a new file `{prefix}_{domain}_{unix time}.json` in `dir`.
+fn write_attestation(dir: &Path, json: &str, domain: &str, prefix: &str) -> Result<PathBuf> {
     fs::create_dir_all(dir)
         .with_context(|| format!("Failed to create {} directory", dir.display()))?;
 
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time before UNIX_EPOCH")
-        .as_secs();
+    let domain = domain.replace([' ', '/', '.'], "_");
+    let stem = format!("{prefix}_{domain}_{}", chrono::Utc::now().timestamp());
 
-    let sanitized_domain = domain.replace([' ', '/', '.'], "_");
-    let path = dir.join(format!("{prefix}_{sanitized_domain}_{ts}.json"));
-
-    fs::write(&path, json).context("Failed to write attestation file")?;
+    // Two attestations can be saved within a second.
+    let mut path = dir.join(format!("{stem}.json"));
+    let mut n = 1;
+    let mut file = loop {
+        match fs::File::create_new(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                path = dir.join(format!("{stem}_{n}.json"));
+                n += 1;
+            }
+            file => break file.with_context(|| format!("Failed to create {}", path.display()))?,
+        }
+    };
+    file.write_all(json.as_bytes())
+        .with_context(|| format!("Failed to write {}", path.display()))?;
 
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn names_the_headers_to_censor() {
+        for (censor, line) in [
+            (
+                &["x-api-key", "cf-ray"][..],
+                "x-censor-headers: x-api-key,cf-ray\r\n",
+            ),
+            (&[], ""),
+        ] {
+            let (client, mut server) = tokio::io::duplex(1 << 16);
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            let proxy = tokio::spawn(async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert_ne!(server.read_buf(&mut request).await.unwrap(), 0);
+                }
+                let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
+                server.write_all(reply).await.unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let json = fetch_attestation(&mut sender, "api.example", censor).await;
+            assert_eq!(json.unwrap(), "{}");
+            let request = proxy.await.unwrap();
+            assert!(request.starts_with("GET /__attest HTTP/1.1\r\nhost: api.example\r\n"));
+            assert!(request.contains(line), "{request}");
+            assert_eq!(request.contains("x-censor-headers"), !line.is_empty());
+        }
+    }
+
+    #[test]
+    fn attestations_of_one_second_are_all_kept() {
+        let dir = std::env::temp_dir().join(format!("proxy-attestations-{}", std::process::id()));
+        let paths: Vec<_> = (0..20)
+            .map(|i| write_attestation(&dir, &i.to_string(), "api.example", "tool").unwrap())
+            .collect();
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(fs::read_to_string(path).unwrap(), i.to_string());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

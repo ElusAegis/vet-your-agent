@@ -28,12 +28,6 @@ pub struct BenchmarkStats {
     request_sizes: Vec<usize>,
 }
 
-impl Default for BenchmarkStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl BenchmarkStats {
     pub fn new() -> Self {
         Self {

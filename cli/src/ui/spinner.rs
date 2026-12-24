@@ -1,13 +1,12 @@
 use indicatif::{ProgressBar, ProgressStyle};
 use std::{future::Future, io::IsTerminal, time::Duration};
 
-/// Runs `work()` while showing a spinner with `msg`, then clears the line.
+/// Awaits `work` while showing a spinner with `msg`, then clears the line.
 /// Works in TTY only; no output when stderr isn't a TTY.
-pub async fn with_spinner<F, Fut, T, E>(msg: impl Into<String>, work: F) -> Result<T, E>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<T, E>>,
-{
+pub async fn with_spinner_future<T, E>(
+    msg: impl Into<String>,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
     let pb = if std::io::stderr().is_terminal() {
         let pb = ProgressBar::new_spinner();
         pb.set_style(
@@ -33,13 +32,5 @@ where
     }
     let _g = Guard(pb);
 
-    work().await
-}
-
-/// Same as above but takes an already-built future.
-pub async fn with_spinner_future<Fut, T, E>(msg: impl Into<String>, fut: Fut) -> Result<T, E>
-where
-    Fut: Future<Output = Result<T, E>>,
-{
-    with_spinner(msg, || fut).await
+    work.await
 }
