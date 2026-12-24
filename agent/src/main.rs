@@ -105,6 +105,9 @@ async fn main() -> anyhow::Result<()> {
     if args.print_plan {
         return guard::print_plan(&s);
     }
+    if args.check_link {
+        return guard::link::check(&s).await;
+    }
 
     info!("═══════════════════════════════════════════════════════════════");
     info!(
