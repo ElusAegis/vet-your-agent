@@ -553,17 +553,20 @@ fn is_site(rule: &str) -> bool {
     if rule == "*" {
         return true;
     }
-    let (name, path) = rule.split_once('/').unwrap_or((rule, ""));
+    // `host/` would be a second spelling of `host`.
+    let (name, path) = match rule.split_once('/') {
+        Some((_, "")) => return false,
+        Some((name, path)) => (name, Some(path)),
+        None => (rule, None),
+    };
     let segment = |s: &str| {
         let known = |b: u8| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,=:@".contains(&b);
         !matches!(s, "" | "." | "..") && s.bytes().all(known)
     };
-    let good_path = path.is_empty()
-        || path
-            .strip_suffix('/')
-            .unwrap_or(path)
-            .split('/')
-            .all(segment);
+    let good_path = path.is_none_or(|path| {
+        let path = path.strip_suffix('/').unwrap_or(path);
+        path.split('/').all(segment)
+    });
     if let Some(domain) = name.strip_prefix("*.") {
         // `*.org` would be nearly every site.
         return good_path && is_host(domain) && domain.contains('.');

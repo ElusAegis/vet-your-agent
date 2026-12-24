@@ -9,7 +9,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::Problems;
 
-/// The largest whole number that every JSON reader takes as it stands.
+/// Every JSON reader takes the whole numbers below this as they stand.
 pub const MAX_WHOLE: u64 = 1 << 53;
 
 /// Of a key given twice, readers may take either value, so such a text is refused.

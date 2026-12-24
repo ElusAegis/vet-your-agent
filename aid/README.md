@@ -21,7 +21,8 @@ block. So check a document with the library.
 
 `hash = keccak256(JCS(document))`, with JCS the canonical JSON of RFC 8785. Spaces and the order of members do not change
 it. A document with a member twice is refused, and so is a number that two readers might write differently, such as `1.0` or
-`1e3`: a number is an integer below 2^53, or a decimal of at most 8 characters.
+`1e3`: write an integer below 2^53, or a decimal of at most
+8 characters.
 
 ## In Rust
 

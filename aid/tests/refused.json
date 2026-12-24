@@ -187,5 +187,8 @@
   {"errors":[""],"example":"trading","path":"/run","text":"{\"startFrom\":\"clock\",\"maxSteps\":8,\"maxSteps\":7}"},
   {"errors":[""],"example":"trading","path":"/name","text":"\"a\",\"name\":\"b\""},
   {"errors":[""],"example":"trading","path":"/name","text":"NaN"},
-  {"errors":[""],"example":"trading","path":"/name","text":"\"\\ud800\""}
+  {"errors":[""],"example":"trading","path":"/name","text":"\"\\ud800\""},
+  {"errors":["tools[1].limits.sites[0]"],"example":"dao","path":"/tools/1/limits/sites","value":["crates.io/"]},
+  {"errors":["tools[1].limits.sites[0]"],"example":"dao","path":"/tools/1/limits/sites","value":["*.crates.io/"]},
+  {"errors":["tools[2].definition.input_schema.properties.GUARD-x","tools[2].definition"],"example":"trading","path":"/tools/2/definition/input_schema","value":{"additionalProperties":false,"properties":{"GUARD-x":{"type":"string"}},"required":["GUARD-x"],"type":"object"}}
 ]
