@@ -162,7 +162,7 @@ impl NotebookStore {
 
     /// The notebook with the root that the chain has. Its text is nowhere else, so without the file
     /// the owner has to start again with an empty one.
-    pub fn open(&self, account: &Address, on_chain: &[u8; 32]) -> Result<Notebook> {
+    pub fn open(&self, account: &Address, on_chain: &[u8; 32], max: usize) -> Result<Notebook> {
         if *on_chain == [0; 32] {
             return Notebook::new(String::new(), [0; 32]);
         }
@@ -181,6 +181,11 @@ impl NotebookStore {
             root(&salt, &text) == *on_chain,
             "{} was changed: it does not give the root in its name",
             path.display()
+        );
+        ensure!(
+            text.len() <= max,
+            "the notebook has {} bytes, and the AID allows {max}: the account has to call resetNotebook()",
+            text.len()
         );
         Notebook::new(text, salt)
     }
@@ -308,13 +313,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("guard-notebook-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (store, account) = (NotebookStore::new(&dir), Address([0xab; 20]));
-        let empty = store.open(&account, &[0; 32]).unwrap();
+        let empty = store.open(&account, &[0; 32], 64).unwrap();
         assert_eq!((&*empty.text, empty.roots("").0), ("", [0; 32]));
         assert_eq!(empty.roots(""), ([0; 32], [0; 32]));
         assert_eq!(store.save(&account, &empty, "").unwrap(), None);
 
         let new = empty.roots("BASE=1").1;
-        let lost = store.open(&account, &new).err().unwrap().to_string();
+        let lost = store.open(&account, &new, 64).err().unwrap().to_string();
         assert!(lost.contains("resetNotebook()"), "{lost}");
         let path = store.save(&account, &empty, "BASE=1").unwrap().unwrap();
         #[cfg(unix)]
@@ -325,13 +330,13 @@ mod tests {
             let folder = std::fs::metadata(path.parent().unwrap()).unwrap();
             assert_eq!(folder.permissions().mode() & 0o777, 0o700);
         }
-        let next = store.open(&account, &new).unwrap();
+        let next = store.open(&account, &new, 64).unwrap();
         assert_eq!(next.text, "BASE=1");
         // Unchanged: the same root, and nothing to keep. Changed: a fresh salt.
         assert_eq!(next.roots("BASE=1"), (new, new));
         assert_eq!(store.save(&account, &next, "BASE=1").unwrap(), None);
         assert_ne!(next.salt, next.salt_new);
-        let again = store.open(&account, &new).unwrap();
+        let again = store.open(&account, &new, 64).unwrap();
         assert_ne!(next.roots("BASE=2").1, again.roots("BASE=2").1);
         assert_eq!(next.bundle()["salt"], hex0x(&empty.salt_new));
 
@@ -340,7 +345,7 @@ mod tests {
             json!({"text": "BASE=2", "salt": hex0x(&[1; 32])}).to_string(),
         )
         .unwrap();
-        assert!(store.open(&account, &new).is_err());
+        assert!(store.open(&account, &new, 64).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -86,6 +86,11 @@ pub fn check_key(key: &str) -> Result<()> {
 }
 
 impl Aid {
+    /// Whether what a run writes on this machine can hold a prompt or a notebook that nobody else may see.
+    pub const fn keeps_secrets(&self) -> bool {
+        self.public.is_none() || self.tools.notebook.is_some()
+    }
+
     /// `model`: the one to run, if the AID allows several.
     pub fn load(path: &Path, model: Option<&str>) -> Result<Self> {
         let text = std::fs::read_to_string(path)

@@ -242,7 +242,7 @@ fn parse_fixed(s: &str) -> Result<[u8; 32]> {
     let digits = |t: &str| (1..=60).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit());
     ensure!(
         digits(whole) && fraction.is_none_or(digits),
-        "tool argument {s:?} is not a decimal number"
+        "a tool argument is not a decimal number"
     );
     let fraction: String = fraction
         .unwrap_or_default()
@@ -252,7 +252,7 @@ fn parse_fixed(s: &str) -> Result<[u8; 32]> {
         .collect();
     let sign = if magnitude.len() < s.len() { "-" } else { "" };
     let n: BigInt = format!("{sign}{whole}{fraction}").parse()?;
-    int_word(&n).with_context(|| format!("tool argument {s:?} out of range"))
+    int_word(&n).with_context(|| "a tool argument is out of range")
 }
 
 /// The words of a call's arguments (1..=16).

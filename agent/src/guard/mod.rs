@@ -134,24 +134,51 @@ async fn asker(s: &Settings, account: &Address) -> Result<Address> {
 
 /// `--print-plan`: the plan of the AID's reads for `[guard] account` as JSON
 /// (plan hash for `TraceVerifier.configure`, toolIds, step inputs). With
-/// `MODEL_API_KEY` set it also checks the length of the key.
+/// `MODEL_API_KEY` set it also checks the length of the key, and with `rpc_url` and `trace_verifier`
+/// that the account's notebook is here: a lost one has to show before the host joins a pool.
 pub async fn print_plan(s: &Settings) -> Result<()> {
     let (aid, _) = load_agent(s)?;
     if let Ok(key) = std::env::var("MODEL_API_KEY") {
         aid::check_key(&key)?;
     }
     let account = address(&s.guard.account, "account")?;
+    check_notebook(s, &aid, account).await?;
     let mut plan = load_plan(s, &aid).await?.describe(&account);
     plan["aidHash"] = json!(aid.hash_hex());
     println!("{}", serde_json::to_string_pretty(&plan)?);
     Ok(())
 }
 
+async fn check_notebook(s: &Settings, aid: &Aid, account: Address) -> Result<()> {
+    let g = &s.guard;
+    let (Some(tools), Some(rpc_url), Some(_)) =
+        (&aid.tools.notebook, &g.rpc_url, &g.trace_verifier)
+    else {
+        return Ok(());
+    };
+    let view = AccountView {
+        rpc_url,
+        account,
+        aid_hash: aid.hash,
+        block: RpcChainView::new(rpc_url)?.block_number().await?,
+    };
+    let verifier = address(&g.trace_verifier, "trace_verifier")?;
+    let root = view.notebook_root(&verifier).await?.unwrap_or_default();
+    notebooks(s).open(&account, &root, tools.bytes).map(|_| ())
+}
+
+fn out_dir(s: &Settings) -> &Path {
+    s.guard.out_dir.as_deref().unwrap_or(Path::new("guard-out"))
+}
+
+fn notebooks(s: &Settings) -> NotebookStore {
+    NotebookStore::new(out_dir(s).join("notebook"))
+}
+
 /// Run GUARD mode for `settings.rounds` consecutive slots.
 pub async fn run(s: &Settings) -> Result<Vec<PathBuf>> {
     let run = Run::new(s).await?;
     run.check_delivery_key().await?;
-    run.check_notebook().await?;
     let mut manifests = Vec::new();
     for round in 0..s.rounds {
         if let (1.., Some(delay)) = (round, s.round_delay) {
@@ -210,7 +237,7 @@ impl<'a> Run<'a> {
             plan.steps.len(),
             plan.max_memory_bytes
         );
-        let out_dir = g.out_dir.as_deref().unwrap_or(Path::new("guard-out"));
+        let out_dir = out_dir(s);
         Ok(Self {
             s,
             committed,
@@ -221,7 +248,7 @@ impl<'a> Run<'a> {
             plan,
             verifier,
             store: MemoryStore::new(out_dir.join("memory")),
-            notebooks: NotebookStore::new(out_dir.join("notebook")),
+            notebooks: notebooks(s),
             out_dir: out_dir.to_path_buf(),
         })
     }
@@ -242,20 +269,6 @@ impl<'a> Run<'a> {
                 check_plain_sender(url, "the operator's key", &operator).await
             }
         }
-    }
-
-    /// A lost notebook has to show before the host has a duty.
-    async fn check_notebook(&self) -> Result<()> {
-        if self.aid.tools.notebook.is_none() {
-            return Ok(());
-        }
-        let view = AccountView {
-            rpc_url: &self.rpc_url,
-            account: self.identity.account,
-            aid_hash: self.aid.hash,
-            block: RpcChainView::new(&self.rpc_url)?.block_number().await?,
-        };
-        self.notebook(&view).await.map(|_| ())
     }
 
     /// `--slot` and the ones after it, else what the account says.

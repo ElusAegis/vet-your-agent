@@ -313,10 +313,10 @@ impl Slot<'_> {
         let done = tool.run(args, &run.rpc_url, block, prover).await?;
         let ms = started.elapsed().as_millis() as u64;
         let (kind, name) = (tool.step_kind(), &tool.name);
-        // The arguments of a private agent can come from its notebook.
-        let call = match run.aid.public {
-            Some(_) => format!("({}) = {}", args.join(","), done.text),
-            None => String::new(),
+        // The arguments can come from the notebook.
+        let call = match run.aid.keeps_secrets() {
+            false => format!("({}) = {}", args.join(","), done.text),
+            true => String::new(),
         };
         info!("  [{index}] {} {name}{call} ({ms} ms)", kind.name());
         if kind == Kind::Compute {

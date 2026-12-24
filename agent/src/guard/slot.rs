@@ -113,7 +113,7 @@ impl Run<'_> {
             bundle["notebook"] = notebook.bundle();
         }
         // The bundle, the replies and the sessions hold the notebook or the prompt.
-        if notebook.is_some() || self.aid.public.is_none() {
+        if self.aid.keeps_secrets() {
             notebook::private_dir(&dir)?;
         }
         let path = trace::write_bundle(&dir, &bundle)?;
@@ -145,7 +145,7 @@ impl Run<'_> {
     }
 
     /// The notebook that the chain has at the block of `view`, if the AID gives the agent one.
-    pub(super) async fn notebook(&self, view: &AccountView<'_>) -> Result<Option<Notebook>> {
+    async fn notebook(&self, view: &AccountView<'_>) -> Result<Option<Notebook>> {
         let root = view.notebook_root(&self.verifier).await?;
         let Some(tools) = &self.aid.tools.notebook else {
             ensure!(
@@ -156,13 +156,7 @@ impl Run<'_> {
             return Ok(None);
         };
         let root = root.context("the AID has a notebook, but the account's verifier keeps none")?;
-        let notebook = self.notebooks.open(&self.identity.account, &root)?;
-        ensure!(
-            notebook.text.len() <= tools.bytes,
-            "the notebook has {} bytes, and the AID allows {}: the account has to call resetNotebook()",
-            notebook.text.len(),
-            tools.bytes
-        );
+        let notebook = self.notebooks.open(&view.account, &root, tools.bytes)?;
         info!(
             "  notebook of {} bytes, root {}",
             notebook.text.len(),
