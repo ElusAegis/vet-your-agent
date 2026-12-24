@@ -31,7 +31,8 @@ GUARD_HOST_KEY=0x... MODEL_API_KEY=... target/release/agent --config agent.toml
 ```
 
 `--print-plan` prints the hashes that the account must hold. It refuses an AID whose requests or pages may be too large for
-the notary, or works only with a key of another length than yours. Run it before you put down a deposit.
+the notary, or works only with a key of another length than yours. `--check-link` measures whether your connection to the
+notary is fast enough for the largest request of the AID. Run both before you put down a deposit.
 
 Copy [`agent.example.toml`](../agent/agent.example.toml) to `agent.toml` and change these settings:
 

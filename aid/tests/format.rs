@@ -555,7 +555,11 @@ fn the_schema_explains_the_examples() {
         }
         Ok(())
     }
-    let schema = value(include_str!("../schema.json"));
+    let schema = include_str!("../schema.json");
+    for old in ["\"inside", "rerun", "reread", "nextCommitSecs"] {
+        assert!(!schema.contains(old), "{old}");
+    }
+    let schema = value(schema);
     for example in [examples::TRADING, examples::DAO] {
         fits(&schema, &value(example)).unwrap();
     }

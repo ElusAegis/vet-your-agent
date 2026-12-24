@@ -257,9 +257,9 @@ pub struct AgentArgs {
     #[arg(long = "print-plan")]
     pub print_plan: bool,
 
-    /// Committed sessions: set up one connection with the notary for the
-    /// largest request that the AID allows, and exit with an error if that
-    /// takes too long for the AID's limit per step. Run it before joining
+    /// Committed sessions: set up three connections with the notary for the
+    /// largest request that the AID allows, and exit with an error if the
+    /// slowest takes too long for the AID's limit per step. Run it before joining
     #[arg(long = "check-link")]
     pub check_link: bool,
 }

@@ -653,12 +653,12 @@
                   "target": {
                     "type": "string",
                     "pattern": "^0x[0-9a-f]{40}$",
-                    "description": "Address of the contract. Not with the proof \"inside\", which calls none.",
+                    "description": "Address of the contract. Not with the proof \"zk-program\", which calls none.",
                     "x-enforcedBy": "proof"
                   },
                   "function": {
                     "type": "string",
-                    "description": "Name and argument types. Not with a circuit. With \"inside\" it is pctChange(int256,int256).",
+                    "description": "Name and argument types. Not with the proof \"zk-circuit\". With \"zk-program\" it is pctChange(int256,int256).",
                     "x-enforcedBy": "proof"
                   },
                   "args": {
@@ -676,27 +676,43 @@
                 "additionalProperties": false
               },
               "proof": {
-                "type": "object",
                 "description": "How we know the result is right. \"onchain-compute\": the contract calculates it again. \"zk-program\": the proof program calculates it, and the numbers stay off chain; a private AID needs this one. \"zk-circuit\": a named circuit has its own proof.",
                 "x-enforcedBy": "contract",
-                "properties": {
-                  "type": {
-                    "enum": [
-                      "onchain-compute",
-                      "zk-program",
-                      "zk-circuit"
-                    ]
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "enum": [
+                          "onchain-compute",
+                          "zk-program"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "type"
+                    ],
+                    "additionalProperties": false
                   },
-                  "circuit": {
-                    "type": "string",
-                    "description": "The circuit, only with the type \"zk-circuit\".",
-                    "x-enforcedBy": "contract"
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "const": "zk-circuit"
+                      },
+                      "circuit": {
+                        "const": "sma_v1",
+                        "description": "The circuit.",
+                        "x-enforcedBy": "contract"
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "circuit"
+                    ],
+                    "additionalProperties": false
                   }
-                },
-                "required": [
-                  "type"
-                ],
-                "additionalProperties": false
+                ]
               }
             },
             "required": [
@@ -1018,7 +1034,8 @@
           "type": "integer",
           "minimum": 1,
           "description": "Time from the start of the run to its proven outcome.",
-          "x-enforcedBy": "contract"
+          "x-enforcedBy": "contract",
+          "maximum": 86400
         }
       },
       "required": [

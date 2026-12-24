@@ -907,8 +907,8 @@ For every notarised step (model call or fetch) the prover
 3. sends `commit(account, step, c, T)` to the `SessionLog` with the operator's
    key. It counts only in the block with timestamp `T`;
 4. waits for the random value. `drand`: the round that the `Committed` event
-   names, with its signature checked. `blockhash`: the hash of the block after
-   the commitment's. `beacon`: the root that the `SessionLog` reads from the
+   names, with its signature checked. `ethereum-blockhash`: the hash of the block after
+   the commitment's. `ethereum`: the root that the `SessionLog` reads from the
    second block after it. The request leaves `settle_secs` into the slot of that
    first or second block. If the block came later than that, one more block must
    build on it. All blocks are read again right before the request leaves;
@@ -967,7 +967,7 @@ session_log = "0x..."
 slot_genesis = 1606824023  # mainnet
 # slot_secs = 12, connect_lead_secs = 3, settle_secs = 4, min_priority_fee_gwei = 2
 # event_log = "events.jsonl"  # one JSON line per event, for a live view
-# random = "drand":
+# with commit.with = "drand" in the AID:
 # drand_url = "https://api.drand.sh"
 # drand_chain_hash = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"
 ```

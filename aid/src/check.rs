@@ -27,6 +27,8 @@ const MAX_NOTEBOOK: u32 = 8192;
 const MAX_GAS: u64 = 10_000_000;
 const MAX_MODELS: usize = 8;
 const MAX_COMPUTE_ARGS: usize = 16;
+/// The longest round of `ProviderPool` and `WalletRounds`.
+const MAX_DEADLINE_SECS: u64 = 86_400;
 /// The one circuit that the proof knows.
 const CIRCUIT: &str = "sma_v1";
 /// The one function that the proof program computes itself.
@@ -401,14 +403,20 @@ impl Checker {
         );
         // The proof takes the zero address for a function of its own.
         let inside = tool.proof == ComputeProof::Program;
-        self.need(
-            match tool.call.target {
-                None => inside,
-                Some(target) => !inside && target.0 != [0; 20],
-            },
-            &format!("{path}.call.target"),
-            "is a contract, and only a tool with the proof \"zk-program\" has none",
-        );
+        let target = format!("{path}.call.target");
+        if inside {
+            self.need(
+                tool.call.target.is_none(),
+                &target,
+                "must go: the proof \"zk-program\" calls no contract",
+            );
+        } else {
+            self.need(
+                tool.call.target.is_some_and(|target| target.0 != [0; 20]),
+                &target,
+                "is missing, or the zero address",
+            );
+        }
         let function = format!("{path}.call.function");
         match (&tool.proof, &tool.call.function) {
             (ComputeProof::Onchain, Some(signature)) => {
@@ -625,19 +633,18 @@ impl Checker {
             "run.maxSteps",
             format!("together with the chain.read tools it is more than {MAX_TRACE_STEPS} steps"),
         );
-        let proof = document.notary_proof();
-        let path = "agent.proof.notaries";
-        self.need(!proof.notaries.is_empty(), path, "is empty");
-        self.once(&proof.notaries, path);
-        for (i, tool) in document.tools.iter().enumerate() {
-            let Tool::Fetch(fetch) = tool else { continue };
-            self.need(
-                fetch.proof == *proof,
-                &format!("tools[{i}].proof"),
-                "differs from agent.proof: a run has one list of notaries, one source of random numbers and one time \
-                 limit between commitments",
-            );
-        }
+        let deadline = run.deadline_secs.get();
+        self.need(
+            deadline <= MAX_DEADLINE_SECS,
+            "run.deadlineSecs",
+            format!("is more than {MAX_DEADLINE_SECS}, the longest round of the contracts"),
+        );
+        self.need(
+            u64::from(run.first_commit_secs.get()) < deadline,
+            "run.firstCommitSecs",
+            "is not less than run.deadlineSecs, so it limits nothing",
+        );
+        self.notary(document);
         let from = &run.start_from;
         let Some(start) = document.reads().find(|read| read.name == *from) else {
             return self.add("run.startFrom", format!("{from:?} is no chain.read tool"));
@@ -649,6 +656,46 @@ impl Checker {
                 "run.startFrom",
                 format!("the tool {from:?} does not show {name:?} as \"uint\""),
             );
+        }
+    }
+
+    /// The proof program takes one list of notaries and one rule for the commitments of a run.
+    fn notary(&mut self, document: &Document) {
+        let proof = document.notary_proof();
+        let path = "agent.proof.notaries";
+        self.need(!proof.notaries.is_empty(), path, "is empty");
+        self.once(&proof.notaries, path);
+        self.need(
+            u64::from(proof.commit.within_secs.get()) < document.run.deadline_secs.get(),
+            "agent.proof.commit.withinSecs",
+            "is not less than run.deadlineSecs, so it limits nothing",
+        );
+        for (i, tool) in document.tools.iter().enumerate() {
+            let Tool::Fetch(fetch) = tool else { continue };
+            let (ours, theirs) = (&fetch.proof, proof);
+            for (same, member, why) in [
+                (
+                    ours.notaries == theirs.notaries,
+                    "notaries",
+                    "the same notaries, in the same order",
+                ),
+                (
+                    ours.commit.with == theirs.commit.with,
+                    "commit.with",
+                    "one source of random numbers",
+                ),
+                (
+                    ours.commit.within_secs == theirs.commit.within_secs,
+                    "commit.withinSecs",
+                    "one time limit between commitments",
+                ),
+            ] {
+                self.need(
+                    same,
+                    &format!("tools[{i}].proof.{member}"),
+                    format!("differs from agent.proof.{member}: a run has {why}"),
+                );
+            }
         }
     }
 
