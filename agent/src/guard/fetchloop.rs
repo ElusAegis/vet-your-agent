@@ -1245,7 +1245,12 @@ impl Run<'_> {
             };
             let (user, message) = match (&echo, native) {
                 (Some((_, id)), true) => {
-                    let blocks = super::native::results(id, ok, &result_text);
+                    let blocks = super::native::results(
+                        id,
+                        ok,
+                        &result_text,
+                        policy.max_result_bytes as usize,
+                    );
                     (blocks.to_string(), ChatMessage::user_blocks(blocks))
                 }
                 (None, true) => bail!("a native reply with a call has no echo"),
