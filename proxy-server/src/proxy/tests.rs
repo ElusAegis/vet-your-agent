@@ -1,12 +1,15 @@
 //! Unit tests, and tests of the whole server against an API on localhost.
 
+use super::backend::{is_public, parse_host};
 use super::*;
 use hyper::client::conn::http1::{handshake, SendRequest};
+use rustls::pki_types::ServerName;
 use rustls::RootCertStore;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_rustls::client::TlsStream;
 
 #[test]
 fn host_and_port() {
@@ -114,7 +117,8 @@ fn acceptor() -> TlsAcceptor {
 }
 
 /// An API on localhost that answers every request with the headers it got,
-/// chunked, and the header `x-raw` with bytes that are not UTF-8.
+/// chunked, and the header `x-raw` with bytes that are not UTF-8. On `/large`,
+/// 200 KB follow.
 async fn api() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -129,10 +133,13 @@ async fn api() -> u16 {
             while !request.windows(4).any(|w| w == b"\r\n\r\n") {
                 assert_ne!(tls.read_buf(&mut request).await.unwrap(), 0);
             }
+            if request.starts_with(b"POST /large ") {
+                request.resize(request.len() + 200_000, b'x');
+            }
             let mut reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\
                 Set-Cookie: a=1\r\nSet-Cookie: b=2\r\nx-raw: caf\xe9\r\n\r\n"
                 .to_vec();
-            for piece in request.chunks(7) {
+            for piece in request.chunks(77) {
                 reply.extend(format!("{:x}\r\n", piece.len()).into_bytes());
                 reply.extend([piece, b"\r\n"].concat());
             }
@@ -146,23 +153,23 @@ async fn api() -> u16 {
 const KEY: [u8; 32] = [7; 32];
 
 async fn proxy(limits: Limits, allow_private: bool) -> u16 {
-    let server = Server {
-        tls_acceptor: acceptor(),
-        backend: Backend::new(roots(), allow_private),
-        signing_key: SigningKey::from_bytes(&KEY.into()).unwrap(),
-        limits,
-    };
+    let signing_key = SigningKey::from_bytes(&KEY.into()).unwrap();
+    let server = Server::new(acceptor(), roots(), signing_key, limits, allow_private);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(serve(listener, server));
     port
 }
 
-async fn connect(proxy: u16) -> SendRequest<Full<Bytes>> {
+async fn connect_tls(proxy: u16) -> TlsStream<TcpStream> {
     let stream = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
-    let connector = Backend::new(roots(), true).tls_connector;
+    let connector = Backend::new(roots(), Duration::MAX, true).tls_connector;
     let name = ServerName::try_from("localhost").unwrap();
-    let tls = connector.connect(name, stream).await.unwrap();
+    connector.connect(name, stream).await.unwrap()
+}
+
+async fn connect(proxy: u16) -> SendRequest<Full<Bytes>> {
+    let tls = connect_tls(proxy).await;
     let (sender, conn) = handshake(TokioIo::new(tls)).await.unwrap();
     tokio::spawn(conn);
     sender
@@ -261,27 +268,82 @@ async fn refuses_private_hosts() {
 }
 
 #[tokio::test]
-async fn bounds_the_transcript() {
+async fn a_full_session_can_still_be_attested() {
     let host = format!("localhost:{}", api().await);
     let limits = Limits {
-        session_bytes: 2000,
+        session_bytes: 200_000,
         ..Limits::default()
     };
     let proxy = proxy(limits, true).await;
     let headers = [("host", &host[..])];
 
-    // One large request, then many small ones.
-    let mut client = connect(proxy).await;
-    let (status, ..) = send(&mut client, "/", &headers, &"x".repeat(2001)).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    for (path, size, expected, entries) in [
+        // Not forwarded, whether a little too large or by far.
+        ("/", 199_990, StatusCode::PAYLOAD_TOO_LARGE, 2),
+        ("/", 20_000_000, StatusCode::PAYLOAD_TOO_LARGE, 2),
+        // Forwarded, so the request is attested; only the response is too large.
+        ("/large", 1, StatusCode::BAD_GATEWAY, 3),
+    ] {
+        let mut client = connect(proxy).await;
+        let (status, ..) = send(&mut client, "/", &headers, "first").await;
+        assert_eq!(status, StatusCode::OK);
 
-    let mut client = connect(proxy).await;
-    let mut accepted = 0;
-    while send(&mut client, "/", &headers, "x").await.0 == StatusCode::OK {
-        accepted += 1;
-        assert!(accepted < 20);
+        let (status, _, body) = send(&mut client, path, &headers, &"x".repeat(size)).await;
+        assert_eq!(status, expected, "{body}");
+        assert!(body.contains("200000 bytes"), "{body}");
+
+        let (status, _, json) = send(&mut client, ATTEST_PATH, &[], "").await;
+        assert_eq!(status, StatusCode::OK);
+        let attestation = verified(&json);
+        assert_eq!(attestation.target_host, host);
+        assert_eq!(attestation.transcript.len(), entries);
     }
-    assert!(accepted > 1);
+}
+
+#[tokio::test]
+async fn refuses_to_forward_to_itself() {
+    let limits = Limits {
+        connections: 4,
+        exchange: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let proxy = proxy(limits, true).await;
+    let host = format!("localhost:{proxy}");
+    let mut client = connect(proxy).await;
+    // Every time: the connections to itself are closed again.
+    for _ in 0..5 {
+        let (status, _, body) = send(&mut client, "/", &[("host", &host)], "").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(body.contains("the host is this proxy"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn clients_that_do_not_read_do_not_keep_others_out() {
+    let limits = Limits {
+        connections: 1,
+        stall: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let proxy = proxy(limits, true).await;
+
+    // Refused, but recorded: the attestation is larger than the socket buffers.
+    let size = 20_000_000;
+    let mut client = connect_tls(proxy).await;
+    let head = format!("POST / HTTP/1.1\r\nhost: localhost:1\r\ncontent-length: {size}\r\n\r\n");
+    client.write_all(head.as_bytes()).await.unwrap();
+    client.write_all(&vec![b'x'; size]).await.unwrap();
+    client.flush().await.unwrap();
+    let mut status = [0; 12];
+    client.read_exact(&mut status).await.unwrap();
+    assert_eq!(&status, b"HTTP/1.1 502");
+    let attest = b"GET /__attest HTTP/1.1\r\nhost: x\r\n\r\n";
+    client.write_all(attest).await.unwrap();
+    client.flush().await.unwrap();
+
+    let served = async { send(&mut connect(proxy).await, ATTEST_PATH, &[], "").await };
+    let (status, ..) = timeout(Duration::from_secs(20), served).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]
