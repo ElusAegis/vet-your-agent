@@ -449,14 +449,36 @@ impl Checker {
         for (arg, rule) in &tool.numbers {
             self.number(rule, &format!("{path}.numbers.{arg}"));
         }
+        for (i, arg) in tool.hashes.iter().enumerate() {
+            let free = properties
+                .get(arg)
+                .is_some_and(|a| a.kind == ArgumentType::String && a.words.is_none())
+                && tool.saves.as_ref() != Some(arg)
+                && !tool.hashes[..i].contains(arg);
+            self.need(
+                free,
+                &format!("{path}.hashes[{i}]"),
+                format!("{arg:?} is not a text of its own among the arguments"),
+            );
+        }
         self.choices(tool, path);
         let actions: Vec<_> = tool.actions().into_iter().filter_map(|(_, a)| a).collect();
-        for arg in tool.numbers.keys() {
+        let used = |arg: &str| {
             let hole = format!("<{arg}>");
+            actions.iter().any(|action| action.args.contains(&hole))
+        };
+        for arg in tool.numbers.keys() {
             self.need(
-                actions.iter().any(|action| action.args.contains(&hole)),
+                used(arg),
                 &format!("{path}.numbers.{arg}"),
                 "no call uses this number",
+            );
+        }
+        for (i, arg) in tool.hashes.iter().enumerate() {
+            self.need(
+                used(arg),
+                &format!("{path}.hashes[{i}]"),
+                "no call uses this hash",
             );
         }
         if let Some(arg) = &tool.saves {
@@ -520,7 +542,7 @@ impl Checker {
                 &format!("{path}.gasLimit"),
                 format!("is not 1 to {MAX_GAS}"),
             );
-            match action.data(&tool.numbers) {
+            match action.data(tool) {
                 Err(error) if numbers => self.add(path, error),
                 _ => {}
             }

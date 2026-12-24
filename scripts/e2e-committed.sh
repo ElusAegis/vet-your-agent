@@ -91,10 +91,10 @@ DRAND_GENESIS=$((SLOT_GENESIS + 1 - 1200))
 "$BIN_DIR/drand-local" --listen "127.0.0.1:$DRAND_PORT" --period 3 --genesis "$DRAND_GENESIS" --write-info drand.json \
   > drand.log 2>&1 & PIDS+=($!)
 wait_port "$DRAND_PORT"
-deploy() { # CONTRACT ARGS...
+deploy() { # CONTRACT ARGS... -> its address, in lower case as an AID has it
   local name="$1"; shift
   forge create --root "$WORK" --contracts "$WORK/contracts" --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" --broadcast \
-    --json "contracts/Stub.sol:$name" ${1:+--constructor-args "$@"} 2> forge.log | jq -r .deployedTo
+    --json "contracts/Stub.sol:$name" ${1:+--constructor-args "$@"} 2> forge.log | jq -r '.deployedTo | ascii_downcase'
 }
 mkdir contracts && cp "$REPO/scripts/committed-stub/Stub.sol" contracts/
 POOL=$(deploy PoolStub) || { cat forge.log; die "deploying the pool stub"; }

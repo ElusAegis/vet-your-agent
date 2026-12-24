@@ -196,16 +196,16 @@ impl Actions {
                 holes: Vec::new(),
             };
             if let Some(action) = action {
-                let (data, holes) = action.data(&tool.numbers).map_err(|e| anyhow!(e))?;
+                let (data, holes) = action.data(tool).map_err(|e| anyhow!(e))?;
                 let target = Address(action.target.0).to_hex();
                 calls.push(json!({"target": target, "selector": hex0x(&data[..4])}));
                 choice.intent = Some(json!({
                     "target": target, "data": hex0x(&data), "value": "0", "gasLimit": action.gas_limit,
                 }));
-                let place = |name: &str| numbers.iter().position(|n| n.arg == name);
+                let place = |name: &str| tool.values().position(|arg| arg == name);
                 choice.holes = holes
                     .iter()
-                    .filter_map(|hole| Some((hole.offset, place(&hole.number)?)))
+                    .filter_map(|hole| Some((hole.offset, place(&hole.arg)?)))
                     .collect();
             }
             choices.push(choice);
@@ -217,6 +217,7 @@ impl Actions {
             note: tool.saves.clone(),
             choices,
             numbers,
+            hashes: tool.hashes.clone(),
         };
         Ok(Self { end, calls })
     }
@@ -241,7 +242,7 @@ mod tests {
             ),
             (
                 DAO,
-                "0x6b6638e0a812c91c437f01efd639debe0e4e061adb0361bea6a6a3d47df62442",
+                "0x986e44f29cfa30dc74b84313f5a7ff44e10c79e7da2f13154e93d2a8739273e5",
                 "0xefad00800e39e636715d142395fbfb8a17618b201bf3d3698a258f80c341de4a",
             ),
         ] {
@@ -331,9 +332,10 @@ mod tests {
     fn a_number_of_the_model_gets_a_word_of_the_call() {
         let end = |text| Aid::parse(text).unwrap().doc.session.unwrap().tools.end;
         let dao = end(DAO);
-        // Its numbers stand in the order of their names: the confidence, then the option.
+        // First come its numbers, then its hashes.
         assert_eq!(dao.choices[0].holes, [(4, 1), (4 + 32, 0)]);
-        assert_eq!((dao.numbers[1].max, dao.numbers[1].unit), (16, 1));
+        assert_eq!((dao.numbers[0].max, dao.numbers[0].unit), (100, 1));
+        assert_eq!(dao.hashes, ["option"]);
         let trading = end(TRADING);
         assert_eq!(trading.choices[0].holes, [(4 + 64, 0)]);
         assert_eq!(trading.numbers[0].unit, 1_000_000);

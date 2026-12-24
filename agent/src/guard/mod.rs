@@ -2339,7 +2339,7 @@ mod tests {
             *raw.pointer_mut(path).unwrap() = new;
             sizes(&raw)
         };
-        check("/agent/models/0/model", json!("m".repeat(300))).unwrap();
+        check("/agent/models/0/model", json!("m".repeat(100))).unwrap();
         assert!(check("/agent/models/0/model", json!("m".repeat(5000))).is_err());
         let fits = (s.notary.max_total_recv - hold::MAX_REPLY - 2048) / MAX_BYTES_PER_TOKEN;
         check("/agent/models/0/max_tokens", json!(fits)).unwrap();

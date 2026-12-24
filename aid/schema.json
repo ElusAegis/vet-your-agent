@@ -744,7 +744,7 @@
                           "items": {
                             "type": "string"
                           },
-                          "description": "The arguments, as text. <name> stands for the number of Claude with that name in \"numbers\".",
+                          "description": "The arguments, as text. <name> stands for what Claude gives in that argument: a number of \"numbers\", or the hash of a text in \"hashes\".",
                           "x-enforcedBy": "proof"
                         },
                         "gasLimit": {
@@ -769,7 +769,7 @@
               },
               "call": {
                 "type": "object",
-                "description": "In place of `choices`: the one contract call that ends the run. \"<name>\" stands for a number that Claude gave.",
+                "description": "In place of `choices`: the one contract call that ends the run. \"<name>\" stands for what Claude gives in that argument, as in `choices`.",
                 "x-enforcedBy": "proof",
                 "properties": {
                   "target": {
@@ -839,6 +839,14 @@
                   "additionalProperties": false
                 },
                 "description": "The whole numbers that Claude may give, by argument. Another number ends the run without an action. The range is checked only where the chosen action uses the number.",
+                "x-enforcedBy": "proof"
+              },
+              "hashes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The arguments whose text goes into the call as its hash (keccak256), for a contract that knows the texts, such as the options of a proposal. The function takes it as bytes32.",
                 "x-enforcedBy": "proof"
               },
               "saves": {

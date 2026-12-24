@@ -331,6 +331,9 @@ pub struct Finish {
     /// The whole numbers that the model gives, by argument.
     #[serde(default)]
     pub numbers: BTreeMap<String, NumberRule>,
+    /// The arguments whose text goes into the call as its keccak256.
+    #[serde(default)]
+    pub hashes: Vec<String>,
     /// The argument that becomes the note for the next run.
     #[serde(default, deserialize_with = "present")]
     pub saves: Option<String>,
@@ -342,7 +345,7 @@ pub struct Finish {
 pub struct Action {
     pub target: Address,
     pub function: String,
-    /// `<name>` stands for the number that the model gives in that argument.
+    /// `<name>` stands for what the model gives in that argument: its number, or the hash of its text.
     pub args: Vec<String>,
     pub gas_limit: u64,
 }
@@ -753,6 +756,11 @@ impl Shown {
 }
 
 impl Finish {
+    /// The arguments that a call may take: the numbers, then those that go in as a hash.
+    pub fn values(&self) -> impl Iterator<Item = &str> {
+        self.numbers.keys().chain(&self.hashes).map(|arg| &**arg)
+    }
+
     /// The argument whose words are the choices.
     pub fn choice(&self) -> Option<&str> {
         let mut arguments = self.definition.input_schema.properties.iter();

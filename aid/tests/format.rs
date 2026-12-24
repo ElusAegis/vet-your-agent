@@ -352,9 +352,9 @@ fn a_number_of_the_model_goes_into_the_call() {
     let [("buy", Some(buy)), ("hold", None)] = finish.actions()[..] else {
         panic!("{:?}", finish.actions())
     };
-    let (data, holes) = buy.data(&finish.numbers).unwrap();
+    let (data, holes) = buy.data(finish).unwrap();
     assert_eq!((data.len(), holes.len()), (4 + 3 * 32, 1));
-    assert_eq!((holes[0].offset, &*holes[0].number), (68, "amount"));
+    assert_eq!((holes[0].offset, &*holes[0].arg), (68, "amount"));
     assert_eq!(data[68..], [0; 32]);
 
     let numbers = "/tools/4/numbers";
@@ -400,13 +400,59 @@ fn a_number_of_the_model_goes_into_the_call() {
     }
 }
 
-/// The DAO agent that answers with numbers alone: one call, without words.
+/// The DAO agent: one call for every answer, with the hash of a text and a number in it.
 #[test]
-fn an_answer_may_be_numbers_alone() {
+fn an_answer_may_be_a_text_that_the_contract_knows() {
     let aid = Aid::parse(examples::DAO).unwrap().document;
-    assert_eq!(aid.finish().choice(), None);
-    assert_eq!(aid.finish().actions()[0].0, "");
-    assert_eq!(aid.finish().actions().len(), 1);
+    let finish = aid.finish();
+    assert_eq!(finish.choice(), None);
+    let [("", Some(answer))] = finish.actions()[..] else {
+        panic!("{:?}", finish.actions())
+    };
+    let (data, holes) = answer.data(finish).unwrap();
+    assert_eq!(data[..4], guard_aid::selector("answer(bytes32,uint8)"));
+    assert_eq!(data[4..], [0; 64]);
+    let holes: Vec<_> = holes.iter().map(|h| (h.offset, &*h.arg)).collect();
+    assert_eq!(holes, [(4, "option"), (4 + 32, "confidence")]);
+
+    for (path, new, place) in [
+        ("/tools/2/hashes", json!([]), "tools[2].call"),
+        (
+            "/tools/2/hashes",
+            json!(["option", "option"]),
+            "tools[2].hashes[1]",
+        ),
+        ("/tools/2/hashes", json!(["other"]), "tools[2].hashes[0]"),
+        (
+            "/tools/2/hashes",
+            json!(["confidence"]),
+            "tools[2].hashes[0]",
+        ),
+        ("/tools/2/saves", json!("option"), "tools[2].hashes[0]"),
+        (
+            "/tools/2/call/args/0",
+            json!(format!("0x{}", "00".repeat(32))),
+            "tools[2].hashes[0]",
+        ),
+        (
+            "/tools/2/call/function",
+            json!("answer(uint256,uint8)"),
+            "tools[2].call",
+        ),
+        (
+            "/tools/2/definition/input_schema/properties/option/enum",
+            json!(["yes"]),
+            "tools[2].hashes[0]",
+        ),
+    ] {
+        let mut aid = value(examples::DAO);
+        set(&mut aid, path, new);
+        let problems = parse(&aid).expect_err(path);
+        assert!(
+            problems.0.iter().any(|p| p.path == place),
+            "{path}: {problems}"
+        );
+    }
 }
 
 #[test]

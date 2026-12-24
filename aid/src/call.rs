@@ -2,7 +2,7 @@
 
 use tiny_keccak::{Hasher, Keccak};
 
-use crate::document::{Action, NumberRule, ReadCall};
+use crate::document::{Action, Finish, NumberRule, ReadCall};
 
 /// Stands for the account that runs the agent.
 pub const ACCOUNT: &str = "<account>";
@@ -23,12 +23,13 @@ pub fn selector(function: &str) -> [u8; 4] {
     [hash[0], hash[1], hash[2], hash[3]]
 }
 
-/// A word of an action's call data that gets a number of the model, times its unit. In the data it is zero.
+/// A word of an action's call data that gets a number of the model, times its unit, or the hash of its text. In the
+/// data it is zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hole {
     pub offset: usize,
-    /// The argument that holds the number.
-    pub number: String,
+    /// The model's argument.
+    pub arg: String,
 }
 
 /// The types of `function`'s arguments.
@@ -62,9 +63,6 @@ pub fn encode(function: &str, args: &[String]) -> Result<([u8; 4], Vec<Option<Wo
     Ok((selector(function), words.collect::<Result<_, _>>()?))
 }
 
-/// The numbers of the model, by argument.
-type Numbers = std::collections::BTreeMap<String, NumberRule>;
-
 impl ReadCall {
     /// The call data in parts: the selector, then a word for each argument, or `None` where it is [`ACCOUNT`].
     ///
@@ -76,24 +74,29 @@ impl ReadCall {
 }
 
 impl Action {
-    /// The call data, with zeros where a number of the model goes, and these places.
+    /// The call data, with zeros where a number of the model or the hash of its text goes, and these places. `tool` is
+    /// the tool that makes the call.
     ///
     /// # Errors
     /// If an argument does not fit its type. No error for the action of an [`crate::Aid`].
-    pub fn data(&self, numbers: &Numbers) -> Result<(Vec<u8>, Vec<Hole>), String> {
+    pub fn data(&self, tool: &Finish) -> Result<(Vec<u8>, Vec<Hole>), String> {
         let mut args = self.args.clone();
         let mut holes = Vec::new();
         for (at, arg) in args.iter_mut().enumerate() {
             let named = arg.strip_prefix('<').and_then(|a| a.strip_suffix('>'));
-            let Some((name, rule)) = named.and_then(|name| numbers.get_key_value(name)) else {
+            let Some(name) = named.and_then(|name| tool.values().find(|value| *value == name))
+            else {
                 continue;
             };
             holes.push(Hole {
                 offset: 4 + 32 * at,
-                number: name.clone(),
+                arg: name.to_owned(),
             });
-            // The largest must fit the type of the function's argument.
-            *arg = rule.largest()?.to_string();
+            // What takes the most room must fit the type of the function's argument.
+            *arg = match tool.numbers.get(name) {
+                Some(rule) => rule.largest()?.to_string(),
+                None => format!("0x{}", "ff".repeat(32)),
+            };
         }
         let (selector, words) = encode(&self.function, &args)?;
         let mut data = selector.to_vec();
