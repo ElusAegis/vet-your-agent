@@ -175,7 +175,7 @@ session_log = "$SESSION_LOG"
 drand_url = "http://127.0.0.1:$DRAND_PORT"
 drand_chain_hash = "$(jq -r .hash drand.json)"
 slot_genesis = $SLOT_GENESIS
-run_file_prompt = true
+run_file_private = true
 connect_lead_secs = $LEAD
 TOML
 }

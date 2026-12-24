@@ -65,6 +65,13 @@ impl EventLog {
         self.write(&event);
     }
 
+    /// Appends the last event. Nothing is written after it, until the next
+    /// [`EventLog::start`].
+    pub fn finish(&self, kind: &str, fields: Value) {
+        self.log(kind, fields);
+        *self.state() = State::default();
+    }
+
     fn write(&self, line: &Value) {
         let state = self.state();
         let Some(path) = &state.path else { return };
@@ -121,6 +128,11 @@ mod tests {
         let reply = json!({"t": 5, "kind": "reply", "step": 0, "bytes": 7, "value": "b"});
         assert_eq!(lines[2], reply);
         assert_eq!(lines[3], json!({"t": 6, "kind": "reply", "step": 0}));
+        log.finish("end", json!({"word": "yes"}));
+        log.log("end", json!({"word": "no"}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 5);
+        assert!(text.lines().last().unwrap().contains("yes"));
         std::fs::remove_file(&path).unwrap();
         // A file that cannot be written changes nothing.
         log.start(Path::new("/nowhere/run"), json!({}));

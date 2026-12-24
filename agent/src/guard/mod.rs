@@ -675,7 +675,11 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
                 "GUARD mode needs rpc_url (slot from the account's nextSlot()) or an explicit --slot"
             ),
         };
-        manifests.push(run.slot(slot, tools).await?);
+        let done = run.slot(slot, tools).await;
+        if done.is_err() {
+            run.failed();
+        }
+        manifests.push(done?);
     }
     Ok(manifests)
 }
@@ -1020,7 +1024,7 @@ impl Run<'_> {
 
         if let (Some(duty), Some(p)) = (&duty, &prepared) {
             let note = (p.max_memory_bytes > 0).then_some(p.memory.as_str());
-            self.start_run_file(duty, &slot_dir, &user, note)?;
+            self.start_run_file(duty, &slot_dir, &user, note);
         }
 
         // Prove the model call
@@ -1298,7 +1302,6 @@ impl Run<'_> {
             }
         };
         let void = envelope.is_none();
-        self.ended(end, void);
         if let (None, Some(p), Some(t), Some(_)) =
             (&looped, &prepared, &self.trace, &self.committed)
         {
@@ -1521,6 +1524,7 @@ impl Run<'_> {
                 warn!("  {own_label}: rejected outcome NOT abandoned (--no-abandon)");
             }
         }
+        self.ended(end, void, accepted);
         if !accepted {
             bail!(
                 "slot {slot} rejected ({}): {}",

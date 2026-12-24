@@ -683,6 +683,11 @@ impl HostAttack {
         }
     }
 
+    /// Whether this run plays a host that cheats.
+    pub(super) fn simulated() -> bool {
+        matches!(Self::from_env(), Ok(Some(_)))
+    }
+
     fn from_env() -> Result<Option<Self>> {
         match std::env::var(SIMULATE_HOST_ATTACK_ENV) {
             Ok(v) if !v.is_empty() => {

@@ -1,7 +1,8 @@
 //! What the agent adds to the run file (`docs/RUN-FILE.md`): the header, and
 //! what each request and reply says. The connection logs the commitments, the
 //! times and the signed records itself. People read this file and may pass it
-//! on, so it holds no key, no HTTP header and nobody's payment address.
+//! on, so it holds no key and no HTTP header, and page texts lose payment and
+//! email addresses.
 
 use super::native::ToolTable;
 use super::request::response_usage;
@@ -10,7 +11,6 @@ use crate::settings::Settings;
 use ai_passport::commit::events::EventLog;
 use ai_passport::commit::session::Duty;
 use ai_passport::session_label::hex0x;
-use anyhow::{Context, Result};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -27,36 +27,36 @@ impl Run<'_> {
 
     /// Starts the file of `duty` in `dir`, with what the agent read before its
     /// first request.
-    pub(super) fn start_run_file(
-        &self,
-        duty: &Duty,
-        dir: &Path,
-        input: &str,
-        note: Option<&str>,
-    ) -> Result<()> {
+    pub(super) fn start_run_file(&self, duty: &Duty, dir: &Path, input: &str, note: Option<&str>) {
         let (Some(events), Some(c)) = (self.events(), &self.committed) else {
-            return Ok(());
+            return;
         };
-        let aid = std::fs::read(&self.aid_path)
-            .with_context(|| format!("reading {}", self.aid_path.display()))?;
         let mut header = json!({
             "format": "guard-run/2",
             "aidHash": self.aid.hash_hex(),
-            "aid": serde_json::from_slice::<Value>(&aid)?,
+            "aid": self.aid.raw,
             "chain": format!("eip155:{}", c.committer.chain_id),
             "host": hex0x(&c.committer.operator.address),
             "account": hex0x(&c.committer.account),
             "question": duty.question.to_string(),
             "standIns": stand_ins(self.s, c.committer.chain_id),
         });
-        if self.s.guard.run_file_prompt.unwrap_or(false) {
+        let mut input = input.to_owned();
+        if self.private() {
             header["prompt"] = json!(self.system_prompt);
+        } else if let Some(note) = note {
+            input = without_note(&input, note);
         }
         events.start(&dir.join(RUN_FILE), header);
+        let note = note.map(|note| if self.private() { note } else { PRIVATE });
         let read = json!({"text": input, "note": note, "block": duty.block_number});
         events.log("start", read);
-        self.asks_model(0, input);
-        Ok(())
+        self.asks_model(0, &input);
+    }
+
+    /// Whether the prompt and the agent's note go into the file.
+    fn private(&self) -> bool {
+        self.s.guard.run_file_private.unwrap_or(false)
     }
 
     /// The request of `step` goes to the model; `added` is new in it.
@@ -90,7 +90,11 @@ impl Run<'_> {
         let body = super::fetchloop::http_body(recv).unwrap_or_default();
         let message: Value = serde_json::from_slice(&body).unwrap_or_default();
         let mut reply = said(&message);
-        let end = end_of(&reply["call"], self.tool_table());
+        let tools = self.tool_table();
+        if !self.private() {
+            hide_note(&mut reply, tools);
+        }
+        let end = end_of(&reply["call"], tools);
         if let Some(usage) = response_usage(recv) {
             reply["tokensIn"] = usage["input_tokens"].clone();
             reply["tokensOut"] = usage["output_tokens"].clone();
@@ -124,11 +128,31 @@ impl Run<'_> {
         );
     }
 
-    /// The run ended: `end` of the last reply, unless that one is void.
-    pub(super) fn ended(&self, end: Option<Value>, void: bool) {
+    /// The run ended: `end` of the last reply, unless that one is void or the
+    /// agent's own checks refuse the run.
+    pub(super) fn ended(&self, end: Option<Value>, void: bool, accepted: bool) {
         let Some(events) = self.events() else { return };
-        let end = end.filter(|_| !void);
-        events.log("end", end.unwrap_or_else(|| json!({"word": "void"})));
+        events.finish("end", ending(end, void, accepted));
+    }
+
+    /// The run stopped with an error, which is in the agent's log: it can hold
+    /// private text. Does nothing for a run that has no file.
+    pub(super) fn failed(&self) {
+        let Some(events) = self.events() else { return };
+        events.finish(
+            "end",
+            json!({"word": "failed", "error": "the agent stopped"}),
+        );
+    }
+}
+
+fn ending(end: Option<Value>, void: bool, accepted: bool) -> Value {
+    match end {
+        _ if !accepted => {
+            json!({"word": "failed", "error": "the agent's own checks refused the run"})
+        }
+        Some(end) if !void => end,
+        _ => json!({"word": "void", "error": "the last reply is no valid decision"}),
     }
 }
 
@@ -146,6 +170,10 @@ fn stand_ins(s: &Settings, chain_id: u64) -> Vec<&'static str> {
         (
             s.guard.fetch_resolve.is_some(),
             "the web pages (test servers)",
+        ),
+        (
+            super::fetchloop::HostAttack::simulated(),
+            "a simulated attack of the host",
         ),
     ]
     .into_iter()
@@ -192,6 +220,31 @@ fn end_of(call: &Value, tools: &ToolTable) -> Option<Value> {
     Some(end)
 }
 
+/// Stands for text that only `run_file_private` lets into the file.
+const PRIVATE: &str = "[private]";
+
+/// `input` with [`PRIVATE`] in its `memory:` line.
+fn without_note(input: &str, note: &str) -> String {
+    let line = |note: &str| format!("\nmemory: {}\n", json!(note));
+    let hidden = input.replacen(&line(note), &line(PRIVATE), 1);
+    // Not written as expected: then no line that names it.
+    let kept = |l: &&str| !l.starts_with("memory:");
+    match hidden == input {
+        true => input.lines().filter(kept).collect::<Vec<_>>().join("\n"),
+        false => hidden,
+    }
+}
+
+fn hide_note(reply: &mut Value, tools: &ToolTable) {
+    let Some(note) = &tools.end.note else { return };
+    if let Some(v) = reply
+        .pointer_mut("/call/input")
+        .and_then(|i| i.get_mut(note))
+    {
+        *v = PRIVATE.into();
+    }
+}
+
 /// `text` without payment addresses and emails: it comes from somebody else's
 /// page, and people read this file.
 fn cleaned(text: &str) -> String {
@@ -203,6 +256,8 @@ fn cleaned(text: &str) -> String {
 
 fn cleaned_all(v: &Value) -> Value {
     match v {
+        // An address of a page may hold one, and is what was asked for.
+        Value::String(s) if s.starts_with("https://") => v.clone(),
         Value::String(s) => cleaned(s).into(),
         Value::Array(a) => a.iter().map(cleaned_all).collect(),
         Value::Object(o) => {
@@ -225,20 +280,32 @@ fn shortened(text: &str) -> (String, Option<usize>) {
     (ends.join(" [...] "), Some(chars.len()))
 }
 
+/// What a tool gave, often as JSON, cleaned: [`cleaned`] alone would miss an
+/// address after an escape such as `\n`.
+fn cleaned_result(text: &str) -> Value {
+    match serde_json::from_str::<Value>(text) {
+        Ok(v) => match cleaned_all(&v) {
+            Value::String(s) => cleaned(&s).into(),
+            // As the page wrote it, unless something had to go.
+            same if same == v => text.into(),
+            other => other.to_string().into(),
+        },
+        Err(_) => cleaned(text).into(),
+    }
+}
+
 /// The text of a tool's result, as the next request to the model adds it.
 pub(super) fn result_text(text: &str) -> String {
-    shortened(&cleaned(text)).0
+    let text = cleaned_result(text);
+    shortened(text.as_str().unwrap_or_default()).0
 }
 
 fn page_value(ok: bool, text: &str) -> Value {
     if !ok {
         return json!({"status": text});
     }
-    let text = match serde_json::from_str(text) {
-        Ok(Value::String(text)) => cleaned(&text),
-        _ => cleaned(text),
-    };
-    let (value, length) = shortened(&text);
+    let text = cleaned_result(text);
+    let (value, length) = shortened(text.as_str().unwrap_or_default());
     json!({"status": "ok", "value": value, "length": length})
 }
 
@@ -297,5 +364,59 @@ mod tests {
         );
         let long = page_value(true, &"é".repeat(MAX_TEXT + 1));
         assert_eq!(long["length"], MAX_TEXT + 1);
+    }
+
+    #[test]
+    fn addresses_go_from_json_texts_too() {
+        let address = format!("0x{}", "Ab".repeat(20));
+        for page in [
+            json!(format!("Donate:\n{address}")),
+            json!({"to": [format!("tab\t{address}")]}),
+        ] {
+            let text = page.to_string();
+            assert!(!result_text(&text).contains(&address), "{text}");
+            assert!(!page_value(true, &text).to_string().contains(&address));
+        }
+        assert_eq!(
+            result_text("{\"b\": 1.10, \"a\": 2}"),
+            "{\"b\": 1.10, \"a\": 2}"
+        );
+        let url = format!("https://a.example/{address}");
+        assert_eq!(cleaned_all(&json!({"url": url})), json!({"url": url}));
+    }
+
+    #[test]
+    fn the_note_is_private() {
+        let input = "x\nmemory: \"BASE=\\\"1\\\"\"\nclock.slot: 1";
+        let hidden = "x\nmemory: \"[private]\"\nclock.slot: 1";
+        assert_eq!(without_note(input, "BASE=\"1\""), hidden);
+        assert_eq!(without_note(input, "another"), "x\nclock.slot: 1");
+        let end = EndTool {
+            note: Some("next".into()),
+            ..Default::default()
+        };
+        let tools = ToolTable {
+            end,
+            ..Default::default()
+        };
+        let mut reply = json!({"call": {"input": {"next": "n", "word": "buy"}}});
+        hide_note(&mut reply, &tools);
+        assert_eq!(
+            reply["call"]["input"],
+            json!({"next": "[private]", "word": "buy"})
+        );
+        let mut words = json!({"words": "w"});
+        hide_note(&mut words, &tools);
+        assert_eq!(words, json!({"words": "w"}));
+    }
+
+    #[test]
+    fn only_an_accepted_decision_ends_as_one() {
+        let end = json!({"word": "buy"});
+        let word = |end, void, accepted| ending(end, void, accepted)["word"].clone();
+        assert_eq!(word(Some(end.clone()), false, true), "buy");
+        assert_eq!(word(Some(end.clone()), true, true), "void");
+        assert_eq!(word(None, true, true), "void");
+        assert_eq!(word(Some(end), false, false), "failed");
     }
 }

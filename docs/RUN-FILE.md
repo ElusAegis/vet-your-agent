@@ -2,12 +2,12 @@
 
 One JSON file says what an agent did. The AID says what it **may** do, the run says what it **did**, and the run names the AID's hash.
 
-> Approved on 24 December 2026. The Rust agent writes it as `run.jsonl` in the directory of each run (`agent/src/guard/run_file.rs`).
+> Approved on 24 December 2026. The Rust agent writes it as `run.jsonl` in the directory of each run with committed sessions (`agent/src/guard/run_file.rs`).
 
 ## Two shapes, the same content
 
 1. **One file** (`*.run.json`): a header, `runs` (one per host and question, with its `account`) and `chainEvents`.
-2. **JSON lines** (`*.run.jsonl`), for an agent that writes while it works: line 1 is the header with `host`, `account`, `asker` (if needed) and `question`, then one event per line. A run that breaks off leaves a readable file, and a live view can follow it. Lines may be out of order, because a reply is written once the agent has read it: sort by `t`.
+2. **JSON lines** (`*.run.jsonl`), for an agent that writes while it works: line 1 is the header with `host`, `account`, `asker` (if needed) and `question`, then one event per line. A run that breaks off leaves a readable file, and a live view can follow it. Lines may be out of order, because a reply is written once the agent has read it: sort by `t`. A run that is started again in its directory goes on in the same file, with another `start` line; the last `end` counts.
 
 ```json
 {"format": "guard-run/2", "aidHash": "0xa2de...", "host": "operator-1", "question": "7"}
@@ -49,17 +49,17 @@ Ethereum stands behind all of these, and anybody can add them later from the con
 ## Rules
 
 1. **The file proves nothing by itself.** The contract checks the proof, the notary's key and the commitments. A viewer has to say so.
-2. **`standIns` is honest.** A mock proof, a test page, a local chain or a jumped clock is named there, and a mock proof has `type: "stand-in"`.
+2. **`standIns` is honest.** The agent names what it can tell by itself, and whoever publishes the run adds the rest. A mock proof, a test page, a local chain or a jumped clock is named there, and a mock proof has `type: "stand-in"`.
 3. **No secrets.** No API key, no authorization header, no cookie, no account id of the model's API. A writer leaves headers out completely.
 4. **Private agents.** `aid` and `prompt` may be left out; `aidHash` stays.
 5. **One AID, several DAOs.** If the AID says `<asker>` in place of the question contract, each run names that contract in `asker`. So runs can be grouped by DAO.
 6. A page's value may be cut. Then `length` gives its full length.
 7. **Answers with numbers.** `word` holds the chosen word, `values` everything else, such as a percentage for each option.
-8. **Private text needs a choice.** The agent writes the prompt only with `run_file_prompt = true`. A private notebook must get its own switch.
-9. **Texts of web pages** go in without payment addresses and email addresses.
+8. **Private text needs a choice.** The agent writes the prompt and its note between runs only with `run_file_private = true`. Otherwise the prompt is missing and the note reads `[private]`. Claude's own words can still give a note away. A new private text, such as a notebook, has to follow the same switch.
+9. **Texts of web pages** go in without payment addresses and email addresses, and so do Claude's words. Web addresses stay as they are.
 10. Readers skip fields they don't know, and refuse kinds they don't know. A new kind means a new version.
 
-The JSON Schema is `guard-run-2.schema.json`, beside this file.
+The JSON Schema is `guard-run-2.schema.json`, beside this file. It describes the one-file shape: to check a `run.jsonl`, put its events into `runs[0].events` first.
 
 ## Decided and open
 
