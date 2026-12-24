@@ -618,7 +618,16 @@ impl Run<'_> {
             ApiShape::OpenAi
         };
         let auth_headers = provider.request_censor_headers().to_vec();
-        let history_len = serde_json::to_string(&history)?.len();
+        // Native requests also carry the content blocks of the history (results escaped once
+        // more inside them) and the pinned tools, none of which the serialised history shows.
+        let native_len = match &aid_model.native {
+            Some(n) => {
+                let blocks: usize = history.iter().map(|m| m.blocks_len()).sum();
+                blocks + n.tools.to_string().len() + 256
+            }
+            None => 0,
+        };
+        let history_len = serde_json::to_string(&history)?.len() + native_len;
         let mut config = ProveConfig::builder()
             .provider(provider)
             .model_id(self.model_id.clone())

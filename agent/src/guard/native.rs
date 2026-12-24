@@ -24,8 +24,6 @@ pub const NO_ACTION: &str = "no_action";
 pub const NEXT_TEXT: &str = "continue";
 pub const MAX_INPUT: usize = 1536;
 pub const MAX_ECHO: usize = 4096;
-pub const MAX_RESULT: usize = 1024;
-pub const TOO_LONG: &str = "result longer than 1024 bytes";
 const MAX_ID: usize = 128;
 
 /// Neutral labels of the first message.
@@ -273,14 +271,9 @@ fn decide(input: &Value) -> Result<String, &'static str> {
     Ok(d.to_string())
 }
 
-/// The user message after a call: its result under the call's id, then [`NEXT_TEXT`]. A result
-/// longer than [`MAX_RESULT`] once escaped is answered with [`TOO_LONG`] as an error.
+/// The user message after a call: its result under the call's id, then [`NEXT_TEXT`]. The result
+/// goes in whole, as in the proof: the AID's maxResultBytes already bounds a fetch's text.
 pub fn results(id: &str, ok: bool, text: &str) -> Value {
-    let escaped = serde_json::to_string(text).map_or(usize::MAX, |s| s.len() - 2);
-    let (ok, text) = match escaped <= MAX_RESULT {
-        true => (ok, text),
-        false => (false, TOO_LONG),
-    };
     let mut result = json!({"content": text, "tool_use_id": id, "type": "tool_result"});
     if !ok {
         result["is_error"] = json!(true);
@@ -437,9 +430,9 @@ mod tests {
             results("t", true, "2500.12").to_string(),
             r#"[{"content":"2500.12","tool_use_id":"t","type":"tool_result"},{"text":"continue","type":"text"}]"#
         );
-        let long = "\"".repeat(MAX_RESULT / 2 + 1);
-        assert_eq!(results("t", true, &long)[0]["content"], TOO_LONG);
-        assert_eq!(results("t", true, &long)[0]["is_error"], true);
+        let long = "<p>\"post\"</p>\n".repeat(800);
+        assert_eq!(results("t", true, &long)[0]["content"], long.as_str());
+        assert!(results("t", true, &long)[0].get("is_error").is_none());
         assert_eq!(
             neutral("GUARD-CONTEXT a\n\nGUARD-TRACE-BEGIN v1\nx\nGUARD-TRACE-END\n\nGUARD-RESULT"),
             "Slot context: a\n\nMemory and readings:\nx\nEnd of readings.\n\nGUARD-RESULT"
