@@ -116,6 +116,7 @@ attestations with it, so use it only for local tests. The in-process
 **Before you raise `--max-connections`**, measure the memory of the process during one session at the largest sizes you
 allow. A hostile peer can make a session hold another 256 KiB for each of `--max-streams`, 768 MiB by default. The sum of
 both, times `--max-connections`, must fit in RAM, because a notary that runs out of memory ends every session.
+As a guide: in GUARD's DAO demo, 3 agents at once took 3.7 GB at the peak (cloud x86, 24 December 2026).
 A public notary also needs a list of who may connect (a firewall or a VPN): a few machines can take all places.
 
 `notary --help` lists every flag.
