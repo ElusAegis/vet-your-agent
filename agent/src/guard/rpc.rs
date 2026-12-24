@@ -28,7 +28,7 @@ impl RpcError {
             .as_str()
             .unwrap_or_default()
             .to_ascii_lowercase();
-        // -32015: some nodes' "VM execution error" for a reverted call (audit recheck F6).
+        // -32015: some nodes' "VM execution error" for a reverted call.
         matches!(self.error["code"].as_i64(), Some(3) | Some(-32015)) || msg.contains("revert")
     }
 }
@@ -103,7 +103,7 @@ pub async fn check_chain_id(url: &str, chain_id: u64) -> Result<()> {
     Ok(())
 }
 
-/// Audit V7-6: the account excuses a failed delivery only when a plain key
+/// The account excuses a failed delivery only when a plain key
 /// sends it as the transaction itself; from a contract, a smart wallet or an
 /// EIP-7702 delegated key the whole transaction reverts
 /// (`DeliveryNotDirect`), so such a host could never show that it delivered.
@@ -208,7 +208,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Audit V7-6: a plain key passes; a delegated key or a contract is
+    /// A plain key passes; a delegated key or a contract is
     /// refused, with the reason.
     #[test]
     fn delivery_needs_a_plain_key() {

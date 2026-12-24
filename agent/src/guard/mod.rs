@@ -197,7 +197,7 @@ impl<'a> Run<'a> {
         })
     }
 
-    /// Audit V7-6: an excuse for a failed delivery needs a plain sending key:
+    /// An excuse for a failed delivery needs a plain sending key:
     /// `[guard] delivery_address` if set, else the operator's.
     async fn check_delivery_key(&self) -> Result<()> {
         let url = &self.rpc_url;

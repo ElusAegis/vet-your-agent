@@ -3,7 +3,7 @@
 use super::numbers::digits;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 
-pub use ai_passport::session_label::{hex0x, keccak256};
+pub use ai_passport::encoding::{hex0x, keccak256};
 
 /// Decode `0x`-prefixed hex.
 pub fn from_hex0x(s: &str) -> Result<Vec<u8>> {

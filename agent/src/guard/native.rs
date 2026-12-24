@@ -500,7 +500,7 @@ mod tests {
         ] {
             assert!(matches!(decide(bad.clone()), Reply::Void(_)), "{bad}");
         }
-        // Recheck 14: a memory with backticks cannot end the block.
+        // A memory with backticks cannot end the block.
         for memory in ["a ``` b", "```guard x", "BASE=1"] {
             let r = decide(json!({"reason": "r", "action": "hold", "note": memory}));
             let text = r.text();

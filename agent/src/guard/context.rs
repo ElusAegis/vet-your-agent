@@ -131,10 +131,10 @@ pub fn check_window(block: &Block, not_before: u64, deadline: u64) -> Result<()>
 pub const SESSION_BUDGET_SECS: u64 = 120;
 
 /// The account's retry window (guard `GuardSessionAbort.DELIVERY_RETRY_WINDOW`): evidence delivered later than this
-/// before the deadline does not excuse an abort (audit recheck C3-1), so the proof must land before it.
+/// before the deadline does not excuse an abort, so the proof must land before it.
 pub const DELIVERY_RETRY_WINDOW_SECS: u64 = 300;
 
-/// The least `[guard] zk_proving_secs` the agent takes (audit A1, recheck 2):
+/// The least `[guard] zk_proving_secs` the agent takes:
 /// no SP1 proof of a slot takes less, and a value of 0 or 1 would let the
 /// window check pass for any window.
 pub const MIN_ZK_PROVING_SECS: u64 = 60;
@@ -145,15 +145,15 @@ pub fn check_zk_proving_secs(zk_proving_secs: Option<u64>) -> Result<()> {
     ensure!(
         p >= MIN_ZK_PROVING_SECS,
         "[guard] zk_proving_secs = {p}: below the floor of {MIN_ZK_PROVING_SECS}s; set the proving time of the \
-         machine that proves (audit A1)"
+         machine that proves"
     );
     Ok(())
 }
 
-/// Every slot (audit recheck 3, N4): the window from `now` to `deadline` must
+/// Every slot: the window from `now` to `deadline` must
 /// hold the sessions and then the account's retry window, or no failed
 /// delivery can ever be excused (evidence must land before the retry window
-/// opens). With a slot proof (audit A1) it must also hold two proofs (one
+/// opens). With a slot proof it must also hold two proofs (one
 /// retry), or the proof lands too late. An account whose verifier is a
 /// `ZkSlotVerifier` (`zk_slot`) needs `zk_proving_secs`: fail closed.
 pub fn check_proving_room(
@@ -191,7 +191,7 @@ pub fn check_proving_room(
 }
 
 /// Check the notarised session time `t` against the window of an AID that
-/// allows `deadline_secs` from the block to the deadline (spec v1.1 rule 5);
+/// allows `deadline_secs` from the block to the deadline;
 /// returns the violated rules.
 pub fn check_session_time(ctx: &GuardContext, t: u64, deadline_secs: u64) -> Vec<String> {
     let ts = ctx.block.timestamp;
@@ -267,7 +267,7 @@ pub(crate) mod tests {
 
     #[test]
     fn proving_room() {
-        // Audit recheck 3, N4: every slot needs the sessions and the retry window.
+        // Every slot needs the sessions and the retry window.
         assert!(check_proving_room(0, 120 + 300, false, None).is_ok());
         for (now, deadline) in [(0, 10), (0, 299), (0, 419), (1000, 1300)] {
             let e = check_proving_room(now, deadline, false, None).unwrap_err();
@@ -284,7 +284,7 @@ pub(crate) mod tests {
         assert!(check_proving_room(0, 1000, true, Some(u64::MAX)).is_err());
     }
 
-    /// Audit A1 (recheck 2): a ZkSlotVerifier account needs zk_proving_secs,
+    /// A ZkSlotVerifier account needs zk_proving_secs,
     /// and 0 or 1 is no proving time.
     #[test]
     fn proving_room_fails_closed() {

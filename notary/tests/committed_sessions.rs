@@ -9,11 +9,13 @@ use ai_passport::commit::events::EventLog;
 use ai_passport::commit::random::{connect_drand, BeaconNode, Random, Source};
 use ai_passport::commit::session::{CommitSession, Committer, SlotClock};
 use ai_passport::commit::{hold, insert_parameter, metadata, remove_value, Evidence};
+use ai_passport::drand::{Beacon, ChainInfo, LocalBeacon, LOCAL_TEST_SECRET};
+use ai_passport::encoding::{hex0x, keccak256};
+use ai_passport::eth::rpc::{selector, RpcChainView};
+use ai_passport::eth::SessionSigner;
 use ai_passport::fetch::{notarised_get, parse_https_url, request_bytes, Extractor};
 use ai_passport::notary::{NotarySignature, EXTRA_ROOT_CA_ENV};
-use ai_passport::session_label::chain::{selector, RpcChainView};
-use ai_passport::session_label::drand::{Beacon, ChainInfo, LocalBeacon, LOCAL_TEST_SECRET};
-use ai_passport::session_label::{hex0x, keccak256, unix_now, SessionSigner};
+use ai_passport::utils::unix_now;
 use ai_passport::{
     inspect_presentation, with_input_source, ApiProvider, Disclosure, NotaryConfig, NotaryMode,
     ProveConfig, Prover, TlsSingleShotProver, VecInputSource,
@@ -673,7 +675,6 @@ impl Harness {
             e.timings
         );
 
-        assert!(p.guard_sessions.is_empty() && p.guard_steps.is_empty());
         assert_eq!(p.signature_alg, "secp256k1eth");
         let text = std::fs::read_to_string(presentation).unwrap();
         assert!(!text.contains("guard."), "no extension of ours");

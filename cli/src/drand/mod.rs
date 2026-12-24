@@ -1,32 +1,29 @@
-//! drand beacons for session label v1.2 (spec H): the public freshness anchor
-//! the notary mixes into each admitted session's TLS client random.
+//! drand: a chain's rounds over HTTP, each verified.
 //!
 //! Scheme "quicknet" (`bls-unchained-g1-rfc9380`): signature on G1 (48 bytes
 //! compressed), public key on G2 (96 bytes), message = sha256(u64_be(round)),
-//! DST `BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_`, randomness =
-//! sha256(signature), round r is published at genesis_time + (r - 1) * period.
-//! Verification is `drand-verify`'s [`G2PubkeyRfc`]; [`LocalBeacon`] signs
-//! rounds with a test secret for local demos (same scheme, same HTTP API).
+//! randomness = sha256(signature), round r is published at
+//! genesis_time + (r - 1) * period. Verification is `drand-verify`'s
+//! [`G2PubkeyRfc`]; [`LocalBeacon`] signs rounds with a test secret for local
+//! demos (same scheme, same HTTP API).
 //!
 //! HTTP API (as drand's): `GET <base>/info` (the [`ChainInfo`]),
 //! `GET <base>/public/latest` and `GET <base>/public/<round>` (a [`Beacon`]).
 //! For the real quicknet, base = `https://api.drand.sh/<chain hash>`.
 
-use super::{hex0x, unix_now};
+mod local;
+
+pub use local::{LocalBeacon, LOCAL_TEST_SECRET};
+
 use anyhow::{anyhow, bail, Context, Result};
-use async_trait::async_trait;
-use bls12_381::hash_to_curve::{ExpandMsgXmd, HashToCurve};
-use bls12_381::{G1Affine, G1Projective, G2Affine, G2Projective, Scalar};
 use drand_verify::{G2PubkeyRfc, Pubkey};
+use local::local_test_public_key;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::Mutex;
 use std::time::Duration;
 
 /// drand's scheme id for quicknet.
 pub const SCHEME_ID: &str = "bls-unchained-g1-rfc9380";
-/// Hash-to-G1 domain separation tag of the scheme.
-pub const DST_G1: &[u8] = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_";
 
 /// The real drand quicknet chain (`api.drand.sh/<hash>/info`).
 pub const QUICKNET_PUBLIC_KEY: &str = "83cf0f2896adee7eb8b5f01fcad3912212c437e0073e911fb90022d3e760183c8c4b450b6a0a6c3ac6a5776a2d1064510d1fec758c921cc22b0e17e63aaf4bcb5ed66304de9cf809bd274ca73bab4af5a6e9c76a4bc09e76eae8991ef5ece45a";
@@ -63,17 +60,6 @@ impl ChainInfo {
             scheme_id: SCHEME_ID.into(),
             extra: Default::default(),
         }
-    }
-
-    /// Read an `/info` JSON file (`--drand-chain`).
-    pub fn from_file(path: &std::path::Path) -> Result<Self> {
-        let info: Self = serde_json::from_str(
-            &std::fs::read_to_string(path)
-                .with_context(|| format!("reading drand chain info {}", path.display()))?,
-        )
-        .with_context(|| format!("decoding drand chain info {}", path.display()))?;
-        info.verifier()?;
-        Ok(info)
     }
 
     /// Same chain (key, period, genesis, scheme); other fields may differ.
@@ -115,13 +101,42 @@ impl ChainInfo {
     pub fn round_at(&self, t: u64) -> u64 {
         round_at(self.genesis_time, self.period, t)
     }
+
+    /// Whether this chain is keyed by the public local test beacon.
+    pub fn is_local_test_beacon(&self) -> bool {
+        self.public_key
+            .trim_start_matches("0x")
+            .eq_ignore_ascii_case(local_test_public_key())
+    }
+
+    /// Refuse the public local test beacon unless `allowed` (`flag` names
+    /// the opt-in in the error): anyone can sign its rounds, so they prove
+    /// nothing about time. Allowed, it is logged loudly.
+    pub fn check_test_beacon(&self, allowed: bool, flag: &str) -> Result<()> {
+        if self.is_local_test_beacon() {
+            if !allowed {
+                bail!(
+                    "drand chain {} is the public local test beacon (drand-local's default key, seed \
+                     0x44..44): anyone can sign its rounds, so they prove nothing about time; {flag} \
+                     is for tests and demos only",
+                    self.hash
+                );
+            }
+            tracing::warn!(
+                "!!! {flag}: accepting drand rounds of the PUBLIC local test beacon (chain {}): \
+                 tests and demos only !!!",
+                self.hash
+            );
+        }
+        Ok(())
+    }
 }
 
-pub fn round_time(genesis: u64, period: u64, round: u64) -> u64 {
+fn round_time(genesis: u64, period: u64, round: u64) -> u64 {
     genesis + round.saturating_sub(1) * period
 }
 
-pub fn round_at(genesis: u64, period: u64, t: u64) -> u64 {
+fn round_at(genesis: u64, period: u64, t: u64) -> u64 {
     if t < genesis {
         0
     } else {
@@ -132,8 +147,8 @@ pub fn round_at(genesis: u64, period: u64, t: u64) -> u64 {
 /// A parsed chain public key.
 pub struct ChainVerifier {
     key: G2PubkeyRfc,
-    pub period: u64,
-    pub genesis_time: u64,
+    period: u64,
+    genesis_time: u64,
 }
 
 impl ChainVerifier {
@@ -208,89 +223,12 @@ impl Beacon {
     }
 }
 
-/// Where the notary gets its beacon (a drand HTTP endpoint; a mock in tests).
-#[async_trait]
-pub trait BeaconSource: Send + Sync {
-    /// The latest round, verified, and no older than the source allows.
-    async fn latest(&self) -> Result<VerifiedBeacon>;
-
-    /// The largest round age (startedAt - roundTime) admissions accept: also
-    /// re-checked under the log's lock when `startedAt` is taken. `None`: no
-    /// bound (tests).
-    fn max_age(&self) -> Option<Duration> {
-        None
-    }
-}
-
-/// How old (by its round time), in drand periods, the latest beacon may be
-/// before the notary refuses to admit on it (drand is late or unreachable):
-/// 2 periods (quicknet: 6 s). Kept small because the attesters bound
-/// `finishedAt - roundTime` by `--max-session-age` (default 60 s): every
-/// second of round age is a second less for the session itself, and a
-/// session admitted on an old round burns the slot and then is refused.
-/// The budget is `round age + session time <= max-session-age`
-/// ([`super::SessionBudget`]).
-pub const DEFAULT_MAX_BEACON_AGE_PERIODS: u64 = 2;
-
-/// [`DEFAULT_MAX_BEACON_AGE_PERIODS`] periods of `info`'s chain.
-pub fn default_max_beacon_age(info: &ChainInfo) -> Duration {
-    Duration::from_secs(DEFAULT_MAX_BEACON_AGE_PERIODS.saturating_mul(info.period))
-}
-
-/// Public key of the local test beacon ([`LOCAL_TEST_SECRET`], `drand-local`'s
-/// default): anyone can sign any of its rounds.
-pub fn local_test_public_key() -> &'static str {
-    static K: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    K.get_or_init(|| {
-        LocalBeacon::new(&LOCAL_TEST_SECRET, 1, 1)
-            .expect("test beacon")
-            .info
-            .public_key
-    })
-}
-
-impl ChainInfo {
-    /// Whether this chain is keyed by the public local test beacon.
-    pub fn is_local_test_beacon(&self) -> bool {
-        self.public_key
-            .trim_start_matches("0x")
-            .eq_ignore_ascii_case(local_test_public_key())
-    }
-
-    /// Refuse the public local test beacon unless `allowed` (`flag` names
-    /// the opt-in in the error): anyone can sign its rounds, so they prove
-    /// nothing about time. Allowed, it is logged loudly.
-    pub fn check_test_beacon(&self, allowed: bool, flag: &str) -> Result<()> {
-        if self.is_local_test_beacon() {
-            if !allowed {
-                bail!(
-                    "drand chain {} is the public local test beacon (drand-local's default key, seed \
-                     0x44..44): anyone can sign its rounds, so they prove nothing about time; {flag} \
-                     is for tests and demos only",
-                    self.hash
-                );
-            }
-            tracing::warn!(
-                "!!! {flag}: accepting drand rounds of the PUBLIC local test beacon (chain {}): \
-                 tests and demos only !!!",
-                self.hash
-            );
-        }
-        Ok(())
-    }
-}
-
-/// A drand HTTP endpoint with a pinned chain. Every round is verified; the
-/// latest verified round is cached until the clock says a newer one is due,
-/// so an admission costs an HTTP round trip at most once per period.
+/// A drand HTTP endpoint with a pinned chain. Every round is verified.
 pub struct DrandClient {
     base: String,
     pub info: ChainInfo,
     chain: ChainVerifier,
     client: reqwest::Client,
-    max_age: Duration,
-    cache: Mutex<Option<VerifiedBeacon>>,
-    clock: fn() -> u64,
 }
 
 impl DrandClient {
@@ -332,38 +270,12 @@ impl DrandClient {
             }
             None => served,
         };
-        Self::new(&base, info, client)
-    }
-
-    /// Over a known chain, without fetching `/info`.
-    pub fn new(base: &str, info: ChainInfo, client: reqwest::Client) -> Result<Self> {
         Ok(Self {
-            base: base.trim_end_matches('/').to_string(),
             chain: info.verifier()?,
-            max_age: default_max_beacon_age(&info),
+            base,
             info,
             client,
-            cache: Mutex::new(None),
-            clock: unix_now,
         })
-    }
-
-    pub fn with_max_age(mut self, max_age: Duration) -> Self {
-        self.max_age = max_age;
-        self
-    }
-
-    pub fn max_age(&self) -> Duration {
-        self.max_age
-    }
-
-    pub fn with_clock(mut self, clock: fn() -> u64) -> Self {
-        self.clock = clock;
-        self
-    }
-
-    pub fn base(&self) -> &str {
-        &self.base
     }
 
     /// `GET <base>/public/<round>` (or `latest`), verified.
@@ -393,132 +305,13 @@ impl DrandClient {
     }
 }
 
-#[async_trait]
-impl BeaconSource for DrandClient {
-    async fn latest(&self) -> Result<VerifiedBeacon> {
-        let now = (self.clock)();
-        let due = self.info.round_at(now);
-        if let Some(b) = *self.cache.lock().unwrap() {
-            if b.round >= due {
-                return Ok(b);
-            }
-        }
-        let b = self.fetch(None).await?;
-        if b.round_time > now + 1 {
-            bail!(
-                "drand round {} is from the future (round time {}, now {now}): check the clock",
-                b.round,
-                b.round_time
-            );
-        }
-        if now.saturating_sub(b.round_time) > self.max_age.as_secs() {
-            bail!(
-                "latest drand round {} is {} s old (max {} s): beacon stalled",
-                b.round,
-                now - b.round_time,
-                self.max_age.as_secs()
-            );
-        }
-        let mut c = self.cache.lock().unwrap();
-        if c.is_none_or(|old| old.round < b.round) {
-            *c = Some(b);
-        }
-        Ok(b)
-    }
-
-    fn max_age(&self) -> Option<Duration> {
-        Some(self.max_age)
-    }
-}
-
-/// A local beacon with drand's quicknet scheme and a TEST secret key: what
-/// local demos and tests run instead of the real quicknet (unreachable here).
-/// Anyone who knows the secret can forge its rounds.
-pub struct LocalBeacon {
-    secret: Scalar,
-    pub info: ChainInfo,
-}
-
-/// The test secret of the default local beacon (`drand-local`).
-pub const LOCAL_TEST_SECRET: [u8; 32] = [0x44; 32];
-
-impl LocalBeacon {
-    /// `secret` seeds the BLS secret key: sk = from_bytes_wide(sha256(seed || 0) || sha256(seed || 1)).
-    pub fn new(secret: &[u8; 32], genesis_time: u64, period: u64) -> Result<Self> {
-        if period == 0 {
-            bail!("period must be > 0");
-        }
-        let mut wide = [0u8; 64];
-        for (i, half) in wide.chunks_mut(32).enumerate() {
-            let mut h = Sha256::new();
-            h.update(b"GUARD-drand-local-v1");
-            h.update(secret);
-            h.update([i as u8]);
-            half.copy_from_slice(&h.finalize());
-        }
-        let sk = Scalar::from_bytes_wide(&wide);
-        let pk = G2Affine::from(G2Projective::generator() * sk).to_compressed();
-        // drand's chain hash covers the group; ours: sha256 of what a verifier pins.
-        let mut h = Sha256::new();
-        h.update(b"GUARD-drand-local-chain-v1");
-        h.update(pk);
-        h.update(period.to_be_bytes());
-        h.update(genesis_time.to_be_bytes());
-        h.update(SCHEME_ID.as_bytes());
-        let mut extra = serde_json::Map::new();
-        extra.insert(
-            "metadata".into(),
-            serde_json::json!({"beaconID": "guard-local-test"}),
-        );
-        Ok(Self {
-            secret: sk,
-            info: ChainInfo {
-                public_key: hex::encode(pk),
-                period,
-                genesis_time,
-                hash: hex::encode(h.finalize()),
-                scheme_id: SCHEME_ID.into(),
-                extra,
-            },
-        })
-    }
-
-    /// The signed beacon of `round` (>= 1).
-    pub fn beacon(&self, round: u64) -> Beacon {
-        let msg = Sha256::digest(round.to_be_bytes());
-        let h = <G1Projective as HashToCurve<ExpandMsgXmd<sha2_09::Sha256>>>::hash_to_curve(
-            msg, DST_G1,
-        );
-        let sig = G1Affine::from(h * self.secret).to_compressed();
-        Beacon {
-            round,
-            randomness: hex::encode(Sha256::digest(sig)),
-            signature: hex::encode(sig),
-        }
-    }
-
-    /// The latest round at unix time `t` (None before genesis).
-    pub fn latest_at(&self, t: u64) -> Option<Beacon> {
-        match self.info.round_at(t) {
-            0 => None,
-            r => Some(self.beacon(r)),
-        }
-    }
-}
-
-/// `0x` hex of a 48-byte signature (log, feed, manifest).
-pub fn sig_hex(sig: &[u8; 48]) -> String {
-    hex0x(sig)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A REAL quicknet round, from drand-verify's own test vectors
     /// (api3.drand.sh/52db9ba7../public/123).
-    pub const QUICKNET_ROUND_123_SIG: &str =
-        crate::tlsn::session_label::tests::QUICKNET_ROUND_123_SIG;
+    const QUICKNET_ROUND_123_SIG: &str = "b75c69d0b72a5d906e854e808ba7e2accb1542ac355ae486d591aa9d43765482e26cd02df835d3546d23c4b13e0dfc92";
 
     #[test]
     fn verifies_a_real_quicknet_round() {
@@ -560,36 +353,6 @@ mod tests {
         // The local test chain does not verify quicknet rounds.
         let local = LocalBeacon::new(&LOCAL_TEST_SECRET, QUICKNET_GENESIS, 3).unwrap();
         assert!(b.verify(&local.info.verifier().unwrap()).is_err());
-    }
-
-    #[test]
-    fn local_beacon_signs_verifiable_rounds() {
-        let local = LocalBeacon::new(&LOCAL_TEST_SECRET, 1_766_000_000, 3).unwrap();
-        let chain = local.info.verifier().unwrap();
-        for r in [1, 2, 1000] {
-            let v = local.beacon(r).verify(&chain).unwrap();
-            assert_eq!(v.round_time, 1_766_000_000 + (r - 1) * 3);
-        }
-        let b7 = local.beacon(7);
-        assert!(Beacon {
-            round: 8,
-            ..b7.clone()
-        }
-        .verify(&chain)
-        .is_err());
-        println!(
-            "local chain info = {}",
-            serde_json::to_string(&local.info).unwrap()
-        );
-        println!("local round 7    = {}", serde_json::to_string(&b7).unwrap());
-        // Deterministic: same secret, same chain and rounds.
-        let again = LocalBeacon::new(&LOCAL_TEST_SECRET, 1_766_000_000, 3).unwrap();
-        assert_eq!(again.info, local.info);
-        assert_eq!(again.beacon(7), b7);
-        assert_eq!(local.info.round_at(1_766_000_000), 1);
-        assert_eq!(local.info.round_at(1_766_000_005), 2);
-        assert_eq!(local.info.round_at(1_765_999_999), 0);
-        assert!(local.latest_at(1_765_999_999).is_none());
     }
 
     #[test]

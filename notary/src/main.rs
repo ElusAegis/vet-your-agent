@@ -99,7 +99,6 @@ impl Notary {
                 signing_key: key.to_bytes().into(),
                 signatures: args.sig_alg.iter().map(|a| (*a).into()).collect(),
                 root_store: root_store()?,
-                replay_cache: None,
                 max_streams: args.max_streams,
                 session_timeout: Duration::from_secs(args.session_timeout_secs),
             },
@@ -115,13 +114,13 @@ impl Notary {
     async fn serve(&self, tcp: TcpStream) -> Result<()> {
         tcp.set_nodelay(true).context("set_nodelay")?;
         let Some(tls) = &self.tls else {
-            return notarize(tcp.compat(), &self.policy, None, None).await;
+            return notarize(tcp.compat(), &self.policy).await;
         };
         let stream = timeout(self.handshake_timeout, tls.accept(tcp))
             .await
             .with_context(|| format!("no TLS handshake within {:?}", self.handshake_timeout))?
             .context("TLS handshake")?;
-        notarize(stream.compat(), &self.policy, None, None).await
+        notarize(stream.compat(), &self.policy).await
     }
 }
 

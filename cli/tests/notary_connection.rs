@@ -38,7 +38,6 @@ fn policy(max_streams: usize) -> NotaryPolicy {
         signing_key: [0x4e; 32],
         signatures: vec![NotarySignature::Secp256k1Eth],
         root_store: RSA_SERVER.roots(),
-        replay_cache: None,
         max_streams,
         session_timeout: DEFAULT_SESSION_TIMEOUT,
     }
@@ -152,12 +151,10 @@ async fn session_with_backlog(max_streams: usize) -> (Result<()>, Result<()>) {
         let _ = prover_write.shutdown().await;
     });
 
-    let notary = tokio::spawn(async move {
-        notarize(notary_io.compat(), &policy(max_streams), None, None).await
-    });
+    let notary =
+        tokio::spawn(async move { notarize(notary_io.compat(), &policy(max_streams)).await });
     let prover = async {
-        let (session, _) =
-            common::exchange(prover_io.compat(), full_exchange()?, None, None).await?;
+        let (session, _) = common::exchange(prover_io.compat(), full_exchange()?).await?;
         hold.store(true, Ordering::Relaxed);
         let disclosure = Disclosure::AllButAuthHeader;
         ai_passport::notarise::notarise_session(session, disclosure, &["x-api-key"]).await?;
@@ -213,7 +210,7 @@ async fn stalled_session_ends_at_its_deadline() {
         session_timeout: Duration::from_millis(200),
         ..policy(DEFAULT_MAX_STREAMS)
     };
-    let err = within(10, notarize(notary_io.compat(), &policy, None, None))
+    let err = within(10, notarize(notary_io.compat(), &policy))
         .await
         .expect("the notary hangs")
         .unwrap_err();
@@ -224,9 +221,10 @@ async fn stalled_session_ends_at_its_deadline() {
 #[tokio::test]
 async fn aborted_session_closes_its_connection() {
     let (peer, notary_io) = tokio::io::duplex(PIPE);
-    let notary = tokio::spawn(async move {
-        notarize(notary_io.compat(), &policy(DEFAULT_MAX_STREAMS), None, None).await
-    });
+    let notary =
+        tokio::spawn(
+            async move { notarize(notary_io.compat(), &policy(DEFAULT_MAX_STREAMS)).await },
+        );
     tokio::time::sleep(Duration::from_millis(100)).await;
     notary.abort();
     until_closed(peer).await.unwrap();

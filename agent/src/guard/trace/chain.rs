@@ -99,8 +99,7 @@ impl AccountView<'_> {
     /// word 3) is a `ZkSlotVerifier`: it answers `config(account, aidHash)` with
     /// the 12 words of its config. A verifier without that function reverts:
     /// not one. Any other failure (a rate limit, a node without the state) is
-    /// an error, so the caller fails closed (audit A1, recheck 2; O-6,
-    /// recheck 3).
+    /// an error, so the caller fails closed.
     pub async fn uses_zk_slot(&self) -> Result<bool> {
         let config = self.call(&self.account, "config()", &[]).await;
         let config = config.context("GuardAccount.config()")?;
@@ -122,7 +121,7 @@ impl AccountView<'_> {
             .context("TraceVerifier.memoryRoot(account)")
     }
 
-    /// Audit recheck C5-1: with an abort penalty, one unit of dust sent by a stranger to a
+    /// With an abort penalty, one unit of dust sent by a stranger to a
     /// balance that the slot shows voids an honest "no action" and pays the stranger the reward,
     /// unless the account set a dust allowance (worth more than the reward) for that token.
     /// Refuse to open the slot while any allowance is 0. The agent cannot price tokens, so
@@ -259,7 +258,7 @@ mod tests {
         assert!(format!("{e:#}").contains("ZkSlotVerifier.config"));
     }
 
-    /// Audit recheck C5-1: with an abort penalty, no dust allowance for a balance read means no slot.
+    /// With an abort penalty, no dust allowance for a balance read means no slot.
     #[tokio::test]
     async fn dust_allowance_required_with_a_penalty() {
         let token = Address([0x11; 20]);
@@ -286,7 +285,7 @@ mod tests {
         check().await.unwrap();
     }
 
-    /// Audit A1 (recheck 2): the agent reads the account's own verifier and
+    /// The agent reads the account's own verifier and
     /// asks it for a ZkSlotVerifier config.
     #[tokio::test]
     async fn the_accounts_verifier_says_if_a_proof_is_needed() {
@@ -309,7 +308,7 @@ mod tests {
         calls.lock().unwrap().clear();
         assert!(view(&url).uses_zk_slot().await.is_err());
 
-        // Audit recheck 3, O-6: a node that fails to answer the verifier's
+        // A node that fails to answer the verifier's
         // config (a rate limit) is not a "no": the slot does not run.
         let limited = node(move |req| {
             if req["params"][0]["data"] == hex0x(&encode_call("config()", &[])) {

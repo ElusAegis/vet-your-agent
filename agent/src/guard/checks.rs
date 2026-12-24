@@ -19,7 +19,7 @@ use tracing::warn;
 pub const TEST_NOTARY_PUBKEY: &str =
     "0x037b48f19c139b6888fb5e383a4d72c2335186fd5858e7ae743ab4bf8e071b06e7";
 
-/// Refuse the public test notary unless explicitly allowed (spec v1.1 rule 9).
+/// Refuse the public test notary unless explicitly allowed.
 pub fn check_notary_policy(s: &Settings, aid: &Aid) -> Result<()> {
     if s.insecure_test_notary {
         warn!("--insecure-test-notary: accepting TLSNotary's public test key; anyone can forge such presentations");

@@ -48,12 +48,10 @@ async fn present(server: ServerIdentity) -> Result<Presentation> {
         signing_key: [0x4e; 32],
         signatures: vec![NotarySignature::Secp256k1Eth],
         root_store: server.roots(),
-        replay_cache: None,
         max_streams: DEFAULT_MAX_STREAMS,
         session_timeout: DEFAULT_SESSION_TIMEOUT,
     };
-    let notary =
-        tokio::spawn(async move { notarize(notary_io.compat(), &policy, None, None).await });
+    let notary = tokio::spawn(async move { notarize(notary_io.compat(), &policy).await });
     let exchange = Exchange {
         mpc: MpcTlsConfig::builder()
             .max_sent_data(4096)
@@ -67,7 +65,7 @@ async fn present(server: ServerIdentity) -> Result<Presentation> {
         reply: vec!["HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".into()],
         session: SessionConfig::default(),
     };
-    let (session, _) = common::exchange(prover_io.compat(), exchange, None, None).await?;
+    let (session, _) = common::exchange(prover_io.compat(), exchange).await?;
     let (attestation, secrets) =
         ai_passport::notarise::notarise_session(session, Disclosure::Selective, &[]).await?;
     notary.await??;

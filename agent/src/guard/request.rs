@@ -1,6 +1,5 @@
-//! The model request and what its presentation discloses (GUARD action
-//! envelope v1.1, rules 2 and 3), checked on the bytes that the presentation
-//! discloses, i.e. on what a verifier sees.
+//! The model request and what its presentation discloses, checked on the bytes
+//! that the presentation discloses, i.e. on what a verifier sees.
 
 use super::aid::{Model, MODEL_PATH};
 use ai_passport::fetch::dechunk;
@@ -270,10 +269,7 @@ pub(crate) mod tests {
         let mut bytes = sent.as_bytes().to_vec();
         bytes[hidden.clone()].fill(0);
         PresentationSummary {
-            guard_sessions: vec![],
-            guard_steps: vec![],
             attestation_hash: [0; 32],
-            client_random: None,
             handshake: None,
             notary_key: vec![],
             signature_alg: String::new(),

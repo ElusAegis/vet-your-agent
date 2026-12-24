@@ -216,8 +216,7 @@ impl Slot<'_> {
         Ok(named)
     }
 
-    /// What a verifier would refuse in the presentation of a model call (spec
-    /// v1.1 rules 2, 3, 5, 7).
+    /// What a verifier would refuse in the presentation of a model call.
     fn call_problems(
         &self,
         summary: &PresentationSummary,

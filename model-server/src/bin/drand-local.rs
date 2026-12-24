@@ -11,8 +11,8 @@
 //! Anyone who knows the secret can sign any round: never use it where the
 //! real quicknet (https://api.drand.sh/52db9ba7...) is reachable.
 
-use ai_passport::session_label::drand::{LocalBeacon, LOCAL_TEST_SECRET};
-use ai_passport::session_label::unix_now;
+use ai_passport::drand::{LocalBeacon, LOCAL_TEST_SECRET};
+use ai_passport::utils::unix_now;
 use anyhow::{Context, Result};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;

@@ -10,7 +10,7 @@ use super::Run;
 use crate::settings::Settings;
 use ai_passport::commit::events::EventLog;
 use ai_passport::commit::session::Duty;
-use ai_passport::session_label::hex0x;
+use ai_passport::encoding::hex0x;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::path::Path;

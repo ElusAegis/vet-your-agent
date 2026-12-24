@@ -82,7 +82,7 @@ impl Run<'_> {
             aid_hash: self.aid.hash,
             block: window.block.number,
         };
-        // Audit A1 (recheck 2): whether the account proves its slots with SP1,
+        // Whether the account proves its slots with SP1,
         // from the account itself.
         let zk_slot = view.uses_zk_slot().await;
         let zk_slot = zk_slot.with_context(|| format!("slot {slot}: the account's verifier"))?;

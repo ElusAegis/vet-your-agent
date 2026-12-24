@@ -2,7 +2,7 @@
 //! `docs/SESSIONS.md` section 2).
 
 use super::session::{now, sleep_until, POLL};
-use crate::tlsn::session_label::drand::{ChainInfo, DrandClient, VerifiedBeacon, QUICKNET_HASH};
+use crate::drand::{ChainInfo, DrandClient, VerifiedBeacon, QUICKNET_HASH};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

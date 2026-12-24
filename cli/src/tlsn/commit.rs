@@ -21,14 +21,15 @@ pub mod hold;
 pub mod random;
 pub mod session;
 
-use super::session_label::client_acks::write_new_synced;
-use super::session_label::{addr_hex, hex_bytes};
+use crate::encoding::{addr_hex, hex_bytes};
 use crate::verify::PresentationSummary;
 use alloy_primitives::U256;
 use anyhow::{ensure, Context, Result};
 use random::Random;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 
 /// What a request with a value has more than the pinned one, at most: [`metadata`], and one more
@@ -262,14 +263,24 @@ impl Evidence {
     }
 }
 
+/// Writes a file that must not exist yet, and is on disk when this returns.
 fn save_new(path: &Path, v: &impl Serialize) -> Result<()> {
-    write_new_synced(path, &serde_json::to_vec_pretty(v)?)
+    let dir = path.parent().context("file without a directory")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut file =
+        File::create_new(path).with_context(|| format!("creating {}", path.display()))?;
+    file.write_all(&serde_json::to_vec_pretty(v)?)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("writing {}", path.display()))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::session_label::hex0x;
     use super::*;
+    use crate::encoding::hex0x;
     use serde_json::{json, Value};
 
     fn opening() -> Opening {

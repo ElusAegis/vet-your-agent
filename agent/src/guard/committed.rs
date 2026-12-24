@@ -15,8 +15,9 @@ use ai_passport::commit::session::{
     read_duty, read_operator, CommitSession, Committer, Duty, SlotClock,
 };
 use ai_passport::commit::{evidence_file, Evidence};
+use ai_passport::encoding::{hex0x, parse_address};
+use ai_passport::eth::{RpcChainView, SessionSigner};
 use ai_passport::fetch::check_complete;
-use ai_passport::session_label::{hex0x, parse_address, ChainView, RpcChainView, SessionSigner};
 use ai_passport::PresentationSummary;
 use anyhow::{ensure, Context, Result};
 use std::path::{Path, PathBuf};

@@ -143,7 +143,7 @@ pub struct GuardSection {
     /// Slot proof (SP1) mode: the time one proof takes on the proving machine.
     /// When set, the agent refuses a decision window shorter than
     /// [`crate::guard::context::SESSION_BUDGET_SECS`] + 2 x this, so the proof can
-    /// land before the deadline even after one retry (audit A1). Required, and at
+    /// land before the deadline even after one retry. Required, and at
     /// least [`crate::guard::context::MIN_ZK_PROVING_SECS`], when the account's
     /// verifier is a `ZkSlotVerifier`; a smaller value is refused.
     pub zk_proving_secs: Option<u64>,
@@ -156,7 +156,7 @@ pub struct GuardSection {
     /// `GUARD_HOST_KEY`). The key itself never goes in this file.
     pub host_key_env: Option<String>,
     /// The address the host delivers its slots' evidence from, when it is
-    /// not the operator's (audit V7-6: checked at start to be a plain key: a smart wallet or an EIP-7702 delegated
+    /// not the operator's (checked at start to be a plain key: a smart wallet or an EIP-7702 delegated
     /// key gets no excuse for a failed delivery, `DeliveryNotDirect`)
     pub delivery_address: Option<String>,
     /// The TraceVerifier contract

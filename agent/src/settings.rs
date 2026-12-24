@@ -171,7 +171,7 @@ impl Settings {
         if !args.fetch_resolve.is_empty() {
             guard.fetch_resolve = Some(args.fetch_resolve.clone());
         }
-        // Audit A1 (recheck 2): no proof takes 0 or 1 s.
+        // No proof takes 0 or 1 s.
         crate::guard::context::check_zk_proving_secs(guard.zk_proving_secs)?;
 
         let p = &file.portfolio;
@@ -276,7 +276,7 @@ mod tests {
         }
     }
 
-    /// Audit A1 (recheck 2): a zk_proving_secs below the floor is refused.
+    /// A zk_proving_secs below the floor is refused.
     #[test]
     fn zk_proving_secs_has_a_floor() {
         for (v, ok) in [(0, false), (1, false), (59, false), (60, true), (900, true)] {

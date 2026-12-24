@@ -9,11 +9,11 @@
 use super::events::EventLog;
 use super::random::{drand_round, Random, Source};
 use super::{evidence_file, save_new, Evidence, Handshake, Opening, Timings};
-use crate::tlsn::onchain::g1_eip2537;
-use crate::tlsn::session_label::chain::{
-    decode_u64, selector, signed_eip1559_tx, BlockHead, NodeError, Receipt, RpcChainView, TxFees,
-};
-use crate::tlsn::session_label::{hex0x, keccak256, SessionSigner};
+use crate::eip2537::g1_eip2537;
+use crate::encoding::{hex0x, keccak256};
+use crate::eth::rpc::{decode_u64, selector, BlockHead, NodeError, Receipt, RpcChainView};
+use crate::eth::tx::{signed_eip1559_tx, TxFees};
+use crate::eth::SessionSigner;
 use alloy_primitives::U256;
 use anyhow::{bail, ensure, Context, Result};
 use rand::TryRngCore;

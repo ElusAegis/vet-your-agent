@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Wraps a future with an optional timeout.
 /// If `timeout` is `None`, the future runs without a timeout.
@@ -16,4 +16,12 @@ where
             .map_err(|_| anyhow::anyhow!("Operation timed out after {:?}", duration))?,
         None => future.await,
     }
+}
+
+/// Unix time, in seconds.
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_secs()
 }
