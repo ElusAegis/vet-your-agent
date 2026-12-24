@@ -31,6 +31,7 @@ pub mod fetchloop;
 pub mod market;
 pub mod native;
 pub mod request;
+mod sites;
 pub mod trace;
 
 use crate::guard::actions::{build_menu, check_menu_params, Asset, Candidate, MenuParams, Venue};
@@ -307,7 +308,7 @@ fn check_sizes(doc: &aid::AidDoc, system_prompt: &str, s: &Settings) -> Result<(
     ensure!(
         worst <= room,
         "this AID allows a request to the model of up to {worst} bytes, and the notary takes {room}: \
-         the AID needs a lower resultBytes, calls or maxSteps, or the notary a higher max_sent_kib"
+         the AID needs a lower allResultsBytes, resultBytes, calls or maxSteps, or the notary a higher max_sent_kib"
     );
     let (request, page) = doc.fetch.as_ref().map_or((0, 0), |f| {
         (f.max_request_bytes as usize, f.max_response_bytes as usize)
@@ -2270,6 +2271,10 @@ mod tests {
             let check = |path: &str, new: serde_json::Value| {
                 let mut raw: serde_json::Value = serde_json::from_str(text).unwrap();
                 *raw.pointer_mut(path).unwrap() = new;
+                if path.ends_with("/resultBytes") {
+                    *raw.pointer_mut(&path.replace("/resultBytes", "/allResultsBytes"))
+                        .unwrap() = json!(60_000);
+                }
                 let aid = Aid::parse(&raw.to_string()).unwrap();
                 check_sizes(&aid.doc, prompt, &s).map_err(|e| e.to_string())
             };
@@ -2308,7 +2313,7 @@ mod tests {
             let prompt = include_str!("../../guard/aid2.dao.prompt.txt");
             check_sizes(&Aid::parse(&raw.to_string()).unwrap().doc, prompt, &s)
         };
-        check("/agent/request/model", json!("m".repeat(3000))).unwrap();
+        check("/agent/request/model", json!("m".repeat(1000))).unwrap();
         assert!(check("/agent/request/model", json!("m".repeat(5000))).is_err());
         let fits = (s.notary.max_total_recv - hold::MAX_REPLY - 2048) / MAX_BYTES_PER_TOKEN;
         check("/agent/request/max_tokens", json!(fits)).unwrap();
