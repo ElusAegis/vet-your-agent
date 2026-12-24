@@ -9,13 +9,15 @@ use super::eth::{hex0x, Address, CallData};
 use super::fetch::FetchPolicy;
 use super::local::{LocalTool, ToolKind};
 use super::native::{Readings, ToolTable};
+use super::notebook::NotebookTools;
 use super::trace::plan::{ContextWords, PlanSpec, ReadSpec};
 use super::Intent;
 use ai_passport::commit::random::Random;
 use ai_passport::NativeRequest;
 use anyhow::{anyhow, ensure, Context, Result};
 use guard_aid::{
-    Action, Compute, ComputeProof, Document, Fetch, Finish, LinksFrom, PageFormat, Read, ReadTarget,
+    Action, Compute, ComputeProof, Document, Fetch, Finish, LinksFrom, PageFormat, Read,
+    ReadTarget, Tool,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -135,6 +137,7 @@ impl Aid {
                     .fetch()
                     .map_or_else(String::new, |f| f.user_agent.clone()),
                 local: doc.computes().map(local_tool).collect::<Result<_>>()?,
+                notebook: notebook(doc),
                 end: end_tool(doc.finish())?,
                 readings: doc.reads().map(readings).collect(),
             },
@@ -155,10 +158,6 @@ impl Aid {
 fn check_built(doc: &Document) -> Result<()> {
     let pages = doc.fetch().map_or(1, |fetch| fetch.limits.pages_at_once);
     ensure!(pages == 1, "limits.pagesAtOnce above 1 is not built");
-    ensure!(
-        doc.notebook().is_none(),
-        "the agent's side of the notebook is not built"
-    );
     Ok(())
 }
 
@@ -252,6 +251,20 @@ fn local_tool(tool: &Compute) -> Result<LocalTool> {
     Ok(tool)
 }
 
+fn notebook(doc: &Document) -> Option<NotebookTools> {
+    let bytes = doc.notebook()?.limits.bytes as usize;
+    // A checked document has one of each.
+    let name = |wanted: fn(&Tool) -> bool| {
+        let tool = doc.tools.iter().find(|tool| wanted(tool))?;
+        Some(tool.name().to_owned())
+    };
+    Some(NotebookTools {
+        append: name(|tool| matches!(tool, Tool::NotebookAppend(_)))?,
+        replace: name(|tool| matches!(tool, Tool::NotebookReplace(_)))?,
+        bytes,
+    })
+}
+
 fn end_tool(tool: &Finish) -> Result<EndTool> {
     let numbers = tool.numbers.iter().map(|(arg, rule)| {
         Ok(Number {
@@ -309,7 +322,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use guard_aid::examples::{DAO, TRADING};
+    use guard_aid::examples::{DAO, TRADING, TRADING_PRIVATE};
 
     /// Expected values: guard's `guard-session-host settings` on the same files.
     #[test]
@@ -438,6 +451,19 @@ mod tests {
         let error = format!("{:#}", Aid::parse(&aid.to_string(), None).unwrap_err());
         assert!(!error.contains("5a5a"), "{error}");
         assert!(Aid::parse(TRADING, None).unwrap().public.is_some());
+    }
+
+    #[test]
+    fn a_private_aid_keeps_a_notebook() {
+        let aid = Aid::parse(TRADING_PRIVATE, None).unwrap();
+        let tools = aid.tools.notebook.as_ref().unwrap();
+        let names = [&*tools.append, &*tools.replace];
+        assert_eq!(names, ["notebook_append", "notebook_replace"]);
+        assert_eq!((tools.bytes, &aid.tools.end.note), (1024, &None));
+        assert!(aid.tools.local.iter().all(|t| !aid.tools.edits(&t.name)));
+        let sent = aid.model.native.tools.as_array().unwrap();
+        assert!(names.iter().all(|n| sent.iter().any(|t| t["name"] == *n)));
+        assert!(Aid::parse(TRADING, None).unwrap().tools.notebook.is_none());
     }
 
     #[test]

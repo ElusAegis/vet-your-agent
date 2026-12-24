@@ -121,6 +121,16 @@ impl AccountView<'_> {
             .context("TraceVerifier.memoryRoot(account)")
     }
 
+    /// The root of the account's private notebook; `None` from a verifier that keeps none.
+    pub async fn notebook_root(&self, verifier: &Address) -> Result<Option<[u8; 32]>> {
+        let words = [self.account.word()];
+        let root = self.call_or_revert(verifier, "notebookRoot(address)", &words);
+        let root = root
+            .await
+            .and_then(|b| b.map(|b| word_at(&b, 0)).transpose());
+        root.context("notebookRoot(account)")
+    }
+
     /// With an abort penalty, one unit of dust sent by a stranger to a
     /// balance that the slot shows voids an honest "no action" and pays the stranger the reward,
     /// unless the account set a dust allowance (worth more than the reward) for that token.
@@ -256,6 +266,17 @@ mod tests {
         other.aid_hash = [0; 32];
         let e = other.verifier_config(&VERIFIER).await.unwrap_err();
         assert!(format!("{e:#}").contains("ZkSlotVerifier.config"));
+    }
+
+    #[tokio::test]
+    async fn a_verifier_may_keep_a_notebook() {
+        let calls = Calls::default();
+        let node = fake_node(calls.clone(), json!([]), Arc::default()).await;
+        let root = || async { view(&node).notebook_root(&VERIFIER).await.unwrap() };
+        assert_eq!(root().await, None);
+        let args = [ACCOUNT.word()];
+        answer(&calls, VERIFIER, "notebookRoot(address)", &args, &[[7; 32]]);
+        assert_eq!(root().await, Some([7; 32]));
     }
 
     /// With an abort penalty, no dust allowance for a balance read means no slot.

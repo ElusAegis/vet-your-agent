@@ -75,6 +75,7 @@ impl Slot<'_> {
 
     fn trace_section(&self, turns: &Turns, outcome: &Outcome) -> Value {
         let (trace, end) = (&self.trace, &outcome.trace);
+        let notebook = self.notebook_roots(turns, outcome);
         json!({
             "version": LOOP_VERSION,
             "traceVerifier": self.run.verifier.to_hex(),
@@ -87,6 +88,9 @@ impl Slot<'_> {
             "newMemory": end.new_memory,
             "memRootNew": hex0x(&end.mem_root_new),
             "inputCommitment": hex0x(&end.input_commitment),
+            "notebook": notebook.map(|(prev, new)| json!({
+                "rootPrev": hex0x(&prev), "rootNew": hex0x(&new),
+            })),
             "maxMemoryBytes": trace.max_memory_bytes,
             "bundle": BUNDLE_FILE,
             // Wall time: the chain reads, the first model call, and what came after it.

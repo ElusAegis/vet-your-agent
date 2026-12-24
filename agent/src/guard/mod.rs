@@ -23,6 +23,7 @@ mod local;
 mod manifest;
 mod model_call;
 pub mod native;
+mod notebook;
 mod numbers;
 mod request;
 pub mod rpc;
@@ -43,6 +44,7 @@ use checks::Sizes;
 use committed::Committed;
 use context::Identity;
 use eth::{canonical_u256_dec, hex0x, Address};
+use notebook::NotebookStore;
 use rpc::{check_chain_id, check_plain_sender, fetch_next_slot};
 use serde::Serialize;
 use serde_json::json;
@@ -78,6 +80,7 @@ struct Run<'a> {
     /// The TraceVerifier.
     verifier: Address,
     store: MemoryStore,
+    notebooks: NotebookStore,
     out_dir: PathBuf,
 }
 
@@ -216,6 +219,7 @@ impl<'a> Run<'a> {
             plan,
             verifier,
             store: MemoryStore::new(out_dir.join("memory")),
+            notebooks: NotebookStore::new(out_dir.join("notebook")),
             out_dir: out_dir.to_path_buf(),
         })
     }

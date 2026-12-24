@@ -5,11 +5,12 @@ which contract calls it may end with. An account pins the hash of one AID, and a
 
 This library is the one reader of the format `guard-aid/2`. The agent in this repository uses it, so do guard's importer
 and any website, so all of them understand a document in the same way. A program may support less than the format: the
-agent does not run `pagesAtOnce` above 1 or a notebook yet.
+agent does not run `pagesAtOnce` above 1 yet.
 
 | File | What it is |
 |---|---|
 | [`examples/trading.json`](examples/trading.json) | an agent that reads the ETH price and swaps or holds |
+| [`examples/trading-private.json`](examples/trading-private.json) | the same agent with a private AID and a private notebook; take a salt of your own |
 | [`examples/dao.json`](examples/dao.json) | an agent that judges proposals for a DAO |
 | [`schema.json`](schema.json) | every member explained, and who enforces it (`x-enforcedBy`); for forms and editors |
 | [`tests/refused.json`](tests/refused.json) | changes to the examples that must be refused, each with the places of its errors |

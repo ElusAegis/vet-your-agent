@@ -79,7 +79,7 @@ fn every_member_is_needed() {
             _ => {}
         }
     }
-    for example in [examples::TRADING, examples::DAO] {
+    for example in [examples::TRADING, examples::TRADING_PRIVATE, examples::DAO] {
         let mut all = vec![];
         paths("", &value(example), &mut all);
         assert!(all.len() > 80);
@@ -90,7 +90,10 @@ fn every_member_is_needed() {
             // formats only JSON pages are read.
             let hint = path.contains("/properties/") && path.ends_with("/description");
             let words = path.ends_with("/verdict/enum");
-            let optional = hint || words || path.ends_with("/unit") || path.ends_with("/formats");
+            // Without its salt the private example is an open one.
+            let open = path == "/private";
+            let optional =
+                hint || words || open || path.ends_with("/unit") || path.ends_with("/formats");
             assert_eq!(parse(&aid).is_ok(), optional, "{path}");
         }
     }
@@ -507,7 +510,7 @@ fn an_account_names_one_of_several_models() {
 /// The model is told what the AID says, word for word.
 #[test]
 fn definitions_are_sent_as_they_stand() {
-    for example in [examples::TRADING, examples::DAO] {
+    for example in [examples::TRADING, examples::TRADING_PRIVATE, examples::DAO] {
         let raw = value(example);
         let tools = raw["tools"].as_array().unwrap().iter();
         let want = tools.filter_map(|tool| {
@@ -560,7 +563,7 @@ fn the_schema_explains_the_examples() {
         assert!(!schema.contains(old), "{old}");
     }
     let schema = value(schema);
-    for example in [examples::TRADING, examples::DAO] {
+    for example in [examples::TRADING, examples::TRADING_PRIVATE, examples::DAO] {
         fits(&schema, &value(example)).unwrap();
     }
     let mut aid = value(examples::DAO);
