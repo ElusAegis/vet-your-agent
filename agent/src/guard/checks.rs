@@ -58,25 +58,35 @@ pub fn check_model(s: &Settings, aid: &Aid) -> Result<()> {
     Ok(())
 }
 
+/// The largest connections that an AID allows, in bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct Sizes {
+    pub request: usize,
+    /// The room for a reply or a page.
+    pub reply: usize,
+}
+
 /// Whether the connections that an AID allows fit what the notary takes. The
 /// slot checks its own bytes again, but by then the host is drawn and has a
 /// stake at risk, so `--print-plan` checks before it joins. The first request
 /// is built as in a slot, with the longest text that each reading, the note and
 /// the slot's own numbers can have.
-pub fn check_sizes(aid: &Aid, system_prompt: &str, s: &Settings) -> Result<()> {
+pub fn check_sizes(aid: &Aid, system_prompt: &str, s: &Settings) -> Result<Sizes> {
     let plan = &aid.plan;
     let user = format!("{}\n\n{}", GuardContext::longest().line(), plan.longest());
     let user = native::neutral(&user, &aid.tools.readings)?;
     let key = "k".repeat(aid.model.api_key_bytes);
     let messages = [ChatMessage::user(user)];
     let (_, first) = model_config(s, &aid.model, system_prompt, key, Path::new(""), &messages)?;
-    check_requests(aid, first, s)?;
+    let worst = check_requests(aid, first, s)?;
     let room = s.notary.max_total_sent.saturating_sub(HOLD_ROOM);
-    let page = &aid.fetch;
+    let (page_request, page) = match &aid.fetch {
+        fetch if fetch.calls > 0 => (fetch.request_bytes as usize, fetch.page_bytes as usize),
+        _ => (0, 0),
+    };
     ensure!(
-        page.calls == 0 || page.request_bytes as usize <= room,
-        "this AID allows a page request of {} bytes, and the notary takes {room}",
-        page.request_bytes
+        page_request <= room,
+        "this AID allows a page request of {page_request} bytes, and the notary takes {room}"
     );
     // The room for a reply that `estimate_single_shot_capacity` makes: the head, then the usual
     // bytes per token and a fifth more, or the most that a token takes.
@@ -84,8 +94,7 @@ pub fn check_sizes(aid: &Aid, system_prompt: &str, s: &Settings) -> Result<()> {
     let usual = tokens * BYTES_PER_TOKEN as usize;
     let reply = ((2048 + usual.max(s.max_response_bytes as usize)) * 6 / 5)
         .max(2048 + tokens * MAX_BYTES_PER_TOKEN);
-    let page = if page.calls > 0 { page.page_bytes } else { 0 };
-    let largest = reply.max(page as usize);
+    let largest = reply.max(page);
     let room = s.notary.max_total_recv.saturating_sub(hold::MAX_REPLY);
     ensure!(
         largest <= room,
@@ -94,13 +103,16 @@ pub fn check_sizes(aid: &Aid, system_prompt: &str, s: &Settings) -> Result<()> {
          pageBytes, or [model] a lower max_response_kib",
         hold::MAX_REPLY
     );
-    Ok(())
+    Ok(Sizes {
+        request: worst.max(page_request),
+        reply: largest,
+    })
 }
 
 /// Whether every request to the model that can follow a `first` one of this
-/// length fits. If not, the slot would be void, and the author of a page could
-/// cause it.
-pub fn check_requests(aid: &Aid, first: usize, s: &Settings) -> Result<()> {
+/// length fits, and how long the longest is. If one does not fit, the slot would
+/// be void, and the author of a page could cause it.
+pub fn check_requests(aid: &Aid, first: usize, s: &Settings) -> Result<usize> {
     let room = s.notary.max_total_sent.saturating_sub(HOLD_ROOM);
     let worst = aid.fetch.worst_request(first, !aid.tools.local.is_empty());
     ensure!(
@@ -109,7 +121,7 @@ pub fn check_requests(aid: &Aid, first: usize, s: &Settings) -> Result<()> {
          (max_sent_kib less {HOLD_ROOM} for the hold request): the AID needs a lower allResultsBytes, \
          resultBytes, calls or maxSteps, or the notary a higher max_sent_kib"
     );
-    Ok(())
+    Ok(worst)
 }
 
 #[cfg(test)]

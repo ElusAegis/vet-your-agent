@@ -179,9 +179,6 @@ pub struct GuardSection {
     pub drand_url: Option<String>,
     /// Likewise: the drand chain of the SessionLog's rounds
     pub drand_chain_hash: Option<String>,
-    /// For an AID that takes it from the beacon chain: the HTTP
-    /// API of a beacon node. Default: the SessionLog, one block later
-    pub beacon_url: Option<String>,
     /// When the beacon chain's slot 0 started
     pub slot_genesis: Option<u64>,
     /// Seconds per slot (default 12)
@@ -189,8 +186,8 @@ pub struct GuardSection {
     /// How long before its slot a connection is opened
     /// (default 3)
     pub connect_lead_secs: Option<u64>,
-    /// With a random value from the next block: how long
-    /// after that block's slot starts the request may leave (default 4)
+    /// With a random value from a block: how long after the slot of the block
+    /// that gives it starts the request may leave (default 4)
     pub settle_secs: Option<u64>,
     /// Least priority fee of a commitment (default 2)
     pub min_priority_fee_gwei: Option<u64>,

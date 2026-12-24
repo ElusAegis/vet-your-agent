@@ -3,9 +3,8 @@
 
 use super::session::{now, sleep_until, POLL};
 use crate::drand::{ChainInfo, DrandClient, VerifiedBeacon, QUICKNET_HASH};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::time::Duration;
 
 /// How late a drand round may be.
@@ -17,7 +16,8 @@ const MAX_ROUND_DELAY: u64 = 60;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Random {
-    /// The beacon block root of the first block after the commitment.
+    /// The beacon block root that the second block after the commitment's names
+    /// as its parent: that of the first one, or of a later one without a payload.
     Beacon = 1,
     /// The hash of that block.
     Blockhash = 2,
@@ -27,7 +27,8 @@ pub enum Random {
 }
 
 impl Random {
-    /// Then the connection waits for about 19 s, with a hold request.
+    /// Then the connection waits for about 19 s, or 31 s with `Beacon`, with a
+    /// hold request.
     pub fn from_next_block(self) -> bool {
         self != Self::Drand
     }
@@ -35,8 +36,10 @@ impl Random {
 
 /// How the host reads the value.
 pub enum Source {
-    /// Without a beacon node, the session log tells it, one block later.
-    Beacon(Option<BeaconNode>),
+    /// The session log tells it, once a second block follows the commitment. A
+    /// beacon node would know a root 12 s earlier, but not surely this one:
+    /// a beacon block without a payload may still come between the two.
+    Beacon,
     Blockhash,
     Drand(Box<DrandClient>),
 }
@@ -44,43 +47,10 @@ pub enum Source {
 impl Source {
     pub fn random(&self) -> Random {
         match self {
-            Self::Beacon(_) => Random::Beacon,
+            Self::Beacon => Random::Beacon,
             Self::Blockhash => Random::Blockhash,
             Self::Drand(_) => Random::Drand,
         }
-    }
-}
-
-/// The standard HTTP API of a beacon node.
-pub struct BeaconNode {
-    url: String,
-    client: reqwest::Client,
-}
-
-impl BeaconNode {
-    pub fn new(url: &str) -> Result<Self> {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(5));
-        Ok(Self {
-            url: url.trim_end_matches('/').to_string(),
-            client: client.build()?,
-        })
-    }
-
-    /// The root of the block of `slot`, once the node has it on its chain.
-    pub(super) async fn root(&self, slot: u64) -> Result<Option<[u8; 32]>> {
-        let url = format!("{}/eth/v1/beacon/headers/{slot}", self.url);
-        let answer = self.client.get(url).send().await?;
-        if answer.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let header: Value = answer.error_for_status()?.json().await?;
-        let data = &header["data"];
-        if data["canonical"] != true {
-            return Ok(None);
-        }
-        let root = data["root"].as_str().context("a header without a root")?;
-        let root = hex::decode(root.trim_start_matches("0x"))?;
-        Ok(Some(root.as_slice().try_into().context("the root")?))
     }
 }
 

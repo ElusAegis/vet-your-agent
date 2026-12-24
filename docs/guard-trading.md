@@ -884,7 +884,7 @@ with its prompt. The rules of the commitments are in `run`:
 "commit": { "type": "ethereum", "every": "step", "random": "beacon" }, "firstStepSecs": 120, "stepSecs": 90
 ```
 
-`random` is the source of the random value: `beacon` or `blockhash` (the block
+`random` is the source of the random value: `beacon` or `blockhash` (the blocks
 after the commitment) or `drand`. If the `Committed` event names another one,
 the agent stops before it sends the request.
 
@@ -902,10 +902,11 @@ For every notarised step (model call or fetch) the prover
 3. sends `commit(account, step, c, T)` to the `SessionLog` with the operator's
    key. It counts only in the block with timestamp `T`;
 4. waits for the random value. `drand`: the round that the `Committed` event
-   names, with its signature checked. Else the value of the block after the
-   commitment's, `settle_secs` into that block's slot. If the block came later
-   than that, one more block must build on it. Both blocks are read again right
-   before the request leaves;
+   names, with its signature checked. `blockhash`: the hash of the block after
+   the commitment's. `beacon`: the root that the `SessionLog` reads from the
+   second block after it. The request leaves `settle_secs` into the slot of that
+   first or second block. If the block came later than that, one more block must
+   build on it. All blocks are read again right before the request leaves;
 5. sends the request with V where such requests hold random text anyway: in
    `metadata.user_id` of a model call, or in a last query parameter `_=V` of a
    fetch.
@@ -927,9 +928,9 @@ Each step leaves in the slot directory:
 | `commitment-<k>.json` | the evidence for the importer, written before the request is sent: the fields of the commitment, `random`, `randomness`, the transaction, `misses`, `timings` in ms |
 | `drand-<k>.json` | with `drand` only: `round` and `sigG1`, the arguments of `DrandBeacon.submit(uint64,bytes)`. The agent does not send it: the round must be on chain before the proof is |
 
-The next commitment comes two or three slots after the last one (one or two
-with `drand`), and one more without `beacon_url`; `run.deadlineSecs`
-must cover that for `run.maxSteps` steps. The notary's limit on
+The next commitment comes three or four slots after the last one (two or three
+with `blockhash`, one or two with `drand`); `run.deadlineSecs` must cover that
+for `run.maxSteps` steps. The notary's limit on
 received bytes must leave 4 KB for the reply to the hold request. With `drand`
 the server waits about 10 s for the request (with a lead of 3 s), without a hold
 request; api.anthropic.com gives up after 15 s.
@@ -959,7 +960,6 @@ sessions = "committed"
 pool = "0x..."
 session_log = "0x..."
 slot_genesis = 1606824023  # mainnet
-beacon_url = "http://127.0.0.1:5052"  # random = "beacon"; without it a step waits for one more block
 # slot_secs = 12, connect_lead_secs = 3, settle_secs = 4, min_priority_fee_gwei = 2
 # run_file_private = true                       # put the prompt and the note into run.jsonl
 # random = "drand":

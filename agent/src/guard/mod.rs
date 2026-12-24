@@ -18,6 +18,7 @@ mod duplicate_keys;
 mod end_tool;
 pub mod eth;
 pub mod fetch;
+pub mod link;
 mod local;
 mod manifest;
 mod model_call;
@@ -36,6 +37,7 @@ use crate::settings::Settings;
 use ai_passport::ProverKind;
 use aid::Aid;
 use anyhow::{ensure, Context, Result};
+use checks::Sizes;
 use committed::Committed;
 use context::Identity;
 use eth::{canonical_u256_dec, hex0x, Address};
@@ -93,22 +95,34 @@ fn address(v: &Option<String>, name: &str) -> Result<Address> {
     Address::parse(required(v, name)?).with_context(|| format!("[guard] {name}"))
 }
 
-/// The AID of the settings and its system prompt.
-fn load_agent(s: &Settings) -> Result<(Aid, String)> {
+/// An AID with what a slot needs beside it.
+struct Agent {
+    aid: Aid,
+    system_prompt: String,
+    /// The largest connections that it allows.
+    sizes: Sizes,
+}
+
+/// The agent that the settings name, if the notary takes its connections.
+fn load_agent(s: &Settings) -> Result<Agent> {
     let aid = Aid::load(required(&s.guard.aid, "aid")?)?;
     let path = required(&s.guard.system_prompt, "system_prompt")?;
-    let prompt = std::fs::read_to_string(path)
+    let system_prompt = std::fs::read_to_string(path)
         .with_context(|| format!("reading system prompt {}", path.display()))?;
-    aid.check_system_prompt(&prompt)?;
-    checks::check_sizes(&aid, &prompt, s)?;
-    Ok((aid, prompt))
+    aid.check_system_prompt(&system_prompt)?;
+    let sizes = checks::check_sizes(&aid, &system_prompt, s)?;
+    Ok(Agent {
+        aid,
+        system_prompt,
+        sizes,
+    })
 }
 
 /// `--print-plan`: the plan of the AID's reads for `[guard] account` as JSON
 /// (plan hash for `TraceVerifier.configure`, toolIds, step inputs). With
 /// `MODEL_API_KEY` set it also checks that the AID allows a key of its length.
 pub fn print_plan(s: &Settings) -> Result<()> {
-    let (aid, _) = load_agent(s)?;
+    let aid = load_agent(s)?.aid;
     if let Ok(key) = std::env::var("MODEL_API_KEY") {
         aid.model.check_key(&key)?;
     }
@@ -142,7 +156,9 @@ pub async fn run(s: &Settings) -> Result<Vec<PathBuf>> {
 impl<'a> Run<'a> {
     async fn new(s: &'a Settings) -> Result<Self> {
         let g = &s.guard;
-        let (aid, system_prompt) = load_agent(s)?;
+        let Agent {
+            aid, system_prompt, ..
+        } = load_agent(s)?;
         let chain_id = *required(&g.chain_id, "chain_id")?;
         ensure!(
             aid.chain_id == chain_id,
@@ -249,7 +265,7 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("agent.example.toml");
         let (file, path) = AgentConfig::load(Some(&path)).unwrap();
         let s = Settings::resolve(&AgentArgs::default(), &file, path.as_deref()).unwrap();
-        let (aid, _) = load_agent(&s).unwrap();
+        let aid = load_agent(&s).unwrap().aid;
         checks::check_model(&s, &aid).unwrap();
         assert_eq!(s.guard.chain_id, Some(aid.chain_id));
     }

@@ -10,7 +10,7 @@ use super::required;
 use super::DEFAULT_HOST_KEY_ENV;
 use crate::settings::Settings;
 use ai_passport::commit::events::EventLog;
-use ai_passport::commit::random::{connect_drand, BeaconNode, Random, Source};
+use ai_passport::commit::random::{connect_drand, Random, Source};
 use ai_passport::commit::session::{
     read_duty, read_operator, CommitSession, Committer, Duty, SlotClock,
 };
@@ -29,7 +29,7 @@ const DEFAULT_SETTLE_SECS: u64 = 4;
 const DEFAULT_MIN_PRIORITY_FEE_GWEI: u64 = 2;
 /// From a commitment to the attestation: the random value, the reply and the
 /// notary's work.
-const STEP_SECS: u64 = 60;
+const STEP_SECS: u64 = 72;
 
 /// The `[guard]` settings of committed sessions.
 #[derive(Debug)]
@@ -47,24 +47,7 @@ impl Options {
         let address = |v: &Option<String>, key: &'static str| {
             parse_address(required(v, key)?).with_context(|| format!("[guard] {key}"))
         };
-        let clock = SlotClock {
-            genesis: *required(&g.slot_genesis, "slot_genesis")?,
-            slot_secs: g.slot_secs.unwrap_or(DEFAULT_SLOT_SECS),
-            lead_secs: g.connect_lead_secs.unwrap_or(DEFAULT_CONNECT_LEAD_SECS),
-            settle_secs: g.settle_secs.unwrap_or(DEFAULT_SETTLE_SECS),
-        };
-        ensure!(
-            (1..=clock.slot_secs).contains(&clock.lead_secs),
-            "[guard] connect_lead_secs = {} is not between 1 and slot_secs = {}",
-            clock.lead_secs,
-            clock.slot_secs
-        );
-        ensure!(
-            clock.settle_secs < clock.slot_secs,
-            "[guard] settle_secs = {} is not less than slot_secs = {}",
-            clock.settle_secs,
-            clock.slot_secs
-        );
+        let clock = clock(s)?;
         if rules.random == Random::Drand {
             required(&g.drand_url, "drand_url")?;
             required(&g.drand_chain_hash, "drand_chain_hash")?;
@@ -83,6 +66,30 @@ impl Options {
     }
 }
 
+/// The `[guard]` settings of the slots.
+pub(super) fn clock(s: &Settings) -> Result<SlotClock> {
+    let g = &s.guard;
+    let clock = SlotClock {
+        genesis: *required(&g.slot_genesis, "slot_genesis")?,
+        slot_secs: g.slot_secs.unwrap_or(DEFAULT_SLOT_SECS),
+        lead_secs: g.connect_lead_secs.unwrap_or(DEFAULT_CONNECT_LEAD_SECS),
+        settle_secs: g.settle_secs.unwrap_or(DEFAULT_SETTLE_SECS),
+    };
+    ensure!(
+        (1..=clock.slot_secs).contains(&clock.lead_secs),
+        "[guard] connect_lead_secs = {} is not between 1 and slot_secs = {}",
+        clock.lead_secs,
+        clock.slot_secs
+    );
+    ensure!(
+        clock.settle_secs < clock.slot_secs,
+        "[guard] settle_secs = {} is not less than slot_secs = {}",
+        clock.settle_secs,
+        clock.slot_secs
+    );
+    Ok(clock)
+}
+
 pub(super) struct Committed {
     pool: [u8; 20],
     rules: AidCommitment,
@@ -96,10 +103,7 @@ impl Committed {
         let o = Options::read(s, rules)?;
         let g = &s.guard;
         let source = match rules.random {
-            Random::Beacon => {
-                let node = g.beacon_url.as_deref().map(BeaconNode::new);
-                Source::Beacon(node.transpose().context("[guard] beacon_url")?)
-            }
+            Random::Beacon => Source::Beacon,
             Random::Blockhash => Source::Blockhash,
             Random::Drand => {
                 let url = required(&g.drand_url, "drand_url")?;

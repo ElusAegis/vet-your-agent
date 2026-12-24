@@ -438,7 +438,9 @@ impl CommitSession {
             return Ok(Seen::NotYet);
         }
         while block.timestamp > t.slot_time {
-            block = c.rpc.block_head(Some(block.number - 1)).await?;
+            let before = block.number.checked_sub(1);
+            let before = before.context("the first block is after the commitment's slot")?;
+            block = c.rpc.block_head(Some(before)).await?;
         }
         let holds = |b: &BlockHead| {
             b.transactions
@@ -580,7 +582,7 @@ impl CommitSession {
         }))
     }
 
-    /// The value that comes from the block after the commitment's, once the
+    /// The value that comes from the blocks after the commitment's, once the
     /// request may be sent (guard `docs/SESSIONS.md` section 4, "When blocks
     /// change"). `None` if the commitment's block was replaced.
     async fn next_block(&self, this: &Try) -> Result<Option<Revealed>> {
@@ -625,7 +627,8 @@ impl CommitSession {
         }
     }
 
-    /// The block on top of the commitment's, the latest one, and the random
+    /// The block that fixes the random value (the first one after the
+    /// commitment's, or the second with `Beacon`), the latest one, and the
     /// value. `None` while one of them is missing.
     async fn read_next_block(
         &self,
@@ -641,12 +644,15 @@ impl CommitSession {
         if next.parent_hash != landed.block_hash {
             return Ok(None);
         }
-        let randomness = match &c.source {
-            Source::Beacon(Some(node)) => {
-                let slot = (next.timestamp - c.clock.genesis) / c.clock.slot_secs;
-                node.root(slot).await?
-            }
-            Source::Beacon(None) => {
+        let (fixes, randomness) = match &c.source {
+            Source::Beacon => {
+                if head.number <= next.number {
+                    return Ok(None);
+                }
+                let second = c.rpc.block_head(Some(next.number + 1)).await?;
+                if second.parent_hash != next.hash {
+                    return Ok(None);
+                }
                 let args = [
                     word(&o.account),
                     o.question.to_be_bytes(),
@@ -656,14 +662,19 @@ impl CommitSession {
                     .rpc
                     .call_with(&c.session_log, RANDOMNESS_SIG, &args, head.number);
                 match call.await {
-                    Err(e) if e.downcast_ref().is_some_and(NodeError::is_revert) => None,
-                    r => Some(r?.as_slice().try_into().context("randomness()")?),
+                    Err(e) if e.downcast_ref().is_some_and(NodeError::is_revert) => {
+                        return Ok(None)
+                    }
+                    r => (second, r?.as_slice().try_into().context("randomness()")?),
                 }
             }
-            Source::Blockhash => Some(next.hash),
+            Source::Blockhash => {
+                let hash = next.hash;
+                (next, hash)
+            }
             Source::Drand(_) => bail!("drand rounds come from no block"),
         };
-        Ok(randomness.map(|r| (next, head, r)))
+        Ok(Some((fixes, head, randomness)))
     }
 }
 

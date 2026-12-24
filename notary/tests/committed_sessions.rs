@@ -6,7 +6,7 @@
 //! The notary is this crate's `notary`. Needs the `openssl` tool.
 
 use ai_passport::commit::events::EventLog;
-use ai_passport::commit::random::{connect_drand, BeaconNode, Random, Source};
+use ai_passport::commit::random::{connect_drand, Random, Source};
 use ai_passport::commit::session::{CommitSession, Committer, SlotClock};
 use ai_passport::commit::{hold, insert_parameter, metadata, remove_value, Evidence};
 use ai_passport::drand::{Beacon, ChainInfo, LocalBeacon, LOCAL_TEST_SECRET};
@@ -310,7 +310,8 @@ impl Chain {
         keccak256(format!("block {n} {other}").as_bytes())
     }
 
-    /// Of the beacon block with execution block `n`.
+    /// Of the parent of the beacon block with execution block `n + 1`. It may have no
+    /// payload, so no execution block tells it before that one.
     fn root(&self, n: u64) -> [u8; 32] {
         keccak256(&self.hash(n))
     }
@@ -426,17 +427,6 @@ async fn serve_chain(chain: Arc<Mutex<Chain>>) -> String {
     serve(Router::new().fallback(rpc)).await
 }
 
-async fn serve_beacon_node(chain: Arc<Mutex<Chain>>) -> String {
-    let header = move |UrlPath(slot): UrlPath<u64>| async move {
-        let chain = chain.lock().unwrap();
-        let root = hex0x(&chain.root(slot));
-        let known = slot <= chain.head();
-        let header = json!({"data": {"root": root, "canonical": true}});
-        known.then_some(Json(header)).ok_or(StatusCode::NOT_FOUND)
-    };
-    serve(Router::new().route("/eth/v1/beacon/headers/{slot}", get(header))).await
-}
-
 /// As api.drand.sh: `<url>/<chain hash>/...`.
 async fn serve_drand(genesis: u64) -> (String, ChainInfo) {
     let beacon = Arc::new(LocalBeacon::new(&LOCAL_TEST_SECRET, genesis, 1).unwrap());
@@ -472,11 +462,10 @@ struct Harness {
 
 impl Harness {
     async fn new(name: &str) -> Self {
-        Self::with(name, Random::Drand, false).await
+        Self::with(name, Random::Drand).await
     }
 
-    /// `beacon_node`: whether there is one.
-    async fn with(name: &str, random: Random, beacon_node: bool) -> Self {
+    async fn with(name: &str, random: Random) -> Self {
         let turn = TURNS.acquire().await.unwrap();
         // Before the children start: they need the CA.
         tls_dir();
@@ -508,11 +497,7 @@ impl Harness {
         let source = match random {
             Random::Drand => connect_drand(&drand_url, &drand.hash, true).await.unwrap(),
             Random::Blockhash => Source::Blockhash,
-            Random::Beacon if beacon_node => {
-                let url = serve_beacon_node(chain.clone()).await;
-                Source::Beacon(Some(BeaconNode::new(&url).unwrap()))
-            }
-            Random::Beacon => Source::Beacon(None),
+            Random::Beacon => Source::Beacon,
         };
         let committer = Arc::new(Committer {
             chain_id: 31337,
@@ -810,7 +795,7 @@ async fn both_wait_for_the_next_block(h: &Harness) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn value_is_the_next_block_hash() {
-    let h = Harness::with("blockhash", Random::Blockhash, false).await;
+    let h = Harness::with("blockhash", Random::Blockhash).await;
     both_wait_for_the_next_block(&h).await;
 
     // The hold request is refused: no evidence, and no second try.
@@ -825,18 +810,12 @@ async fn value_is_the_next_block_hash() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn value_is_the_next_beacon_root() {
-    let h = Harness::with("beacon", Random::Beacon, true).await;
-    both_wait_for_the_next_block(&h).await;
-    std::fs::remove_dir_all(&h.dir).unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_log_tells_the_beacon_root_a_block_later() {
-    let h = Harness::with("beacon-log", Random::Beacon, false).await;
-    let fetch = h.fetch(0).await.unwrap();
-    h.check(0, &fetch.presentation);
-    assert!(sent_at(&h, 0) >= h.evidence(0).slot_time + 2 * SLOT_SECS);
+    let h = Harness::with("beacon", Random::Beacon).await;
+    both_wait_for_the_next_block(&h).await;
+    for step in [0, 1] {
+        assert!(sent_at(&h, step) >= h.evidence(step as u32).slot_time + 2 * SLOT_SECS);
+    }
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
 
@@ -847,7 +826,7 @@ fn sent_at(h: &Harness, step: usize) -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn orphaned_commitment_costs_only_the_connection() {
-    let h = Harness::with("orphaned", Random::Blockhash, false).await;
+    let h = Harness::with("orphaned", Random::Blockhash).await;
     h.chain.lock().unwrap().fates = vec![Fate::Orphaned];
     let fetch = h.fetch(0).await.unwrap();
     h.check(0, &fetch.presentation);
@@ -860,7 +839,7 @@ async fn orphaned_commitment_costs_only_the_connection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replaced_next_block_gives_the_new_value() {
-    let h = Harness::with("replaced", Random::Blockhash, false).await;
+    let h = Harness::with("replaced", Random::Blockhash).await;
     h.chain.lock().unwrap().replaced = Some(1);
     let fetch = h.fetch(0).await.unwrap();
     // `check` compares with the value of the new block.
@@ -871,7 +850,7 @@ async fn replaced_next_block_gives_the_new_value() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_next_block_needs_one_on_top() {
-    let h = Harness::with("late", Random::Blockhash, false).await;
+    let h = Harness::with("late", Random::Blockhash).await;
     h.chain.lock().unwrap().late = SETTLE_SECS + 1;
     let fetch = h.fetch(0).await.unwrap();
     h.check(0, &fetch.presentation);
@@ -881,7 +860,7 @@ async fn late_next_block_needs_one_on_top() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_source_than_the_aid_names_stops_the_step() {
-    let h = Harness::with("source", Random::Beacon, true).await;
+    let h = Harness::with("source", Random::Beacon).await;
     h.chain.lock().unwrap().random = Random::Blockhash;
     let e = format!("{:#}", h.fetch(0).await.unwrap_err());
     assert!(e.contains("from source 2, but the AID says Beacon"), "{e}");

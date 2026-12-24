@@ -77,12 +77,12 @@ out_dir = "guard-out"
 # slot = 0                                 # default: the account's nextSlot()
 # zk_prover = "..."                        # command that proves a zk tool's call (also --zk-prover)
 # fetch_resolve = ["HOST=127.0.0.1:8443"]  # connect to a stand-in for a page's server
-# beacon_url = "http://127.0.0.1:5052"     # AID random = "beacon"; without it a step waits for one more block
 # drand_url = "https://api.drand.sh"       # AID random = "drand": GET <drand_url>/<drand_chain_hash>/public/<round>
 # drand_chain_hash = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"   # quicknet
 slot_genesis = 1606824023                  # slot 0 of the beacon chain; mainnet (Sepolia: 1655733600)
 # slot_secs = 12
 # connect_lead_secs = 3                    # connect to the server this long before the slot
-# settle_secs = 4                          # not with drand: send this long after the next block's slot starts
+# settle_secs = 4                          # not with drand: send this long into the slot of the block that gives the
+                                           # value; 10 after the Glamsterdam upgrade
 # min_priority_fee_gwei = 2                # the commitment must be in the very next block
 # run_file_private = true                  # put the prompt and the note into run.jsonl
