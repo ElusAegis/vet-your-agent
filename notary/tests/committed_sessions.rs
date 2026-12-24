@@ -538,7 +538,11 @@ impl Harness {
                 settle_secs: SETTLE_SECS,
             },
             min_priority_fee: 2_000_000_000,
-            events: EventLog::new(Some(dir.join("events.jsonl"))),
+            events: {
+                let events = EventLog::default();
+                events.start(&dir.join("run.jsonl"), json!({"format": "guard-run/2"}));
+                events
+            },
         });
         let seen = Arc::new(Mutex::new(Vec::new()));
         Harness {
@@ -722,16 +726,17 @@ async fn fetch_and_model_call_are_committed_first() {
     let p = inspect_presentation(&presentation).unwrap();
     assert!(contains(&p.recv, PAGE));
 
-    let events = std::fs::read_to_string(h.dir.join("events.jsonl")).unwrap();
+    let events = std::fs::read_to_string(h.dir.join("run.jsonl")).unwrap();
     let events: Vec<Value> = events
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    let kinds: Vec<_> = events[..6].iter().map(|e| e["kind"].as_str()).collect();
-    let expected = ["connect", "commit", "random", "request", "reply", "signed"];
+    // Without the reply, which the agent logs.
+    assert_eq!(events[0]["format"], "guard-run/2");
+    let kinds: Vec<_> = events[1..6].iter().map(|e| e["kind"].as_str()).collect();
+    let expected = ["connect", "commit", "random", "request", "signed"];
     assert_eq!(kinds, expected.map(Some));
-    assert_eq!(events[4]["bytes"], fetch.response_len);
-    assert_eq!(events[2]["data"]["V"], hex0x(&value));
+    assert_eq!(events[3]["inRequest"], hex0x(&value));
     assert_eq!(events[6]["step"], 1);
 
     // A refusal of the API is no answer, and the step stays bound to it.

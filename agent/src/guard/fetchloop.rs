@@ -1080,6 +1080,8 @@ pub(super) struct LoopOutcome {
     /// Committed sessions: why the final reply is neither a decision nor a
     /// call that the slot can follow.
     pub void: Option<String>,
+    /// The `end` event of the run file, if the last reply ends the run.
+    pub end: Option<Value>,
     pub steps: Vec<LoopStep>,
     /// Step presentations (`step-<s>.presentation.tlsn`), in order.
     pub presentations: Vec<PathBuf>,
@@ -1142,6 +1144,7 @@ impl Run<'_> {
         let mut reply = x.reply0.clone();
         let mut attack = HostAttack::from_env()?;
         let mut void = None;
+        let mut end = None;
 
         loop {
             let call = parse_reply(&reply).with_context(|| {
@@ -1192,6 +1195,7 @@ impl Run<'_> {
                 Reply::Fetch(fc, v) => match allowed.expect("planned above") {
                     Err((u, err)) => {
                         info!("  [{index}] fetch {} refused: {err}", fc.url);
+                        self.refused(&fc.url, &v["extract"], err);
                         let mut st = refused_fetch(index, u.as_deref(), &fc.url, err);
                         st.record = json!({"request": v});
                         ("fetch", err.to_string(), false, st)
@@ -1213,6 +1217,7 @@ impl Run<'_> {
                         let nc = self.step_notary(&x, n, prev_att, policy.max_response_bytes)?;
                         let connect = self.fetch_connect(&u)?;
                         info!("  [{index}] notarised fetch {} (step {n})", fc.url);
+                        self.asks_page(n, &fc.url, &v["extract"]);
                         let fo = notarised_get(
                             &nc,
                             &u,
@@ -1253,9 +1258,7 @@ impl Run<'_> {
                             fo.session_ms,
                             fo.response_len
                         );
-                        if let Some(c) = &self.committed {
-                            c.log_page(n, &v["extract"], &fo.extracted.text);
-                        }
+                        self.page_replied(n, fo.extracted.ok, &fo.extracted.text);
                         let st = LoopStep {
                             index,
                             kind: KIND_FETCH,
@@ -1323,6 +1326,7 @@ impl Run<'_> {
             };
             let prover = AgentProver::TlsSingleShot(TlsSingleShotProver::new(nc));
             info!("  [{index}] notarised model call (step {n})");
+            self.asks_model(n, &super::run_file::result_text(&result_text));
             let t0 = std::time::Instant::now();
             let files = with_input_source(source, prover.run(&config))
                 .await
@@ -1364,6 +1368,7 @@ impl Run<'_> {
             );
             let (ih, oh) = model_hashes(&sum)?;
             append_model_call(x.slot_dir, n, &next, &sum.recv);
+            end = self.model_replied(n, &sum.recv);
             let next = match (native, &self.committed) {
                 (true, _) => {
                     let read = super::committed::finished_native(&next, &sum.recv, table)
@@ -1403,6 +1408,7 @@ impl Run<'_> {
         Ok(LoopOutcome {
             reply,
             void,
+            end,
             steps,
             presentations,
             problems,
@@ -1453,6 +1459,7 @@ impl Run<'_> {
                     "  [{index}] compute {name}({}) = {text} ({ms} ms)",
                     tc.args.join(",")
                 );
+                self.computed(name, &tc.args, &text);
                 let st = LoopStep {
                     index,
                     kind: KIND_COMPUTE,

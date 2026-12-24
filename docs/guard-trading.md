@@ -961,7 +961,7 @@ session_log = "0x..."
 slot_genesis = 1606824023  # mainnet
 beacon_url = "http://127.0.0.1:5052"  # random = "beacon"; without it a step waits for one more block
 # slot_secs = 12, connect_lead_secs = 3, settle_secs = 4, min_priority_fee_gwei = 2
-# event_log = "events.jsonl"  # one JSON line per event, for a live view
+# run_file_prompt = true                       # put the system prompt into run.jsonl; private otherwise
 # random = "drand":
 # drand_url = "https://api.drand.sh"
 # drand_chain_hash = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"

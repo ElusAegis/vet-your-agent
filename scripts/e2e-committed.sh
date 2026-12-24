@@ -175,7 +175,7 @@ session_log = "$SESSION_LOG"
 drand_url = "http://127.0.0.1:$DRAND_PORT"
 drand_chain_hash = "$(jq -r .hash drand.json)"
 slot_genesis = $SLOT_GENESIS
-event_log = "events.jsonl"
+run_file_prompt = true
 connect_lead_secs = $LEAD
 TOML
 }
@@ -254,6 +254,7 @@ plan_hash good
 for ((i = 0; i < REPEAT; i++)); do
   open_slot $((100 + i))
   run_slot $((100 + i)) good
+  FIRST_DIR="${FIRST_DIR:-$SLOT_DIR}"
   check_slot false $FULL
 done
 phase
@@ -284,7 +285,14 @@ cast send --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$POOL" 'close()' > /de
 if timeout 60 "$BIN_DIR/agent" --config good.toml --allow-test-beacon --slot 203 > none.log 2>&1; then die "a slot ran without a duty"; fi
 grep -q "owes no answer" none.log || { tail none.log; die "expected: no duty"; }
 [ "$(grep -c "attestation issued" notary.log)" = "$issued" ] || die "a session was opened without a duty"
-jq -s -e 'map(.kind) | unique == ["commit", "connect", "decide", "random", "reply", "request", "signed", "value"]' events.jsonl \
-  > /dev/null || die "the event log"
+echo "=== the run files"
+jq -s -e '.[0].format == "guard-run/2" and (.[0].prompt | length > 0) and .[-1] == (.[-1] + {kind: "end", word: "buy"})
+  and (.[1:] | map(.kind) | unique == ["commit", "compute", "connect", "end", "random", "reply", "request", "signed", "start"])
+  and (map(select(.kind == "request" or .kind == "reply")) | all(.to != null or .words != null or .status != null))' \
+  "$FIRST_DIR/run.jsonl" > /dev/null || die "$FIRST_DIR/run.jsonl"
+for f in out/slot-*/run.jsonl; do
+  tail -1 "$f" | jq -e '.kind == "end"' > /dev/null || die "$f has no end"
+  ! grep -qF "$MODEL_API_KEY" "$f" || die "$f holds the API key"
+done
 report
 echo "=== all committed-session cases passed"

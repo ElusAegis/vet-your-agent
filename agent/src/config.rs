@@ -260,8 +260,9 @@ pub struct GuardSection {
     pub settle_secs: Option<u64>,
     /// Committed sessions: least priority fee of a commitment (default 2)
     pub min_priority_fee_gwei: Option<u64>,
-    /// Committed sessions: append what happens to this file, for a live view
-    pub event_log: Option<PathBuf>,
+    /// Committed sessions: put the system prompt into the run file (default
+    /// false: only its hash, in the AID)
+    pub run_file_prompt: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

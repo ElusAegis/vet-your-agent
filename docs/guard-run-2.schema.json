@@ -1,0 +1,1052 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "guard-run/2",
+ "title": "A run of a GUARD agent (guard-run/2, draft)",
+ "description": "What an agent did, written by the agent itself. Who stands behind each kind of event is in RUN.md. The file proves nothing by itself.",
+ "type": "object",
+ "required": [
+  "format",
+  "aidHash",
+  "runs"
+ ],
+ "properties": {
+  "format": {
+   "const": "guard-run/2"
+  },
+  "title": {
+   "type": "string",
+   "description": "One short line for people."
+  },
+  "ask": {
+   "type": "string",
+   "description": "The question in one short line."
+  },
+  "aidHash": {
+   "type": "string",
+   "description": "Hash of the AID the run ran under: keccak256 of its canonical JSON.",
+   "pattern": "^0x[0-9a-f]{64}$"
+  },
+  "aid": {
+   "type": "object",
+   "description": "The AID itself. Leave it out if it is private; the hash stays."
+  },
+  "prompt": {
+   "type": "string",
+   "description": "The system prompt. Leave it out if it is private; the AID holds its hash."
+  },
+  "chain": {
+   "type": "string",
+   "description": "For example \"eip155:1\"."
+  },
+  "names": {
+   "type": "object",
+   "description": "Short names of web sites, for people.",
+   "additionalProperties": {
+    "type": "string"
+   }
+  },
+  "tokens": {
+   "type": "object",
+   "description": "Token address to [symbol, decimals].",
+   "additionalProperties": {
+    "type": "array",
+    "prefixItems": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "integer"
+     }
+    ],
+    "minItems": 2,
+    "maxItems": 2
+   }
+  },
+  "balances": {
+   "type": "object",
+   "description": "Balances before the first event.",
+   "additionalProperties": {
+    "type": "number"
+   }
+  },
+  "recorded": {
+   "type": "object",
+   "properties": {
+    "machine": {
+     "type": "string",
+     "description": "Where it ran."
+    },
+    "date": {
+     "type": "string",
+     "description": "When."
+    }
+   }
+  },
+  "costUsd": {
+   "type": "number",
+   "description": "What the model cost, all runs together."
+  },
+  "real": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   },
+   "description": "What was real in this recording."
+  },
+  "standIns": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   },
+   "description": "What was a stand-in, a mock or a test page. An empty list says that nothing was."
+  },
+  "notes": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   },
+   "description": "Known limits of the recording."
+  },
+  "runs": {
+   "type": "array",
+   "minItems": 1,
+   "maxItems": 60,
+   "description": "One entry for each host and question.",
+   "items": {
+    "type": "object",
+    "required": [
+     "host",
+     "question",
+     "events"
+    ],
+    "properties": {
+     "host": {
+      "type": "string",
+      "description": "Name of the host.",
+      "minLength": 1
+     },
+     "account": {
+      "type": "string",
+      "description": "The account that ran the agent.",
+      "pattern": "^0x[0-9a-fA-F]+$"
+     },
+     "question": {
+      "type": "string",
+      "description": "Which question, round or case."
+     },
+     "events": {
+      "type": "array",
+      "items": {
+       "oneOf": [
+        {
+         "type": "object",
+         "title": "start",
+         "description": "What the agent read before its first question. The contract reads the same values again, or refuses.",
+         "properties": {
+          "kind": {
+           "const": "start"
+          },
+          "t": {
+           "type": "number",
+           "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+          },
+          "est": {
+           "type": "boolean",
+           "description": "true if the time was worked out later, not written down when it happened."
+          },
+          "text": {
+           "type": "string",
+           "description": "The input exactly as Claude got it."
+          },
+          "values": {
+           "type": "object",
+           "description": "The same input as named values, if there are any."
+          },
+          "note": {
+           "type": "string",
+           "description": "The note from the run before. The contract holds its hash."
+          },
+          "block": {
+           "type": "integer",
+           "description": "The block the input was read at."
+          }
+         },
+         "required": [
+          "t",
+          "kind",
+          "text"
+         ]
+        },
+        {
+         "type": "object",
+         "title": "connect",
+         "description": "A connection was opened together with the notary. Only the host says this.",
+         "properties": {
+          "kind": {
+           "const": "connect"
+          },
+          "t": {
+           "type": "number",
+           "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+          },
+          "est": {
+           "type": "boolean",
+           "description": "true if the time was worked out later, not written down when it happened."
+          },
+          "step": {
+           "type": "integer",
+           "description": "Which connection of this run, from 0. One question and its answer share a step.",
+           "minimum": 0,
+           "maximum": 63
+          },
+          "server": {
+           "type": "string",
+           "description": "Host name."
+          },
+          "setupMs": {
+           "type": "number",
+           "description": "Joint setup with the notary."
+          },
+          "handshakeMs": {
+           "type": "number",
+           "description": "TLS handshake."
+          }
+         },
+         "required": [
+          "t",
+          "kind",
+          "step",
+          "server"
+         ]
+        },
+        {
+         "type": "object",
+         "title": "commit",
+         "description": "The commitment that names this connection, on Ethereum.",
+         "properties": {
+          "kind": {
+           "const": "commit"
+          },
+          "t": {
+           "type": "number",
+           "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+          },
+          "est": {
+           "type": "boolean",
+           "description": "true if the time was worked out later, not written down when it happened."
+          },
+          "step": {
+           "type": "integer",
+           "description": "Which connection of this run, from 0. One question and its answer share a step.",
+           "minimum": 0,
+           "maximum": 63
+          },
+          "commitment": {
+           "type": "string",
+           "description": "The commitment.",
+           "pattern": "^0x[0-9a-fA-F]+$"
+          },
+          "block": {
+           "type": "integer",
+           "description": "Block number."
+          },
+          "tx": {
+           "type": "string",
+           "description": "Transaction hash.",
+           "pattern": "^0x[0-9a-fA-F]+$"
+          },
+          "gas": {
+           "type": "integer",
+           "description": "Gas used."
+          }
+         },
+         "required": [
+          "t",
+          "kind",
+          "step",
+          "commitment"
+         ]
+        },
+        {
+         "type": "object",
+         "title": "random",
+         "description": "The number that came after the commitment.",
+         "properties": {
+          "kind": {
+           "const": "random"
+          },
+          "t": {
+           "type": "number",
+           "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+          },
+          "est": {
+           "type": "boolean",
+           "description": "true if the time was worked out later, not written down when it happened."
+          },
+          "step": {
+           "type": "integer",
+           "description": "Which connection of this run, from 0. One question and its answer share a step.",
+           "minimum": 0,
+           "maximum": 63
+          },
+          "source": {
+           "type": "string",
+           "description": "Where it comes from.",
+           "enum": [
+            "beacon",
+            "blockhash",
+            "drand"
+           ]
+          },
+          "from": {
+           "type": "string",
+           "description": "For example \"block 74\" or \"drand round 123\"."
+          },
+          "value": {
+           "type": "string",
+           "description": "The random value.",
+           "pattern": "^0x[0-9a-fA-F]+$"
+          },
+          "inRequest": {
+           "type": "string",
+           "description": "The number mixed from both. The request must hold it.",
+           "pattern": "^0x[0-9a-fA-F]+$"
+          }
+         },
+         "required": [
+          "t",
+          "kind",
+          "step",
+          "source",
+          "value",
+          "inRequest"
+         ]
+        },
+        {
+         "type": "object",
+         "title": "request",
+         "description": "What was asked. The notary signed a sealed record of it.",
+         "properties": {
+          "kind": {
+           "const": "request"
+          },
+          "t": {
+           "type": "number",
+           "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+          },
+          "est": {
+           "type": "boolean",
+           "description": "true if the time was worked out later, not written down when it happened."
+          },
+          "step": {
+           "type": "integer",
+           "description": "Which connection of this run, from 0. One question and its answer share a step.",
+           "minimum": 0,
+           "maximum": 63
+          },
+          "to": {
+           "type": "string",
+           "description": "Who was asked.",
+           "enum": [
+            "model",
+            "page"
+           ]
+          },
+          "model": {
+           "type": "string",
+           "description": "Model name."
+          },
+          "added": {
+           "type": "string",
+           "description": "Only the text that is new since the last question to the model."
+          },
+          "url": {
+           "type": "string",
+           "description": "Page address."
+          },
+          "pointer": {
+           "type": "string",
+           "description": "JSON pointer of the one value the agent wants. Empty: the whole page."
+          },
+          "bytes": {
+           "type": "integer",
+           "description": "Size on the wire."
+          }
+         },
+         "required": [
+          "t",
+          "kind",
+          "step",
+          "to"
+         ]
+        },
+        {
+         "type": "object",
+         "title": "reply",
+         "description": "What came back, under the same signature.",
+         "properties": {
+          "kind": {
+           "const": "reply"
+          },
+          "t": {
+           "type": "number",
+           "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+          },
+          "est": {
+           "type": "boolean",
+           "description": "true if the time was worked out later, not written down when it happened."
+          },
+          "step": {
+           "type": "integer",
+           "description": "Which connection of this run, from 0. One question and its answer share a step.",
+           "minimum": 0,
+           "maximum": 63
+          },
+          "words": {
+           "type": "string",
+           "description": "The model's text."
+          },
+          "call": {
+           "type": "object",
+           "description": "The model's tool call.",
+           "properties": {
+            "name": {
+             "type": "string",
+             "description": "Tool name in the AID."
+            },
+            "input": {
+             "type": "object"
+            }
+           },
+           "required": [
+            "name",
+            "input"
+           ]
+          },
+          "tokensIn": {
+           "type": "integer",
+           "description": "Tokens read."
+          },
+          "tokensOut": {
+           "type": "integer",
+           "description": "Tokens written."
+          },
+          "status": {
+           "type": "string",
+           "description": "\"ok\", or the error the agent got from the page."
+          },
+          "value": {
+           "type": "string",
+           "description": "The value the agent took from the page."
+          },
+          "length": {
+           "type": "integer",
+           "description": "Full length, if `value` was cut for this file."
+          },
+          "bytes": {
+           "type": "integer",
+           "description": "Size on the wire."
+          }
+         },
+         "required": [
+          "t",
+          "kind",
+          "step"
+         ]
+        },
+        {
+         "type": "object",
+         "title": "signed",
+         "description": "The notary signed the record of this step.",
+         "properties": {
+          "kind": {
+           "const": "signed"
+          },
+          "t": {
+           "type": "number",
+           "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+          },
+          "est": {
+           "type": "boolean",
+           "description": "true if the time was worked out later, not written down when it happened."
+          },
+          "step": {
+           "type": "integer",
+           "description": "Which connection of this run, from 0. One question and its answer share a step.",
+           "minimum": 0,
+           "maximum": 63
+          },
+          "file": {
+           "type": "string",
+           "description": "Name of the signed record, kept beside this file."
+          },
+          "hash": {
+           "type": "string",
+           "pattern": "^0x[0-9a-fA-F]+$",
+           "description": "Hash of the signed record."
+          }
+         },
+         "required": [
+          "t",
+          "kind",
+          "step"
+         ]
+        },
+        {
+         "type": "object",
+         "title": "compute",
+         "description": "An exact calculation. The contract runs it again.",
+         "properties": {
+          "kind": {
+           "const": "compute"
+          },
+          "t": {
+           "type": "number",
+           "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+          },
+          "est": {
+           "type": "boolean",
+           "description": "true if the time was worked out later, not written down when it happened."
+          },
+          "name": {
+           "type": "string",
+           "description": "Tool name in the AID."
+          },
+          "input": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "result": {
+           "type": "string",
+           "description": "The result."
+          }
+         },
+         "required": [
+          "t",
+          "kind",
+          "name",
+          "input",
+          "result"
+         ]
+        },
+        {
+         "type": "object",
+         "title": "refused",
+         "description": "A call that the agent turned down, with no connection opened.",
+         "properties": {
+          "kind": {
+           "const": "refused"
+          },
+          "t": {
+           "type": "number",
+           "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+          },
+          "est": {
+           "type": "boolean",
+           "description": "true if the time was worked out later, not written down when it happened."
+          },
+          "name": {
+           "type": "string",
+           "description": "Tool name."
+          },
+          "input": {
+           "type": "object"
+          },
+          "error": {
+           "type": "string",
+           "description": "What the model was told."
+          }
+         },
+         "required": [
+          "t",
+          "kind",
+          "name",
+          "error"
+         ]
+        },
+        {
+         "type": "object",
+         "title": "end",
+         "description": "How the run ended. It repeats the last reply in short.",
+         "properties": {
+          "kind": {
+           "const": "end"
+          },
+          "t": {
+           "type": "number",
+           "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+          },
+          "est": {
+           "type": "boolean",
+           "description": "true if the time was worked out later, not written down when it happened."
+          },
+          "word": {
+           "type": "string",
+           "description": "The word Claude chose. It is one of the words of the end tool in the AID. \"void\" if the last reply was no valid decision."
+          },
+          "reason": {
+           "type": "string",
+           "description": "Claude's reason. Text for people: no contract acts on it."
+          },
+          "note": {
+           "type": "string",
+           "description": "The note for the next run."
+          },
+          "values": {
+           "type": "object",
+           "description": "Other values of the answer, such as a percentage for each option.",
+           "additionalProperties": {
+            "type": [
+             "number",
+             "string",
+             "boolean"
+            ]
+           }
+          }
+         },
+         "required": [
+          "t",
+          "kind",
+          "word"
+         ]
+        },
+        {
+         "type": "object",
+         "title": "proof",
+         "description": "The proof over all steps.",
+         "properties": {
+          "kind": {
+           "const": "proof"
+          },
+          "t": {
+           "type": "number",
+           "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+          },
+          "est": {
+           "type": "boolean",
+           "description": "true if the time was worked out later, not written down when it happened."
+          },
+          "type": {
+           "type": "string",
+           "description": "\"stand-in\" means that nothing was proven.",
+           "enum": [
+            "stand-in",
+            "sp1"
+           ]
+          },
+          "programKey": {
+           "type": "string",
+           "description": "Key of the proof program.",
+           "pattern": "^0x[0-9a-fA-F]+$"
+          },
+          "ms": {
+           "type": "number",
+           "description": "How long proving took."
+          }
+         },
+         "required": [
+          "t",
+          "kind",
+          "type"
+         ]
+        }
+       ]
+      }
+     },
+     "asker": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{40}$",
+      "description": "The question contract that \"<asker>\" in the AID stood for, such as the contract of one DAO. Needed only if the AID says \"<asker>\"."
+     },
+     "trace": {
+      "description": "Kept free for checking the run against its proof. Not defined yet."
+     }
+    }
+   }
+  },
+  "chainEvents": {
+   "type": "array",
+   "description": "What anybody can read from Ethereum. A host alone may not know these: a reader can add them later.",
+   "items": {
+    "oneOf": [
+     {
+      "type": "object",
+      "title": "asked",
+      "description": "A question or a round was opened.",
+      "properties": {
+       "kind": {
+        "const": "asked"
+       },
+       "t": {
+        "type": "number",
+        "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+       },
+       "est": {
+        "type": "boolean",
+        "description": "true if the time was worked out later, not written down when it happened."
+       },
+       "question": {
+        "type": "string",
+        "description": "Which question, round or case."
+       },
+       "block": {
+        "type": "integer",
+        "description": "Block number."
+       },
+       "tx": {
+        "type": "string",
+        "description": "Transaction hash.",
+        "pattern": "^0x[0-9a-fA-F]+$"
+       },
+       "gas": {
+        "type": "integer",
+        "description": "Gas used."
+       },
+       "text": {
+        "type": "string",
+        "description": "The question."
+       },
+       "sources": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "fee": {
+        "type": "string",
+        "description": "For example \"5 USDC\"."
+       },
+       "balances": {
+        "type": "object",
+        "description": "Balances of the account after this.",
+        "additionalProperties": {
+         "type": "number"
+        }
+       }
+      },
+      "required": [
+       "t",
+       "kind",
+       "question"
+      ]
+     },
+     {
+      "type": "object",
+      "title": "drawn",
+      "description": "The hosts for this question were drawn.",
+      "properties": {
+       "kind": {
+        "const": "drawn"
+       },
+       "t": {
+        "type": "number",
+        "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+       },
+       "est": {
+        "type": "boolean",
+        "description": "true if the time was worked out later, not written down when it happened."
+       },
+       "question": {
+        "type": "string",
+        "description": "Which question, round or case."
+       },
+       "block": {
+        "type": "integer",
+        "description": "Block number."
+       },
+       "tx": {
+        "type": "string",
+        "description": "Transaction hash.",
+        "pattern": "^0x[0-9a-fA-F]+$"
+       },
+       "gas": {
+        "type": "integer",
+        "description": "Gas used."
+       },
+       "hosts": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "registered": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "stake": {
+        "type": "string",
+        "description": "What each host loses by staying silent."
+       }
+      },
+      "required": [
+       "t",
+       "kind",
+       "question",
+       "hosts"
+      ]
+     },
+     {
+      "type": "object",
+      "title": "answered",
+      "description": "A proven answer was accepted.",
+      "properties": {
+       "kind": {
+        "const": "answered"
+       },
+       "t": {
+        "type": "number",
+        "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+       },
+       "est": {
+        "type": "boolean",
+        "description": "true if the time was worked out later, not written down when it happened."
+       },
+       "question": {
+        "type": "string",
+        "description": "Which question, round or case."
+       },
+       "block": {
+        "type": "integer",
+        "description": "Block number."
+       },
+       "tx": {
+        "type": "string",
+        "description": "Transaction hash.",
+        "pattern": "^0x[0-9a-fA-F]+$"
+       },
+       "gas": {
+        "type": "integer",
+        "description": "Gas used."
+       },
+       "host": {
+        "type": "string",
+        "description": "Which host."
+       },
+       "word": {
+        "type": "string",
+        "description": "The answer."
+       },
+       "values": {
+        "type": "object",
+        "description": "Other values of the answer, such as a percentage for each option.",
+        "additionalProperties": {
+         "type": [
+          "number",
+          "string",
+          "boolean"
+         ]
+        }
+       }
+      },
+      "required": [
+       "t",
+       "kind",
+       "question",
+       "host",
+       "word"
+      ]
+     },
+     {
+      "type": "object",
+      "title": "acted",
+      "description": "The account accepted a decision and carried it out.",
+      "properties": {
+       "kind": {
+        "const": "acted"
+       },
+       "t": {
+        "type": "number",
+        "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+       },
+       "est": {
+        "type": "boolean",
+        "description": "true if the time was worked out later, not written down when it happened."
+       },
+       "question": {
+        "type": "string",
+        "description": "Which question, round or case."
+       },
+       "block": {
+        "type": "integer",
+        "description": "Block number."
+       },
+       "tx": {
+        "type": "string",
+        "description": "Transaction hash.",
+        "pattern": "^0x[0-9a-fA-F]+$"
+       },
+       "gas": {
+        "type": "integer",
+        "description": "Gas used."
+       },
+       "host": {
+        "type": "string",
+        "description": "Which host."
+       },
+       "word": {
+        "type": "string",
+        "description": "The decision."
+       },
+       "did": {
+        "type": "string",
+        "description": "What it did, in one sentence."
+       },
+       "note": {
+        "type": "string",
+        "description": "The note now kept for the next run."
+       },
+       "balances": {
+        "type": "object",
+        "description": "Balances of the account after this.",
+        "additionalProperties": {
+         "type": "number"
+        }
+       },
+       "values": {
+        "type": "object",
+        "description": "Other values of the answer, such as a percentage for each option.",
+        "additionalProperties": {
+         "type": [
+          "number",
+          "string",
+          "boolean"
+         ]
+        }
+       }
+      },
+      "required": [
+       "t",
+       "kind",
+       "question",
+       "word"
+      ]
+     },
+     {
+      "type": "object",
+      "title": "slashed",
+      "description": "A host stayed silent and lost its stake.",
+      "properties": {
+       "kind": {
+        "const": "slashed"
+       },
+       "t": {
+        "type": "number",
+        "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+       },
+       "est": {
+        "type": "boolean",
+        "description": "true if the time was worked out later, not written down when it happened."
+       },
+       "question": {
+        "type": "string",
+        "description": "Which question, round or case."
+       },
+       "block": {
+        "type": "integer",
+        "description": "Block number."
+       },
+       "tx": {
+        "type": "string",
+        "description": "Transaction hash.",
+        "pattern": "^0x[0-9a-fA-F]+$"
+       },
+       "gas": {
+        "type": "integer",
+        "description": "Gas used."
+       },
+       "host": {
+        "type": "string",
+        "description": "Which host."
+       },
+       "amount": {
+        "type": "string",
+        "description": "For example \"100 USDC\"."
+       },
+       "balances": {
+        "type": "object",
+        "description": "Balances of the account after this.",
+        "additionalProperties": {
+         "type": "number"
+        }
+       }
+      },
+      "required": [
+       "t",
+       "kind",
+       "question",
+       "host"
+      ]
+     },
+     {
+      "type": "object",
+      "title": "closed",
+      "description": "The question was closed.",
+      "properties": {
+       "kind": {
+        "const": "closed"
+       },
+       "t": {
+        "type": "number",
+        "description": "Unix time in milliseconds. For something inside a block: the time of that block."
+       },
+       "est": {
+        "type": "boolean",
+        "description": "true if the time was worked out later, not written down when it happened."
+       },
+       "question": {
+        "type": "string",
+        "description": "Which question, round or case."
+       },
+       "block": {
+        "type": "integer",
+        "description": "Block number."
+       },
+       "tx": {
+        "type": "string",
+        "description": "Transaction hash.",
+        "pattern": "^0x[0-9a-fA-F]+$"
+       },
+       "gas": {
+        "type": "integer",
+        "description": "Gas used."
+       },
+       "word": {
+        "type": "string",
+        "description": "The verdict, or \"no verdict\"."
+       },
+       "count": {
+        "type": "integer",
+        "description": "How many hosts sent this answer."
+       },
+       "of": {
+        "type": "integer",
+        "description": "How many were drawn."
+       },
+       "values": {
+        "type": "object",
+        "description": "Other values of the answer, such as a percentage for each option.",
+        "additionalProperties": {
+         "type": [
+          "number",
+          "string",
+          "boolean"
+         ]
+        }
+       }
+      },
+      "required": [
+       "t",
+       "kind",
+       "question",
+       "word"
+      ]
+     }
+    ]
+   }
+  }
+ }
+}
