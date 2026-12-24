@@ -14,6 +14,7 @@
 #
 #   scripts/e2e-committed.sh [BIN_DIR]      # default: target/release
 #   REPEAT=1 LEAD=3 (connect_lead_secs) BENCH=1 (only the first slots)
+#   EVERY=run: commitment.every of the AID, one commitment for the model connection instead of one for each step.
 #   RANDOM_FROM=beacon (told by the session log), blockhash or drand: commitment.random of the AID
 #   STOCK_NOTARY_BIN: default stock-notary/target/release/stock-notary (cd stock-notary && cargo build --release)
 #   KEEP_E2E=1 keeps the work directory; needs python3, jq, openssl, curl and Foundry (anvil, cast, forge)
@@ -31,6 +32,13 @@ RPC_PORT="${RPC_PORT:-8548}"
 LEAD="${LEAD:-3}"
 REPEAT="${REPEAT:-1}"
 RANDOM_FROM="${RANDOM_FROM:-beacon}"
+EVERY="${EVERY:-step}"
+# A run pays for the room of its one connection in advance: enough for this script's runs, not for all the AID allows.
+case "$EVERY" in
+  step) MAX_TOKENS=1024 SENT_KIB=64 RECV_KIB=64 ;;
+  run) MAX_TOKENS=300 SENT_KIB="${SENT_KIB:-40}" RECV_KIB="${RECV_KIB:-12}" ;;
+  *) echo "EVERY?"; exit 1 ;;
+esac
 case "$RANDOM_FROM" in beacon) SOURCE=1 ;; blockhash) SOURCE=2 ;; drand) SOURCE=3 ;; *) echo "RANDOM_FROM?"; exit 1 ;; esac
 for t in python3 jq openssl curl anvil cast forge; do command -v "$t" > /dev/null || { echo "needs $t"; exit 1; }; done
 [ -x "$STOCK_NOTARY_BIN" ] || { echo "no $STOCK_NOTARY_BIN: cd stock-notary && cargo build --release"; exit 1; }
@@ -113,8 +121,8 @@ configure() { # NAME CANDIDATE-JSON MAX-STEPS -> NAME.txt, NAME.aid.json, NAME.t
     "$REPO/agent/guard/system-prompt.zk.txt" > "$1.txt"
   cat > "$1.aid.json" <<JSON
 {"version":"guard-aid/1.2","name":"committed-$1-e2e",
- "commitment":{"type":"ethereum","every":"step","random":"$RANDOM_FROM","firstStepSecs":180,"stepSecs":180},
- "model":{"server":"localhost","path":"/v1/messages","model":"demo-claude-guard","temperature":0,"maxTokens":1024,"authHeaderValueLength":10},
+ "commitment":{"type":"ethereum","every":"$EVERY","random":"$RANDOM_FROM","firstStepSecs":180,"stepSecs":180},
+ "model":{"server":"localhost","path":"/v1/messages","model":"demo-claude-guard","temperature":0,"maxTokens":$MAX_TOKENS,"authHeaderValueLength":10},
  "systemPromptSha256":"0x$(sha256sum "$1.txt" | cut -d' ' -f1)",
  "tools":[{"name":"pct_change","kind":"compute","target":"$MATH","signature":"pctChange(int256,int256)","selector":"0x2e405215"}],
  "notaryKeys":["$NOTARY_PUB"],
@@ -140,6 +148,8 @@ mode = "remote_non_tls"
 domain = "127.0.0.1"
 port = $NOTARY_PORT
 signature = "secp256k1eth"
+max_sent_kib = $SENT_KIB
+max_recv_kib = $RECV_KIB
 [tools]
 enabled = ["portfolio"]
 [portfolio]
@@ -204,7 +214,17 @@ check_slot() { # VOID LOOP: bundle, manifest, presentations and commitments of S
   [ "$(jq -r '[.loop[].kind] | join(",")' "$d/trace-bundle.json")" = "$2" ] || die "$d: loop"
   for kind in ${2//,/ }; do
     [ "$kind" != compute ] || continue
-    [ -s "$d/step-$s.presentation.tlsn" ] || die "$d: no presentation of step $s"
+    if [ "$EVERY" = run ] && [ $s != 0 ]; then
+      # Pages have files of their own, model calls are in the one of the run.
+      for file in step-$s.presentation.tlsn step-$s.full.presentation.tlsn page-$s.json; do
+        [ "$kind" = fetch ] && { [ -s "$d/$file" ] || die "$d: no $file"; continue; }
+        [ ! -e "$d/$file" ] || die "$d: $file for a model call"
+      done
+      s=$((s + 1))
+      continue
+    fi
+    [ "$EVERY" = step ] || [ -s "$d/run.presentation.tlsn" ] || die "$d: no presentation of the run"
+    [ "$EVERY" = run ] || [ -s "$d/step-$s.presentation.tlsn" ] || die "$d: no presentation of step $s"
     # The commitment on chain, and the random value, are those of the files.
     jq -r '.account, .question, .step, .commitment, .slotTime, .blockNumber, .random, .randomness' \
       "$d/commitment-$s.json" > c.txt
@@ -222,7 +242,8 @@ check_slot() { # VOID LOOP: bundle, manifest, presentations and commitments of S
       "$account" "$question" "$s" | cut -d' ' -f1 | xargs)" = "$c $time $at $SOURCE" ] || die "$d: commitment of step $s"
     s=$((s + 1))
   done
-  [ ! -e "$d/commitment-$s.json" ] || die "$d: more than $s steps"
+  [ "$EVERY" = step ] || s=1
+  [ ! -e "$d/commitment-$s.json" ] || die "$d: more than $s commitments"
 }
 report() { # the commitments of all slots
   python3 - "$LEAD" <<'PY'
@@ -246,7 +267,7 @@ phase() { # how long after the start of its slot the next block is there
 }
 FULL=model,fetch,model,fetch,model,compute,model
 
-echo "=== $REPEAT slot(s) from 100: 6 notarised steps each, connect_lead_secs $LEAD"
+echo "=== $REPEAT slot(s) from 100: 6 notarised steps each, one commitment for each $EVERY, connect_lead_secs $LEAD"
 phase
 plan_hash good
 for ((i = 0; i < REPEAT; i++)); do
@@ -282,7 +303,7 @@ cast send --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$POOL" 'close()' > /de
 if timeout 60 "$BIN_DIR/agent" --config good.toml --allow-test-beacon --slot 203 > none.log 2>&1; then die "a slot ran without a duty"; fi
 grep -q "owes no answer" none.log || { tail none.log; die "expected: no duty"; }
 [ "$(grep -c "attestation issued" notary.log)" = "$issued" ] || die "a session was opened without a duty"
-jq -s -e 'map(.kind) | unique == ["commit", "connect", "decide", "random", "reply", "request", "signed"]' events.jsonl \
-  > /dev/null || die "the event log"
+jq -s -e --arg every "$EVERY" 'map(.kind) | unique - (if $every == "run" then ["announce"] else [] end)
+  == ["commit", "connect", "decide", "random", "reply", "request", "signed"]' events.jsonl > /dev/null || die "the event log"
 report
 echo "=== all committed-session cases passed"

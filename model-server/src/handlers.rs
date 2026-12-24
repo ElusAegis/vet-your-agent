@@ -242,10 +242,17 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> 
 }
 
 /// POST /v1/messages/count_tokens - as the real API answers it, but only the
-/// hold request of a committed session (guard `docs/SESSIONS.md` section 3).
+/// hold request of a committed session (guard `docs/SESSIONS.md` section 3)
+/// and the announcement of a page connection (section 9).
 pub async fn count_tokens(Json(req): Json<Value>) -> Response {
-    let hello = json!([{"content": "Hello", "role": "user"}]);
-    if req != json!({"messages": hello, "model": req["model"]}) || !req["model"].is_string() {
+    let content = req["messages"][0]["content"].as_str().unwrap_or_default();
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    let known = content == "Hello" || (content.len() == 64 && content.bytes().all(hex));
+    let messages = json!([{"content": content, "role": "user"}]);
+    if !known
+        || req != json!({"messages": messages, "model": req["model"]})
+        || !req["model"].is_string()
+    {
         return bad_request(Shape::Anthropic, "not a hold request".into());
     }
     let id = format!("req_{}", Uuid::new_v4().simple());
@@ -257,11 +264,16 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn only_the_hold_request_is_counted() {
-        let hold = json!({"messages": [{"content": "Hello", "role": "user"}], "model": "m"});
-        let ok = count_tokens(Json(hold.clone())).await;
-        assert_eq!(ok.status(), StatusCode::OK);
-        assert!(ok.headers().contains_key("request-id"));
+    async fn only_hold_requests_and_announcements_are_counted() {
+        let asks = |c: &str| json!({"messages": [{"content": c, "role": "user"}], "model": "m"});
+        for content in ["Hello", &"0a".repeat(32)] {
+            let ok = count_tokens(Json(asks(content))).await;
+            assert_eq!(ok.status(), StatusCode::OK);
+            assert!(ok.headers().contains_key("request-id"));
+        }
+        let other = count_tokens(Json(asks("Hi"))).await;
+        assert_eq!(other.status(), StatusCode::BAD_REQUEST);
+        let hold = asks("Hello");
         for (key, value) in [("system", json!("s")), ("model", json!(null))] {
             let mut other = hold.clone();
             other[key] = value;
