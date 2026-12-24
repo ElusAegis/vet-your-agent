@@ -1,6 +1,5 @@
 //! HTTP request handlers.
 
-use crate::guard::{check_request, guard_reply, is_guard_request, system_text, GuardPolicy, Shape};
 use crate::response::{extract_word_count, fixed_reply, generate_response};
 use crate::types::{ChatChoice, ChatMessage, ChatRequest, ChatResponse, Model, ModelList, Usage};
 use axum::extract::State;
@@ -17,7 +16,6 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct AppState {
     pub models: Arc<Vec<Model>>,
-    pub guard_policy: GuardPolicy,
     /// See `Config::thinking`.
     pub thinking: bool,
 }
@@ -35,6 +33,13 @@ fn excerpt(text: &str) -> String {
     text.chars().take(70).collect()
 }
 
+/// Which API a route speaks.
+#[derive(Clone, Copy)]
+enum Shape {
+    Anthropic,
+    OpenAi,
+}
+
 /// 400 in the route's error shape.
 fn bad_request(shape: Shape, message: String) -> Response {
     let body = match shape {
@@ -47,31 +52,11 @@ fn bad_request(shape: Shape, message: String) -> Response {
 }
 
 /// POST /v1/chat/completions - Generate a chat completion.
-///
-/// A GUARD request (see [`crate::guard`]) must have the v1.1 shape and is
-/// answered with a deterministic ```` ```guard ```` block.
-pub async fn chat_completions(State(state): State<AppState>, Json(raw): Json<Value>) -> Response {
+pub async fn chat_completions(Json(raw): Json<Value>) -> Response {
     let created = OffsetDateTime::now_utc().unix_timestamp();
-    let guard_text = if is_guard_request(&raw) {
-        match check_request(&raw, Shape::OpenAi) {
-            Ok(conv) => Some(guard_reply(system_text(&raw), &conv, &state.guard_policy)),
-            Err(e) => return bad_request(Shape::OpenAi, e),
-        }
-    } else {
-        None
-    };
-    let req: ChatRequest = if guard_text.is_some() {
-        // Already checked; content may be a text block, which ChatRequest does not model.
-        ChatRequest {
-            model: raw["model"].as_str().unwrap_or("unknown").to_string(),
-            messages: Vec::new(),
-            max_tokens: raw["max_tokens"].as_u64().map(|t| t as u32),
-        }
-    } else {
-        match serde_json::from_value(raw) {
-            Ok(r) => r,
-            Err(e) => return bad_request(Shape::OpenAi, format!("invalid request: {e}")),
-        }
+    let req: ChatRequest = match serde_json::from_value(raw) {
+        Ok(r) => r,
+        Err(e) => return bad_request(Shape::OpenAi, format!("invalid request: {e}")),
     };
 
     // Get the last user message
@@ -98,9 +83,7 @@ pub async fn chat_completions(State(state): State<AppState>, Json(raw): Json<Val
     .await;
 
     // Generate response based on word count request or use fixed reply
-    let content = if let Some(text) = guard_text {
-        text
-    } else if let Some(word_count) = extract_word_count(last_user_msg) {
+    let content = if let Some(word_count) = extract_word_count(last_user_msg) {
         debug!(
             "Generating response with {} words (max_tokens: {:?})",
             word_count, req.max_tokens
@@ -177,22 +160,12 @@ fn anthropic_text(content: &Value) -> String {
 
 /// POST /v1/messages - Anthropic Messages API shaped completion.
 ///
-/// A GUARD request (a message with a `GUARD-CONTEXT` line) must have the
-/// v1.1 shape (else 400) and is answered with a deterministic
-/// ```` ```guard ```` block (see [`crate::guard`]); otherwise the same
-/// word-count / fixed replies as `/v1/chat/completions`.
+/// A request with `tools` gets one tool call ([`crate::native`]), any other the same word-count and
+/// fixed replies as `/v1/chat/completions`.
 pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> Response {
     if crate::native::is_native(&req) {
         return native_messages(&state, &req).await;
     }
-    let guard_user = if is_guard_request(&req) {
-        match check_request(&req, Shape::Anthropic) {
-            Ok(conv) => Some(conv),
-            Err(e) => return bad_request(Shape::Anthropic, e),
-        }
-    } else {
-        None
-    };
     let model = req["model"].as_str().unwrap_or("unknown").to_string();
     let max_tokens = req["max_tokens"].as_u64().map(|t| t as u32);
     let msgs = req["messages"].as_array().cloned().unwrap_or_default();
@@ -213,9 +186,7 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> 
 
     tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(&model))).await;
 
-    let text = if let Some(user) = &guard_user {
-        guard_reply(system_text(&req), user, &state.guard_policy)
-    } else if let Some(word_count) = extract_word_count(&last_user) {
+    let text = if let Some(word_count) = extract_word_count(&last_user) {
         generate_response(word_count, max_tokens)
     } else {
         fixed_reply(&model, &last_user)

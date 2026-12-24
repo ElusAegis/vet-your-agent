@@ -7,7 +7,7 @@
 
 use serde_json::{json, Value};
 
-use crate::guard::{judge, Answers, Judged};
+use crate::evidence::{judge, Judged};
 
 /// Keys a native request may carry.
 const KEYS: &[&str] = &[
@@ -25,12 +25,6 @@ const KEYS: &[&str] = &[
 
 /// The change since BASE, in basis points, from which the trader buys.
 const BUY_FROM_BPS: i64 = 300;
-
-const QUESTION: Answers = Answers {
-    yes: "yes",
-    no: "no",
-    until: " on or before ",
-};
 
 /// True if the request is for native tool calls.
 pub fn is_native(req: &Value) -> bool {
@@ -183,7 +177,7 @@ fn review(talk: &Talk) -> Result<Call, String> {
         return Ok(answer("unclear", "there is no question"));
     }
     let sources = [&sources[0][..], &sources[1][..]];
-    Ok(match judge(&question, sources, &talk.results, &QUESTION) {
+    Ok(match judge(&question, sources, &talk.results) {
         Judged::Read(url, pointer) => read_page(url, pointer),
         Judged::Settled(verdict, why) => answer(verdict, why),
         Judged::Open(why) => answer("unclear", why),

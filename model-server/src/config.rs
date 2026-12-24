@@ -1,6 +1,5 @@
 //! Server configuration.
 
-use crate::guard::GuardPolicy;
 use anyhow::Context;
 use std::env;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -12,7 +11,6 @@ pub struct Config {
     pub api_key: Option<String>,
     pub cert_path: String,
     pub key_path: String,
-    pub guard_policy: GuardPolicy,
     /// Answer the completion routes with chunked bodies.
     pub chunked: bool,
     /// Start each `/v1/messages` reply with an empty `thinking` block.
@@ -29,7 +27,6 @@ impl Config {
     /// Optional:
     /// - `MODEL_API_PORT`: Port to bind to (default: 3000)
     /// - `MODEL_API_KEY`: API key for authentication (if set, enables auth)
-    /// - `MODEL_SERVER_GUARD_POLICY`: see [`GuardPolicy`]
     /// - `MODEL_SERVER_CHUNKED`: `1` answers completions with chunked bodies
     /// - `MODEL_SERVER_THINKING`: `1` starts Messages replies with a thinking block
     pub fn from_env() -> anyhow::Result<Self> {
@@ -46,15 +43,11 @@ impl Config {
         let key_path =
             env::var("MODEL_SERVER_TLS_KEY").context("MODEL_SERVER_TLS_KEY must be set")?;
 
-        let guard_policy =
-            GuardPolicy::parse(&env::var("MODEL_SERVER_GUARD_POLICY").unwrap_or_default())?;
-
         let chunked = env::var("MODEL_SERVER_CHUNKED").is_ok_and(|v| v == "1");
 
         Ok(Self {
             chunked,
             thinking: env::var("MODEL_SERVER_THINKING").is_ok_and(|v| v == "1"),
-            guard_policy,
             bind_addr,
             api_key,
             cert_path,
