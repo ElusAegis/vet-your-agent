@@ -120,7 +120,7 @@ out_dir = "guard-out"
 # connect_lead_secs = 3                        # connect to the server this long before the slot
 # settle_secs = 4                              # not with drand: send this long after the next block's slot starts
 # min_priority_fee_gwei = 2                    # the commitment must be in the very next block
-# event_log = "events.jsonl"                   # append one JSON line per event, for a live view
+# run_file_private = true                       # put the prompt and the note into run.jsonl
 
 # Prices from a Uniswap v3 pool, read through guard.rpc_url. They replace price_usd above.
 # Remove coingecko from [tools] enabled: only one price source is allowed.

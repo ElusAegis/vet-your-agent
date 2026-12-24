@@ -260,8 +260,9 @@ pub struct GuardSection {
     pub settle_secs: Option<u64>,
     /// Committed sessions: least priority fee of a commitment (default 2)
     pub min_priority_fee_gwei: Option<u64>,
-    /// Committed sessions: append what happens to this file, for a live view
-    pub event_log: Option<PathBuf>,
+    /// Committed sessions: put the system prompt and the note that the agent
+    /// keeps between runs into the run file (default false)
+    pub run_file_private: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

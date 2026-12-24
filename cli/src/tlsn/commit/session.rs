@@ -253,10 +253,9 @@ impl CommitSession {
         self.dir.join(evidence_file(self.step))
     }
 
-    /// Adds an event of this step to the event log.
-    pub(crate) fn event(&self, kind: &str, mut fields: Value) {
-        fields["step"] = self.step.into();
-        self.committer.events.log(kind, fields);
+    /// Adds an event of this step to the run file.
+    pub(crate) fn event(&self, kind: &str, fields: Value) {
+        self.committer.events.log_step(kind, self.step, fields);
     }
 
     fn try_file(&self, n: usize) -> PathBuf {
@@ -493,7 +492,7 @@ impl CommitSession {
             "commit",
             json!({
                 "t": this.slot_time * 1000, "block": landed.block_number, "tx": this.tx_hash,
-                "gas": landed.gas_used, "data": {"c": hex0x(&commitment)},
+                "gas": landed.gas_used, "commitment": hex0x(&commitment),
             }),
         );
         let revealed = match &c.source {
@@ -530,14 +529,16 @@ impl CommitSession {
             connect_to_request: since(stages.connected),
             idle: since(stages.handshake_done),
         };
+        let from = match random.from_next_block() {
+            true => "block",
+            false => "drand round",
+        };
         self.event(
             "random",
             json!({
                 "t": now().as_millis() as u64 - since(revealed.at),
-                "data": {
-                    "source": random, "value": hex0x(&randomness), "V": hex0x(&value),
-                    (if random.from_next_block() { "block" } else { "round" }): revealed.number,
-                },
+                "source": random, "from": format!("{from} {}", revealed.number),
+                "value": hex0x(&randomness), "inRequest": hex0x(&value),
             }),
         );
         save_new(
