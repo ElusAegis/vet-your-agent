@@ -7,13 +7,13 @@ use super::fetch::{connect_to, MAX_LOOP_STEPS};
 use super::local::LocalTool;
 use super::model_call::{Conversation, ModelCall};
 use super::native::{self, wanted, Call, Reply, ToolUse};
-use super::run_file::result_text;
+use super::run_file::{NO_DECISION, NO_ROOM};
 use super::slot::Slot;
 use super::step::{full_step_file, step_file, Kind, LoopStep, StepResult};
 use super::trace::plan::MAX_STEPS;
 use ai_passport::fetch::{notarised_get, traced_request, Extractor, FetchUrl};
 use ai_passport::{inspect_presentation, PresentationSummary};
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -24,7 +24,7 @@ pub(super) struct Turns {
     /// The last reply.
     pub reply: Reply,
     /// Why the last reply counts as none.
-    pub void: Option<String>,
+    pub void: Option<Void>,
     /// The `end` event of the run file, if the last reply ends the run.
     pub end: Option<Value>,
     pub steps: Vec<LoopStep>,
@@ -37,6 +37,24 @@ pub(super) struct Turns {
     /// Wall time of the first model call and of the rest, ms.
     pub first_ms: u64,
     pub loop_ms: u64,
+}
+
+/// Why a slot ends without a decision.
+#[derive(Debug)]
+pub(super) struct Void {
+    /// For the agent's log. It may quote the reply.
+    pub why: String,
+    /// For the run file.
+    pub reason: &'static str,
+}
+
+impl From<anyhow::Error> for Void {
+    fn from(why: anyhow::Error) -> Self {
+        Self {
+            why: format!("{why:#}"),
+            reason: NO_DECISION,
+        }
+    }
 }
 
 /// The loop between two replies.
@@ -82,11 +100,11 @@ impl Slot<'_> {
             let used = match &reply {
                 Reply::Call(used) => used,
                 Reply::End(_) => break None,
-                Reply::Void(why) => break Some((*why).to_owned()),
+                Reply::Void(why) => break Some(anyhow!(*why).into()),
             };
             let allowed = match self.check_call(&mut progress, &used.call) {
                 Ok(allowed) => allowed,
-                Err(why) => break Some(format!("{why:#}")),
+                Err(void) => break Some(void),
             };
             let step = self.follow(&mut progress, allowed, used).await?;
             let blocks = self.answer(&mut progress, used, &step)?;
@@ -119,8 +137,8 @@ impl Slot<'_> {
     ) -> Result<ModelCall> {
         let (index, n) = (progress.index(), progress.notarised());
         info!("  [{index}] notarised model call (step {n})");
-        if let Some(result) = progress.steps.last().and_then(|s| s.result.as_ref()) {
-            self.run.asks_model(n, &result_text(&result.text));
+        if let Some(told) = conversation.told() {
+            self.run.tells_model(n, told);
         }
         let mut call = self.ask_model(n, conversation).await?;
         let step = LoopStep::model(index, n, &call.summary, call.ms)?;
@@ -134,8 +152,12 @@ impl Slot<'_> {
         Ok(call)
     }
 
-    /// Whether the slot can follow `call`: an error is why it ends there, void.
-    fn check_call<'a>(&'a self, progress: &mut Progress, call: &'a Call) -> Result<Allowed<'a>> {
+    /// Whether the slot can follow `call`. If not, it ends there.
+    fn check_call<'a>(
+        &'a self,
+        progress: &mut Progress,
+        call: &'a Call,
+    ) -> Result<Allowed<'a>, Void> {
         let aid = &self.run.aid;
         let allowed = match call {
             Call::Fetch { url, pointer } => {
@@ -345,16 +367,20 @@ impl Progress {
 
     /// Refuses a call after which the loop could not end within the bounds:
     /// one more step and a model call, `sessions` of them notarised.
-    fn check_room(&self, sessions: u32, max_steps: u32) -> Result<()> {
+    fn check_room(&self, sessions: u32, max_steps: u32) -> Result<(), Void> {
         let most = (MAX_LOOP_STEPS as usize).min(MAX_STEPS.saturating_sub(self.reads as usize));
         let needed = self.notarised() + sessions;
-        ensure!(
-            self.steps.len() + 2 <= most && needed <= max_steps,
-            "the model asked for another call but the slot has no room left \
-             ({} loop entries, at most {most}; {needed} notarised steps needed, run.maxSteps {max_steps})",
-            self.steps.len()
-        );
-        Ok(())
+        if self.steps.len() + 2 <= most && needed <= max_steps {
+            return Ok(());
+        }
+        Err(Void {
+            why: format!(
+                "the model asked for another call but the slot has no room left \
+                 ({} loop entries, at most {most}; {needed} notarised steps needed, run.maxSteps {max_steps})",
+                self.steps.len()
+            ),
+            reason: NO_ROOM,
+        })
     }
 }
 
@@ -386,8 +412,9 @@ mod tests {
         assert!(!ok(progress(20, 11, 1), 1, 8));
         assert!(ok(progress(0, 1, 6), 2, 8));
         assert!(!ok(progress(0, 1, 7), 2, 8));
-        let e = progress(0, 1, 8).check_room(1, 8).unwrap_err();
-        assert!(e.to_string().contains("no room left"), "{e}");
+        let void = progress(0, 1, 8).check_room(1, 8).unwrap_err();
+        assert!(void.why.contains("no room left"), "{void:?}");
+        assert_eq!(void.reason, NO_ROOM);
     }
 
     #[test]

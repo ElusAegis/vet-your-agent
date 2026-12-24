@@ -38,6 +38,13 @@ impl Conversation {
         }
     }
 
+    /// The result that the last message gives the model, if it answers a call:
+    /// what the tool gave, or that this was too long.
+    pub fn told(&self) -> Option<&str> {
+        let (_, content) = self.contents.last()?;
+        content[0]["content"].as_str()
+    }
+
     /// The reply with `content`, a JSON array sent back as it is, and the
     /// blocks that answer it.
     pub fn answer(&mut self, content: &str, blocks: Value) -> Result<()> {

@@ -39,8 +39,20 @@ impl EventLog {
             secret: secret.into(),
             known: BTreeMap::new(),
         };
-        if !path.exists() {
+        if std::fs::metadata(path).map_or(true, |m| m.len() == 0) {
             self.write(&header);
+            if std::fs::metadata(path).map_or(true, |m| m.len() == 0) {
+                *self.state() = State::default(); // no file without its header
+            }
+        }
+    }
+
+    /// `text` without the key, for a text that is cut before it is logged: the
+    /// file must not hold a part of the key either.
+    pub fn without_key(&self, text: &str) -> String {
+        match self.state().secret.as_str() {
+            "" => text.into(),
+            key => text.replace(key, "[key]"),
         }
     }
 
@@ -83,11 +95,18 @@ impl EventLog {
         if !state.secret.is_empty() {
             text = text.replace(&state.secret, "[key]");
         }
-        let opened = OpenOptions::new().create(true).append(true).open(path);
-        if let Err(e) = opened.and_then(|mut f| f.write_all(text.as_bytes())) {
+        if let Err(e) = append(path, &text) {
             warn!("run file {}: {e}", path.display());
         }
     }
+}
+
+/// Appends all of `text` or, on a full disk, nothing.
+fn append(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let before = file.metadata()?.len();
+    file.write_all(text.as_bytes())
+        .inspect_err(|_| drop(file.set_len(before)))
 }
 
 /// Cuts a last line that an agent did not finish writing when it died.
@@ -177,6 +196,12 @@ mod tests {
         for line in text.lines() {
             serde_json::from_str::<Value>(line).unwrap();
         }
+        // It died in the header.
+        std::fs::write(&path, "{\"format\":\"gua").unwrap();
+        log.start(&path, "sk-test-1", json!({"format": "guard-run/2"}));
+        assert_eq!(log.without_key("sk-test-1!"), "[key]!");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "{\"format\":\"guard-run/2\"}\n");
         std::fs::remove_file(&path).unwrap();
     }
 }

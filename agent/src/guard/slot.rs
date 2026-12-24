@@ -6,6 +6,7 @@ use super::end_tool::Decision;
 use super::eth::hex0x;
 use super::manifest;
 use super::native::{self, Reply};
+use super::run_file::NO_DECISION;
 use super::step::{trace_root, LOOP_VERSION};
 use super::trace::chain::AccountView;
 use super::trace::plan::MAX_MEMORY_BYTES;
@@ -170,9 +171,11 @@ impl Run<'_> {
 
 impl Slot<'_> {
     fn start_run_file(&self) {
-        let note = (self.trace.max_memory_bytes > 0).then_some(&*self.trace.memory);
+        // An old note can still be in the request when the limit is 0.
+        let keeps_note = self.trace.max_memory_bytes > 0;
+        let note = &self.trace.memory;
         self.run
-            .start_run_file(&self.duty, &self.dir, &self.user, note);
+            .start_run_file(&self.duty, &self.dir, &self.user, note, keeps_note);
     }
 
     /// What the last reply decides. A whole reply without a valid decision is
@@ -185,7 +188,7 @@ impl Slot<'_> {
             TraceOutcome::new(&root, &self.trace.mem_root_prev, memory, MAX_MEMORY_BYTES)
         };
         let decided = match (&turns.void, &turns.reply) {
-            (Some(why), _) => Err(why.clone()),
+            (Some(void), _) => Err(void.why.clone()),
             (None, Reply::End(decision)) => {
                 let trace = outcome(decision.memory.as_deref());
                 match trace.problems.is_empty() {
@@ -235,8 +238,9 @@ impl Slot<'_> {
         std::fs::write(&path, serde_json::to_string_pretty(&manifest)?)
             .with_context(|| format!("writing {}", path.display()))?;
         let accepted = turns.problems.is_empty();
-        self.run
-            .ended(turns.end, outcome.decision.is_none(), accepted);
+        let void = outcome.decision.is_none();
+        let reason = turns.void.map_or(NO_DECISION, |void| void.reason);
+        self.run.ended(turns.end, void.then_some(reason), accepted);
         ensure!(
             accepted,
             "slot {slot} rejected ({}): {}",

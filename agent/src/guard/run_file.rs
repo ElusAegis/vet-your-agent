@@ -12,9 +12,10 @@ use ai_passport::commit::events::EventLog;
 use ai_passport::commit::session::Duty;
 use ai_passport::encoding::hex0x;
 use ai_passport::fetch::Extractor;
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};
 use std::path::Path;
+use std::sync::LazyLock;
 
 pub const RUN_FILE: &str = "run.jsonl";
 /// The longest text of a page in the file; a longer one is cut in the middle.
@@ -26,8 +27,15 @@ impl Run<'_> {
     }
 
     /// Starts the file of `duty` in `dir`, with what the agent read before its
-    /// first request.
-    pub(super) fn start_run_file(&self, duty: &Duty, dir: &Path, input: &str, note: Option<&str>) {
+    /// first request. `keeps_note`: whether the agent has a note at all.
+    pub(super) fn start_run_file(
+        &self,
+        duty: &Duty,
+        dir: &Path,
+        input: &str,
+        note: &str,
+        keeps_note: bool,
+    ) {
         let (events, committer) = (self.events(), &self.committed.committer);
         let mut header = json!({
             "format": "guard-run/2",
@@ -42,12 +50,13 @@ impl Run<'_> {
         let mut input = input.to_owned();
         if self.private() {
             header["prompt"] = json!(self.system_prompt);
-        } else if let Some(note) = note {
+        } else {
             input = without_note(&input, note);
         }
         let key = std::env::var("MODEL_API_KEY").unwrap_or_default();
         events.start(&dir.join(RUN_FILE), &key, header);
-        let note = note.map(|note| if self.private() { note } else { PRIVATE });
+        let hides = !note.is_empty() && !self.private();
+        let note = keeps_note.then_some(if hides { PRIVATE } else { note });
         let read = json!({"text": input, "note": note, "block": duty.block_number});
         events.log("start", read);
         self.asks_model(0, &input);
@@ -68,6 +77,13 @@ impl Run<'_> {
             step,
             json!({"file": super::step::step_file(step)}),
         );
+    }
+
+    /// The request of `step` tells the model what a tool gave.
+    pub(super) fn tells_model(&self, step: u32, result: &str) {
+        let events = self.events();
+        let (text, _) = shortened(&cleaned(&events.without_key(result)));
+        self.asks_model(step, &text);
     }
 
     /// The request of `step` goes to a page.
@@ -105,7 +121,7 @@ impl Run<'_> {
     /// What the agent took from the page of `step`.
     pub(super) fn page_replied(&self, step: u32, ok: bool, text: &str) {
         let events = self.events();
-        events.log_step("reply", step, page_value(ok, text));
+        events.log_step("reply", step, page_value(ok, &events.without_key(text)));
     }
 
     pub(super) fn computed(&self, name: &str, args: &[String], result: &str) {
@@ -127,9 +143,9 @@ impl Run<'_> {
         );
     }
 
-    /// The run ended: `end` of the last reply, unless that one is void or the
-    /// agent's own checks refuse the run.
-    pub(super) fn ended(&self, end: Option<Value>, void: bool, accepted: bool) {
+    /// The run ended: `end` of the last reply, unless the run is `void` or the
+    /// agent's own checks refuse it.
+    pub(super) fn ended(&self, end: Option<Value>, void: Option<&str>, accepted: bool) {
         let events = self.events();
         events.finish("end", ending(end, void, accepted));
     }
@@ -145,13 +161,17 @@ impl Run<'_> {
     }
 }
 
-fn ending(end: Option<Value>, void: bool, accepted: bool) -> Value {
+/// Why a run is void. The agent's log has more, but may quote the reply.
+pub(super) const NO_DECISION: &str = "the last reply is no valid decision";
+pub(super) const NO_ROOM: &str = "no step was left for the next call";
+
+fn ending(end: Option<Value>, void: Option<&str>, accepted: bool) -> Value {
     match end {
         _ if !accepted => {
             json!({"word": "failed", "error": "the agent's own checks refused the run"})
         }
-        Some(end) if !void => end,
-        _ => json!({"word": "void", "error": "the last reply is no valid decision"}),
+        Some(end) if void.is_none() => end,
+        _ => json!({"word": "void", "error": void.unwrap_or(NO_DECISION)}),
     }
 }
 
@@ -202,7 +222,12 @@ fn end_of(call: &Value, tools: &ToolTable) -> Option<Value> {
     if call["name"] != tools.end.name.as_str() {
         return None;
     }
-    let mut end = json!({"word": input.get(&tools.end.choice)?});
+    // An agent with one call for every answer has no words: the tool's name stands for it.
+    let word = match tools.end.choice.as_str() {
+        "" => &call["name"],
+        choice => input.get(choice)?,
+    };
+    let mut end = json!({"word": word});
     let mut values = Map::new();
     for (name, value) in input.iter().filter(|(name, _)| **name != tools.end.choice) {
         if tools.end.note.as_ref() == Some(name) {
@@ -224,6 +249,9 @@ const PRIVATE: &str = "[private]";
 
 /// `input` with [`PRIVATE`] in its `memory:` line.
 fn without_note(input: &str, note: &str) -> String {
+    if note.is_empty() {
+        return input.to_owned();
+    }
     let line = |note: &str| format!("\nmemory: {}\n", json!(note));
     let hidden = input.replacen(&line(note), &line(PRIVATE), 1);
     // Not written as expected: then no line that names it.
@@ -244,19 +272,28 @@ fn hide_note(reply: &mut Value, tools: &ToolTable) {
     }
 }
 
-/// `text` without payment addresses and emails: it comes from somebody else's
-/// page, and people read this file.
+/// What [`cleaned`] looks for: a web address, a payment address, an email.
+/// The last two also behind a JSON escape such as `\n`.
+static FOUND: LazyLock<Regex> = LazyLock::new(|| {
+    let web = r#"(?P<web>https?:(?://|\\/\\/)(?:[^\s"'<>\\]|\\/)+)"#;
+    let pay = r"(?P<pay>0x[0-9a-fA-F]{40}\b)";
+    let email = r"(?P<escape>\\[nrt])?[\w.+-]{1,64}(?:@|\\u0040)[\w-]+(?:\.[\w-]+)+";
+    Regex::new(&format!("{web}|{pay}|{email}")).expect("a valid pattern")
+});
+
+/// `text`, often JSON, without payment addresses and emails: it comes from
+/// somebody else's page, and people read this file. Web addresses stay.
 fn cleaned(text: &str) -> String {
-    let address = Regex::new(r"\b0x[0-9a-fA-F]{40}\b").expect("a valid pattern");
-    let email = Regex::new(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+").expect("a valid pattern");
-    let text = address.replace_all(text, "[address removed]");
-    email.replace_all(&text, "[email removed]").into_owned()
+    let instead = |c: &Captures| match (c.name("web"), c.name("pay"), c.name("escape")) {
+        (Some(web), ..) => web.as_str().to_owned(),
+        (_, Some(_), _) => "[address removed]".into(),
+        (.., escape) => format!("{}[email removed]", escape.map_or("", |e| e.as_str())),
+    };
+    FOUND.replace_all(text, instead).into_owned()
 }
 
 fn cleaned_all(v: &Value) -> Value {
     match v {
-        // An address of a page may hold one, and is what was asked for.
-        Value::String(s) if s.starts_with("https://") => v.clone(),
         Value::String(s) => cleaned(s).into(),
         Value::Array(a) => a.iter().map(cleaned_all).collect(),
         Value::Object(o) => {
@@ -279,32 +316,13 @@ fn shortened(text: &str) -> (String, Option<usize>) {
     (ends.join(" [...] "), Some(chars.len()))
 }
 
-/// What a tool gave, often as JSON, cleaned: [`cleaned`] alone would miss an
-/// address after an escape such as `\n`.
-fn cleaned_result(text: &str) -> Value {
-    match serde_json::from_str::<Value>(text) {
-        Ok(v) => match cleaned_all(&v) {
-            Value::String(s) => cleaned(&s).into(),
-            // As the page wrote it, unless something had to go.
-            same if same == v => text.into(),
-            other => other.to_string().into(),
-        },
-        Err(_) => cleaned(text).into(),
-    }
-}
-
-/// The text of a tool's result, as the next request to the model adds it.
-pub(super) fn result_text(text: &str) -> String {
-    let text = cleaned_result(text);
-    shortened(text.as_str().unwrap_or_default()).0
-}
-
 fn page_value(ok: bool, text: &str) -> Value {
     if !ok {
         return json!({"status": text});
     }
-    let text = cleaned_result(text);
-    let (value, length) = shortened(text.as_str().unwrap_or_default());
+    // A JSON string without its quotes.
+    let text = serde_json::from_str(text).unwrap_or_else(|_| text.to_owned());
+    let (value, length) = shortened(&cleaned(&text));
     json!({"status": "ok", "value": value, "length": length})
 }
 
@@ -348,6 +366,18 @@ mod tests {
         let other = json!({"name": "read_page", "input": input});
         assert_eq!(end_of(&other, &tools), None);
         assert_eq!(end_of(&Value::Null, &tools), None);
+        // One call for every answer: no word to choose.
+        let end = EndTool {
+            name: "vote".into(),
+            ..Default::default()
+        };
+        let tools = ToolTable {
+            end,
+            ..Default::default()
+        };
+        let call = json!({"name": "vote", "input": {"share": 70}});
+        let end = json!({"word": "vote", "values": {"share": 70}});
+        assert_eq!(end_of(&call, &tools), Some(end));
     }
 
     #[test]
@@ -371,17 +401,34 @@ mod tests {
         for page in [
             json!(format!("Donate:\n{address}")),
             json!({"to": [format!("tab\t{address}")]}),
+            json!({&address: 5}),
+            json!({"d": format!("https://a.example {address}")}),
+            json!(json!([format!("\n{address}\nme@a.example")]).to_string()),
         ] {
             let text = page.to_string();
-            assert!(!result_text(&text).contains(&address), "{text}");
-            assert!(!page_value(true, &text).to_string().contains(&address));
+            assert!(!cleaned(&text).contains(&address), "{text}");
+            let value = page_value(true, &text).to_string();
+            assert!(
+                !value.contains(&address) && !value.contains("me@"),
+                "{value}"
+            );
+            serde_json::from_str::<Value>(&cleaned(&text)).unwrap();
         }
-        assert_eq!(
-            result_text("{\"b\": 1.10, \"a\": 2}"),
-            "{\"b\": 1.10, \"a\": 2}"
-        );
-        let url = format!("https://a.example/{address}");
-        assert_eq!(cleaned_all(&json!({"url": url})), json!({"url": url}));
+        assert_eq!(cleaned("\"me\\u0040a.example\""), "\"[email removed]\"");
+        let hash = format!("0x{}", "ab".repeat(32));
+        let url = format!("https://a.example/{address}?q=a@b.example");
+        let slashes = url.replace('/', "\\/");
+        for same in ["{\"b\": 1.10, \"a\": 2}", &hash, &url, &slashes] {
+            assert_eq!(cleaned(same), same);
+        }
+    }
+
+    #[test]
+    fn a_page_of_many_strings_costs_no_time() {
+        let page = json!(vec![""; 20_000]).to_string();
+        let start = std::time::Instant::now();
+        page_value(true, &page);
+        assert!(start.elapsed().as_secs() < 2);
     }
 
     #[test]
@@ -413,9 +460,9 @@ mod tests {
     fn only_an_accepted_decision_ends_as_one() {
         let end = json!({"word": "buy"});
         let word = |end, void, accepted| ending(end, void, accepted)["word"].clone();
-        assert_eq!(word(Some(end.clone()), false, true), "buy");
-        assert_eq!(word(Some(end.clone()), true, true), "void");
-        assert_eq!(word(None, true, true), "void");
-        assert_eq!(word(Some(end), false, false), "failed");
+        assert_eq!(word(Some(end.clone()), None, true), "buy");
+        assert_eq!(word(Some(end.clone()), Some(NO_ROOM), true), "void");
+        assert_eq!(word(None, None, true), "void");
+        assert_eq!(word(Some(end), None, false), "failed");
     }
 }
