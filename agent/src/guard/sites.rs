@@ -9,8 +9,8 @@
 //! | `example.org/a/b/` | the addresses under this path |
 //! | `example.org/a/b` | this path alone |
 //!
-//! The query is free. A path with `%`, `\`, an empty segment, `.` or `..` fits no rule with a path: a server may
-//! read it as another path.
+//! The query is free. A path with `%`, `\`, `;`, an empty segment, `.` or `..` fits no rule with a path: a server
+//! may read it as another path (`..;` is `..` to some).
 
 use ai_passport::fetch::parse_https_url;
 
@@ -49,7 +49,7 @@ fn names(rule: &str, host: &str) -> bool {
 }
 
 fn leads_to(rule: &str, path: &str) -> bool {
-    let plain = !path.contains(['%', '\\']);
+    let plain = !path.contains(['%', '\\', ';']);
     let mut segments = path.split('/').rev();
     // Only the last segment may be empty: the path ends with a slash.
     let last = segments.next().unwrap_or_default();
@@ -124,6 +124,8 @@ mod tests {
             "https://a.org/ethereum/ERCs/./x",
             "https://a.org/ethereum/ERCs/%2e%2e/x",
             "https://a.org/ethereum/ERCs/..\\x",
+            "https://a.org/ethereum/ERCs/..;/other/x",
+            "https://a.org/ethereum/ERCs/x;y=1",
             "https://a.org/ethereum/ERCs//x",
             "https://a.org//ethereum/ERCs/x",
             "https://a.org?/ethereum/ERCs/x",

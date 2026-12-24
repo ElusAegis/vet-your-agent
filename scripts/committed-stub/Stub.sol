@@ -78,7 +78,13 @@ contract SessionLogStub {
     }
 
     event Committed(
-        address indexed account, uint256 indexed question, uint32 step, bytes32 c, Random random, uint64 at
+        bytes32 indexed aidHash,
+        address indexed account,
+        uint256 indexed question,
+        uint32 step,
+        bytes32 c,
+        Random random,
+        uint64 at
     );
 
     error NotOperator();
@@ -88,6 +94,8 @@ contract SessionLogStub {
     error LongCommitment();
     error RandomUnavailable();
 
+    /// The real log takes it from the account. The agent does not read it.
+    bytes32 internal constant AID_HASH = keccak256("stub");
     PoolStub internal immutable pool;
     uint64 internal immutable genesis;
     uint64 internal immutable period;
@@ -117,7 +125,7 @@ contract SessionLogStub {
         uint64 round = (slotTime + 6 - genesis + period - 1) / period + 1;
         uint64 at = source == Random.Drand ? round : uint64(block.number);
         commitments[account][question][step] = Commitment(bytes22(c), uint40(slotTime), uint32(at), source);
-        emit Committed(account, question, step, c, source, at);
+        emit Committed(AID_HASH, account, question, step, c, source, at);
     }
 
     /// Not for drand. Anvil has no beacon chain: the root is a hash of the block hash.
