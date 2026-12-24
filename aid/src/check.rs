@@ -169,6 +169,8 @@ impl Checker {
         let notes = count(|tool| matches!(tool, Tool::Note(_)));
         let pages = count(|tool| matches!(tool, Tool::Fetch(_)));
         let ends = count(|tool| matches!(tool, Tool::Finish(_)));
+        let edits =
+            count(|tool| matches!(tool, Tool::NotebookAppend(_) | Tool::NotebookReplace(_)));
         self.need(
             ends > 0,
             "tools",
@@ -178,9 +180,10 @@ impl Checker {
         self.need(pages < 2, "tools", "more than one tool reads pages");
         self.need(notes < 2, "tools", "more than one tool is a note");
         self.need(
-            pages > 0 || document.computes().next().is_none(),
+            pages > 0 || document.computes().next().is_none() && edits == 0,
             "tools",
-            "a compute tool needs a web.fetch tool, whose limits.allResultsBytes bounds its results too",
+            "a tool that computes or edits the notebook needs a web.fetch tool, whose limits.allResultsBytes \
+             bounds its results too",
         );
         let saves = document.tools.iter().any(|tool| match tool {
             Tool::Finish(tool) => tool.saves.is_some(),

@@ -12,6 +12,7 @@
 use super::duplicate_keys::has_duplicate_keys;
 use super::end_tool::{Decision, EndTool};
 use super::local::LocalTool;
+use super::notebook::NotebookTools;
 use super::numbers::decimal;
 use ai_passport::fetch::Extractor;
 use anyhow::{ensure, Context, Result};
@@ -40,9 +41,19 @@ pub struct ToolTable {
     /// The `User-Agent` of its requests.
     pub user_agent: String,
     pub local: Vec<LocalTool>,
+    pub notebook: Option<NotebookTools>,
     pub end: EndTool,
     /// The names of the values that each step of the plan shows.
     pub readings: Vec<Readings>,
+}
+
+impl ToolTable {
+    /// Whether the tool `name` changes the notebook.
+    pub fn edits(&self, name: &str) -> bool {
+        self.notebook
+            .as_ref()
+            .is_some_and(|n| n.args(name).is_some())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +144,7 @@ pub enum Call {
         /// What the model asks for, see [`wanted`].
         pointer: String,
     },
+    /// A local tool, or one that changes the notebook.
     Local {
         name: String,
         /// In the order in which the tool takes them.
@@ -264,6 +276,12 @@ fn tool_use(
         }
     } else if let Some(tool) = tools.local.iter().find(|t| t.name == name) {
         let args = arguments(input, &tool.args)?;
+        Call::Local {
+            name: name.into(),
+            args: args.into_iter().map(str::to_owned).collect(),
+        }
+    } else if let Some(names) = tools.notebook.as_ref().and_then(|n| n.args(name)) {
+        let args = arguments(input, names)?;
         Call::Local {
             name: name.into(),
             args: args.into_iter().map(str::to_owned).collect(),
@@ -496,6 +514,18 @@ mod tests {
         assert_eq!(
             read("tool_use", &change).text(),
             "```guard-tool\n{\"args\":[\"1\",\"2\"],\"name\":\"pct_change\"}\n```"
+        );
+        let add = json!([call("t", "notebook_append", json!({"text": "BASE=1"}))]);
+        assert!(matches!(read("tool_use", &add), Reply::Void(_)));
+        let mut with = table();
+        with.notebook = Some(NotebookTools {
+            append: "notebook_append".into(),
+            replace: "notebook_replace".into(),
+            bytes: 64,
+        });
+        assert_eq!(
+            super::read(&reply("tool_use", add), &with).text(),
+            "```guard-tool\n{\"args\":[\"BASE=1\"],\"name\":\"notebook_append\"}\n```"
         );
         for (stop, content) in [
             ("end_turn", json!([{"type": "text", "text": "x"}])),
