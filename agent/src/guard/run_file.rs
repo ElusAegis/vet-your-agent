@@ -225,14 +225,30 @@ fn said(message: &Value) -> Value {
 }
 
 /// The `end` event of a call of the tool that ends the run.
+///
+/// Its word is the argument that chooses the action. If every answer makes the
+/// same call, it is the one text that goes into the call as a hash, such as the
+/// verdict of a DAO's reviewer, or else the name of the tool.
 fn end_of(call: &Value, tools: &ToolTable) -> Option<Value> {
     let input = call["input"].as_object()?;
     if call["name"] != tools.end.name.as_str() {
         return None;
     }
-    let mut end = json!({"word": input.get(&tools.end.choice)?});
+    let chosen = match (tools.end.choice.as_str(), tools.end.hashes.as_slice()) {
+        ("", [text]) => Some(text.as_str()),
+        ("", _) => None,
+        (choice, _) => Some(choice),
+    };
+    let word = match chosen {
+        Some(arg) => input.get(arg)?.clone(),
+        None => json!(tools.end.name),
+    };
+    let mut end = json!({"word": word});
     let mut values = Map::new();
-    for (name, value) in input.iter().filter(|(name, _)| **name != tools.end.choice) {
+    for (name, value) in input
+        .iter()
+        .filter(|(name, _)| Some(name.as_str()) != chosen)
+    {
         if tools.end.note.as_ref() == Some(name) {
             end["note"] = value.clone();
         } else if name == "reason" {
@@ -374,6 +390,23 @@ mod tests {
         let other = json!({"name": "read_page", "input": input});
         assert_eq!(end_of(&other, &tools), None);
         assert_eq!(end_of(&Value::Null, &tools), None);
+    }
+
+    #[test]
+    fn an_answer_that_always_makes_the_same_call_has_a_word_too() {
+        let mut tools = ToolTable::default();
+        tools.end.name = "answer".into();
+        tools.end.hashes = vec!["verdict".into()];
+        let call = json!({"name": "answer", "input": {"verdict": "unclear", "share": 70}});
+        let end = json!({"word": "unclear", "values": {"share": 70}});
+        assert_eq!(end_of(&call, &tools), Some(end));
+        let empty = json!({"name": "answer", "input": {}});
+        assert_eq!(end_of(&empty, &tools), None);
+
+        tools.end.hashes.clear();
+        let call = json!({"name": "answer", "input": {"share": 70}});
+        let end = json!({"word": "answer", "values": {"share": 70}});
+        assert_eq!(end_of(&call, &tools), Some(end));
     }
 
     #[test]
