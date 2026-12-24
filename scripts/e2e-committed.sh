@@ -274,8 +274,8 @@ jq -s -e '.[0].format == "guard-run/2" and (.[0].prompt | length > 0) and .[-1] 
 for f in out/slot-*/run.jsonl; do
   tail -1 "$f" | jq -e '.kind == "end"' > /dev/null || die "$f has no end"
   ! grep -qF "$MODEL_API_KEY" "$f" || die "$f holds the API key"
-  # Without run_file_private: no prompt and no note.
-  head -1 "$f" | jq -e 'has("prompt")' > /dev/null || ! grep -qF "BASE=" "$f" || die "$f holds the note"
+  # Without run_file_private: no note. The AID in the first line is public, and its prompt names BASE.
+  head -1 "$f" | jq -e 'has("prompt")' > /dev/null || ! tail -n +2 "$f" | grep -qF "BASE=" || die "$f holds the note"
 done
 report
 echo "=== all committed-session cases passed"
