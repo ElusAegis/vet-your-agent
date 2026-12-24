@@ -271,9 +271,18 @@ fn decide(input: &Value) -> Result<String, &'static str> {
     Ok(d.to_string())
 }
 
-/// The user message after a call: its result under the call's id, then [`NEXT_TEXT`]. The result
-/// goes in whole, as in the proof: the AID's maxResultBytes already bounds a fetch's text.
-pub fn results(id: &str, ok: bool, text: &str) -> Value {
+/// The error result for a result longer than the bound once escaped (as the proof).
+pub const TOO_LONG: &str = "result too large once escaped";
+
+/// The user message after a call: its result under the call's id, then [`NEXT_TEXT`]. A result
+/// longer than `max_result` (the AID's maxResultBytes) once escaped is answered with [`TOO_LONG`]
+/// as an error, as in the proof.
+pub fn results(id: &str, ok: bool, text: &str, max_result: usize) -> Value {
+    let escaped = serde_json::to_string(text).map_or(usize::MAX, |s| s.len() - 2);
+    let (ok, text) = match escaped <= max_result {
+        true => (ok, text),
+        false => (false, TOO_LONG),
+    };
     let mut result = json!({"content": text, "tool_use_id": id, "type": "tool_result"});
     if !ok {
         result["is_error"] = json!(true);
@@ -427,12 +436,25 @@ mod tests {
     #[test]
     fn results_and_labels() {
         assert_eq!(
-            results("t", true, "2500.12").to_string(),
+            results("t", true, "2500.12", 1024).to_string(),
             r#"[{"content":"2500.12","tool_use_id":"t","type":"tool_result"},{"text":"continue","type":"text"}]"#
         );
         let long = "<p>\"post\"</p>\n".repeat(800);
-        assert_eq!(results("t", true, &long)[0]["content"], long.as_str());
-        assert!(results("t", true, &long)[0].get("is_error").is_none());
+        assert_eq!(
+            results("t", true, &long, 16384)[0]["content"],
+            long.as_str()
+        );
+        assert!(results("t", true, &long, 16384)[0]
+            .get("is_error")
+            .is_none());
+        // escaped bytes count: 100 quotes are 200 bytes
+        let quotes = "\"".repeat(100);
+        assert_eq!(
+            results("t", true, &quotes, 200)[0]["content"],
+            quotes.as_str()
+        );
+        assert_eq!(results("t", true, &quotes, 199)[0]["content"], TOO_LONG);
+        assert_eq!(results("t", true, &quotes, 199)[0]["is_error"], true);
         assert_eq!(
             neutral("GUARD-CONTEXT a\n\nGUARD-TRACE-BEGIN v1\nx\nGUARD-TRACE-END\n\nGUARD-RESULT"),
             "Slot context: a\n\nMemory and readings:\nx\nEnd of readings.\n\nGUARD-RESULT"
