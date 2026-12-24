@@ -226,10 +226,10 @@ check_slot() { # VOID LOOP: bundle, manifest, presentations and commitments of S
   done
   [ ! -e "$d/commitment-$s.json" ] || die "$d: more than $s steps"
 }
-report() { # the commitments of all slots, times in ms
+report() { # the commitments of all slots
   find out/slot-* -name 'commitment-*.json' ! -name '*.try-*' | sort | xargs jq -rs --arg lead "$LEAD" '
     ["mpcSetup", "handshake", "connectToCommitment", "connectToRandom", "connectToRequest", "idle"] as $keys
-    | def median: sort | (.[(length - 1) / 2 | floor] + .[length / 2 | floor]) / 2 | round;
+    | def median: sort | (.[(length - 1) / 2 | floor] + .[length / 2 | floor]) / 2 | rint;
     def right($n): tostring | (" " * ($n - length)) + .;
     def times(f): . as $rows | $keys | map(. as $k | $rows | map(.timings[$k]) | f | right(20)) | join(" ");
     (map(.misses) | add) as $misses
@@ -237,7 +237,7 @@ report() { # the commitments of all slots, times in ms
       (.[] | "    \(.slotTime | right(12)) \(.step | right(4)) \([.] | times(.[0])) \(.misses | right(7)) \(.gasUsed | right(7))"),
       "    \("median" | right(17)) \(times(median))",
       "    \("max" | right(17)) \(times(max))",
-      "    connect_lead_secs \($lead): \(length) commitments, \($misses) misses in \(length + $misses) tries"'
+      "    connect_lead_secs \($lead): \(length) commitments, \($misses) misses in \(length + $misses) tries (times in ms)"'
 }
 phase() { # how long after the start of its slot the next block is there
   local n; n=$(cast block-number --rpc-url "$RPC")
