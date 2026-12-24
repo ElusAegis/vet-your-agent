@@ -1,4 +1,4 @@
-//! How words of return data are shown to the model (guard `docs/TRACE.md`
+//! How words of return data are shown to the model (guard `docs/PROOF.md`
 //! section 5). The proof renders them again, so every byte counts.
 
 use crate::guard::numbers::int;

@@ -79,7 +79,7 @@ fn every_member_is_needed() {
             _ => {}
         }
     }
-    for example in [examples::TRADING, examples::DAO] {
+    for example in [examples::TRADING, examples::TRADING_PRIVATE, examples::DAO] {
         let mut all = vec![];
         paths("", &value(example), &mut all);
         assert!(all.len() > 80);
@@ -90,7 +90,10 @@ fn every_member_is_needed() {
             // formats only JSON pages are read.
             let hint = path.contains("/properties/") && path.ends_with("/description");
             let words = path.ends_with("/verdict/enum");
-            let optional = hint || words || path.ends_with("/unit") || path.ends_with("/formats");
+            // Without its salt the private example is an open one.
+            let open = path == "/private";
+            let optional =
+                hint || words || open || path.ends_with("/unit") || path.ends_with("/formats");
             assert_eq!(parse(&aid).is_ok(), optional, "{path}");
         }
     }
@@ -198,19 +201,26 @@ fn a_page_tool_may_reach_further() {
     }
 }
 
-/// The page tool holds the cap on all results, those of the compute tools included.
+/// The page tool holds the cap on all results, those of the other tools included.
 #[test]
-fn a_compute_tool_needs_the_page_tools_cap() {
-    let mut aid = value(examples::TRADING);
+fn other_tools_need_the_page_tools_cap() {
     let without = |aid: &mut Value, does: &str| {
         let tools = aid["tools"].as_array_mut().unwrap();
         tools.retain(|tool| tool["does"] != does);
     };
+    let refused = |aid: &Value| {
+        let error = parse(aid).unwrap_err().to_string();
+        assert!(error.contains("allResultsBytes"), "{error}");
+    };
+    let mut aid = value(examples::TRADING);
     without(&mut aid, "web.fetch");
-    let error = parse(&aid).unwrap_err().to_string();
-    assert!(error.contains("allResultsBytes"), "{error}");
+    refused(&aid);
     without(&mut aid, "compute");
     parse(&aid).unwrap();
+    let mut aid = value(examples::TRADING_PRIVATE);
+    without(&mut aid, "web.fetch");
+    without(&mut aid, "compute");
+    refused(&aid);
 }
 
 /// The trading agent as a secret of its owner, with a notebook in place of the note.
@@ -507,7 +517,7 @@ fn an_account_names_one_of_several_models() {
 /// The model is told what the AID says, word for word.
 #[test]
 fn definitions_are_sent_as_they_stand() {
-    for example in [examples::TRADING, examples::DAO] {
+    for example in [examples::TRADING, examples::TRADING_PRIVATE, examples::DAO] {
         let raw = value(example);
         let tools = raw["tools"].as_array().unwrap().iter();
         let want = tools.filter_map(|tool| {
@@ -560,7 +570,7 @@ fn the_schema_explains_the_examples() {
         assert!(!schema.contains(old), "{old}");
     }
     let schema = value(schema);
-    for example in [examples::TRADING, examples::DAO] {
+    for example in [examples::TRADING, examples::TRADING_PRIVATE, examples::DAO] {
         fits(&schema, &value(example)).unwrap();
     }
     let mut aid = value(examples::DAO);

@@ -1,4 +1,4 @@
-//! The reads of a slot (guard `docs/TRACE.md` section 4), and the plan hash
+//! The reads of a slot (guard `docs/PROOF.md`, section 4), and the plan hash
 //! that `TraceVerifier.configure` pins.
 
 use super::format::{render_block, Format};

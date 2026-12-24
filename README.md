@@ -4,7 +4,7 @@ A person who runs an AI agent for you can change what it says. This repository m
 what, without trusting the computer that ran the agent. It implements the paper
 [VET Your Agent: Towards Host-Independent Autonomy via Verifiable Execution Traces](https://arxiv.org/abs/2512.15892).
 
-> Research prototype, not audited. The proof shows what a model's API sent, not that the answer is right.
+> Research prototype, not audited by an outside firm. The proof shows what a model's API sent, not that the answer is right.
 
 ## How it works
 
@@ -25,7 +25,7 @@ You need [Rust](https://rustup.rs/) and an API key for Anthropic, OpenAI (throug
 On Linux, also install a C compiler, `pkg-config` and the OpenSSL headers (`apt install build-essential pkg-config libssl-dev`).
 
 ```bash
-git clone -b claude/integration https://github.com/ElusAegis/vet-your-agent.git && cd vet-your-agent
+git clone https://github.com/ElusAegis/vet-your-agent.git && cd vet-your-agent
 cp .env.example .env                                        # then put your key into it
 cargo run --release --bin ai-passport -- prove              # chat, then type "exit"
 cargo run --release --bin ai-passport -- verify proofs/<file>.json

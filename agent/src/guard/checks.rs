@@ -5,6 +5,7 @@ use super::context::GuardContext;
 use super::fetch::HOLD_ROOM;
 use super::model_call::model_config;
 use super::native;
+use super::notebook;
 use crate::settings::Settings;
 use ai_passport::commit::hold;
 use ai_passport::{ChatMessage, NotaryMode, BYTES_PER_TOKEN, MAX_BYTES_PER_TOKEN};
@@ -62,12 +63,15 @@ pub struct Sizes {
 /// Whether the connections that an AID allows fit what the notary takes. The
 /// slot checks its own bytes again, but by then the host is drawn and has a
 /// stake at risk, so `--print-plan` checks before it joins. The first request
-/// is built as in a slot, with the longest text that each reading, the note and
-/// the slot's own numbers can have.
+/// is built as in a slot, with the longest text that each reading, the note, the
+/// notebook and the slot's own numbers can have.
 pub fn check_sizes(aid: &Aid, s: &Settings) -> Result<Sizes> {
     let plan = &aid.plan;
     let user = format!("{}\n\n{}", GuardContext::longest().line(), plan.longest());
-    let user = native::neutral(&user, &aid.tools.readings)?;
+    let mut user = native::neutral(&user, &aid.tools.readings)?;
+    if let Some(tools) = &aid.tools.notebook {
+        user.push_str(&notebook::longest_block(tools.bytes));
+    }
     let key = "k".repeat(guard_aid::API_KEY_BYTES as usize);
     let messages = [ChatMessage::user(user)];
     let (_, first) = model_config(
@@ -130,7 +134,7 @@ mod tests {
     use crate::cli::AgentArgs;
     use crate::config::AgentConfig;
     use crate::guard::eth::hex0x;
-    use guard_aid::examples::{DAO, TRADING};
+    use guard_aid::examples::{DAO, TRADING, TRADING_PRIVATE};
     use serde_json::{json, Value};
 
     fn settings(args: AgentArgs, toml: &str) -> Settings {
@@ -218,6 +222,19 @@ mod tests {
         assert!(check("/agent/models/0/max_tokens", json!(fits + 1)).is_err());
         // The trader's compute tool returns a value in one step, so its results count in full.
         assert!(!aid(TRADING, &[]).tools.local.is_empty());
+    }
+
+    /// The first request of a later run holds the whole notebook, at up to six bytes for each of its own.
+    #[test]
+    fn the_longest_notebook_counts() {
+        let s = settings(AgentArgs::default(), "[notary]\nmode = \"remote\"\n");
+        let sizes = |bytes: u32| {
+            let bytes = [("/tools/1/limits/bytes", json!(bytes))];
+            check_sizes(&aid(TRADING_PRIVATE, &bytes), &s)
+        };
+        let request = |bytes| sizes(bytes).unwrap().request;
+        assert_eq!(request(1024) - request(1000), 6 * 24);
+        assert!(sizes(8192).is_err());
     }
 
     #[test]

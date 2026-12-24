@@ -6,6 +6,7 @@ use super::end_tool::Decision;
 use super::eth::hex0x;
 use super::manifest;
 use super::native::{self, Reply};
+use super::notebook::{self, Notebook};
 use super::run_file::NO_DECISION;
 use super::step::{trace_root, LOOP_VERSION};
 use super::trace::chain::AccountView;
@@ -32,8 +33,10 @@ pub(super) struct Slot<'a> {
     pub trace: PreparedTrace,
     /// The trace bundle of the reads.
     bundle: Value,
-    /// The first message.
+    /// The first message up to the notebook. An address that only the notebook
+    /// shows is none that `linksFrom` allows.
     pub user: String,
+    pub notebook: Option<Notebook>,
     pub portfolio: PortfolioState,
 }
 
@@ -60,6 +63,7 @@ impl Run<'_> {
         slot.start_run_file();
         let turns = slot.run_loop().await?;
         let outcome = slot.decide(&turns);
+        slot.keep_notebook(&turns, &outcome)?;
         slot.write_bundle(&turns, &outcome)?;
         slot.finish(turns, &outcome)
     }
@@ -103,7 +107,15 @@ impl Run<'_> {
             .await
             .with_context(|| format!("trace for slot {slot}"))?;
         self.check_time_to_prove(slot, prepared.zk_slot, &window)?;
-        let bundle = prepared.bundle(&inputs);
+        let notebook = self.notebook(&inputs.view).await?;
+        let mut bundle = prepared.bundle(&inputs);
+        if let Some(notebook) = &notebook {
+            bundle["notebook"] = notebook.bundle();
+        }
+        // The bundle, the replies and the sessions hold the notebook or the prompt.
+        if self.aid.keeps_secrets() {
+            notebook::private_dir(&dir)?;
+        }
         let path = trace::write_bundle(&dir, &bundle)?;
         info!(
             "  trace head {} ({} reads), bundle {}",
@@ -126,9 +138,31 @@ impl Run<'_> {
             ctx,
             trace: prepared,
             user: native::neutral(&user, &self.aid.tools.readings)?,
+            notebook,
             bundle,
             portfolio,
         })
+    }
+
+    /// The notebook that the chain has at the block of `view`, if the AID gives the agent one.
+    async fn notebook(&self, view: &AccountView<'_>) -> Result<Option<Notebook>> {
+        let root = view.notebook_root(&self.verifier).await?;
+        let Some(tools) = &self.aid.tools.notebook else {
+            ensure!(
+                root.is_none_or(|root| root == [0; 32]),
+                "the account has a notebook and the AID gives the agent none, so no run can be proven: the \
+                 account has to call resetNotebook() on its verifier"
+            );
+            return Ok(None);
+        };
+        let root = root.context("the AID has a notebook, but the account's verifier keeps none")?;
+        let notebook = self.notebooks.open(&view.account, &root, tools.bytes)?;
+        info!(
+            "  notebook of {} bytes, root {}",
+            notebook.text.len(),
+            hex0x(&root)
+        );
+        Ok(Some(notebook))
     }
 
     /// The block and the times that the chain names, which must be the duty's.
@@ -170,12 +204,37 @@ impl Run<'_> {
 }
 
 impl Slot<'_> {
+    /// The first message, with the notebook at its end.
+    pub fn first_message(&self) -> String {
+        let notebook = self.notebook.as_ref();
+        let block = notebook.map_or_else(String::new, |n| notebook::block(&n.text));
+        format!("{}{block}", self.user)
+    }
+
+    /// The notebook that the run leaves; a void run leaves it as it was.
+    fn new_notebook<'a>(&'a self, turns: &'a Turns, outcome: &Outcome) -> Option<&'a str> {
+        let old = self.notebook.as_ref()?;
+        let new = turns.notebook.as_ref();
+        Some(
+            new.filter(|_| outcome.decision.is_some())
+                .unwrap_or(&old.text),
+        )
+    }
+
+    /// The notebook's roots before and after the run.
+    pub fn notebook_roots(&self, turns: &Turns, outcome: &Outcome) -> Option<([u8; 32], [u8; 32])> {
+        let text = self.new_notebook(turns, outcome)?;
+        Some(self.notebook.as_ref()?.roots(text))
+    }
+
     fn start_run_file(&self) {
         // An old note can still be in the request when the limit is 0.
         let keeps_note = self.trace.max_memory_bytes > 0;
         let note = &self.trace.memory;
-        self.run
-            .start_run_file(&self.duty, &self.dir, &self.user, note, keeps_note);
+        let notebook = self.notebook.as_ref().map(|n| &*n.text);
+        self.run.start_run_file(
+            &self.duty, &self.dir, &self.user, notebook, note, keeps_note,
+        );
     }
 
     /// What the last reply decides. A whole reply without a valid decision is
@@ -210,6 +269,19 @@ impl Slot<'_> {
             trace,
             root,
         }
+    }
+
+    /// Keeps the notebook that the run leaves. A proof needs the bundle, which is written later, so no
+    /// proof can land whose notebook is lost. A notebook too many does no harm.
+    fn keep_notebook(&self, turns: &Turns, outcome: &Outcome) -> Result<()> {
+        let text = self.new_notebook(turns, outcome);
+        if let (Some(notebook), Some(text)) = (&self.notebook, text) {
+            let account = &self.run.identity.account;
+            if let Some(file) = self.run.notebooks.save(account, notebook, text)? {
+                info!("  notebook for the next slot: {}", file.display());
+            }
+        }
+        Ok(())
     }
 
     /// The bundle of the reads, with the loop.
