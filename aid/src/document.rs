@@ -19,10 +19,6 @@ pub struct Document {
     pub agent: Agent,
     pub tools: Vec<Tool>,
     pub run: Run,
-    pub commit: Commit,
-    pub time: Time,
-    /// Public keys in their compressed form.
-    pub notaries: Vec<Key>,
     /// Only in an AID that its owner keeps.
     pub private: Option<Private>,
 }
@@ -38,9 +34,6 @@ struct Form {
     agent: Agent,
     tools: Vec<Value>,
     run: Run,
-    commit: Commit,
-    time: Time,
-    notaries: Vec<Key>,
     #[serde(default, deserialize_with = "present")]
     private: Option<Private>,
 }
@@ -61,7 +54,7 @@ pub struct Agent {
     /// The models that may run this agent. An account fixes one of them.
     pub models: Vec<Model>,
     pub system_prompt: String,
-    pub proof: Notary,
+    pub proof: NotaryProof,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -114,25 +107,85 @@ pub enum ToolChoiceType {
     Auto,
 }
 
-/// A notary signs the connection.
+/// A notary signs each connection, and the provider commits to it on the chain before it can see the answer. Without
+/// that it could try again and pick the answer that it likes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotaryProof {
+    #[serde(rename = "type")]
+    _kind: Notary,
+    /// Public keys in their compressed form.
+    pub notaries: Vec<Key>,
+    pub commit: Commit,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Notary {
+enum Notary {
     Notary,
+}
+
+/// The commitment to one connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Commit {
+    pub with: Random,
+    /// The time since the commitment before. For the first one of a run it is [`Run::first_commit_secs`].
+    pub within_secs: std::num::NonZeroU32,
+}
+
+/// Where the random number that follows a commitment comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Random {
+    /// The beacon root of the block after it.
+    Ethereum,
+    /// The hash of that block, where a chain has no beacon roots.
+    EthereumBlockhash,
+    /// The public service drand.
+    Drand,
 }
 
 /// The contract reads the value again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Reread {
-    Reread,
+#[serde(deny_unknown_fields)]
+pub struct ReadProof {
+    #[serde(rename = "type")]
+    _kind: OnchainRead,
 }
 
-/// The contract holds a salted hash, and the proof shows how the old one leads to the new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Root {
-    Root,
+#[serde(rename_all = "kebab-case")]
+enum OnchainRead {
+    OnchainRead,
+}
+
+/// The contract compares the text with the hash that it stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoteProof {
+    #[serde(rename = "type")]
+    _kind: OnchainHash,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum OnchainHash {
+    OnchainHash,
+}
+
+/// The contract holds a salted hash, and the proof program shows how the old one leads to the new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotebookProof {
+    #[serde(rename = "type")]
+    _kind: ZkProgram,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ZkProgram {
+    ZkProgram,
 }
 
 /// One tool, by what it does.
@@ -162,7 +215,7 @@ pub struct Read {
     pub name: String,
     pub call: ReadCall,
     pub shows: Vec<Shown>,
-    pub proof: Reread,
+    pub proof: ReadProof,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -203,7 +256,7 @@ pub struct Shown {
 pub struct Note {
     pub name: String,
     pub limits: NoteLimits,
-    pub proof: Reread,
+    pub proof: NoteProof,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -217,7 +270,7 @@ pub struct NoteLimits {
 pub struct Notebook {
     pub name: String,
     pub limits: NoteLimits,
-    pub proof: Root,
+    pub proof: NotebookProof,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -234,7 +287,7 @@ pub struct Fetch {
     pub definition: Definition,
     pub user_agent: String,
     pub limits: FetchLimits,
-    pub proof: Notary,
+    pub proof: NotaryProof,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -295,10 +348,10 @@ pub struct Compute {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComputeCall {
-    /// Not with [`ComputeProof::Inside`], which calls no contract.
+    /// Not with [`ComputeProof::Program`], which calls no contract.
     #[serde(default, deserialize_with = "present")]
     pub target: Option<Address>,
-    /// Not with [`ComputeProof::Zk`]: a circuit has no signature.
+    /// Not with [`ComputeProof::Circuit`]: a circuit has no signature.
     #[serde(default, deserialize_with = "present")]
     pub function: Option<String>,
     /// The names of the definition's arguments, in the order of the function's.
@@ -306,14 +359,44 @@ pub struct ComputeCall {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "ComputeForm")]
 pub enum ComputeProof {
     /// The contract runs the call again.
-    Rerun,
+    Onchain,
     /// The contract checks a proof for this circuit with the verifier at the call's target.
-    Zk(String),
+    Circuit(String),
     /// The proof program computes it itself, so the arguments stay off chain.
-    Inside,
+    Program,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComputeForm {
+    #[serde(rename = "type")]
+    kind: ComputeKind,
+    #[serde(default, deserialize_with = "present")]
+    circuit: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ComputeKind {
+    OnchainCompute,
+    ZkCircuit,
+    ZkProgram,
+}
+
+impl TryFrom<ComputeForm> for ComputeProof {
+    type Error = &'static str;
+
+    fn try_from(form: ComputeForm) -> Result<Self, Self::Error> {
+        match (form.kind, form.circuit) {
+            (ComputeKind::OnchainCompute, None) => Ok(Self::Onchain),
+            (ComputeKind::ZkProgram, None) => Ok(Self::Program),
+            (ComputeKind::ZkCircuit, Some(circuit)) => Ok(Self::Circuit(circuit)),
+            _ => Err("\"circuit\" goes with the type \"zk-circuit\", and only with it"),
+        }
+    }
 }
 
 /// Ends the run. Either `choices` or `call` is there.
@@ -415,7 +498,7 @@ pub enum ArgumentType {
     Integer,
 }
 
-/// Where a run starts, and how long it may get.
+/// What holds for the run as a whole. If a run misses a time limit, it has no answer.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Run {
@@ -423,40 +506,9 @@ pub struct Run {
     pub start_from: String,
     /// Replies and pages together.
     pub max_steps: u8,
-}
-
-/// What the provider announces before it can see an answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Commit {
-    pub every: Every,
-    pub with: Random,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Every {
-    Step,
-}
-
-/// Where the random number that follows an announcement comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Random {
-    /// The beacon root of the block after it.
-    Ethereum,
-    /// The hash of that block, where a chain has no beacon roots.
-    EthereumBlockhash,
-    /// The public service drand.
-    Drand,
-}
-
-/// The time limits. A run that misses one has no answer.
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Time {
+    /// From the start of the run to its first commitment.
     pub first_commit_secs: std::num::NonZeroU32,
-    pub next_commit_secs: std::num::NonZeroU32,
+    /// From the start of the run to its proven outcome.
     pub deadline_secs: std::num::NonZeroU64,
 }
 
@@ -579,11 +631,14 @@ impl Document {
                 .map(|(i, tool)| Tool::read(tool, &format!("tools[{i}]")))
                 .collect::<Result<_, _>>()?,
             run: form.run,
-            commit: form.commit,
-            time: form.time,
-            notaries: form.notaries,
             private: form.private,
         })
+    }
+
+    /// The notaries of the run and its commitments. The proof program knows one list and one rule for a run, so in a
+    /// checked document the model and every tool have the same.
+    pub const fn notary_proof(&self) -> &NotaryProof {
+        &self.agent.proof
     }
 
     /// The tool that ends the run.

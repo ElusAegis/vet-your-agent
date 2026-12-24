@@ -12,7 +12,7 @@ const DRAND_PATIENCE: Duration = Duration::from_secs(30);
 /// A round further after the slot is one of another chain than the contract's.
 const MAX_ROUND_DELAY: u64 = 60;
 
-/// `Random` of the contracts, and `commitment.random` of an AID.
+/// `Random` of the contracts, and `commit.with` of an AID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Random {

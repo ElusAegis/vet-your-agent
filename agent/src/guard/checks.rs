@@ -149,7 +149,9 @@ mod tests {
     #[test]
     fn refuses_the_test_notary_unless_insecure() {
         let own = aid(TRADING, &[]);
-        let test = aid(TRADING, &[("/notaries", json!([TEST_NOTARY_PUBKEY]))]);
+        let key = json!([TEST_NOTARY_PUBKEY]);
+        let proofs = ["/agent/proof/notaries", "/tools/2/proof/notaries"];
+        let test = aid(TRADING, &proofs.map(|path| (path, key.clone())));
         let remote = "[notary]\nmode = \"remote\"\n";
         let check = |insecure_test_notary, toml, aid| {
             let args = AgentArgs {

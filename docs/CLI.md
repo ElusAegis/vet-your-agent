@@ -108,7 +108,7 @@ attestations with it, so use it only for local tests. The in-process
 |------|-----|---------|-------------|
 | `--max-streams` | `NOTARY_MAX_STREAMS` | `3072` | Live streams per session (512 to 4096); one more ends the session |
 | `--max-sent`, `--max-recv` | `NOTARY_MAX_SENT`, `NOTARY_MAX_RECV` | `65536` | Bytes per session. At least the `[notary] max_sent_kib` and `max_recv_kib` of the agents you serve |
-| `--setup-timeout-secs` | `NOTARY_SETUP_TIMEOUT_SECS` | `90` | Longest time from the connection to the end of the MPC set-up. A set-up that takes longer than the AID's `time.nextCommitSecs` is of no use |
+| `--setup-timeout-secs` | `NOTARY_SETUP_TIMEOUT_SECS` | `90` | Longest time from the connection to the end of the MPC set-up. A set-up that takes longer than the AID's `commit.withinSecs` is of no use |
 | `--session-timeout-secs` | `NOTARY_SESSION_TIMEOUT_SECS` | `300` | Longest session: set-up, wait for the commitment, reply and proof. An agent that is cut off here may lose its stake. An interactive `tls-single` chat is one session, so give it more |
 | `--max-connections` | `NOTARY_MAX_CONNECTIONS` | `8` | Sessions at once; one more is closed |
 | `--max-connections-per-ip` | `NOTARY_MAX_CONNECTIONS_PER_IP` | `4` | Sessions at once from one IPv4 address or one IPv6 /64 |
@@ -116,6 +116,7 @@ attestations with it, so use it only for local tests. The in-process
 **Before you raise `--max-connections`**, measure the memory of the process during one session at the largest sizes you
 allow. A hostile peer can make a session hold another 256 KiB for each of `--max-streams`, 768 MiB by default. The sum of
 both, times `--max-connections`, must fit in RAM, because a notary that runs out of memory ends every session.
+As a guide: in GUARD's DAO demo, 3 agents at once took 3.7 GB at the peak (cloud x86, 24 December 2026).
 A public notary also needs a list of who may connect (a firewall or a VPN): a few machines can take all places.
 
 `notary --help` lists every flag.

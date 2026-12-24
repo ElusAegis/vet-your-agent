@@ -127,9 +127,8 @@ configure() { # NAME BUY-WORD MAX-STEPS -> NAME.aid.json, NAME.toml
       | tool("decide").definition.input_schema.properties.action.enum = [$word, "hold"]
       | tool("decide").choices |= {($word): (.buy | .target = $dex), hold: null}
       | .run.maxSteps = $steps
-      | .commit.with = $with
-      | .time = {firstCommitSecs: 180, nextCommitSecs: 180, deadlineSecs: $window}
-      | .notaries = [$notary]' "$REPO/aid/examples/trading.json" > "$1.aid.json"
+      | (.agent.proof, tool("read_page").proof) |= (.notaries = [$notary] | .commit = {with: $with, withinSecs: 180})
+      | .run += {firstCommitSecs: 180, deadlineSecs: $window}' "$REPO/aid/examples/trading.json" > "$1.aid.json"
   cat > "$1.toml" <<TOML
 mode = "guard"
 rounds = 1
