@@ -119,6 +119,7 @@ pub(crate) fn exact_send(
 ) -> Result<()> {
     if config.native.is_some() {
         let len = ai_passport::request_len(config, messages, commit)?;
+        info!("  model request {len} bytes, the session's send capacity");
         config.send_bytes = Some(len);
     }
     Ok(())
