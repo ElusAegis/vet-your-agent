@@ -13,26 +13,29 @@ and the pages.
 |---|---|
 | An AID | who the agent is, with its prompt, and what it may do: [`aid/`](../aid) explains the format and has two examples, [`trading.json`](../aid/examples/trading.json) and [`dao.json`](../aid/examples/dao.json) |
 | An account that pins them | made with GUARD's contracts |
-| A notary | [`stock-notary/`](../stock-notary) runs TLSNotary's released code. Somebody other than the agent's operator must run it, or the proof says nothing |
+| A notary | [`notary/`](../notary) runs TLSNotary's released code. Somebody other than the agent's operator must run it, or the proof says nothing |
 | The operator's key | signs the commitments and pays their gas. Use it for nothing else, and for one running agent only: another transaction could take a commitment's place |
-| An Ethereum node | with a beacon node if possible. Without one each step waits for one more block |
+| An Ethereum node | its JSON-RPC address |
 | An API key | of 108 characters, as Anthropic gives out today. The proof hides the key and shows its length |
 
 ## Run
 
 ```bash
 cargo build --release
-(cd stock-notary && cargo build --release)          # a workspace of its own
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp256k1 -out notary.key
-stock-notary/target/release/stock-notary --listen 127.0.0.1:7048 --signing-key notary.key
+target/release/notary --listen 127.0.0.1 --port 7048 --signing-key notary.key
 
 MODEL_API_KEY=... target/release/agent --config agent.toml --print-plan        # check first, runs nothing
+MODEL_API_KEY=... target/release/agent --config agent.toml --check-link        # is the link to the notary fast enough?
 GUARD_HOST_KEY=0x... MODEL_API_KEY=... target/release/agent --config agent.toml
 ```
 
 `--print-plan` prints the hashes that the account must hold. It refuses an AID whose requests or pages may be too large for
-the notary, or works only with a key of another length than yours. `--check-link` measures whether your connection to the
-notary is fast enough for the largest request of the AID. Run both before you put down a deposit.
+the notary, or a key of another length than the proof hides. `--check-link` sets up three connections of the largest size that the
+AID allows, sends nothing on them, and says whether your link is fast enough for a step. Run both before you put down a deposit.
+
+A run holds one connection to the notary at a time. The notary's limits (sizes, time for the set-up, connections at once) are in
+[CLI.md](CLI.md#notary-server).
 
 Copy [`agent.example.toml`](../agent/agent.example.toml) to `agent.toml` and change these settings:
 
@@ -46,7 +49,6 @@ port = 7048
 signature = "secp256k1eth"
 
 [guard]
-sessions = "committed"
 aid = "aid.json"
 account = "0x..."
 rpc_url = "http://127.0.0.1:8545"
@@ -76,17 +78,18 @@ For each model call and each page, the agent
 3. sends `commit(account, step, c, T)` to the `SessionLog` with the operator's
    key. It counts only in the block with timestamp `T`;
 4. waits for the random value. `drand`: the round that the `Committed` event
-   names, with its signature checked. Else the value of the block after the
-   commitment's, `settle_secs` into that block's slot. If the block came later
-   than that, one more block must build on it. Both blocks are read again right
-   before the request leaves;
+   names, with its signature checked. `blockhash`: the hash of the block after
+   the commitment's. `beacon`: the root that the `SessionLog` reads from the
+   second block after it. The request leaves `settle_secs` into the slot of that
+   first or second block. If the block came later than that, one more block must
+   build on it. All blocks are read again right before the request leaves;
 5. sends the request with V where such requests hold random text anyway: in
    `metadata.user_id` of a model call, or in a last query parameter `_=V` of a
    fetch.
 
 If the block at `T` lacks the commitment, that is a miss: the connection is
 dropped and the step starts over with a new one, as long as the AID's windows
-allow it and the duty's deadline leaves 60 s and `zk_proving_secs`. The same
+allow it and the duty's deadline leaves 72 s and `zk_proving_secs`. The same
 goes for a commitment whose block is replaced before the request leaves. The
 request was not sent, so this is safe.
 Once a commitment is on chain, its step is never tried on another connection:

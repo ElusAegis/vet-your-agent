@@ -1,6 +1,5 @@
 # Build artifacts
 /target/
-/stock-notary/target/
 
 # Environment files (contain secrets)
 .env

@@ -1,14 +1,13 @@
+pub mod attestation_hash;
 pub mod commit;
 pub mod connection;
 pub mod disclosure;
 mod handshake;
 pub mod notarise;
 pub mod notary;
-pub mod onchain;
-pub mod replay;
 pub mod roots;
 pub mod save_proof;
-pub mod session_label;
+mod server_key;
 pub mod setup;
 
 use futures::{AsyncRead, AsyncWrite};

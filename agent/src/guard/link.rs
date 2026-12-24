@@ -5,13 +5,14 @@
 //! for the random value (guard `docs/SESSIONS.md`, section 4). A step that is
 //! late costs the stake, so a provider measures this before it joins.
 
-use super::{committed, fetchloop, load_aid, sizes};
+use super::fetch::HOLD_ROOM;
+use super::{committed, load_agent};
 use crate::settings::Settings;
 use ai_passport::commit::hold;
 use ai_passport::commit::random::Random;
 use ai_passport::commit::session::SlotClock;
 use ai_passport::setup::measure_setup;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 
 /// Set-ups measured. The slowest one counts.
 const SAMPLES: u32 = 3;
@@ -45,20 +46,12 @@ fn left(room: u64, set_up: f64, clock: &SlotClock) -> (f64, f64) {
 /// Sets up connections with the notary and the model's server for the largest
 /// request that the AID allows, and compares the time with the AID's limit.
 pub async fn check(s: &Settings) -> Result<()> {
-    let (aid, _) = load_aid(s).await?;
-    let session = aid
-        .doc
-        .session
-        .as_ref()
-        .context("only an AID with committed sessions has a time limit for each step")?;
-    let largest = sizes(&aid.doc, &session.system_prompt, s)?.context("the AID has no steps")?;
-
-    let rules = &session.commitment;
-    let step_secs = u64::from(rules.step_secs);
+    let (aid, largest) = load_agent(s)?;
+    let step_secs = u64::from(aid.commitment.step_secs);
     let clock = committed::clock(s)?;
-    let room = room(rules.random, step_secs, &clock);
+    let room = room(aid.commitment.random, step_secs, &clock);
     let mut notary = s.notary.clone();
-    notary.max_total_sent = largest.request + fetchloop::HOLD_ROOM;
+    notary.max_total_sent = largest.request + HOLD_ROOM;
     notary.max_total_recv = largest.reply + hold::MAX_REPLY;
     (notary.max_decrypted_online, notary.defer_decryption) = (0, true); // as for each step
     println!(
@@ -92,8 +85,8 @@ pub async fn check(s: &Settings) -> Result<()> {
     println!(
         "With half as much again for a slower moment, a step of {step_secs} s leaves {once:.0} s for the model's reply \
          or a page. The AID allows replies of {} tokens, which fit from {:.0} tokens per second.",
-        aid.doc.model.max_tokens,
-        f64::from(aid.doc.model.max_tokens) / once
+        aid.model.max_tokens,
+        f64::from(aid.model.max_tokens) / once
     );
     if again < REPLY_SECS {
         println!(

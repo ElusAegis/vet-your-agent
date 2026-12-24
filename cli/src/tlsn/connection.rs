@@ -6,7 +6,7 @@
 //! driver, so a lost connection ends the step.
 
 use super::NotaryIo;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use futures::AsyncReadExt;
 use std::future::Future;
 use std::time::Duration;
@@ -17,6 +17,11 @@ use tokio::task::{JoinError, JoinHandle};
 /// initial window of one stream (256 KiB).
 pub const MAX_STREAMS_LIMIT: usize = 4096;
 
+/// The most bytes that a peer may send after the session: a request for an
+/// attestation, or the attestation. Both grow with the transcript and stay far
+/// below this.
+const MAX_MESSAGE: u64 = 16 << 20;
+
 /// How long a failed step waits for the driver, to report a lost connection.
 const DRIVER_GRACE: Duration = Duration::from_millis(50);
 
@@ -26,6 +31,18 @@ pub fn session_config(max_streams: usize) -> Result<SessionConfig> {
         .max_num_streams(max_streams)
         .build()
         .with_context(|| format!("invalid stream limit {max_streams}"))
+}
+
+/// Reads what the peer still sends into `message`, up to the end of the
+/// stream. A longer message than [`MAX_MESSAGE`] is an error.
+pub async fn read_message<S: NotaryIo>(io: &mut S, message: &mut Vec<u8>) -> Result<()> {
+    let room = MAX_MESSAGE.saturating_sub(message.len() as u64);
+    io.take(room + 1).read_to_end(message).await?;
+    ensure!(
+        message.len() as u64 <= MAX_MESSAGE,
+        "a message of more than {MAX_MESSAGE} bytes"
+    );
+    Ok(())
 }
 
 /// One side's session driver. Dropping it closes the connection.
@@ -75,7 +92,7 @@ impl<S: NotaryIo> PeerConnection<S> {
         tokio::select! {
             biased;
             out = &mut step => return out,
-            read = io.read_to_end(&mut self.received) => {
+            read = read_message(io, &mut self.received) => {
                 read.with_context(|| format!("lost the connection to the {}", self.peer))?;
             }
         }
@@ -120,5 +137,26 @@ impl<S: NotaryIo> PeerConnection<S> {
                 _ => step,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    #[tokio::test]
+    async fn a_message_has_a_largest_size() {
+        for (extra, fits) in [(0, true), (1, false)] {
+            let (mut peer, io) = tokio::io::duplex(1 << 16);
+            let sent = vec![7; MAX_MESSAGE as usize + extra];
+            let peer = tokio::spawn(async move {
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut peer, &sent).await;
+            });
+            let mut message = Vec::new();
+            let read = read_message(&mut io.compat(), &mut message).await;
+            assert_eq!(read.is_ok(), fits, "{read:?}");
+            peer.await.unwrap();
+        }
     }
 }

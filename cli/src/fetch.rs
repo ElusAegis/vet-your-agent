@@ -31,16 +31,15 @@
 //! result too large) are results with `ok = false` and a fixed error text.
 
 use crate::config::notary::NotaryConfig;
+use crate::tlsn::attestation_hash::attestation_hash;
 use crate::tlsn::commit::{hold, insert_parameter, VALUE_LEN};
 use crate::tlsn::disclosure::partition;
 use crate::tlsn::notarise::notarise_session_ranges;
 use crate::tlsn::save_proof::{save_full, save_ranges};
-use crate::tlsn::session_label::attestation_hash;
 use crate::tlsn::setup::setup_tls_via;
 use anyhow::{bail, Context, Result};
 use futures::{AsyncReadExt, AsyncWriteExt};
 use serde_json::value::RawValue;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -158,31 +157,7 @@ pub enum Extractor {
 }
 
 impl Extractor {
-    /// `{"json": "/a/b"}` or `{"text": [from, to]}`.
-    pub fn from_value(v: &Value) -> Result<Self> {
-        let o = v.as_object().context("extract must be an object")?;
-        anyhow::ensure!(o.len() == 1, "extract must have exactly one key");
-        if let Some(p) = o.get("json") {
-            let p = p.as_str().context("extract.json must be a string")?;
-            anyhow::ensure!(
-                p.is_empty() || p.starts_with('/'),
-                "a JSON pointer starts with /"
-            );
-            return Ok(Self::Json(p.to_string()));
-        }
-        if let Some(r) = o.get("text") {
-            let r = r.as_array().filter(|a| a.len() == 2);
-            let n = |i: usize| -> Option<usize> { r?.get(i)?.as_u64().map(|x| x as usize) };
-            let (Some(from), Some(to)) = (n(0), n(1)) else {
-                bail!("extract.text must be [from, to]");
-            };
-            anyhow::ensure!(from <= to, "extract.text: from > to");
-            return Ok(Self::Text { from, to });
-        }
-        bail!("extract must be {{\"json\": ..}} or {{\"text\": [from, to]}}")
-    }
-
-    /// `"json"` or `"text"` (the AID's `fetch.extract` names).
+    /// `"json"` or `"text"`, the names of an AID's `limits.formats`.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Json(_) => "json",
@@ -488,7 +463,7 @@ pub struct FetchOutcome {
     /// The whole response (only `extracted.recv_ranges` are disclosed).
     pub response_len: usize,
     pub extracted: Extracted,
-    /// `keccak256(BCS(header))` of the attestation (next `prevAttestation`).
+    /// `keccak256(BCS(header))` of the attestation.
     pub attestation_hash: [u8; 32],
     /// MPC-TLS + notarisation wall time, ms.
     pub session_ms: u64,
@@ -533,8 +508,7 @@ pub fn check_complete(recv: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Run one notarised GET of `url` under `nc` (with a GUARD step label in
-/// `nc.guard_session`, if any): the request capacity is the request's size,
+/// Run one notarised GET of `url` under `nc`: the request capacity is the request's size,
 /// the response capacity `nc.max_total_recv` (a larger response fails the
 /// session), both without the hold exchange of a committed session. The
 /// commitments partition the request and the whole response. Writes the
@@ -702,7 +676,7 @@ mod tests {
         }
     }
 
-    /// Audit B7: answers that a strict HTTP parser refuses are results here
+    /// Answers that a strict HTTP parser refuses are results here
     /// (`extract`), and with full disclosure only an incomplete one is refused.
     #[test]
     fn ordinary_answers_are_results() {
@@ -950,25 +924,5 @@ mod tests {
             compact_json(" { \"a b\" : [ 1 , \"x\\\" y\" ] } "),
             "{\"a b\":[1,\"x\\\" y\"]}"
         );
-    }
-
-    #[test]
-    fn extractor_parsing() {
-        assert_eq!(
-            Extractor::from_value(&serde_json::json!({"json": "/a/0"})).unwrap(),
-            Extractor::Json("/a/0".into())
-        );
-        assert_eq!(
-            Extractor::from_value(&serde_json::json!({"text": [1, 5]})).unwrap(),
-            Extractor::Text { from: 1, to: 5 }
-        );
-        for bad in [
-            serde_json::json!({"json": "a"}),
-            serde_json::json!({"text": [5, 1]}),
-            serde_json::json!({"json": "/a", "text": [0, 1]}),
-            serde_json::json!({"xpath": "//a"}),
-        ] {
-            assert!(Extractor::from_value(&bad).is_err(), "{bad}");
-        }
     }
 }

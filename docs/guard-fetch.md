@@ -1,8 +1,7 @@
 # GUARD trace v2 in the agent: proven fetches, multi-step slots, local tools
 
-> **Attester removed (22 Dec 2026).** The GUARD repository's `guard-attester` is gone; its SP1 slot proof
-> (`ZkSlotVerifier`, guard `docs/ZK-SLOT.md`, `scripts/demo-zk.sh`) is the main check. "Attester" below means a
-> Profile A/B validator.
+> **Out of date.** This page describes the code of milestone 1, most of which is gone. For the agent as it is now, read
+> [AGENT.md](AGENT.md).
 
 Trace v2 (normative spec: guard `docs/FETCH.md`) keeps trace v1's prefix (memory, `chain.read`, `oracle`; see
 `guard-trace.md`) and adds a **loop**: the model asks for data, the agent gets it in a provable way, and the

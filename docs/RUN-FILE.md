@@ -26,7 +26,7 @@ One JSON file says what an agent did. The AID says what it **may** do, the run s
 | `request` | What was asked. The notary signed a sealed record of it. | the notary's signature |
 | `reply` | What came back, under the same signature. | the notary's signature |
 | `signed` | The notary signed the record of this step. | the notary's signature |
-| `compute` | An exact calculation. The contract runs it again. | the contract runs it again |
+| `compute` | An exact calculation. The contract runs it again, or the proof if the AID says `zk-program`. | whoever runs it again |
 | `refused` | A call that the agent turned down, with no connection opened. | only the host; the same words come back in the next signed request |
 | `end` | How the run ended. It repeats the last reply in short. | Claude's last signed reply |
 | `proof` | The proof over all steps. | the proof itself; a stand-in proves nothing |
@@ -51,10 +51,10 @@ Ethereum stands behind all of these, and anybody can add them later from the con
 1. **The file proves nothing by itself.** The contract checks the proof, the notary's key and the commitments. A viewer has to say so.
 2. **`standIns` is honest.** The agent names what it can tell by itself, and whoever publishes the run adds the rest. A mock proof, a test page, a local chain or a jumped clock is named there, and a mock proof has `type: "stand-in"`.
 3. **No secrets.** No API key, even if a page or a reply repeats it (the agent writes `[key]` instead), no authorization header, no cookie, no account id of the model's API. A writer leaves headers out completely.
-4. **Private agents.** `aid` and `prompt` may be left out; `aidHash` stays. The Rust agent writes no run file for a private AID, unless `run_file_private = true`: then the file holds all of it, the salt too.
-5. **One AID, several DAOs.** If the AID says `<asker>` in place of the question contract, each run names that contract in `asker`. So runs can be grouped by DAO.
+4. **Private agents.** `aid` and `prompt` may be left out; `aidHash` stays. The Rust agent writes no run file for a private AID, unless `run_file_private = true`: then the file holds the prompt and the texts of the run, but not the AID, because the salt is in it.
+5. **One AID, several DAOs.** If the AID says `<asker>` in place of the question contract, each run names that contract in `asker`. So runs can be grouped by DAO. The Rust agent does not write `asker` yet.
 6. A page's value may be cut. Then `length` gives its full length.
-7. **Answers with numbers.** `word` holds the chosen word, `values` everything else, such as a percentage for each option.
+7. **Answers with numbers.** `word` holds the chosen word, `values` everything else, such as a percentage for each option. If the AID gives no words to choose from, `word` is the name of the end tool.
 8. **Private text needs a choice.** The agent writes its note between runs only with `run_file_private = true`. Otherwise the note reads `[private]`. The prompt of an AID that is not private is public: `aid` holds it, and `prompt` repeats it only with the same setting. Claude's own words and the arguments of a calculation can still give a note away, such as the price that the trading example keeps in it. A new private text, such as a notebook, has to follow the same switch.
 9. **`failed` and `void`** come with an `error`, which a decision never has.
 10. **Texts of web pages** go in without payment addresses and email addresses, and so do Claude's words. Web addresses stay as they are.
