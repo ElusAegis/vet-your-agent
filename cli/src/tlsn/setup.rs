@@ -1,7 +1,8 @@
 use super::commit::hold::AfterHold;
 use super::commit::session::{CommitSession, Committed, Stages};
+use super::commit::Handshake;
 pub use super::connection::PeerConnection;
-use super::handshake::Tap;
+use super::handshake::{Gate, Tap};
 use super::notary::{
     notarize, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
 };
@@ -233,13 +234,31 @@ async fn setup_mpc(
     })
 }
 
-/// Sets up a session with the notary for connections of the size in `nc`,
-/// drops it, and returns how long that took. No server is contacted.
-pub async fn measure_setup(nc: &NotaryConfig) -> Result<Duration> {
+/// What a connection takes before it can be committed to.
+#[derive(Clone, Copy, Debug)]
+pub struct SetupTime {
+    /// The set-up with the notary, which grows with the sizes in `nc`.
+    pub mpc: Duration,
+    /// Connecting to the server and the TLS handshake, together with the notary.
+    pub handshake: Duration,
+}
+
+/// Opens one connection of the size in `nc` to a server, as a committed step
+/// does, sends nothing on it, drops it, and returns how long that took.
+pub async fn measure_setup(nc: &NotaryConfig, domain: &str, port: u16) -> Result<SetupTime> {
     let started = Instant::now();
     let io = connect_notary_io(nc).await?;
-    setup_mpc(nc, io, None).await?;
-    Ok(started.elapsed())
+    let mut mpc = setup_mpc(nc, io, None).await?;
+    let set_up = started.elapsed();
+    let connected = Instant::now();
+    let (_tls, _prover, _gate, _) = mpc
+        .connection
+        .run(open_server(mpc.prover, domain, (domain, port)))
+        .await?;
+    Ok(SetupTime {
+        mpc: set_up,
+        handshake: connected.elapsed(),
+    })
 }
 
 async fn connect_server(address: (&str, u16)) -> Result<Compat<TcpStream>> {
@@ -257,6 +276,33 @@ fn tls_config(domain: &str) -> Result<TlsClientConfig> {
         ))
         .root_store(root_store()?)
         .build()?)
+}
+
+/// A connection after its TLS handshake, with nothing sent on it. Dropping the
+/// prover's task aborts it, and so closes the connection.
+type Opened = (
+    tlsn::prover::TlsConnection,
+    AbortOnDropHandle<tlsn::Result<Prover<state::Committed>>>,
+    Gate,
+    Handshake,
+);
+
+async fn open_server(
+    prover: Prover<state::CommitAccepted<Mpc>>,
+    domain: &str,
+    connect: (&str, u16),
+) -> Result<Opened> {
+    let (tap, handshake, gate) = Tap::new(connect_server(connect).await?);
+    let (tls, prover) = prover
+        .connect(tls_config(domain)?, Box::new(tap) as BoxedNotaryIo)
+        .context("Error connecting Prover to server")?;
+    let mut prover = AbortOnDropHandle::new(tokio::spawn(prover.into_future()));
+    let Ok(handshake) = handshake.await else {
+        // The handshake failed, and the prover knows why.
+        (&mut prover).await??;
+        anyhow::bail!("the connection to the server ended in the TLS handshake");
+    };
+    Ok((tls, prover, gate, handshake?))
 }
 
 /// Opens connections until one is committed to on L1 (see
@@ -281,21 +327,7 @@ async fn setup_committed(
         let target = mpc.connection.run(c.next_target(&tries)).await?;
 
         let connected = Instant::now();
-        let open = async {
-            let (tap, handshake, gate) = Tap::new(connect_server(connect).await?);
-            let (tls, prover) = mpc
-                .prover
-                .connect(tls_config(domain)?, Box::new(tap) as BoxedNotaryIo)
-                .context("Error connecting Prover to server")?;
-            // Aborts the prover, and so closes the connection, if dropped.
-            let mut prover = AbortOnDropHandle::new(tokio::spawn(prover.into_future()));
-            let Ok(handshake) = handshake.await else {
-                // The handshake failed, and the prover knows why.
-                (&mut prover).await??;
-                anyhow::bail!("the connection to the server ended in the TLS handshake");
-            };
-            Ok((tls, prover, gate, handshake?))
-        };
+        let open = open_server(mpc.prover, domain, connect);
         let opened = tokio::time::timeout(target.left(), mpc.connection.run(open)).await;
         let Ok(opened) = opened else {
             misses += 1;

@@ -343,7 +343,7 @@ fn sizes(doc: &aid::AidDoc, system_prompt: &str, s: &Settings) -> Result<Option<
     );
     Ok(Some(Sizes {
         request: worst.max(request),
-        reply,
+        reply: largest,
     }))
 }
 
