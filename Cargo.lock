@@ -77,23 +77,17 @@ dependencies = [
  "clap",
  "dotenvy",
  "hex",
- "http-body-util",
- "hyper",
- "hyper-util",
  "rand 0.9.4",
  "regex",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tiny-keccak",
  "tokio",
- "tokio-rustls",
  "toml",
  "tracing",
  "tracing-subscriber",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
