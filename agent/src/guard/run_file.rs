@@ -56,6 +56,9 @@ impl Run<'_> {
         if let Some(aid) = &self.aid.public {
             header["aid"] = aid.clone();
         }
+        if let Some(asker) = &self.plan.asker {
+            header["asker"] = json!(asker.to_hex());
+        }
         let mut input = input.to_owned();
         if self.private() {
             header["prompt"] = json!(self.aid.system_prompt);
