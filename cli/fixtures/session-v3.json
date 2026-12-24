@@ -1,7 +1,7 @@
 {
   "account": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
   "chainId": 31337,
-  "commitmentsHash": "0x57d1cc0bda704e6331acf0e464c872db6a1056666ce30364eaa9339286b4f6c0",
+  "commitmentsHash": "0x0a75727f2884f627ccdaca836ec5cb96fab6499bd535c0a63a4b79a0606d02f7",
   "model": {
     "holdRequest": "POST /v1/messages/count_tokens HTTP/1.1\r\nhost: api.anthropic.com\r\naccept-encoding: identity\r\ncontent-type: application/json\r\nx-api-key: \u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\r\nanthropic-version: 2023-06-01\r\ncontent-length: 76\r\n\r\n{\"messages\":[{\"content\":\"Hello\",\"role\":\"user\"}],\"model\":\"claude-sonnet-5-5\"}",
     "pinned": "POST /v1/messages HTTP/1.1\r\nhost: api.anthropic.com\r\naccept-encoding: identity\r\nconnection: close\r\ncontent-type: application/json\r\nx-api-key: \u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\r\nanthropic-version: 2023-06-01\r\ncontent-length: 134\r\n\r\n{\"max_tokens\":1024,\"messages\":[{\"content\":\"Hi\",\"role\":\"user\"}],\"model\":\"claude-sonnet-5-5\",\"stream\":false,\"system\":\"\",\"temperature\":0}",
@@ -18,42 +18,42 @@
   "steps": [
     {
       "clientRandom": "0xdfe1df326adb9f58e33e1e624f737b5918495aba3cf4f10c02fac4fe763ac36c",
-      "commitment": "0x4c06a51167dce1f2938addd88ba7842103fb7d0829c90f48bf8c630c4e987701",
-      "metadata": "\"metadata\":{\"user_id\":\"6498f844080bd7afc6085edad9b03e0fcb1b9851c4f2b495fbedbc9b413e6c41\"},",
-      "parameter": "?_=6498f844080bd7afc6085edad9b03e0fcb1b9851c4f2b495fbedbc9b413e6c41",
-      "parameterAfterQuery": "&_=6498f844080bd7afc6085edad9b03e0fcb1b9851c4f2b495fbedbc9b413e6c41",
+      "commitment": "0x4c06a51167dce1f2938addd88ba7842103fb7d0829c900000000000000000000",
+      "metadata": "\"metadata\":{\"user_id\":\"a9b1f067a1f5b7458f41756d9b6a6183e69c1e1556aa1119e1dff24461c127c9\"},",
+      "parameter": "?_=a9b1f067a1f5b7458f41756d9b6a6183e69c1e1556aa1119e1dff24461c127c9",
+      "parameterAfterQuery": "&_=a9b1f067a1f5b7458f41756d9b6a6183e69c1e1556aa1119e1dff24461c127c9",
       "randomness": "0x539c508e0f05d7e4875bbf2af16eb4c0742b1580e491d362275258e7ed28fb71",
       "salt": "0x085c9a71c9b8b418fb5120aab7029c7e6e1e0798e99d81b0c6c7b139711628fe",
       "serverKey": "0x04000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
       "serverRandom": "0xd8f66b7976e7ab82fb32b778c628a0af910dffcc7479dd0b9d4f617e4529eab2",
       "step": 0,
-      "value": "0x6498f844080bd7afc6085edad9b03e0fcb1b9851c4f2b495fbedbc9b413e6c41"
+      "value": "0xa9b1f067a1f5b7458f41756d9b6a6183e69c1e1556aa1119e1dff24461c127c9"
     },
     {
       "clientRandom": "0xdfc60c5bb4e48a2cc8dbf9ece175edecc4c46ddfaa2954a3cae984d5f41e78d0",
-      "commitment": "0xcec777bfd679fcdf91ae72c4e8e8a583be9a2e193fa5d21472eb2b1426b4971a",
-      "metadata": "\"metadata\":{\"user_id\":\"6fdc9c0a087a66ce4531aca0b54f301f8169223d65b456f077fab41d90a9f093\"},",
-      "parameter": "?_=6fdc9c0a087a66ce4531aca0b54f301f8169223d65b456f077fab41d90a9f093",
-      "parameterAfterQuery": "&_=6fdc9c0a087a66ce4531aca0b54f301f8169223d65b456f077fab41d90a9f093",
+      "commitment": "0xcec777bfd679fcdf91ae72c4e8e8a583be9a2e193fa500000000000000000000",
+      "metadata": "\"metadata\":{\"user_id\":\"043875f39a6fabb61a7cde4d2741b9d722e28984f76a093a825c528be0d9235e\"},",
+      "parameter": "?_=043875f39a6fabb61a7cde4d2741b9d722e28984f76a093a825c528be0d9235e",
+      "parameterAfterQuery": "&_=043875f39a6fabb61a7cde4d2741b9d722e28984f76a093a825c528be0d9235e",
       "randomness": "0x17e142c8968e282d84d9f17e0cdc677d5af5ca202c15a8fbf6547f49b4fb46d7",
       "salt": "0x228399432561dda3990e01da138adc54b71597818e6f9240eb78c8cd5d5f6193",
       "serverKey": "0x040102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
       "serverRandom": "0x53e5257553d0838272d39e508a657824e42bdb02e508d88890b79b43191c8566",
       "step": 1,
-      "value": "0x6fdc9c0a087a66ce4531aca0b54f301f8169223d65b456f077fab41d90a9f093"
+      "value": "0x043875f39a6fabb61a7cde4d2741b9d722e28984f76a093a825c528be0d9235e"
     },
     {
       "clientRandom": "0x01c11574964a3fcd2c8e7527e52906aaa1325d39da11db8a281100fdd25b995a",
-      "commitment": "0x4f901800f8444631ddf9457143e847acf53af9fbad4ae6c0d0922ba31b5905bf",
-      "metadata": "\"metadata\":{\"user_id\":\"14ea674d4a0ac7fdf91373e1e9dc7207a130921c77a8aca738b51c321cf0c26b\"},",
-      "parameter": "?_=14ea674d4a0ac7fdf91373e1e9dc7207a130921c77a8aca738b51c321cf0c26b",
-      "parameterAfterQuery": "&_=14ea674d4a0ac7fdf91373e1e9dc7207a130921c77a8aca738b51c321cf0c26b",
+      "commitment": "0x4f901800f8444631ddf9457143e847acf53af9fbad4a00000000000000000000",
+      "metadata": "\"metadata\":{\"user_id\":\"5ec960728a893cd044f501140512316d90c42945998134cfdd2761402b20a39f\"},",
+      "parameter": "?_=5ec960728a893cd044f501140512316d90c42945998134cfdd2761402b20a39f",
+      "parameterAfterQuery": "&_=5ec960728a893cd044f501140512316d90c42945998134cfdd2761402b20a39f",
       "randomness": "0x0bd911f9276afb9bd5eafdc3262eb84f149d3722a244cc2a99be29ebcf65d63b",
       "salt": "0x65bbae012f4ee2fcc2683c9a66a997851f8bab0d8c29ca2426780253d5c80b1c",
       "serverKey": "0x0402030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041",
       "serverRandom": "0x6296f1f52bf84165fad6ecab02cff4b063cc67f9b0e039e78acedb49a7c13d90",
       "step": 2,
-      "value": "0x14ea674d4a0ac7fdf91373e1e9dc7207a130921c77a8aca738b51c321cf0c26b"
+      "value": "0x5ec960728a893cd044f501140512316d90c42945998134cfdd2761402b20a39f"
     }
   ]
 }
