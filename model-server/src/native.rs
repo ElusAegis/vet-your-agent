@@ -267,5 +267,15 @@ mod tests {
             &[],
         );
         assert_eq!(none[1]["verdict"], "unclear");
+
+        // A third pointer: one more read of the first source, then the answer.
+        let docket = docket.replace("(/version)?", "(/version), and what is (/version/num)?");
+        let run = |r: &[Result<&str, ()>]| ask("answer", "S", &docket, r);
+        let late = Ok("\"2027-01-11T14:00:00Z\"");
+        assert_eq!(
+            run(&[late, version]),
+            json!(["read_page", {"url": "https://x/1", "pointer": "/version/num"}])
+        );
+        assert_eq!(run(&[late, version, version])[1]["verdict"], "no");
     }
 }

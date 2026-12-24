@@ -126,15 +126,6 @@ impl ChatMessage {
         m
     }
 
-    /// How many bytes the native content blocks take in a request body (0 without blocks).
-    pub fn blocks_len(&self) -> usize {
-        match &self.blocks {
-            Some(Blocks::Json(v)) => v.to_string().len(),
-            Some(Blocks::Raw(r)) => r.len(),
-            None => 0,
-        }
-    }
-
     /// The content blocks of a native message, if any.
     pub fn blocks(&self) -> Option<&Blocks> {
         self.blocks.as_ref()

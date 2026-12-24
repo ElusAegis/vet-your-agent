@@ -109,6 +109,22 @@ impl InputSource for OneShot {
     }
 }
 
+/// Native requests: sizes the session's send capacity to the bytes of its one request, built in
+/// advance from `messages` (the history and the new message), instead of an estimate. The estimate
+/// counted the history twice and added a buffer: 84.7 KB for a 54.8 KB request after three
+/// full-size page reads, over the notary's 64 KiB, and the slot was void.
+pub(crate) fn exact_send(
+    config: &mut ProveConfig,
+    messages: &[ChatMessage],
+    commit: bool,
+) -> Result<()> {
+    if config.native.is_some() {
+        let len = ai_passport::request_len(config, messages, commit)?;
+        config.send_bytes = Some(len);
+    }
+    Ok(())
+}
+
 /// Everything fixed across slots.
 struct Run<'a> {
     s: &'a Settings,
@@ -628,16 +644,8 @@ impl Run<'_> {
             ApiShape::OpenAi
         };
         let auth_headers = provider.request_censor_headers().to_vec();
-        // Native requests also carry the content blocks of the history (results escaped once
-        // more inside them) and the pinned tools, none of which the serialised history shows.
-        let native_len = match &aid_model.native {
-            Some(n) => {
-                let blocks: usize = history.iter().map(|m| m.blocks_len()).sum();
-                blocks + n.tools.to_string().len() + 256
-            }
-            None => 0,
-        };
-        let history_len = serde_json::to_string(&history)?.len() + native_len;
+        // Native requests: the send capacity is the exact request ([`exact_send`]).
+        let history_len = serde_json::to_string(&history)?.len();
         let mut config = ProveConfig::builder()
             .provider(provider)
             .model_id(self.model_id.clone())
@@ -922,7 +930,7 @@ impl Run<'_> {
         );
 
         // Prove the model call
-        let (config, auth_headers, shape) = self.model_config(&slot_dir, Vec::new(), &user)?;
+        let (mut config, auth_headers, shape) = self.model_config(&slot_dir, Vec::new(), &user)?;
         let reply = Arc::new(Mutex::new(None));
         let source = OneShot {
             message: Some(ChatMessage::user(&user)),
@@ -961,6 +969,33 @@ impl Run<'_> {
                 _ => crate::build_prover(s)?,
             },
         };
+        if let AgentProver::TlsSingleShot(p) = &prover {
+            exact_send(
+                &mut config,
+                &[ChatMessage::user(&user)],
+                p.notary.commit.is_some(),
+            )?;
+            // No input the AID allows may take a later request past the notary's limit: the slot
+            // would be void, and a page author could cause it. Checked before the slot starts.
+            if let (Some(first), Some(fetch)) = (config.send_bytes, &self.aid.doc.fetch) {
+                // Local tools the model can call: those the pinned tool list names.
+                let listed = |t: &Arc<dyn Tool>| {
+                    let tools = config.native.as_ref().map(|n| &n.tools);
+                    tools.and_then(|v| v.as_array()).is_some_and(|list| {
+                        list.iter().any(|d| d["name"].as_str() == Some(t.name()))
+                    })
+                };
+                let worst = fetch.worst_request(first, tools.iter().any(listed));
+                let room = p.notary.max_total_sent.saturating_sub(fetchloop::HOLD_ROOM);
+                anyhow::ensure!(
+                    worst <= room,
+                    "this AID allows a request of up to {worst} bytes, over the {room} the notary \
+                     takes (max_sent_kib less {} for the hold request): lower fetch.maxResultBytes \
+                     or fetch.maxFetchesPerSlot, or raise [notary] max_sent_kib",
+                    fetchloop::HOLD_ROOM
+                );
+            }
+        }
         let t_model = std::time::Instant::now();
         let presentations = match with_input_source(source, prover.run(&config)).await {
             Ok(p) => p,

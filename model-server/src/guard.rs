@@ -660,6 +660,8 @@ pub fn judge<'a>(
     let (a, b) = match results {
         [] => return Judged::Read(sources[0], pointers.first().unwrap_or(&"/published_at")),
         [_] => return Judged::Read(sources[1], pointers.get(1).unwrap_or(&"/state")),
+        // A third pointer in the terms: one more read of the first source.
+        [_, _] if pointers.len() > 2 => return Judged::Read(sources[0], pointers[2]),
         [a, b, ..] => (a.as_deref(), b.as_deref()),
     };
     if terms.contains(" 3: ") {

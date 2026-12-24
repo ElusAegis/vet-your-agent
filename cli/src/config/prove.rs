@@ -58,6 +58,12 @@ pub struct ProveConfig {
     /// system prompt, and messages as content blocks. None sends plain text.
     #[builder(setter(into, strip_option), default)]
     pub native: Option<NativeRequest>,
+    /// The bytes the one request of the session takes, as sent (head and body), when the caller
+    /// built it in advance ([`crate::providers::interaction::request_len`]). With one exchange the
+    /// send capacity is then exactly this, with no estimate and no buffer, and the receive capacity
+    /// is sized for the response alone.
+    #[builder(setter(into, strip_option), default)]
+    pub send_bytes: Option<usize>,
 }
 
 /// The members of a native tool-call request, as sent (GUARD `docs/TOOL-CALLS.md`).

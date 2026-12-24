@@ -211,6 +211,25 @@ fn generate_request_with_limit(
 
     debug!("budget: max_tokens for response = {:?}", max_tokens);
 
+    let request = build_request(messages, config, close_connection, max_tokens, commitment)?;
+
+    // Get total length of the request and check against budget
+    let total_len = ChannelBudget::calculate_request_size(&request);
+    budget
+        .check_request_fits(total_len)
+        .context("Request exceeds available budget")?;
+
+    Ok((request, total_len))
+}
+
+/// The request for `messages`, as [`single_interaction_round`] sends it.
+fn build_request(
+    messages: &[ChatMessage],
+    config: &ProveConfig,
+    close_connection: bool,
+    max_tokens: Option<u32>,
+    commitment: Option<&[u8; 32]>,
+) -> Result<Request<String>> {
     let mut json_body = config
         .provider
         .build_chat_body(&config.model_id, messages, max_tokens);
@@ -234,17 +253,33 @@ fn generate_request_with_limit(
         None => json_body.to_string(),
     };
 
-    let request = request_head(config, close_connection)
+    request_head(config, close_connection)
         .body(body)
-        .context("Error building the request")?;
+        .context("Error building the request")
+}
 
-    // Get total length of the request and check against budget
-    let total_len = ChannelBudget::calculate_request_size(&request);
-    budget
-        .check_request_fits(total_len)
-        .context("Request exceeds available budget")?;
-
-    Ok((request, total_len))
+/// The bytes the request for `messages` takes on the wire: request line, headers including the
+/// `content-length` the HTTP client adds, and body; the larger of the two `connection` values.
+/// Needs a fixed `max_tokens`. With `commitment`, the body carries a commit-first session's value
+/// (always 64 hex digits, so any value gives the same length).
+pub fn request_len(
+    config: &ProveConfig,
+    messages: &[ChatMessage],
+    commitment: bool,
+) -> Result<usize> {
+    let max_tokens = config
+        .max_tokens
+        .context("an exact request size needs a fixed max_tokens")?;
+    let value = [0u8; 32];
+    let commitment = commitment.then_some(&value);
+    let mut len = 0;
+    for close in [false, true] {
+        let request = build_request(messages, config, close, Some(max_tokens), commitment)?;
+        let body = request.body().len();
+        let content_length = "content-length: \r\n".len() + body.to_string().len();
+        len = len.max(ChannelBudget::calculate_request_size(&request) + content_length);
+    }
+    Ok(len)
 }
 
 fn request_head(config: &ProveConfig, close_connection: bool) -> request::Builder {
@@ -283,4 +318,100 @@ pub fn pinned_head(config: &ProveConfig) -> Result<Vec<u8>> {
     }
     bytes.extend(format!("content-length: {}\r\n\r\n{body}", body.len()).into_bytes());
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::prove::NativeRequest;
+    use crate::providers::message::ChatMessage;
+    use crate::ApiProvider;
+    use hyper_util::rt::TokioIo;
+    use tokio::io::AsyncReadExt;
+
+    fn native_config() -> ProveConfig {
+        let provider = ApiProvider::builder()
+            .domain("api.anthropic.com")
+            .api_key("sk-test")
+            .build()
+            .unwrap();
+        let mut config = ProveConfig::builder()
+            .provider(provider)
+            .model_id("claude-haiku-5-5")
+            .max_tokens(1024u32)
+            .system_prompt("You are a reviewer. \"Quoted\" rules\nand lines.")
+            .build()
+            .unwrap();
+        config.native = Some(NativeRequest {
+            tools: json!([{"name": "fetch", "input_schema": {"type": "object"}}]),
+            tool_choice: json!({"type": "any"}),
+            thinking: json!({"type": "disabled"}),
+        });
+        config
+    }
+
+    /// A conversation after three long reads: results full of characters that grow when escaped.
+    fn three_reads() -> Vec<ChatMessage> {
+        let long = "<p>\"post\"</p>\n\u{1}é".repeat(600);
+        let mut messages = vec![ChatMessage::user(
+            "Slot context: x\nMemory and readings:\nEnd of readings.",
+        )];
+        for i in 0..3 {
+            let echo = format!(
+                r#"[{{"text":"Reading source {i}.","type":"text"}},{{"id":"toolu_{i}","input":{{"pointer":"","url":"https://example.org/{i}"}},"name":"fetch","type":"tool_use"}}]"#
+            );
+            messages.push(ChatMessage::assistant_raw(echo));
+            messages.push(ChatMessage::user_blocks(json!([
+                {"content": long, "tool_use_id": format!("toolu_{i}"), "type": "tool_result"},
+                {"text": "continue", "type": "text"}
+            ])));
+        }
+        messages
+    }
+
+    /// The bytes hyper writes for `request`.
+    async fn wire_bytes(request: Request<String>) -> usize {
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        tokio::spawn(async move { sender.send_request(request).await });
+        let mut buf = Vec::new();
+        let mut chunk = vec![0u8; 1 << 16];
+        loop {
+            let n = tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                server.read(&mut chunk),
+            )
+            .await
+            .map_or(0, |r| r.unwrap());
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf.len()
+    }
+
+    #[tokio::test]
+    async fn request_len_is_the_bytes_sent() {
+        let config = native_config();
+        let messages = three_reads();
+        let value = [7u8; 32];
+        for close in [false, true] {
+            let request =
+                build_request(&messages, &config, close, config.max_tokens, Some(&value)).unwrap();
+            let sent = wire_bytes(request).await;
+            let len = request_len(&config, &messages, true).unwrap();
+            assert!(len >= sent, "estimate {len} under the {sent} bytes sent");
+            assert!(len - sent <= 8, "estimate {len} vs {sent} bytes sent");
+        }
+        // Without a commitment the body has no metadata.
+        let plain = request_len(&config, &messages, false).unwrap();
+        assert_eq!(
+            request_len(&config, &messages, true).unwrap() - plain,
+            r#","metadata":{"user_id":""}"#.len() + 64
+        );
+    }
 }
