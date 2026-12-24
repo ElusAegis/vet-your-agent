@@ -31,6 +31,7 @@ pub mod fetchloop;
 pub mod market;
 pub mod native;
 pub mod request;
+mod sites;
 pub mod trace;
 
 use crate::guard::actions::{build_menu, check_menu_params, Asset, Candidate, MenuParams, Venue};
