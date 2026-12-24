@@ -63,6 +63,7 @@ impl Run<'_> {
         slot.start_run_file();
         let turns = slot.run_loop().await?;
         let outcome = slot.decide(&turns);
+        slot.keep_notebook(&turns, &outcome)?;
         slot.write_bundle(&turns, &outcome)?;
         slot.finish(turns, &outcome)
     }
@@ -111,6 +112,10 @@ impl Run<'_> {
         if let Some(notebook) = &notebook {
             bundle["notebook"] = notebook.bundle();
         }
+        // The bundle, the replies and the sessions hold the notebook or the prompt.
+        if notebook.is_some() || self.aid.public.is_none() {
+            notebook::private_dir(&dir)?;
+        }
         let path = trace::write_bundle(&dir, &bundle)?;
         info!(
             "  trace head {} ({} reads), bundle {}",
@@ -140,7 +145,7 @@ impl Run<'_> {
     }
 
     /// The notebook that the chain has at the block of `view`, if the AID gives the agent one.
-    async fn notebook(&self, view: &AccountView<'_>) -> Result<Option<Notebook>> {
+    pub(super) async fn notebook(&self, view: &AccountView<'_>) -> Result<Option<Notebook>> {
         let root = view.notebook_root(&self.verifier).await?;
         let Some(tools) = &self.aid.tools.notebook else {
             ensure!(
@@ -272,6 +277,19 @@ impl Slot<'_> {
         }
     }
 
+    /// Keeps the notebook that the run leaves. A proof needs the bundle, which is written later, so no
+    /// proof can land whose notebook is lost. A notebook too many does no harm.
+    fn keep_notebook(&self, turns: &Turns, outcome: &Outcome) -> Result<()> {
+        let text = self.new_notebook(turns, outcome);
+        if let (Some(notebook), Some(text)) = (&self.notebook, text) {
+            let account = &self.run.identity.account;
+            if let Some(file) = self.run.notebooks.save(account, notebook, text)? {
+                info!("  notebook for the next slot: {}", file.display());
+            }
+        }
+        Ok(())
+    }
+
     /// The bundle of the reads, with the loop.
     fn write_bundle(&self, turns: &Turns, outcome: &Outcome) -> Result<()> {
         let mut bundle = self.bundle.clone();
@@ -298,15 +316,6 @@ impl Slot<'_> {
         std::fs::write(&path, serde_json::to_string_pretty(&manifest)?)
             .with_context(|| format!("writing {}", path.display()))?;
         let accepted = turns.problems.is_empty();
-        // Kept under its root before the run ends, so that no proof can land whose notebook is lost.
-        if let (true, Some(notebook), Some(text)) =
-            (accepted, &self.notebook, self.new_notebook(&turns, outcome))
-        {
-            let account = &self.run.identity.account;
-            if let Some(file) = self.run.notebooks.save(account, notebook, text)? {
-                info!("  notebook for the next slot: {}", file.display());
-            }
-        }
         let void = outcome.decision.is_none();
         let reason = turns.void.map_or(NO_DECISION, |void| void.reason);
         self.run.ended(turns.end, void.then_some(reason), accepted);

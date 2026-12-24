@@ -201,19 +201,26 @@ fn a_page_tool_may_reach_further() {
     }
 }
 
-/// The page tool holds the cap on all results, those of the compute tools included.
+/// The page tool holds the cap on all results, those of the other tools included.
 #[test]
-fn a_compute_tool_needs_the_page_tools_cap() {
-    let mut aid = value(examples::TRADING);
+fn other_tools_need_the_page_tools_cap() {
     let without = |aid: &mut Value, does: &str| {
         let tools = aid["tools"].as_array_mut().unwrap();
         tools.retain(|tool| tool["does"] != does);
     };
+    let refused = |aid: &Value| {
+        let error = parse(aid).unwrap_err().to_string();
+        assert!(error.contains("allResultsBytes"), "{error}");
+    };
+    let mut aid = value(examples::TRADING);
     without(&mut aid, "web.fetch");
-    let error = parse(&aid).unwrap_err().to_string();
-    assert!(error.contains("allResultsBytes"), "{error}");
+    refused(&aid);
     without(&mut aid, "compute");
     parse(&aid).unwrap();
+    let mut aid = value(examples::TRADING_PRIVATE);
+    without(&mut aid, "web.fetch");
+    without(&mut aid, "compute");
+    refused(&aid);
 }
 
 /// The trading agent as a secret of its owner, with a notebook in place of the note.

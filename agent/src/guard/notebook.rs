@@ -169,8 +169,9 @@ impl NotebookStore {
         let path = self.path(account, on_chain);
         let file = match std::fs::read(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => anyhow::bail!(
-                "the account's notebook is not in {}: put the file back, or let the account call \
-                 resetNotebook() on its verifier, which empties the notebook",
+                "the account's notebook is not in {}: put the file back (the folder of the run that wrote it has \
+                 the old text with `saltNew` in its trace-bundle.json, and the edits in model-calls.jsonl), or let \
+                 the account call resetNotebook() on its verifier, which empties the notebook",
                 path.display()
             ),
             file => file.with_context(|| format!("reading {}", path.display()))?,
@@ -214,7 +215,7 @@ fn read(file: &[u8]) -> Result<(String, [u8; 32])> {
 fn write_private(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     let dir = path.parent().context("a file without a directory")?;
-    std::fs::create_dir_all(dir)?;
+    private_dir(dir)?;
     let part = path.with_extension("tmp");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -224,7 +225,19 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     file.write_all(text.as_bytes())?;
     // The proof makes this root the only one that the next run can start from.
     file.sync_all()?;
-    Ok(std::fs::rename(&part, path)?)
+    std::fs::rename(&part, path)?;
+    Ok(std::fs::File::open(dir)?.sync_all()?)
+}
+
+/// Makes a folder that only its owner may open.
+pub fn private_dir(dir: &Path) -> Result<()> {
+    let made = std::fs::create_dir_all(dir);
+    #[cfg(unix)]
+    let made = made.and_then(|()| {
+        let owner = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(dir, owner)
+    });
+    made.with_context(|| format!("creating {}", dir.display()))
 }
 
 #[cfg(test)]
@@ -278,17 +291,16 @@ mod tests {
             .is_err());
     }
 
-    /// guard's test of the program has the same value.
+    /// The test `the_notebook_is_that_of_the_agent` in guard's `zk/import` has the same values.
     #[test]
     fn roots_are_the_proofs() {
         assert_eq!(root(&[1; 32], ""), [0; 32]);
-        let mut plain = b"GUARD-NOTEBOOK-v1".to_vec();
-        plain.extend([1; 32]);
-        plain.extend(b"BASE=1");
-        let hash: [u8; 32] = Sha256::digest(plain).into();
-        assert_eq!(root(&[1; 32], "BASE=1"), hash);
-        assert_ne!(root(&[2; 32], "BASE=1"), hash);
-        assert!(block("x").ends_with("tools):\nx\nEnd of notebook."));
+        let hash = "0x63941790fd26bacd763cf548bd62c8e5d5dee0e72b6a91a21b1bd765dfa7a703";
+        assert_eq!(hex0x(&root(&[1; 32], "BASE=1")), hash);
+        assert_ne!(hex0x(&root(&[2; 32], "BASE=1")), hash);
+        let shown =
+            "\n\nYour notebook (private; change it with the notebook tools):\nBASE=1\nEnd of notebook.";
+        assert_eq!(block("BASE=1"), shown);
     }
 
     #[test]
@@ -310,6 +322,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+            let folder = std::fs::metadata(path.parent().unwrap()).unwrap();
+            assert_eq!(folder.permissions().mode() & 0o777, 0o700);
         }
         let next = store.open(&account, &new).unwrap();
         assert_eq!(next.text, "BASE=1");

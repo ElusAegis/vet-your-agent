@@ -50,6 +50,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use trace::chain::AccountView;
 use trace::memory::MemoryStore;
 use trace::plan::TracePlan;
 use tracing::{info, warn};
@@ -150,6 +151,7 @@ pub async fn print_plan(s: &Settings) -> Result<()> {
 pub async fn run(s: &Settings) -> Result<Vec<PathBuf>> {
     let run = Run::new(s).await?;
     run.check_delivery_key().await?;
+    run.check_notebook().await?;
     let mut manifests = Vec::new();
     for round in 0..s.rounds {
         if let (1.., Some(delay)) = (round, s.round_delay) {
@@ -240,6 +242,20 @@ impl<'a> Run<'a> {
                 check_plain_sender(url, "the operator's key", &operator).await
             }
         }
+    }
+
+    /// A lost notebook has to show before the host has a duty.
+    async fn check_notebook(&self) -> Result<()> {
+        if self.aid.tools.notebook.is_none() {
+            return Ok(());
+        }
+        let view = AccountView {
+            rpc_url: &self.rpc_url,
+            account: self.identity.account,
+            aid_hash: self.aid.hash,
+            block: RpcChainView::new(&self.rpc_url)?.block_number().await?,
+        };
+        self.notebook(&view).await.map(|_| ())
     }
 
     /// `--slot` and the ones after it, else what the account says.
