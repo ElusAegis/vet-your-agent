@@ -961,7 +961,7 @@ pool = "0x..."
 session_log = "0x..."
 slot_genesis = 1606824023  # mainnet
 # slot_secs = 12, connect_lead_secs = 3, settle_secs = 4, min_priority_fee_gwei = 2
-# event_log = "events.jsonl"  # one JSON line per event, for a live view
+# run_file_private = true                       # put the prompt and the note into run.jsonl
 # random = "drand":
 # drand_url = "https://api.drand.sh"
 # drand_chain_hash = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"

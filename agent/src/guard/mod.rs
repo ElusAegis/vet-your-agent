@@ -32,6 +32,7 @@ pub mod link;
 pub mod market;
 pub mod native;
 pub mod request;
+mod run_file;
 mod sites;
 pub mod trace;
 
@@ -687,7 +688,11 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
                 "GUARD mode needs rpc_url (slot from the account's nextSlot()) or an explicit --slot"
             ),
         };
-        manifests.push(run.slot(slot, tools).await?);
+        let done = run.slot(slot, tools).await;
+        if done.is_err() {
+            run.failed();
+        }
+        manifests.push(done?);
     }
     Ok(manifests)
 }
@@ -1030,6 +1035,11 @@ impl Run<'_> {
             user.len()
         );
 
+        if let (Some(duty), Some(p)) = (&duty, &prepared) {
+            // An old note can still be in the request when the limit is 0.
+            self.start_run_file(duty, &slot_dir, &user, &p.memory, p.max_memory_bytes > 0);
+        }
+
         // Prove the model call
         let (mut config, auth_headers, shape) = self.model_config(&slot_dir, Vec::new(), &user)?;
         let reply = Arc::new(Mutex::new(None));
@@ -1129,6 +1139,7 @@ impl Run<'_> {
             problems.extend(committed::take_value(&slot_dir, 0, &mut summary));
         }
         fetchloop::append_model_call(&slot_dir, 0, &reply, &summary.recv);
+        let mut end = self.model_replied(0, &summary.recv);
         let notary_key = hex0x(&summary.notary_key);
         if !self
             .aid
@@ -1253,6 +1264,7 @@ impl Run<'_> {
                     .with_context(|| format!("trace v2 loop of slot {slot}"))?;
                 problems.extend(out.problems.iter().cloned());
                 reply = out.reply.clone();
+                end = out.end.clone().or(end);
                 presentations.extend(out.presentations.iter().skip(1).cloned());
                 let root = fetchloop::trace_root(&p.trace_head, &out.steps);
                 Some((out, root))
@@ -1303,11 +1315,15 @@ impl Run<'_> {
             }
         };
         let void = envelope.is_none();
-        if let Some(c) = &self.committed {
-            let answer = if void { "void" } else { &block_text };
-            let events = &c.committer.events;
-            events.log("decide", json!({ "data": answer }));
-        }
+        let full = looped.as_ref().is_some_and(|(lo, _)| {
+            lo.void
+                .as_ref()
+                .is_some_and(|v| v.contains(fetchloop::NO_ROOM))
+        });
+        let why_void = void.then_some(match full {
+            true => run_file::NO_ROOM,
+            false => run_file::NO_DECISION,
+        });
         if let (None, Some(p), Some(t), Some(_)) =
             (&looped, &prepared, &self.trace, &self.committed)
         {
@@ -1530,6 +1546,7 @@ impl Run<'_> {
                 warn!("  {own_label}: rejected outcome NOT abandoned (--no-abandon)");
             }
         }
+        self.ended(end, why_void, accepted);
         if !accepted {
             bail!(
                 "slot {slot} rejected ({}): {}",

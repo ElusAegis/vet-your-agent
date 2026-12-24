@@ -1,4 +1,4 @@
-use super::commit::hold::reply_end;
+use super::commit::{events::now_ms, hold::reply_end};
 use super::disclosure::{
     commit_selective, full_disclosure_ranges, parse_transcript, request_disclosure_ranges,
     Disclosure,
@@ -82,8 +82,10 @@ async fn notarise_with(
         let hold = c.session.hold.as_ref();
         let hold = hold.map_or(Ok(0), |hold| reply_end(hold, received))?;
         let bytes = received.len() - hold;
-        c.session
-            .event("reply", json!({"site": server_name, "bytes": bytes}));
+        // The agent logs the reply, once it has read it.
+        let events = &c.session.committer.events;
+        let arrived = json!({"t": now_ms(), "bytes": bytes});
+        events.know("reply", c.session.step, arrived);
     }
 
     // HttpTranscript is !Send, so keep it out of scope across awaits.
@@ -281,8 +283,7 @@ async fn notarise_with(
 
     if let Some(c) = &committed {
         let hash = hex0x(&attestation_hash(&attestation)?);
-        c.session
-            .event("signed", json!({"data": {"attestation": hash}}));
+        c.session.event("signed", json!({"hash": hash}));
     }
 
     debug!("Notarization complete!");
