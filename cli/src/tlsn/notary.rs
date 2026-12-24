@@ -10,10 +10,10 @@
 //! 2. prover -> notary: bincode `attestation::request::Request`, then EOF;
 //! 3. notary -> prover: bincode `attestation::Attestation`, then EOF.
 
-use super::connection::{session_config, PeerConnection};
+use super::connection::{read_message, session_config, PeerConnection};
 use super::NotaryIo;
 use anyhow::{anyhow, bail, Context, Result};
-use futures::{AsyncReadExt, AsyncWriteExt};
+use futures::AsyncWriteExt;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::time::Duration;
@@ -130,7 +130,7 @@ async fn run_session<S: NotaryIo>(socket: S, policy: &NotaryPolicy) -> Result<()
 
     handle.close();
     let (mut socket, mut request_bytes) = connection.into_io().await?;
-    socket.read_to_end(&mut request_bytes).await?;
+    read_message(&mut socket, &mut request_bytes).await?;
     let request: AttestationRequest =
         bincode::deserialize(&request_bytes).context("decoding attestation request")?;
 

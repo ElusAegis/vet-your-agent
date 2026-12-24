@@ -179,9 +179,6 @@ impl<'a> Run<'a> {
             s.prover
         );
         checks::check_notary_policy(s, &aid)?;
-        if aid.notary_keys.is_empty() {
-            warn!("the AID's notaries are empty: no verifier will accept these presentations");
-        }
         checks::check_server(s, &aid)?;
         let identity = Identity {
             chain_id,
