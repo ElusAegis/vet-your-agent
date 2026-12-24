@@ -677,6 +677,8 @@ fn arbiter_reply(conv: &[String], cands: &[(&str, &str)], ids: &Answers) -> Stri
     let (a, b) = match &results[..] {
         [] => return fetch_call(source_a, pointers.first().unwrap_or(&"/published_at")),
         [_] => return fetch_call(source_b, pointers.get(1).unwrap_or(&"/state")),
+        // A third pointer in the terms: one more read of the first source.
+        [_, _] if pointers.len() > 2 => return fetch_call(source_a, pointers[2]),
         [a, b, ..] => (a.as_deref(), b.as_deref()),
     };
     if terms.contains(" 3: ") {
@@ -925,6 +927,16 @@ mod tests {
         assert_eq!(answer(("ok", "\"2027-01-10T14:00:00Z\""), version), 1);
         assert_eq!(answer(("ok", "\"2027-01-11T14:00:00Z\""), version), 2);
         assert_eq!(answer(("error", "404"), version), 3);
+        // A third pointer: a third read of the first source, then the answer.
+        let terms3 = "Was x 2.1.0 published on or before 2027-01-10 (/version), and do (/description) and (/version/description) agree?";
+        let reply3 = |r: &[(&str, &str)]| {
+            let mut conv = dispute(r);
+            conv[0] = conv[0].replace("Ship v1.2.0, green, by 2027-01-10.", terms3);
+            guard_reply(system, &conv, &GuardPolicy::Dao)
+        };
+        let late = ("ok", "\"2027-01-11T14:00:00Z\"");
+        assert!(reply3(&[late, version]).contains(r#""json":"/version/description""#));
+        assert_eq!(block(&reply3(&[late, version, version]))["intent"], 2);
     }
 
     #[test]

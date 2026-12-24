@@ -195,7 +195,12 @@ pub fn estimate_single_shot_capacity(
         + (user_msgs_total * user_msg_with_overhead)
         + (assistant_msgs_total * assistant_msg_with_overhead);
 
-    let send_capacity = ((send_capacity as f64) * BUFFER_FACTOR) as usize;
+    // One request built in advance: its exact size, nothing more.
+    let exact = prove_config.send_bytes.filter(|_| n == 1);
+    let send_capacity = match exact {
+        Some(bytes) => bytes,
+        None => ((send_capacity as f64) * BUFFER_FACTOR) as usize,
+    };
     if send_capacity > base_config.max_total_sent {
         return Err(anyhow::anyhow!(
             "Notary capacity insufficient for {} exchanges. \
@@ -210,7 +215,12 @@ pub fn estimate_single_shot_capacity(
     // Calculate total receive capacity: N independent responses
     let recv_capacity = n * (response_overhead + max_response);
     let recv_capacity = ((recv_capacity as f64) * BUFFER_FACTOR) as usize;
-    let recv_capacity = recv_capacity.max(send_capacity); // Ensure recv >= send for safety
+    // Ensure recv >= send for safety, unless the one request's size is exact: the response is
+    // then bounded on its own, and room for more only adds MPC work.
+    let recv_capacity = match exact {
+        Some(_) => recv_capacity,
+        None => recv_capacity.max(send_capacity),
+    };
     if recv_capacity > base_config.max_total_recv {
         return Err(anyhow::anyhow!(
             "Notary capacity insufficient for {} exchanges. \
@@ -417,5 +427,31 @@ mod tests {
         // And still respect base config limits
         assert!(config.max_total_sent <= base.max_total_sent);
         assert!(config.max_total_recv <= base.max_total_recv);
+    }
+
+    #[test]
+    fn exact_send_bytes_are_the_send_capacity() {
+        let base = make_base_config();
+        let mut prove = make_prove_config_with_sizes();
+        prove.expected_exchanges = Some(1);
+        let estimated = estimate_single_shot_capacity(&base, &prove).unwrap();
+        prove.send_bytes = Some(9000);
+        let exact = estimate_single_shot_capacity(&base, &prove).unwrap();
+        assert_eq!(exact.max_total_sent, 9000);
+        // The receive room is for the response alone, not raised to the send capacity.
+        assert!(exact.max_total_recv < 9000);
+        assert!(exact.max_total_recv <= estimated.max_total_recv);
+        // Over the notary's limit: refused before connecting.
+        prove.send_bytes = Some(16385);
+        assert!(estimate_single_shot_capacity(&base, &prove).is_err());
+        // More than one exchange: the estimate as before.
+        prove.expected_exchanges = Some(2);
+        prove.send_bytes = Some(9000);
+        assert_ne!(
+            estimate_single_shot_capacity(&base, &prove)
+                .unwrap()
+                .max_total_sent,
+            9000
+        );
     }
 }

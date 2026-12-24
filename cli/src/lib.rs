@@ -20,7 +20,8 @@ pub use prover::{
     TlsPerMessageProver, TlsSingleShotProver,
 };
 pub use providers::{
-    budget::ChannelBudget, budget::BYTES_PER_TOKEN, message::ChatMessage, ApiProvider, Provider,
+    budget::ChannelBudget, budget::BYTES_PER_TOKEN, interaction::request_len, message::ChatMessage,
+    ApiProvider, Provider,
 };
 pub use tlsn::disclosure::Disclosure;
 pub use tlsn::{commit, disclosure, notarise, replay, save_proof, session_label, setup};

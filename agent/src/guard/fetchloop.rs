@@ -168,6 +168,40 @@ fn valid_host(h: &str) -> bool {
         })
 }
 
+/// What a call adds to the next request beside its echo and its result: the two message
+/// wrappers, the result's keys and `"continue"`, and the call id (at most 128 bytes, at most six
+/// times that once escaped).
+pub const CALL_FRAMING: usize = 1024;
+/// The longest result that is not a value: refusals and fixed errors.
+pub const SHORT_RESULT: usize = 512;
+/// Room for a commit-first session's hold request, which shares the send capacity.
+pub const HOLD_ROOM: usize = 1024;
+
+impl AidFetch {
+    /// The largest native request a slot can send, given its first request of `first` bytes:
+    /// each model step after the first follows one call, which adds its echo (at most
+    /// [`super::native::MAX_ECHO`]), framing and result (at most `maxResultBytes` once escaped).
+    /// A fetch that goes out takes two notarised steps, a refused one or a local tool one; only
+    /// fetches that go out and local tools return values, the rest short errors.
+    pub fn worst_request(&self, first: usize, local_tools: bool) -> usize {
+        let echo = super::native::MAX_ECHO + CALL_FRAMING;
+        let big = echo + (self.max_result_bytes as usize).max(SHORT_RESULT);
+        let small = echo + SHORT_RESULT;
+        (0..=self.max_fetches_per_slot)
+            .filter_map(|fetched| {
+                // Model steps after the first: the steps left once the first and the fetches have theirs.
+                let calls = self.max_steps.checked_sub(1 + fetched)? as usize;
+                let fetched = fetched as usize;
+                (calls >= fetched).then(|| {
+                    let values = if local_tools { calls } else { fetched };
+                    first + values * big + (calls - values) * small
+                })
+            })
+            .max()
+            .unwrap_or(first)
+    }
+}
+
 impl AidFetch {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -1265,9 +1299,11 @@ impl Run<'_> {
             let n = notarised;
             let index = x.prefix_steps + 1 + steps.len() as u32;
             let proofs = x.slot_dir.join(format!(".step-{n}"));
-            let (config, auth_headers, shape) =
+            let (mut config, auth_headers, shape) =
                 self.model_config(&proofs, history.clone(), &user)?;
             let nc = self.step_notary(&x, n, prev_att, 0)?;
+            let sent: Vec<ChatMessage> = history.iter().chain([&message]).cloned().collect();
+            super::exact_send(&mut config, &sent, nc.commit.is_some())?;
             let reply_slot = Arc::new(Mutex::new(None));
             let source = OneShot {
                 message: Some(message.clone()),
@@ -1623,6 +1659,34 @@ mod tests {
         serde_json::from_value(json!({"allow": ["api.coingecko.com", "localhost:8443"],
             "maxFetchesPerSlot": 2, "maxSteps": 8}))
         .unwrap()
+    }
+
+    #[test]
+    fn worst_request_of_the_dao_slot() {
+        let dao = |fetches: u32, steps: u32| -> AidFetch {
+            serde_json::from_value(json!({"allow": ["crates.io"], "maxResultBytes": 12288,
+                "maxFetchesPerSlot": fetches, "maxSteps": steps}))
+            .unwrap()
+        };
+        let call = super::super::native::MAX_ECHO + CALL_FRAMING;
+        // Three fetches that go out, each followed by a model step: three values.
+        assert_eq!(
+            dao(3, 7).worst_request(6000, false),
+            6000 + 3 * (call + 12288)
+        );
+        assert!(dao(3, 7).worst_request(6000, false) <= 64 * 1024 - HOLD_ROOM);
+        // Four fetches (the old DAO AID) could not fit 64 KiB.
+        assert!(dao(4, 9).worst_request(6000, false) > 64 * 1024 - HOLD_ROOM);
+        // Local tools return values in one step each.
+        assert_eq!(
+            dao(3, 7).worst_request(6000, true),
+            6000 + 6 * (call + 12288)
+        );
+        // Steps that only leave room for refused calls: short errors.
+        assert_eq!(
+            dao(0, 3).worst_request(100, false),
+            100 + 2 * (call + SHORT_RESULT)
+        );
     }
 
     #[test]
