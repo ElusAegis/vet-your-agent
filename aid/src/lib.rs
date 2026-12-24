@@ -1,8 +1,8 @@
 //! The Agent Identity Document `guard-aid/2`: who thinks, what the agent may touch, and how a run is tied together.
 //!
 //! [`Aid::parse`] is the one reader of the format. The agent runs what it returns, guard's importer turns it into the
-//! policy that the proof is checked against, and the website shows its errors (`wasm`). So all three accept the same
-//! documents. It refuses every member that nobody would enforce, and every value that could not work in a run.
+//! policy that the proof is checked against, and the website shows its errors (`wasm`). So all three understand a
+//! document in the same way. A program may support less than the format: this agent asks for one page at a time. It refuses every member that nobody would enforce, and every value that could not work in a run.
 //!
 //! What it does not decide: whether the contracts at the addresses are the right ones, and whether the document fits
 //! the notary's limits (`agent --print-plan`).

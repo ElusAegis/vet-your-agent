@@ -29,40 +29,36 @@ fn take(aid: &mut Value, path: &str) {
     parent.unwrap().remove(member);
 }
 
-/// `tests/refused.json`: one change of an example each, with all errors that follow. Anybody who writes another
-/// reader of the format can run the same file. `UPDATE=1 cargo test -p guard-aid` writes the errors anew.
+/// `tests/refused.json`: one change of an example each, with the places of all errors that follow. The new member stands
+/// there as `value`, or as `text` where only the text of the document is wrong. Anybody who writes another reader of the
+/// format can run the same file. `UPDATE=1 cargo test -p guard-aid` writes the places anew.
 #[test]
 fn what_nobody_enforces_is_refused() {
     let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/refused.json");
     let mut cases = value(&std::fs::read_to_string(file).unwrap());
     let update = std::env::var_os("UPDATE").is_some();
     for case in cases.as_array_mut().unwrap() {
-        let example = match case["example"].as_str().unwrap() {
-            "dao" => examples::DAO,
+        let mut aid = value(match &case["example"] {
+            example if example == "dao" => examples::DAO,
             _ => examples::TRADING,
-        };
-        let mut aid = value(example);
-        set(
-            &mut aid,
-            case["path"].as_str().unwrap(),
-            case["value"].clone(),
-        );
-        let error = parse(&aid)
-            .expect_err(&format!("accepted: {case}"))
-            .to_string();
+        });
+        let new = case.get("value").cloned().unwrap_or(json!("@TEXT@"));
+        set(&mut aid, case["path"].as_str().unwrap(), new);
+        let mut text = aid.to_string();
+        if let Some(new) = case["text"].as_str() {
+            text = text.replace("\"@TEXT@\"", new);
+        }
+        let problems = Aid::parse(&text).expect_err(&format!("accepted: {case}"));
+        let places: Value = problems.0.iter().map(|problem| &*problem.path).collect();
         if update {
-            case["error"] = json!(error);
+            case["errors"] = places;
         } else {
-            assert_eq!(case["error"], error, "{case}");
+            assert_eq!(case["errors"], places, "{case}: {problems}");
         }
     }
     if update {
-        let lines: Vec<_> = cases
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| format!("  {c}"))
-            .collect();
+        let lines = cases.as_array().unwrap().iter().map(|c| format!("  {c}"));
+        let lines: Vec<_> = lines.collect();
         std::fs::write(file, format!("[\n{}\n]\n", lines.join(",\n"))).unwrap();
     }
 }
@@ -250,9 +246,9 @@ fn a_number_of_the_model_goes_into_the_call() {
         (
             "/tools/4/numbers/amount/to",
             json!(1_u64 << 53),
-            "a few decimals",
+            "below 2^53",
         ),
-        ("/tools/4/numbers/amount/unit", json!("0"), "128 bits"),
+        ("/tools/4/numbers/amount/unit", json!("0"), "2^128"),
         (
             "/tools/4/numbers/amount/unit",
             json!(u128::MAX.to_string()),

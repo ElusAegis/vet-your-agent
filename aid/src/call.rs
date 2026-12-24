@@ -62,6 +62,9 @@ pub fn encode(function: &str, args: &[String]) -> Result<([u8; 4], Vec<Option<Wo
     Ok((selector(function), words.collect::<Result<_, _>>()?))
 }
 
+/// The numbers of the model, by argument.
+type Numbers = std::collections::BTreeMap<String, NumberRule>;
+
 impl ReadCall {
     /// The call data in parts: the selector, then a word for each argument, or `None` where it is [`ACCOUNT`].
     ///
@@ -105,8 +108,6 @@ impl Action {
     }
 }
 
-type Numbers = std::collections::BTreeMap<String, NumberRule>;
-
 impl NumberRule {
     /// What the call gets for the number 1.
     ///
@@ -116,13 +117,15 @@ impl NumberRule {
         let text = self.unit.as_deref().unwrap_or("1");
         decimal(text)?;
         let unit = text.parse::<u128>().ok().filter(|unit| *unit > 0);
-        unit.ok_or_else(|| format!("the unit {text} is not 1 to 128 bits"))
+        unit.ok_or_else(|| format!("the unit {text} is not a number from 1 to 2^128 - 1"))
     }
 
     /// The largest value that the call can get.
     pub(crate) fn largest(&self) -> Result<u128, String> {
         let most = u128::from(self.to).checked_mul(self.unit()?);
-        most.ok_or_else(|| "times its unit it has more than 128 bits".to_owned())
+        most.ok_or_else(|| {
+            "the largest number times its unit does not fit into 128 bits".to_owned()
+        })
     }
 }
 
@@ -171,10 +174,14 @@ fn word(kind: &str, arg: &str) -> Result<Word, String> {
     Ok(word)
 }
 
-/// `0x` and `length` bytes in hex.
+/// `0x` and `length` bytes in hex, in lower case: one address has one spelling.
 pub fn hex(text: &str, length: usize) -> Option<Vec<u8>> {
     let digits = text.strip_prefix("0x")?;
-    if digits.len() != 2 * length || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if digits.len() != 2 * length
+        || !digits
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return None;
     }
     let byte = |i| u8::from_str_radix(&digits[2 * i..2 * i + 2], 16).ok();

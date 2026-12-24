@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 pub use guard_aid::VERSION;
 
 /// The contract that the account answers to, in the target of a read. [`super::asker`] fills it in.
-pub const ASKER_PLACEHOLDER: &str = "<asker>";
+pub use guard_aid::ASKER as ASKER_PLACEHOLDER;
 
 /// What this agent cannot run yet, though the proof can check it.
 fn check_built(aid: &Document) -> Result<()> {

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use crate::call::{encode, types};
 use crate::document::{
     ArgumentType, Compute, ComputeProof, Definition, Document, Fetch, Finish, LinksFrom, Model,
-    Note, NumberRule, Read, Shown, Tool,
+    Note, NumberRule, Read, Shown, ThinkingType, Tool, ToolChoiceType,
 };
 use crate::json::MAX_WHOLE;
 use crate::Problems;
@@ -28,17 +28,26 @@ const MAX_COMPUTE_ARGS: usize = 16;
 const CIRCUIT: &str = "sma_v1";
 
 pub fn check(document: &Document) -> Result<(), Problems> {
-    let mut found = Problems::default();
-    found.agent(document);
-    found.tools(document);
-    found.run(document);
-    match found.0.is_empty() {
+    let mut checker = Checker::default();
+    checker.agent(document);
+    checker.tools(document);
+    checker.run(document);
+    match checker.found.0.is_empty() {
         true => Ok(()),
-        false => Err(found),
+        false => Err(checker.found),
     }
 }
 
-impl Problems {
+#[derive(Default)]
+struct Checker {
+    found: Problems,
+}
+
+impl Checker {
+    fn add(&mut self, path: impl Into<String>, message: impl Into<String>) {
+        self.found.add(path, message);
+    }
+
     /// Adds `message` unless `good`.
     fn need(&mut self, good: bool, path: &str, message: impl Into<String>) {
         if !good {
@@ -95,9 +104,10 @@ impl Problems {
         );
         self.need(model.max_tokens > 0, &format!("{path}.max_tokens"), "is 0");
         self.need(
-            model.thinking["type"].is_string(),
-            &format!("{path}.thinking"),
-            "has no type",
+            model.tool_choice.kind == ToolChoiceType::Auto
+                || model.thinking.kind == ThinkingType::Disabled,
+            &format!("{path}.tool_choice"),
+            "may be \"any\" only if thinking is disabled",
         );
     }
 
@@ -126,6 +136,17 @@ impl Problems {
                 Tool::Finish(tool) => self.finish(tool, &path),
             }
         }
+        // The order in which they run.
+        let place = |tool: &Tool| match tool {
+            Tool::Read(_) | Tool::Note(_) => 0,
+            Tool::Fetch(_) | Tool::Compute(_) => 1,
+            Tool::Finish(_) => 2,
+        };
+        self.need(
+            document.tools.is_sorted_by_key(place),
+            "tools",
+            "the tools of the start come first, and the one that ends the run last",
+        );
         let count =
             |kind: fn(&Tool) -> bool| document.tools.iter().filter(|tool| kind(tool)).count();
         let notes = count(|tool| matches!(tool, Tool::Note(_)));
@@ -226,6 +247,13 @@ impl Problems {
             !limits.sites.is_empty(),
             &format!("{path}.sites"),
             "is empty",
+        );
+        self.once(&limits.sites, &format!("{path}.sites"));
+        self.once(&limits.formats, &format!("{path}.formats"));
+        self.need(
+            (1..=MAX_STEPS).contains(&limits.max_calls),
+            &format!("{path}.maxCalls"),
+            format!("is not 1 to {MAX_STEPS}"),
         );
         for (i, site) in limits.sites.iter().enumerate() {
             self.need(
@@ -386,6 +414,8 @@ impl Problems {
             }
             _ => return self.add(path, "it needs either `choices` or `call`"),
         }
+        // What is wrong with a number is said there.
+        let numbers = tool.numbers.values().all(|rule| rule.largest().is_ok());
         for (word, action) in tool.actions() {
             let Some(action) = action else { continue };
             let path = match word {
@@ -397,8 +427,9 @@ impl Problems {
                 &format!("{path}.gasLimit"),
                 format!("is not 1 to {MAX_GAS}"),
             );
-            if let Err(error) = action.data(&tool.numbers) {
-                self.add(path, error);
+            match action.data(&tool.numbers) {
+                Err(error) if numbers => self.add(path, error),
+                _ => {}
             }
         }
     }
@@ -462,6 +493,7 @@ impl Problems {
             format!("together with the chain.read tools it is more than {MAX_TRACE_STEPS} steps"),
         );
         self.need(!document.notaries.is_empty(), "notaries", "is empty");
+        self.once(&document.notaries, "notaries");
         let from = &run.start_from;
         let Some(start) = document.reads().find(|read| read.name == *from) else {
             return self.add("run.startFrom", format!("{from:?} is no chain.read tool"));
@@ -476,6 +508,15 @@ impl Problems {
         }
     }
 
+    fn once<T: PartialEq>(&mut self, list: &[T], path: &str) {
+        let twice = |(i, entry): (usize, &T)| list[..i].contains(entry);
+        self.need(
+            !list.iter().enumerate().any(twice),
+            path,
+            "has an entry twice",
+        );
+    }
+
     /// A name that the prompt, the API and the proof all take.
     fn name(&mut self, name: &str, max: usize, path: &str) {
         let known = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
@@ -483,6 +524,12 @@ impl Problems {
             (1..=max).contains(&name.len()) && name.bytes().all(known),
             path,
             format!("{name:?} is not 1 to {max} letters, digits, _ or -"),
+        );
+        // The proof takes such a text in the first message for the end of a part.
+        self.need(
+            !name.contains("GUARD-"),
+            path,
+            format!("{name:?} holds GUARD-, a mark of the proof"),
         );
     }
 }

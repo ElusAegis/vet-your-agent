@@ -585,7 +585,7 @@ pub struct AidTraceWord {
 }
 
 /// The `<account>` placeholder in `chain.read` data.
-pub const ACCOUNT_PLACEHOLDER: &str = "<account>";
+pub use guard_aid::ACCOUNT as ACCOUNT_PLACEHOLDER;
 
 /// One resolved plan step.
 #[derive(Debug, Clone, PartialEq, Eq)]

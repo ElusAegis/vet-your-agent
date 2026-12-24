@@ -250,20 +250,23 @@ fn trace_setup(
     }))
 }
 
-/// The AID and its system prompt, ready for the account of `s`.
-async fn load_aid(s: &Settings) -> Result<(Aid, String)> {
+/// The AID and its system prompt, ready for the account of `s`. An AID of 1.1 holds only the hash of its prompt, and
+/// printing its plan needs no prompt.
+async fn load_aid(s: &Settings) -> Result<(Aid, Option<String>)> {
     let g = &s.guard;
     let mut aid = Aid::load(required(&g.aid, "aid")?, s.model_id.as_deref())?;
     let prompt = match (&aid.doc.session, &g.system_prompt) {
-        (Some(session), None) => session.system_prompt.clone(),
+        (Some(session), None) => Some(session.system_prompt.clone()),
         (Some(_), Some(_)) => bail!("the AID has the system prompt: remove [guard] system_prompt"),
-        (None, path) => {
-            let path = required(path, "system_prompt")?;
+        (None, Some(path)) => Some(
             std::fs::read_to_string(path)
-                .with_context(|| format!("reading system prompt {}", path.display()))?
-        }
+                .with_context(|| format!("reading system prompt {}", path.display()))?,
+        ),
+        (None, None) => None,
     };
-    aid.check_system_prompt(&prompt)?;
+    if let Some(prompt) = &prompt {
+        aid.check_system_prompt(prompt)?;
+    }
     if let Some(trace) = aid.doc.trace.as_mut().filter(|trace| trace.needs_asker()) {
         trace.set_asker(&asker(s).await?);
     }
@@ -299,8 +302,8 @@ pub async fn print_plan(s: &Settings) -> Result<()> {
     if let Ok(key) = std::env::var("MODEL_API_KEY") {
         aid.doc.model.check_key(&key)?;
     }
-    if aid.doc.session.is_some() {
-        check_sizes(&aid.doc, &prompt, s)?;
+    if let (Some(_), Some(prompt)) = (&aid.doc.session, &prompt) {
+        check_sizes(&aid.doc, prompt, s)?;
     }
     let account = Address::parse(required(&s.guard.account, "account")?)?;
     let mut d = t.plan(&account).context("aid.trace")?.describe(&account);
@@ -494,6 +497,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
     let g = &s.guard;
     let aid_path = required(&g.aid, "aid")?.clone();
     let (aid, system_prompt) = load_aid(s).await?;
+    let system_prompt = system_prompt.context("[guard] system_prompt is required for this AID")?;
     if let Some(session) = &aid.doc.session {
         let ours = *required(&g.chain_id, "chain_id")?;
         ensure!(

@@ -66,13 +66,38 @@
               },
               "thinking": {
                 "type": "object",
-                "description": "Whether Claude thinks before it answers.",
-                "x-enforcedBy": "proof"
+                "description": "Whether Claude thinks before it answers. Which of the three a model takes is in the documentation of its API.",
+                "x-enforcedBy": "proof",
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "disabled",
+                      "between_tools",
+                      "adaptive"
+                    ]
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "additionalProperties": false
               },
               "tool_choice": {
                 "type": "object",
-                "description": "\"any\": Claude must call a tool. \"auto\": it may.",
-                "x-enforcedBy": "proof"
+                "description": "\"any\": Claude must call a tool. \"auto\": it may. \"any\" needs thinking disabled.",
+                "x-enforcedBy": "proof",
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "any",
+                      "auto"
+                    ]
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -121,7 +146,7 @@
               "name": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{1,128}$",
-                "description": "Name of the tool, as Claude sees it. For the note of the last run it is \"memory\".",
+                "description": "Name of the tool, as it stands in the message to Claude.",
                 "x-enforcedBy": "proof"
               },
               "does": {
@@ -189,7 +214,7 @@
                     },
                     "as": {
                       "type": "string",
-                      "description": "How it is written: uint, int, units(N) for a number with N decimals, ascii(N) for text of N words.",
+                      "description": "How it is written: uint, int, units(N) for a number with N decimals, ascii(N) for text of N words, price_sqrtx96(A,B) or price_sqrtx96_inv(A,B) for the price of a Uniswap v3 pool whose tokens have A and B decimals.",
                       "x-enforcedBy": "proof"
                     }
                   },
@@ -273,7 +298,7 @@
               "name": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{1,128}$",
-                "description": "Name of the tool, as Claude sees it. For the note of the last run it is \"memory\".",
+                "description": "Name of the tool, as Claude sees it.",
                 "x-enforcedBy": "proof"
               },
               "does": {
@@ -417,7 +442,7 @@
               "name": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{1,128}$",
-                "description": "Name of the tool, as Claude sees it. For the note of the last run it is \"memory\".",
+                "description": "Name of the tool, as Claude sees it.",
                 "x-enforcedBy": "proof"
               },
               "does": {
@@ -517,7 +542,7 @@
               "name": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{1,128}$",
-                "description": "Name of the tool, as Claude sees it. For the note of the last run it is \"memory\".",
+                "description": "Name of the tool, as Claude sees it.",
                 "x-enforcedBy": "proof"
               },
               "does": {
@@ -537,7 +562,7 @@
                   },
                   "input_schema": {
                     "type": "object",
-                    "description": "The arguments. Every one is a required text.",
+                    "description": "The arguments. Every one is required, and is a text or a whole number.",
                     "x-enforcedBy": "proof"
                   }
                 },
@@ -577,7 +602,7 @@
                           "items": {
                             "type": "string"
                           },
-                          "description": "The arguments, as text.",
+                          "description": "The arguments, as text. <account> stands for the account that acts, and <name> for the number of Claude with that name in \"numbers\".",
                           "x-enforcedBy": "proof"
                         },
                         "gasLimit": {
@@ -689,7 +714,7 @@
           }
         ]
       },
-      "description": "Everything the agent can touch. Reads of the start come first, the tool that ends the run last.",
+      "description": "Everything the agent can touch, in the order of use: the tools of the start, those that Claude may call, and last the one that ends the run.",
       "x-enforcedBy": "proof"
     },
     "run": {
@@ -781,7 +806,7 @@
         "type": "string",
         "pattern": "^0x[0-9a-f]{66}$"
       },
-      "description": "Public keys of the notaries whose signature counts, wherever \"proof\" says \"notary\".",
+      "description": "Public keys (secp256k1, compressed) of the notaries whose signature counts, wherever \"proof\" says \"notary\".",
       "x-enforcedBy": "proof"
     }
   },

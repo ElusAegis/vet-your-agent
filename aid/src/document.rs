@@ -1,12 +1,13 @@
 //! The members of a document, as they stand in the file. A member that this file does not know is refused.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 use crate::call::hex;
+use crate::json::Exact;
 use crate::Problems;
 
 #[derive(Debug, Clone)]
@@ -65,8 +66,26 @@ pub struct Model {
     pub model: String,
     pub max_tokens: u32,
     pub temperature: serde_json::Number,
-    pub thinking: Value,
+    pub thinking: Thinking,
     pub tool_choice: ToolChoice,
+}
+
+/// Whether the model thinks before it writes. As sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Thinking {
+    #[serde(rename = "type")]
+    pub kind: ThinkingType,
+}
+
+/// Which of them a model takes is in the documentation of its API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingType {
+    Disabled,
+    /// Off, for models that cannot turn it off completely.
+    BetweenTools,
+    Adaptive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -131,12 +150,15 @@ pub struct ReadCall {
     pub args: Vec<String>,
 }
 
+/// The target of a read that is the contract to which the account answers.
+pub const ASKER: &str = "<asker>";
+
 /// Which contract is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub enum ReadTarget {
     Contract(Address),
-    /// `<asker>`: the contract that this account answers to, `ProviderPool.askerOf(account)`.
+    /// [`ASKER`]: `ProviderPool.askerOf(account)`.
     Asker,
 }
 
@@ -187,7 +209,7 @@ pub struct FetchLimits {
     #[serde(default = "one")]
     pub pages_at_once: u8,
     #[serde(default = "only_json")]
-    pub formats: BTreeSet<PageFormat>,
+    pub formats: Vec<PageFormat>,
     pub request_bytes: u32,
     pub page_bytes: u32,
     pub result_bytes: u32,
@@ -218,8 +240,8 @@ const fn one() -> u8 {
     1
 }
 
-fn only_json() -> BTreeSet<PageFormat> {
-    [PageFormat::Json].into()
+fn only_json() -> Vec<PageFormat> {
+    vec![PageFormat::Json]
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -391,7 +413,7 @@ pub struct Time {
     pub deadline_secs: std::num::NonZeroU64,
 }
 
-/// `0x` and 40 hex digits.
+/// `0x` and 40 hex digits in lower case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Address(pub [u8; 20]);
@@ -411,9 +433,9 @@ impl TryFrom<String> for Address {
 
     fn try_from(text: String) -> Result<Self, String> {
         let bytes = hex(&text, 20).and_then(|bytes| bytes.try_into().ok());
-        bytes
-            .map(Self)
-            .ok_or_else(|| format!("{text:?} is not an address (0x and 40 hex digits)"))
+        bytes.map(Self).ok_or_else(|| {
+            format!("{text:?} is not an address (0x and 40 hex digits in lower case)")
+        })
     }
 }
 
@@ -423,9 +445,9 @@ impl TryFrom<String> for Key {
     fn try_from(text: String) -> Result<Self, String> {
         let bytes: Option<[u8; 33]> = hex(&text, 33).and_then(|bytes| bytes.try_into().ok());
         bytes
-            .filter(|key| matches!(key[0], 2 | 3))
+            .filter(|key| k256::PublicKey::from_sec1_bytes(key).is_ok())
             .map(Self)
-            .ok_or_else(|| format!("{text:?} is not a public key in its compressed form (0x02 or 0x03 and 64 hex digits)"))
+            .ok_or_else(|| format!("{text:?} is not a secp256k1 public key in its compressed form (0x02 or 0x03 and 64 hex digits in lower case)"))
     }
 }
 
@@ -434,7 +456,7 @@ impl TryFrom<String> for ChainId {
 
     fn try_from(text: String) -> Result<Self, String> {
         let id = text.strip_prefix("eip155:").and_then(|id| id.parse().ok());
-        id.filter(|id| format!("eip155:{id}") == text)
+        id.filter(|id| *id > 0 && format!("eip155:{id}") == text)
             .map(Self)
             .ok_or_else(|| format!("{text:?} is not eip155:<number>"))
     }
@@ -445,10 +467,10 @@ impl TryFrom<String> for ReadTarget {
 
     fn try_from(text: String) -> Result<Self, String> {
         match &*text {
-            "<asker>" => Ok(Self::Asker),
+            ASKER => Ok(Self::Asker),
             _ => Address::try_from(text)
                 .map(Self::Contract)
-                .map_err(|e| format!("{e} and not \"<asker>\"")),
+                .map_err(|e| format!("{e} and not {ASKER:?}")),
         }
     }
 }
@@ -468,8 +490,8 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Op
 }
 
 /// `value` as a `T`; an error names the member under `path`.
-fn read<T: DeserializeOwned>(value: Value, path: &str) -> Result<T, Problems> {
-    serde_path_to_error::deserialize(value).map_err(|error| {
+fn typed<T: DeserializeOwned>(value: Value, path: &str) -> Result<T, Problems> {
+    serde_path_to_error::deserialize(Exact(value)).map_err(|error| {
         let inner = error.path().to_string();
         let path = match (path, &*inner) {
             (_, ".") => path.to_owned(),
@@ -482,7 +504,7 @@ fn read<T: DeserializeOwned>(value: Value, path: &str) -> Result<T, Problems> {
 
 impl Document {
     pub(crate) fn read(value: Value) -> Result<Self, Problems> {
-        let form: Form = read(value, "")?;
+        let form: Form = typed(value, "")?;
         let tools = form.tools.into_iter().enumerate();
         Ok(Self {
             name: form.name,
@@ -594,11 +616,11 @@ impl Tool {
             ));
         };
         Ok(match &*does {
-            "chain.read" => Self::Read(read(value, path)?),
-            "note" => Self::Note(read(value, path)?),
-            "web.fetch" => Self::Fetch(read(value, path)?),
-            "compute" => Self::Compute(read(value, path)?),
-            "finish" => Self::Finish(read(value, path)?),
+            "chain.read" => Self::Read(typed(value, path)?),
+            "note" => Self::Note(typed(value, path)?),
+            "web.fetch" => Self::Fetch(typed(value, path)?),
+            "compute" => Self::Compute(typed(value, path)?),
+            "finish" => Self::Finish(typed(value, path)?),
             _ => {
                 let known = "chain.read, note, web.fetch, compute or finish";
                 return Err(Problems::one(

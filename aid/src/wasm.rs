@@ -1,6 +1,13 @@
 //! The check for a web page, without a binding generator (`README.md` shows the JavaScript).
 
+use std::cell::RefCell;
+
 use crate::Aid;
+
+thread_local! {
+    /// The last answer, which stays until the next check.
+    static LAST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Room for `length` bytes that the page fills with the text.
 #[no_mangle]
@@ -9,7 +16,8 @@ pub extern "C" fn alloc(length: usize) -> *mut u8 {
 }
 
 /// Checks the text that the page wrote at `text`, and frees it. Returns the address of the answer: its length as four
-/// bytes, little end first, then `{"hash":"0x..." or null,"errors":[{"path","message"}]}`.
+/// bytes, little end first, then `{"hash":"0x..." or null,"errors":[{"path","message"}]}`. The answer stays
+/// until the next call.
 ///
 /// # Safety
 /// `text` must come from [`alloc`] with this `length`, and be used once.
@@ -33,6 +41,8 @@ pub unsafe extern "C" fn check(text: *mut u8, length: usize) -> *const u8 {
         .to_le_bytes()
         .to_vec();
     bytes.extend(answer.as_bytes());
-    // The page reads it at once and calls again at most once per keystroke, so it is not freed.
-    Box::leak(bytes.into_boxed_slice()).as_ptr()
+    LAST.with_borrow_mut(|last| {
+        *last = bytes;
+        last.as_ptr()
+    })
 }
