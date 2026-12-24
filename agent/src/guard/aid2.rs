@@ -241,7 +241,7 @@ mod tests {
             ),
             (
                 DAO,
-                "0x387fc0ff7336706541eb5396c6d572651ae2520ad098241264a82533699abdc0",
+                "0x6b6638e0a812c91c437f01efd639debe0e4e061adb0361bea6a6a3d47df62442",
                 "0xefad00800e39e636715d142395fbfb8a17618b201bf3d3698a258f80c341de4a",
             ),
         ] {

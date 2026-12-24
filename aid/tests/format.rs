@@ -86,9 +86,10 @@ fn every_member_is_needed() {
         for path in all {
             let mut aid = value(example);
             take(&mut aid, &path);
-            // A hint to the model may be missing, and a number without a unit goes into the call as it is.
+            // A hint to the model may be missing. Without a unit a number goes into the call as it is, and without
+            // formats only JSON pages are read.
             let hint = path.contains("/properties/") && path.ends_with("/description");
-            let optional = hint || path.ends_with("/unit");
+            let optional = hint || path.ends_with("/unit") || path.ends_with("/formats");
             assert_eq!(parse(&aid).is_ok(), optional, "{path}");
         }
     }
