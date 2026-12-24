@@ -194,7 +194,13 @@ fn tool_use(block: &Value, local: &[String]) -> Result<(String, Call), &'static 
             };
             Call::Fetch(json!({"url": url, "extract": extract}))
         }
-        DECIDE => Call::Decision(decide(input)?),
+        DECIDE => {
+            let decision = decide(input)?;
+            if let Some(reason) = text("reason") {
+                tracing::info!("  reason: {reason}");
+            }
+            Call::Decision(decision)
+        }
         NO_ACTION => {
             let want = "no_action input is not {} or {memory} as a string";
             let memory = match members.map(|m| m.len()) {
@@ -223,7 +229,7 @@ fn tool_use(block: &Value, local: &[String]) -> Result<(String, Call), &'static 
 }
 
 fn decide(input: &Value) -> Result<String, &'static str> {
-    let want = "decide input is not {target, value, data, gasLimit[, memory]} as strings";
+    let want = "decide input is not {[reason,] target, value, data, gasLimit[, memory]} as strings";
     let members = input.as_object().ok_or(want)?;
     let text = |k: &str| input.get(k).and_then(Value::as_str);
     let (Some(target), Some(value), Some(data), Some(gas)) = (
@@ -235,7 +241,9 @@ fn decide(input: &Value) -> Result<String, &'static str> {
         return Err(want);
     };
     let memory = text("memory");
-    if members.len() != 4 + usize::from(memory.is_some())
+    // As in the proof: a reason is accepted and stays out of the action.
+    let reason = text("reason");
+    if members.len() != 4 + usize::from(memory.is_some()) + usize::from(reason.is_some())
         || members.values().any(|v| !v.is_string())
     {
         return Err(want);
@@ -338,6 +346,13 @@ mod tests {
         let mut big = ok.clone();
         big["value"] = json!(max);
         assert!(decide(big).void.is_none());
+        // a reason is accepted and stays out of the decision, as in the proof
+        let mut with_reason = ok.clone();
+        with_reason["reason"] = json!("The npm page shows it.");
+        assert_eq!(decide(with_reason).text, decide(ok.clone()).text);
+        let mut bad = ok.clone();
+        bad["reason"] = json!(1);
+        assert!(decide(bad).void.is_some());
         for memory in ["a ``` b", "```guard x", "BASE=1"] {
             let mut input = ok.clone();
             input["memory"] = json!(memory);

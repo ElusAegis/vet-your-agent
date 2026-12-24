@@ -5,11 +5,12 @@
        "url": {"type": "string", "description": "one of the question's two sources, copied exactly"},
        "pointer": {"type": "string", "description": "JSON pointer (RFC 6901) to the value; \"\" for the whole document"}},
       "required": ["url", "pointer"], "additionalProperties": false}},
-    {"name": "decide", "description": "Give the answer: the target, value, data and gasLimit of one ANSWER line, copied exactly.",
+    {"name": "decide", "description": "Give the answer: first the reason, then the target, value, data and gasLimit of one ANSWER line, copied exactly.",
      "input_schema": {"type": "object", "properties": {
+       "reason": {"type": "string", "description": "two to four short sentences, at most 600 characters: the evidence that decided the question"},
        "target": {"type": "string"}, "value": {"type": "string"}, "data": {"type": "string"},
        "gasLimit": {"type": "string", "description": "decimal"}},
-      "required": ["target", "value", "data", "gasLimit"], "additionalProperties": false}}
+      "required": ["reason", "target", "value", "data", "gasLimit"], "additionalProperties": false}}
   ],
   "tool_choice": {"type": "any", "disable_parallel_tool_use": true},
   "thinking": {"type": "disabled"}

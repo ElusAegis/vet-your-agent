@@ -255,6 +255,16 @@ async fn native_messages(state: &AppState, req: &Value) -> Response {
     tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(&model))).await;
     let text = guard_reply(&system, &conv, &state.guard_policy);
     let mut content = crate::native::content(&text, conv.len());
+    // An AID whose decide tool asks for a reason gets one, as Claude gives it.
+    let wants_reason =
+        req["tools"].as_array().into_iter().flatten().any(|t| {
+            t["name"] == "decide" && t["input_schema"]["properties"].get("reason").is_some()
+        });
+    for b in content.iter_mut().filter(|b| b["name"] == "decide") {
+        if wants_reason {
+            b["input"]["reason"] = json!("Stand-in: the first source settles the question.");
+        }
+    }
     let called = content.iter().any(|b| b["type"] == "tool_use");
     if state.thinking {
         content.insert(
