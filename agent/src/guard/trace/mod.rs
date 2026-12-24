@@ -1,4 +1,4 @@
-//! The trace prefix of a slot (guard `docs/TRACE.md`): the memory and the
+//! The trace prefix of a slot (guard `docs/PROOF.md`): the memory and the
 //! reads that the AID names, made at one pinned block, shown to the model and
 //! bound by a hash chain that the account's verifier computes again.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local end-to-end run of commit-first sessions (guard docs/SESSIONS.md, docs/guard-trading.md "Committed sessions")
+# Local end-to-end run of commit-first sessions (guard docs/SESSIONS.md, docs/AGENT.md)
 # with the notary of the unmodified TLSNotary release:
 #
 #   anvil with 12 s slots and stand-in contracts (scripts/committed-stub), drand-local with a round 1, 4, 7 and 10 s
