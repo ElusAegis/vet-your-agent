@@ -84,4 +84,4 @@ slot_genesis = 1606824023                  # slot 0 of the beacon chain; mainnet
 # settle_secs = 4                          # not with drand: send this long into the slot of the block that gives the
                                            # value; 10 after the Glamsterdam upgrade
 # min_priority_fee_gwei = 2                # the commitment must be in the very next block
-# run_file_private = true                  # put the prompt and the note into run.jsonl
+# run_file_private = true                  # put the note into run.jsonl, and write one for a private AID too
