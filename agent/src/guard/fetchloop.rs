@@ -109,11 +109,16 @@ pub enum FetchUrls {
 }
 
 /// True if `url` is a JSON string value of a step line in `user0`'s block.
+/// A native first message (guard `docs/TOOL-CALLS.md`) has the neutral labels instead.
 pub fn url_in_trace(user0: &str, url: &str) -> bool {
+    let (begin, end) = match user0.lines().any(|l| l == "GUARD-TRACE-BEGIN v1") {
+        true => ("GUARD-TRACE-BEGIN v1", "GUARD-TRACE-END"),
+        false => (super::native::BEGIN, super::native::END),
+    };
     user0
         .lines()
-        .skip_while(|l| *l != "GUARD-TRACE-BEGIN v1")
-        .take_while(|l| *l != "GUARD-TRACE-END")
+        .skip_while(|l| *l != begin)
+        .take_while(|l| *l != end)
         .filter(|l| l.starts_with("step "))
         .filter_map(|l| l.split_once(" = "))
         .any(|(_, vals)| {
@@ -1675,6 +1680,10 @@ mod tests {
         ] {
             assert!(!url_in_trace(t, bad), "{bad}");
         }
+        // native slots: the same block under neutral labels
+        let n = super::super::native::neutral(t);
+        assert!(url_in_trace(&n, "https://a/x,1") && url_in_trace(&n, "https://b/y"));
+        assert!(!url_in_trace(&n, "https://h/") && !url_in_trace(&n, "https://m/"));
     }
 
     #[test]

@@ -106,6 +106,20 @@ fn rules(system: &str, tools: &Value) -> String {
     {
         out.push_str(&format!("\nGUARD-FETCH allow={}", hosts.replace(' ', "")));
     }
+    // The DAO's native prompt lists its answers as `ANSWER <id> {decide input}` lines; the
+    // guard-block stand-in reads them as `To answer <id>:` blocks.
+    for (id, input) in system.lines().filter_map(|l| {
+        let (id, input) = l.strip_prefix("ANSWER ")?.split_once(' ')?;
+        Some((id, serde_json::from_str::<Value>(input).ok()?))
+    }) {
+        let gas: u64 = input["gasLimit"]
+            .as_str()
+            .and_then(|g| g.parse().ok())
+            .unwrap_or(0);
+        let intent = json!({"intent": {"data": input["data"], "gasLimit": gas,
+            "target": input["target"], "value": input["value"]}});
+        out.push_str(&format!("\nTo answer {id}:\n```guard\n{intent}\n```\n"));
+    }
     for t in tools.as_array().into_iter().flatten() {
         let name = t["name"].as_str().unwrap_or_default();
         if !["fetch", "decide", "no_action"].contains(&name) {

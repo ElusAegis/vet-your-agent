@@ -1,0 +1,16 @@
+{
+  "tools": [
+    {"name": "fetch", "description": "Read one value of an evidence source over a proven connection. Only the two sources of the question work, as https:// addresses.",
+     "input_schema": {"type": "object", "properties": {
+       "url": {"type": "string", "description": "one of the question's two sources, copied exactly"},
+       "pointer": {"type": "string", "description": "JSON pointer (RFC 6901) to the value; \"\" for the whole document"}},
+      "required": ["url", "pointer"], "additionalProperties": false}},
+    {"name": "decide", "description": "Give the answer: the target, value, data and gasLimit of one ANSWER line, copied exactly.",
+     "input_schema": {"type": "object", "properties": {
+       "target": {"type": "string"}, "value": {"type": "string"}, "data": {"type": "string"},
+       "gasLimit": {"type": "string", "description": "decimal"}},
+      "required": ["target", "value", "data", "gasLimit"], "additionalProperties": false}}
+  ],
+  "tool_choice": {"type": "any", "disable_parallel_tool_use": true},
+  "thinking": {"type": "disabled"}
+}

@@ -1,8 +1,8 @@
 {
   "tools": [
-    {"name": "fetch", "description": "Read one value of a page on an allowed host over a proven connection.",
+    {"name": "fetch", "description": "Read one value of a page on an allowed host over a proven connection. Only https:// addresses work.",
      "input_schema": {"type": "object", "properties": {
-       "url": {"type": "string", "description": "https URL on an allowed host"},
+       "url": {"type": "string", "description": "the full https:// address from the prompt, copied exactly"},
        "pointer": {"type": "string", "description": "JSON pointer (RFC 6901) to the value"}},
       "required": ["url", "pointer"], "additionalProperties": false}},
     {"name": "pct_change", "description": "The change from a to b in basis points, re-run on chain.",
