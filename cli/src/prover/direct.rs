@@ -33,13 +33,21 @@ impl DirectProver {
     }
 
     async fn setup_connection(config: &ProveConfig) -> Result<SendRequest<String>> {
-        // Set up TLS configuration with native root certificates
+        // Same trust roots as the TLS provers (webpki + TLSN_EXTRA_ROOT_CA).
         let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for cert in crate::tlsn::roots::root_store()?.roots {
+            root_store
+                .add(rustls::pki_types::CertificateDer::from(cert.0))
+                .context("adding root certificate")?;
+        }
 
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default TLS versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
 
         let connector = TlsConnector::from(Arc::new(tls_config));
 
@@ -78,7 +86,7 @@ impl DirectProver {
 
 #[async_trait]
 impl Prover for DirectProver {
-    async fn run(&self, config: &ProveConfig) -> Result<()> {
+    async fn run(&self, config: &ProveConfig) -> Result<Vec<std::path::PathBuf>> {
         info!(target: "plain", "DirectProver: Running in passthrough mode (no proofs will be generated)");
         info!(target: "plain", "Model: {}:{}", config.provider.domain, config.provider.port);
 
@@ -109,6 +117,6 @@ impl Prover for DirectProver {
 
         info!(target: "plain", "DirectProver: Session complete (no proofs generated)");
 
-        Ok(())
+        Ok(Vec::new())
     }
 }

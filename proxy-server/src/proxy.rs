@@ -39,9 +39,13 @@ impl BackendClient {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default TLS versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
 
         Self {
             tls_connector: TlsConnector::from(Arc::new(tls_config)),
@@ -126,10 +130,14 @@ pub async fn run_server(config: ProxyConfig) -> Result<()> {
     let signing_key = load_signing_key(&config.signing_key_path)?;
     let signing_key = Arc::new(signing_key);
 
-    let tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("Failed to build server TLS config")?;
+    let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("aws-lc-rs supports the default TLS versions")
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .context("Failed to build server TLS config")?;
 
     let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
     let backend = Arc::new(BackendClient::new());
@@ -393,4 +401,43 @@ fn load_signing_key(path: &str) -> Result<SigningKey> {
     }
 
     anyhow::bail!("Failed to parse signing key from {}. Expected SEC1 (EC PRIVATE KEY) or PKCS8 (PRIVATE KEY) PEM format.", path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_and_port() {
+        assert_eq!(parse_host("api.example.com"), ("api.example.com", 443));
+        assert_eq!(parse_host("localhost:3443"), ("localhost", 3443));
+        assert_eq!(parse_host("h:notaport"), ("h", 443));
+    }
+
+    #[test]
+    fn hop_by_hop_headers() {
+        assert!(is_hop_by_hop("Connection"));
+        assert!(is_hop_by_hop("transfer-encoding"));
+        assert!(!is_hop_by_hop("content-type"));
+        assert!(!is_hop_by_hop("x-api-key"));
+    }
+
+    #[test]
+    fn signing_key_formats() {
+        // PKCS#8 (the notary fixture key)
+        let pkcs8 = concat!(env!("CARGO_MANIFEST_DIR"), "/../notary/notary/notary.key");
+        load_signing_key(pkcs8).unwrap();
+        // SEC1, as written by `openssl ecparam -genkey`
+        use k256::elliptic_curve::pkcs8::LineEnding;
+        let sec1 = k256::SecretKey::from_slice(&[5u8; 32])
+            .unwrap()
+            .to_sec1_pem(LineEnding::LF)
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("proxy-sec1-{}.pem", std::process::id()));
+        std::fs::write(&path, sec1.as_bytes()).unwrap();
+        load_signing_key(path.to_str().unwrap()).unwrap();
+        std::fs::write(&path, "not a key").unwrap();
+        assert!(load_signing_key(path.to_str().unwrap()).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
 }

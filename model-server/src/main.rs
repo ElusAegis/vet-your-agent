@@ -11,8 +11,20 @@
 //! - `MODEL_API_KEY` (optional): API key for authentication
 //! - `MODEL_SERVER_TLS_CERT` (required): Path to TLS certificate
 //! - `MODEL_SERVER_TLS_KEY` (required): Path to TLS private key
+//! - `MODEL_SERVER_GUARD_POLICY` (optional): how `/v1/messages` answers a
+//!   request with a `GUARD-CONTEXT` line: `first-candidate` (default),
+//!   `no-action` or `candidate:<id>`
+//! - `MODEL_SERVER_CHUNKED` (optional): `1` answers completions with
+//!   `transfer-encoding: chunked`, at least 3 chunks per body
+//! - `MODEL_SERVER_THINKING` (optional): `1` starts each `/v1/messages` reply
+//!   with an empty `thinking` block, as models that think by default do
+//!
+//! Routes: `GET /v1/models`, `POST /v1/chat/completions` (OpenAI shape) and
+//! `POST /v1/messages` (Anthropic Messages shape; accepts `x-api-key`).
 
+mod chunked;
 mod config;
+mod guard;
 mod handlers;
 mod middleware;
 mod response;
@@ -21,7 +33,7 @@ mod types;
 
 use anyhow::Result;
 use axum::http::Method;
-use axum::middleware::from_fn_with_state;
+use axum::middleware::{from_fn_with_state, map_response};
 use axum::routing::{get, post};
 use axum::Router;
 use std::sync::Arc;
@@ -30,8 +42,9 @@ use tower_http::trace::TraceLayer;
 use tracing::info;
 use tracing_subscriber::{fmt, EnvFilter};
 
+use chunked::send_chunked;
 use config::Config;
-use handlers::{chat_completions, list_models, AppState};
+use handlers::{chat_completions, list_models, messages, AppState};
 use middleware::require_api_key;
 use tls::rustls_config_from_paths;
 use types::demo_models;
@@ -48,11 +61,15 @@ async fn main() -> Result<()> {
     info!(
         addr = %config.bind_addr,
         api_key = config.api_key.is_some(),
+        guard_policy = ?config.guard_policy,
+        chunked = config.chunked,
         "starting model server"
     );
 
     let state = AppState {
         models: Arc::new(demo_models()),
+        guard_policy: config.guard_policy.clone(),
+        thinking: config.thinking,
     };
 
     // CORS for local dev (allows any origin; tighten later if needed)
@@ -66,9 +83,14 @@ async fn main() -> Result<()> {
         .with_state(state.clone());
 
     // Chat completions route is protected by API key
-    let protected = Router::new()
+    let mut protected = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(messages))
+        .with_state(state.clone())
         .route_layer(from_fn_with_state(config.clone(), require_api_key));
+    if config.chunked {
+        protected = protected.layer(map_response(send_chunked));
+    }
 
     let app = public
         .merge(protected)

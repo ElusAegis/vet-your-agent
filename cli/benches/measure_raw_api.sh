@@ -5,8 +5,8 @@ export LC_ALL=C
 # --- Config ---
 ROUNDS=10
 REDPILL_URL="https://api.red-pill.ai/v1/chat/completions"
-POA_URL="https://api.proof-of-autonomy.elusaegis.xyz:3000/v1/chat/completions"
-POA_API_KEY="secret123"  # per your instruction
+POA_URL="${POA_URL:-https://localhost:3000/v1/chat/completions}"  # a deployed model-server
+POA_API_KEY="${POA_API_KEY:-secret123}"
 
 # --- Load REDPILL_API_KEY from .env ---
 if [[ -f .env ]]; then

@@ -40,15 +40,16 @@
 //! - `NOTARY_NETWORK_OPTIMIZATION_OVERWRITE` (optional): Override network optimization
 //!   ("bandwidth" or "latency")
 //! - `REQUEST_TIMEOUT_SECS` (optional, default: 30): Timeout in seconds for each API request
+//! - `BENCHMARK_OUT_DIR` (optional, default: `benchmarks`): Output directory for results and logs
 //! - `BENCHMARK_FILE_PREFIX` (optional): Prefix for output file names (e.g., "test_" produces "test_provider_model_....jsonl")
 //!
 //! # Output
 //!
-//! Results are saved to `benchmarks/{provider}_{model}_{messages}_{req_bytes}_{resp_bytes}.jsonl`
+//! Results are saved to `$BENCHMARK_OUT_DIR/{provider}_{model}_{messages}_{req_bytes}_{resp_bytes}.jsonl`
 //! in JSONL format, with one JSON object per benchmark run. Failed benchmarks are saved
 //! with a `_failed` suffix.
 //!
-//! Logs are also saved to `benchmarks/logs/benchmark_{timestamp}.log` with trace level
+//! Logs are also saved to `$BENCHMARK_OUT_DIR/logs/benchmark_{timestamp}.log` with trace level
 //! for `ai_passport` and `automated_benchmarks` modules.
 
 mod input_source;

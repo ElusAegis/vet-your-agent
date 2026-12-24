@@ -1,10 +1,11 @@
 use crate::config::notary::NotaryMode;
 use crate::prover::{ProverKind, ProxyConfig};
+use crate::tlsn::notary::NotarySignature;
 use crate::NotaryConfig;
+use ::tlsn::config::tls_commit::mpc::NetworkSetting;
 use clap::ValueHint;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
-use tlsn_common::config::NetworkSetting;
 
 pub const DEFAULT_PROVER: &str = "tls-single";
 
@@ -13,10 +14,12 @@ pub const DEFAULT_MAX_SENT_BYTES: usize = 4 * 1024; // 4 KiB total budget
 pub const DEFAULT_MAX_RECV_BYTES: usize = 16 * 1024; // 16 KiB total budget
 
 // Notary defaults
-pub const DEFAULT_NOTARY_TYPE: &str = "remote";
-pub const DEFAULT_NOTARY_DOMAIN: &str = "notary.pse.dev";
-pub const DEFAULT_NOTARY_VERSION: &str = "v0.1.0-alpha.12";
-pub const DEFAULT_NOTARY_PORT: u16 = 443;
+// There is no public notary for tlsn >= alpha.13 that speaks this CLI's
+// protocol, so default to the in-process (test-only) notary. Run the `notary`
+// binary and use `--notary-type remote_non_tls|remote` for a real deployment.
+pub const DEFAULT_NOTARY_TYPE: &str = "ephemeral";
+pub const DEFAULT_NOTARY_DOMAIN: &str = "localhost";
+pub const DEFAULT_NOTARY_PORT: u16 = 7047;
 pub const DEFAULT_NETWORK_OPTIMIZATION: &str = "latency";
 
 // Proxy defaults
@@ -33,19 +36,48 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// Prove model interaction
-    Prove(ProveArgs),
+    Prove(Box<ProveArgs>),
 
     /// Verify model interaction
     Verify(VerifyArgs),
+
+    /// Encode a GUARD presentation as calldata for guard's on-chain TlsnVerifier (no attester)
+    EncodeOnchain(EncodeOnchainArgs),
+
+    /// Print a drand chain's public key and timing as `DrandBeacon` constructor arguments (EIP-2537 G2)
+    BeaconArgs(BeaconArgs),
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct EncodeOnchainArgs {
+    /// Presentation JSON written by `prove` (full disclosure, keccak256 attestation)
+    #[arg(long)]
+    pub presentation: PathBuf,
+    /// The prover's session start bundle (`session-start-*.json`), required when the account has a witness policy
+    #[arg(long)]
+    pub session_start: Option<PathBuf>,
+    /// RLP block header (hex) of the block named in GUARD-CONTEXT (`cast block <n> --raw`)
+    #[arg(long, default_value = "")]
+    pub block_header: String,
+    /// Write the JSON result here instead of stdout
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct BeaconArgs {
+    /// drand chain info JSON (`public_key`, `genesis_time`, `period`)
+    #[arg(long)]
+    pub drand_info: PathBuf,
 }
 
 /// Notary server configuration (only used with tls-single and tls-per-message provers)
 #[derive(Args, Clone, Debug)]
 pub struct NotaryArgs {
-    /// Notary type (remote | ephemeral)
-    /// remote (remote_tls): use a remote notary server with TLS.
-    /// remote_non_tls: use a remote notary server without TLS.
-    /// ephemeral: use an ephemeral notary server that spins up locally.
+    /// Notary type (ephemeral | remote_non_tls | remote)
+    /// ephemeral: in-process notary with a fixed test key (testing only).
+    /// remote_non_tls: the `notary` binary of this repo over plain TCP.
+    /// remote (remote_tls): the same, behind TLS.
     #[arg(
         long = "notary-type",
         env = "NOTARY_TYPE",
@@ -63,15 +95,6 @@ pub struct NotaryArgs {
         default_value = DEFAULT_NOTARY_DOMAIN,
     )]
     pub domain: String,
-
-    /// Notary API version prefix
-    #[arg(
-        long = "notary-version",
-        env = "NOTARY_VERSION",
-        value_hint = ValueHint::Other,
-        default_value = DEFAULT_NOTARY_VERSION
-    )]
-    pub version: String,
 
     /// Notary server port
     #[arg(
@@ -92,6 +115,16 @@ pub struct NotaryArgs {
     )]
     pub network_optimization: NetworkSetting,
 
+    /// Attestation signature algorithm to request (secp256k1 | secp256k1eth).
+    /// secp256k1eth is keccak256 + r||s||v, verifiable with Solidity ecrecover.
+    #[arg(
+        long = "notary-sig-alg",
+        env = "NOTARY_SIG_ALG",
+        value_parser = parse_sig_alg,
+        default_value = "secp256k1"
+    )]
+    pub signature: NotarySignature,
+
     /// Maximum bytes to send over the TLS session
     #[arg(
         long = "notary-max-sent-bytes",
@@ -107,22 +140,111 @@ pub struct NotaryArgs {
         default_value_t = DEFAULT_MAX_RECV_BYTES
     )]
     pub max_recv_bytes: usize,
+
+    /// GUARD session label <chainId>:<account>:<slot>: ask a notary run with
+    /// --session-log to admit this session (first started session counts).
+    /// Needs the account's host key (see --guard-host-key-env) and a remote
+    /// notary over TLS (`--notary-type remote`).
+    #[arg(long = "guard-session")]
+    pub guard_session: Option<crate::tlsn::session_label::SessionLabel>,
+
+    /// LOCAL TESTS ONLY: allow --guard-session over a plaintext notary
+    /// connection (`--notary-type remote_non_tls`). On-path, anyone can replay
+    /// the signed SessionRequest first and burn the slot under the host's name.
+    /// Deliberately no environment variable (as the agent's flag of the same
+    /// name).
+    #[arg(long = "allow-plaintext-notary")]
+    pub allow_plaintext_notary: bool,
+
+    /// Environment variable holding the host's secp256k1 secret key (hex) that
+    /// signs the GUARD SessionRequest (the account's sessionHost)
+    #[arg(long = "guard-host-key-env", default_value = "GUARD_HOST_KEY")]
+    pub guard_host_key_env: String,
+
+    /// drand chain info JSON (as served at <drand>/info) the notary admits
+    /// on: with --guard-session the notary's drand round is verified against
+    /// it and must be fresh (session label v1.2)
+    #[arg(long = "guard-drand-chain", requires = "guard_session")]
+    pub guard_drand_chain: Option<std::path::PathBuf>,
+
+    /// TESTS AND DEMOS ONLY: accept a --guard-drand-chain that is the public
+    /// local test beacon (drand-local's default key, seed 0x44..44), whose
+    /// rounds anyone can sign; refused otherwise
+    #[arg(long = "guard-allow-test-beacon", requires = "guard_drand_chain")]
+    pub guard_allow_test_beacon: bool,
+
+    /// The attesters' --max-session-age (s): with --guard-session the slot is
+    /// not requested unless drand round age (<= 2 periods) + the expected
+    /// session time fits in it
+    #[arg(
+        long = "guard-max-session-age",
+        default_value_t = crate::tlsn::session_label::DEFAULT_MAX_SESSION_AGE,
+        requires = "guard_session"
+    )]
+    pub guard_max_session_age: u64,
+
+    /// Estimate of one session, admission to the notary's finishedAt (s), for
+    /// the --guard-max-session-age budget
+    #[arg(
+        long = "guard-expected-session-secs",
+        default_value_t = crate::tlsn::session_label::DEFAULT_EXPECTED_SESSION_SECS,
+        requires = "guard_session"
+    )]
+    pub guard_expected_session_secs: u64,
 }
 
 impl TryFrom<NotaryArgs> for NotaryConfig {
     type Error = anyhow::Error;
 
     fn try_from(args: NotaryArgs) -> anyhow::Result<Self> {
+        let guard_session = match args.guard_session {
+            None => None,
+            Some(label) => {
+                if matches!(args.mode, NotaryMode::Ephemeral) {
+                    anyhow::bail!(
+                        "--guard-session needs a remote notary run with --session-log, not the ephemeral one"
+                    );
+                }
+                if matches!(args.mode, NotaryMode::RemoteNonTLS) && !args.allow_plaintext_notary {
+                    anyhow::bail!(
+                        "--guard-session needs TLS to the notary (--notary-type remote): over plaintext \
+                         an on-path attacker can replay the signed SessionRequest and burn the slot \
+                         (--allow-plaintext-notary allows it for local tests)"
+                    );
+                }
+                let host_key =
+                    crate::tlsn::session_label::SessionSigner::from_env(&args.guard_host_key_env)?;
+                Some(crate::config::notary::GuardSession {
+                    label,
+                    host_key: std::sync::Arc::new(host_key),
+                    start_dir: None,
+                    allow_plaintext: args.allow_plaintext_notary,
+                    drand_chain: args
+                        .guard_drand_chain
+                        .as_deref()
+                        .map(crate::tlsn::session_label::ChainInfo::from_file)
+                        .transpose()?,
+                    allow_test_beacon: args.guard_allow_test_beacon,
+                    budget: crate::tlsn::session_label::SessionBudget {
+                        max_session_age: args.guard_max_session_age,
+                        expected_session_secs: args.guard_expected_session_secs,
+                    },
+                    client_acks: None,
+                    step: None,
+                })
+            }
+        };
         NotaryConfig::builder()
             .domain(args.domain)
             .mode(args.mode)
-            .path_prefix(args.version)
             .port(args.port)
             .network_optimization(args.network_optimization)
+            .signature(args.signature)
             .defer_decryption(false)
             .max_decrypted_online(args.max_recv_bytes)
             .max_total_recv(args.max_recv_bytes)
             .max_total_sent(args.max_sent_bytes)
+            .guard_session(guard_session)
             .build()
             .map_err(Into::into)
     }
@@ -176,6 +298,11 @@ pub(crate) struct ProveArgs {
         global = true
     )]
     pub(crate) env_file: PathBuf,
+
+    /// Model API flavour: auto (detect from the domain), anthropic, openai,
+    /// custom, fireworks, mistral, redpill
+    #[arg(long, env = "MODEL_API_PROVIDER", default_value = "auto")]
+    pub(crate) model_provider: String,
 
     /// Model API route to get a model list (optional - defaults to provider-specific endpoint)
     #[arg(long, env = "MODEL_LIST_ROUTE")]
@@ -240,6 +367,16 @@ fn parse_prover_kind(s: &str) -> Result<ProverKind, String> {
     }
 }
 
+fn parse_sig_alg(s: &str) -> Result<NotarySignature, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "secp256k1" | "k256" => Ok(NotarySignature::Secp256k1),
+        "secp256k1eth" | "eth" => Ok(NotarySignature::Secp256k1Eth),
+        other => Err(format!(
+            "invalid NOTARY_SIG_ALG '{other}'; expected secp256k1 or secp256k1eth"
+        )),
+    }
+}
+
 fn parse_notary_type(s: &str) -> Result<NotaryMode, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "remote" | "remote_tls" => Ok(NotaryMode::RemoteTLS),
@@ -268,4 +405,52 @@ pub(crate) struct VerifyArgs {
         hide = true // Hide this option from the help output
     )]
     pub(crate) accept_key: bool,
+    /// Trusted notary key(s), compressed secp256k1 hex (repeatable). The proof
+    /// must be signed by one of them; no interactive confirmation is asked.
+    #[arg(long = "expect-key", env = "EXPECT_NOTARY_KEYS", value_delimiter = ',')]
+    pub(crate) expect_keys: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Parser)]
+    struct N {
+        #[command(flatten)]
+        n: NotaryArgs,
+    }
+
+    fn parse(args: &[&str]) -> Result<NotaryArgs, clap::Error> {
+        N::try_parse_from(std::iter::once("x").chain(args.iter().copied())).map(|n| n.n)
+    }
+
+    /// Plaintext to the notary is its own flag; --insecure-test-notary (the
+    /// agent's test-key flag) is not one of the CLI's and never implies it.
+    #[test]
+    fn plaintext_notary_needs_its_own_flag() {
+        let base = [
+            "--notary-type",
+            "remote_non_tls",
+            "--guard-session",
+            "31337:0x00000000000000000000000000000000000a11ce:7",
+            "--guard-host-key-env",
+            "GUARD_TEST_UNSET_HOST_KEY_ENV",
+        ];
+        let e = NotaryConfig::try_from(parse(&base).unwrap()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("--allow-plaintext-notary allows it"),
+            "{e:#}"
+        );
+
+        let mut with_insecure = base.to_vec();
+        with_insecure.push("--insecure-test-notary");
+        assert!(parse(&with_insecure).is_err());
+
+        // With the flag the TLS refusal is gone (it then needs the host key).
+        let mut with_flag = base.to_vec();
+        with_flag.push("--allow-plaintext-notary");
+        let e = NotaryConfig::try_from(parse(&with_flag).unwrap()).unwrap_err();
+        assert!(!format!("{e:#}").contains("needs TLS"), "{e:#}");
+    }
 }

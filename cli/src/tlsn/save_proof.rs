@@ -1,33 +1,37 @@
+use super::disclosure::{full_disclosure_ranges, parse_transcript, partition, Disclosure};
 use crate::providers::Provider;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use tlsn_core::attestation::Attestation;
-use tlsn_core::presentation::Presentation;
-use tlsn_core::transcript::TranscriptProof;
-use tlsn_core::{CryptoProvider, Secrets};
-use tlsn_formats::http::HttpTranscript;
-
-const PROOFS_DIR: &str = "proofs";
+use tlsn::attestation::presentation::Presentation;
+use tlsn::attestation::{Attestation, CryptoProvider, Secrets};
+use tlsn::transcript::TranscriptProof;
 
 pub fn save_to_file<P: Provider>(
+    dir: &Path,
     name: &str,
     attestation: &Attestation,
     provider: &P,
     secrets: &Secrets,
+    disclosure: Disclosure,
 ) -> Result<PathBuf> {
-    // 1) Build transcript proof with selective disclosure
-    let transcript_proof =
-        build_transcript_proof(secrets, provider).context("building transcript proof")?;
+    // 1) Build transcript proof (what is revealed)
+    let transcript_proof = match disclosure {
+        Disclosure::Selective => build_transcript_proof(secrets, provider),
+        Disclosure::AllButAuthHeader => build_full_transcript_proof(secrets, provider),
+    }
+    .context("building transcript proof")?;
 
     // 2) Build the final presentation (identity + transcript proofs)
     let presentation = build_presentation(attestation, secrets, transcript_proof)
         .context("building presentation")?;
 
     // 3) Ensure proofs/ exists and construct the output file path
-    ensure_dir(PROOFS_DIR).context("creating proofs/ directory")?;
-    let file_path = proof_path(PROOFS_DIR, name);
+    ensure_dir(dir).with_context(|| format!("creating {} directory", dir.display()))?;
+    let file_path = proof_path(dir, name);
 
     // 4) Serialize and write JSON
     let json =
@@ -37,11 +41,71 @@ pub fn save_to_file<P: Provider>(
     Ok(file_path)
 }
 
+/// Write a presentation revealing exactly `sent` and `recv` (and the server
+/// identity) to `path` (JSON): the proven fetch's selective disclosure.
+pub fn save_ranges(
+    path: &Path,
+    attestation: &Attestation,
+    secrets: &Secrets,
+    sent: &[std::ops::Range<usize>],
+    recv: &[std::ops::Range<usize>],
+) -> Result<()> {
+    let json = ranges_json(attestation, secrets, sent, recv)?;
+    if let Some(d) = path.parent() {
+        ensure_dir(d)?;
+    }
+    fs::write(path, json).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Write the private presentation that opens every commitment to `path`
+/// (JSON, mode 0600). It holds the full request and the full page: never
+/// publish it. Every transcript byte must be committed.
+pub fn save_full(path: &Path, attestation: &Attestation, secrets: &Secrets) -> Result<()> {
+    let t = secrets.transcript();
+    let sent = partition(&[], t.sent().len());
+    let recv = partition(&[], t.received().len());
+    let json = ranges_json(attestation, secrets, &sent, &recv)?;
+    if let Some(d) = path.parent() {
+        ensure_dir(d)?;
+    }
+    write_private(path, json.as_bytes()).with_context(|| format!("writing {}", path.display()))
+}
+
 // --- helpers ---
 
+/// Write `data` to `path`, readable by the owner only.
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` applies only to a file that `open` creates.
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(data)
+}
+
+/// The JSON of a presentation revealing exactly `sent` and `recv`.
+fn ranges_json(
+    attestation: &Attestation,
+    secrets: &Secrets,
+    sent: &[std::ops::Range<usize>],
+    recv: &[std::ops::Range<usize>],
+) -> Result<String> {
+    let mut b = secrets.transcript_proof_builder();
+    for r in sent {
+        b.reveal_sent(r)?;
+    }
+    for r in recv {
+        b.reveal_recv(r)?;
+    }
+    let presentation = build_presentation(attestation, secrets, b.build()?)?;
+    serde_json::to_string_pretty(&presentation).context("serialising the presentation")
+}
+
 fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Result<TranscriptProof> {
-    let transcript =
-        HttpTranscript::parse(secrets.transcript()).context("parsing HTTP transcript")?;
+    let transcript = parse_transcript(secrets.transcript())?;
 
     // Precompute lowercased header names to censor
     let req_censor: HashSet<String> = provider
@@ -59,14 +123,14 @@ fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Resul
 
     // Requests
     for req in &transcript.requests {
-        b.reveal_sent(&req.without_data())?;
+        b.reveal_sent(req.without_data())?;
         b.reveal_sent(&req.request.target)?;
         if let Some(body) = &req.body {
-            b.reveal_sent(&body.content).context("reveal sent body")?;
+            b.reveal_sent(body).context("reveal sent body")?;
         }
         for h in &req.headers {
             if req_censor.contains(&h.name.as_str().to_lowercase()) {
-                b.reveal_sent(&h.without_value())?;
+                b.reveal_sent(h.without_value())?;
             } else {
                 b.reveal_sent(h)?;
             }
@@ -75,13 +139,13 @@ fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Resul
 
     // Responses
     for resp in &transcript.responses {
-        b.reveal_recv(&resp.without_data())?;
+        b.reveal_recv(resp.without_data())?;
         if let Some(body) = &resp.body {
-            b.reveal_recv(&body.content).context("reveal recv body")?;
+            b.reveal_recv(body).context("reveal recv body")?;
         }
         for h in &resp.headers {
             if resp_censor.contains(&h.name.as_str().to_lowercase()) {
-                b.reveal_recv(&h.without_value())?;
+                b.reveal_recv(h.without_value())?;
             } else {
                 b.reveal_recv(h)?;
             }
@@ -90,6 +154,22 @@ fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Resul
 
     let proof = b.build().context("finalizing transcript proof")?;
     Ok(proof)
+}
+
+/// Reveal everything except the auth header value (see [`Disclosure::AllButAuthHeader`]).
+fn build_full_transcript_proof<P: Provider>(
+    secrets: &Secrets,
+    provider: &P,
+) -> Result<TranscriptProof> {
+    let d = full_disclosure_ranges(secrets.transcript(), provider.request_censor_headers())?;
+    let mut b = secrets.transcript_proof_builder();
+    for r in d.sent {
+        b.reveal_sent(&r)?;
+    }
+    for r in d.recv {
+        b.reveal_recv(&r)?;
+    }
+    Ok(b.build()?)
 }
 
 fn build_presentation(
@@ -108,11 +188,11 @@ fn ensure_dir<P: AsRef<Path>>(dir: P) -> Result<()> {
     fs::create_dir_all(&dir).with_context(|| format!("mkdir -p {}", dir.as_ref().display()))
 }
 
-fn proof_path(dir: &str, name: &str) -> PathBuf {
+fn proof_path(dir: &Path, name: &str) -> PathBuf {
     let ts = unix_ts();
     let prefix = sanitize_prefix(name);
     let filename = format!("{prefix}_{ts}.json");
-    Path::new(dir).join(filename)
+    dir.join(filename)
 }
 
 fn unix_ts() -> u64 {

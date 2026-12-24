@@ -15,6 +15,7 @@ uuid = { workspace = true }
 # --- Async runtime & server ---
 axum = { workspace = true }
 axum-server = { workspace = true }
+futures = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 tokio = { workspace = true }
@@ -22,8 +23,9 @@ tower-http = { workspace = true }
 
 # --- Serialization ---
 serde = { workspace = true }
+serde_json = { workspace = true }
 
 # --- Tracing & logging ---
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-rand = "0.10.0-rc.5"
+rand = { workspace = true }

@@ -1,8 +1,10 @@
 //! Mutable portfolio state management.
 
+pub mod source;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// A position in the portfolio.
@@ -24,12 +26,28 @@ impl Position {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortfolioState {
     positions: Vec<Position>,
+    /// Exact on-chain balances in raw token units, by symbol.
+    #[serde(skip)]
+    raw_balances: HashMap<String, u128>,
 }
 
 impl PortfolioState {
     /// Create a portfolio from a list of positions.
     pub fn from_positions(positions: Vec<Position>) -> Self {
-        Self { positions }
+        Self {
+            positions,
+            ..Self::default()
+        }
+    }
+
+    /// Record the exact balance of `symbol`, which `amount` only approximates.
+    pub fn set_raw_balance(&mut self, symbol: &str, raw: u128) {
+        self.raw_balances.insert(symbol.to_string(), raw);
+    }
+
+    /// The exact balance of `symbol`; `None` for a simulated position.
+    pub fn raw_balance(&self, symbol: &str) -> Option<u128> {
+        self.raw_balances.get(symbol).copied()
     }
 
     /// Add a position to the portfolio.
@@ -45,6 +63,25 @@ impl PortfolioState {
             existing.price_usd = position.price_usd; // Update price
         } else {
             self.positions.push(position);
+        }
+    }
+
+    /// Make sure `symbol` has a position (zero if new) and set its price.
+    pub fn ensure_asset(&mut self, symbol: &str, price_usd: f64) {
+        match self.get_mut(symbol) {
+            Some(p) => p.price_usd = price_usd,
+            None => self.positions.push(Position {
+                symbol: symbol.to_string(),
+                amount: 0.0,
+                price_usd,
+            }),
+        }
+    }
+
+    /// Update the price of `symbol` if held.
+    pub fn set_price(&mut self, symbol: &str, price_usd: f64) {
+        if let Some(p) = self.get_mut(symbol) {
+            p.price_usd = price_usd;
         }
     }
 
@@ -157,16 +194,20 @@ impl PortfolioState {
 
     /// Format portfolio state as a detailed string for logging.
     pub fn format_detailed(&self) -> String {
-        let mut lines = Vec::new();
-        lines.push("┌─────────────────────────────────────────────────────┐".to_string());
-        lines.push("│                  PORTFOLIO STATE                    │".to_string());
-        lines.push("├──────────┬───────────────┬──────────────┬───────────┤".to_string());
-        lines.push("│  Symbol  │     Amount    │    Price     │   Value   │".to_string());
-        lines.push("├──────────┼───────────────┼──────────────┼───────────┤".to_string());
+        let mut lines: Vec<String> = [
+            "┌─────────────────────────────────────────────────────┐",
+            "│                  PORTFOLIO STATE                    │",
+            "├──────────┬───────────────┬──────────────┬───────────┤",
+            "│  Symbol  │     Amount    │    Price     │   Value   │",
+            "├──────────┼───────────────┼──────────────┼───────────┤",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
 
         // Sort positions by value (descending)
         let mut sorted_positions: Vec<_> = self.positions.iter().collect();
-        sorted_positions.sort_by(|a, b| b.value_usd().partial_cmp(&a.value_usd()).unwrap());
+        sorted_positions.sort_by(|a, b| b.value_usd().total_cmp(&a.value_usd()));
 
         for pos in sorted_positions {
             let value = pos.value_usd();

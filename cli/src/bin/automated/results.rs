@@ -159,9 +159,12 @@ pub fn generate_filename(record: &BenchmarkRecord, prefix: Option<&str>) -> Stri
     )
 }
 
-/// Get the benchmarks directory, creating it if necessary.
+/// Get the benchmarks directory (`BENCHMARK_OUT_DIR`, default `benchmarks`),
+/// creating it if necessary.
 pub fn benchmarks_dir() -> Result<PathBuf> {
-    let dir = PathBuf::from("benchmarks");
+    let dir = PathBuf::from(
+        dotenvy::var("BENCHMARK_OUT_DIR").unwrap_or_else(|_| "benchmarks".to_string()),
+    );
     if !dir.exists() {
         fs::create_dir_all(&dir).context("Failed to create benchmarks directory")?;
     }

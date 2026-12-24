@@ -41,7 +41,8 @@ pub async fn run_benchmark(
         InputSourceWrapper(input_source_clone),
         prover.run(prove_config),
     )
-    .await;
+    .await
+    .map(|_| ());
 
     // Extract stats
     let stats = {
@@ -86,5 +87,9 @@ impl InputSource for InputSourceWrapper {
             .lock()
             .unwrap()
             .next_message(budget, config, past_messages)
+    }
+
+    fn on_response(&mut self, reply: &ChatMessage) {
+        self.0.lock().unwrap().on_response(reply)
     }
 }

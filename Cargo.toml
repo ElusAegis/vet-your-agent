@@ -5,6 +5,7 @@ members = ["agent",
     "notary",
     "proxy-server",
 ]
+exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -52,13 +53,11 @@ http-body-util = "0.1"
 hyper-rustls = { version = "0.27", features = ["http1", "native-tokio"] }
 
 # --- TLSNotary (git) ---
-tlsn-core = { git = "https://github.com/tlsnotary/tlsn", tag = "v0.1.0-alpha.12" }
-tlsn-prover = { git = "https://github.com/tlsnotary/tlsn", tag = "v0.1.0-alpha.12" }
-tlsn-verifier = { git = "https://github.com/tlsnotary/tlsn", tag = "v0.1.0-alpha.12" }
-tlsn-formats = { git = "https://github.com/tlsnotary/tlsn", tag = "v0.1.0-alpha.12" }
-tlsn-common = { git = "https://github.com/tlsnotary/tlsn", tag = "v0.1.0-alpha.12" }
-notary-client = { git = "https://github.com/tlsnotary/tlsn", tag = "v0.1.0-alpha.12" }
-spansy = { git = "https://github.com/tlsnotary/tlsn-utils", rev = "6168663" }
+# Since v0.1.0-alpha.13 the prover/verifier/common crates are merged into `tlsn`,
+# attestations live in `tlsn::attestation`, and notary-server/notary-client are gone.
+tlsn = { git = "https://github.com/tlsnotary/tlsn", tag = "v0.1.0-beta.1", features = ["mozilla-certs"] }
+tlsn-formats = { git = "https://github.com/tlsnotary/tlsn", tag = "v0.1.0-beta.1" }
+bincode = "1.3"
 
 # --- Server stack (dummy-model-server) ---
 axum = "0.8.4"
@@ -72,8 +71,14 @@ tokio-rustls = "0.26"
 webpki-roots = "0.26"
 
 # --- Dev ---
-criterion = "0.7.0"
 rand = "0.9.1"
 uuid = { version = "1", features = ["v4"] }
 subtle = "2.6.1"
 time = "0.3"
+
+# GUARD session label v1.2: tlsn v0.1.0-beta.1 with a configurable TLS client
+# random (prover) and an enforced expected client random (notary/verifier).
+# See vendor/README-GUARD-PATCH.md.
+[patch."https://github.com/tlsnotary/tlsn"]
+tlsn = { path = "vendor/tlsn" }
+tlsn-mpc-tls = { path = "vendor/tlsn-mpc-tls" }

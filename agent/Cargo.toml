@@ -5,8 +5,8 @@ edition.workspace = true
 
 [dependencies]
 chrono = "0.4.41"
-rand = "0.9"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+rand = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "process", "io-util"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
@@ -31,3 +31,12 @@ http-body-util = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 webpki-roots = { workspace = true }
+# --- Config & GUARD mode ---
+toml = "0.8"
+hex = { workspace = true }
+sha2 = "0.10"
+tiny-keccak = { version = "2", features = ["keccak"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
+axum = { workspace = true }

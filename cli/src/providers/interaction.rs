@@ -7,14 +7,14 @@ use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::message::ChatMessage;
 use crate::providers::Provider;
-use crate::ui::io_input::get_new_user_message;
+use crate::ui::io_input::{get_new_user_message, notify_response};
 use crate::ui::spinner::with_spinner_future;
 use crate::utils::with_optional_timeout;
 use crate::BYTES_PER_TOKEN;
 use anyhow::{Context, Result};
 use http_body_util::BodyExt;
 use hyper::client::conn::http1::SendRequest;
-use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
+use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST};
 use hyper::{Method, Request, StatusCode};
 use serde_json::Value;
 use tracing::{debug, trace};
@@ -75,6 +75,7 @@ pub async fn single_interaction_round(
     budget.record_recv(response_total_len, assistant_message_len);
 
     // 10) Add assistant message to history
+    notify_response(&received_assistant_message);
     messages.push(received_assistant_message);
 
     Ok(false)
@@ -98,22 +99,9 @@ async fn get_response_with_sizes(
         anyhow::bail!("Request failed with status: {}", response.status());
     }
 
-    // Check for Transfer-Encoding header (TLSNotary doesn't support chunked)
-    if let Some(te) = response.headers().get(TRANSFER_ENCODING) {
-        if te
-            .to_str()
-            .is_ok_and(|te| te.eq_ignore_ascii_case("chunked"))
-        {
-            anyhow::bail!(
-                "Server returned Transfer-Encoding: chunked which is not supported by TLSNotary. \
-                 Ensure streaming is disabled in the request."
-            );
-        }
-    }
-
     let headers = response.headers().clone();
 
-    // Collect the response body
+    // Collect the response body (hyper removes any chunk framing)
     let payload = response
         .into_body()
         .collect()
@@ -146,18 +134,26 @@ fn generate_request_with_limit(
     budget: &ChannelBudget,
 ) -> Result<(Request<String>, usize)> {
     // Calculate max_tokens from remaining receive budget
-    let max_tokens = if let Some(config_max) = config.max_response_bytes {
-        Some(config_max)
-    } else {
-        budget.max_bytes_left_for_response()
-    }
-    .map(|bytes| bytes / BYTES_PER_TOKEN);
+    let max_tokens = config.max_tokens.or_else(|| {
+        if let Some(config_max) = config.max_response_bytes {
+            Some(config_max)
+        } else {
+            budget.max_bytes_left_for_response()
+        }
+        .map(|bytes| bytes / BYTES_PER_TOKEN)
+    });
 
     debug!("budget: max_tokens for response = {:?}", max_tokens);
 
-    let json_body = config
+    let mut json_body = config
         .provider
         .build_chat_body(&config.model_id, messages, max_tokens);
+    if let Some(system) = &config.system_prompt {
+        config.provider.apply_system_prompt(&mut json_body, system);
+    }
+    if let (Some(t), Some(obj)) = (&config.temperature, json_body.as_object_mut()) {
+        obj.insert("temperature".to_string(), Value::Number(t.clone()));
+    }
 
     let chat_endpoint = config.provider.chat_endpoint();
 

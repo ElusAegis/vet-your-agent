@@ -33,28 +33,30 @@ pub const PROVER_DIRECT: ProverPreset = ProverPreset {
     build_fn: |_| AgentProver::Direct(DirectProver::new()),
 };
 
-/// Proxy prover preset (proxy.proof-of-autonomy.elusaegis.xyz:8443).
+/// Proxy config from `<prefix>_HOST` / `<prefix>_PORT` (default localhost:8443).
+fn proxy_from_env(prefix: &str) -> ProxyConfig {
+    ProxyConfig {
+        host: var(format!("{prefix}_HOST"))
+            .ok()
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "localhost".to_string()),
+        port: var(format!("{prefix}_PORT"))
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(8443),
+    }
+}
+
+/// Attestation proxy preset (`PROXY_HOST`/`PROXY_PORT`, default localhost:8443).
 pub const PROVER_PROXY: ProverPreset = ProverPreset {
     name: "proxy",
-    build_fn: |_| {
-        let config = ProxyConfig {
-            host: "proxy.proof-of-autonomy.elusaegis.xyz".to_string(),
-            port: 8443,
-        };
-        AgentProver::Proxy(ProxyProver::new(config))
-    },
+    build_fn: |_| AgentProver::Proxy(ProxyProver::new(proxy_from_env("PROXY"))),
 };
 
-/// Proxy TEE prover preset (proxy-tee.proof-of-autonomy.elusaegis.xyz:8443).
+/// Attestation proxy in a TEE (`PROXY_TEE_HOST`/`PROXY_TEE_PORT`, default localhost:8443).
 pub const PROVER_PROXY_TEE: ProverPreset = ProverPreset {
     name: "proxy_tee",
-    build_fn: |_| {
-        let config = ProxyConfig {
-            host: "proxy-tee.proof-of-autonomy.elusaegis.xyz".to_string(),
-            port: 8443,
-        };
-        AgentProver::Proxy(ProxyProver::new(config))
-    },
+    build_fn: |_| AgentProver::Proxy(ProxyProver::new(proxy_from_env("PROXY_TEE"))),
 };
 
 /// TLS Single-Shot prover preset (single TLS session, proof at end).

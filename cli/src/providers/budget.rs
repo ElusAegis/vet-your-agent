@@ -8,6 +8,7 @@ use crate::providers::Provider;
 use crate::{ChatMessage, NotaryConfig, ProveConfig};
 use anyhow::{bail, Result};
 use hyper::body::Bytes;
+use hyper::header::TRANSFER_ENCODING;
 use hyper::Request;
 use tracing::{debug, warn};
 
@@ -22,6 +23,10 @@ pub const DEFAULT_REQUEST_OVERHEAD: usize = 350;
 /// Default response overhead (JSON structure + HTTP headers) for OpenAI-compatible providers.
 /// This is the largest observed overhead for typical chat completions.
 pub const DEFAULT_RESPONSE_OVERHEAD: usize = 2000;
+
+/// Bytes allowed for the chunk framing of one chunked response: 15 chunks of
+/// up to 0xffff bytes (8 bytes of framing each) and the terminal chunk (5).
+pub const CHUNK_FRAMING_OVERHEAD: usize = 128;
 
 /// Threshold for warning about overhead drift (10%).
 const OVERHEAD_DRIFT_THRESHOLD_PERCENT: usize = 10;
@@ -358,7 +363,8 @@ impl ChannelBudget {
         self.overhead.response_overhead()
     }
 
-    /// Calculate the actual HTTP/1.1 response size on the wire.
+    /// Calculate the HTTP/1.1 response size on the wire. `body` is de-chunked;
+    /// a chunked response counts [`CHUNK_FRAMING_OVERHEAD`] for its framing.
     pub fn calculate_response_size(headers: &hyper::HeaderMap, body: &Bytes) -> usize {
         let body_len = body.len();
 
@@ -374,7 +380,13 @@ impl ChannelBudget {
         // Empty line separator: "\r\n"
         let separator_len = 2;
 
-        status_line_len + headers_len + separator_len + body_len
+        let framing_len = if headers.contains_key(TRANSFER_ENCODING) {
+            CHUNK_FRAMING_OVERHEAD
+        } else {
+            0
+        };
+
+        status_line_len + headers_len + separator_len + body_len + framing_len
     }
 
     /// Calculate the actual HTTP/1.1 request size on the wire.
@@ -568,6 +580,18 @@ mod tests {
         wire.push_str(request.body());
 
         wire
+    }
+
+    #[test]
+    fn test_response_size_counts_chunk_framing() {
+        let body = Bytes::from_static(b"0123456789");
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(TRANSFER_ENCODING, "chunked".parse().unwrap());
+        let wire = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
+                    4\r\n0123\r\n3\r\n456\r\n3\r\n789\r\n0\r\n\r\n";
+        let size = ChannelBudget::calculate_response_size(&headers, &body);
+        assert!(size >= wire.len(), "{size} < {}", wire.len());
+        assert!(size <= wire.len() + CHUNK_FRAMING_OVERHEAD);
     }
 
     #[test]
