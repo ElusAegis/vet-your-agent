@@ -130,8 +130,9 @@ const COUNT_REQUEST: usize = 512;
 const REPLY_HEAD: usize = 2048;
 /// Of a `GUARD-RESULT` message without the result.
 const RESULT_FRAME: usize = 256;
-/// Between agent and notary, per byte of [`RunLimits`].
-const TRAFFIC_PER_BYTE: usize = 125_000;
+/// Between agent and notary, per byte of [`RunLimits`]: 10.6 to 10.9 MB per KiB
+/// measured, sent and received alike.
+const TRAFFIC_PER_BYTE: usize = 11_000;
 
 /// The most that the model connection of a run can carry within the limits of
 /// `aid`: `maxSteps` model calls, each with all of the conversation before it.
