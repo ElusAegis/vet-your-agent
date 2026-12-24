@@ -343,7 +343,11 @@ async fn setup_committed(
             connected,
             handshake_done: Instant::now(),
         };
-        c.event("connect", json!({"site": domain}));
+        let handshake_ms = (stages.handshake_done - stages.connected).as_millis() as u64;
+        c.event(
+            "connect",
+            json!({"server": domain, "setupMs": mpc_setup.as_millis() as u64, "handshakeMs": handshake_ms}),
+        );
         if let Some(hold) = &c.hold {
             gate.open();
             tls.write_all(hold).await.context("the hold request")?;
@@ -374,7 +378,7 @@ async fn setup_committed(
             continue;
         };
         gate.open();
-        c.event("request", json!({"site": domain}));
+        c.event("request", json!({}));
         let session = ProverSession {
             prover_task: prover.detach(),
             handle: mpc.handle,
