@@ -1297,6 +1297,7 @@ impl Run<'_> {
                     self.run_tool(&x, tool, &tc, v, index).await?
                 }
             };
+            let mut told = result_text.clone();
             let (user, message) = match (&echo, native) {
                 (Some((_, id)), true) => {
                     let blocks = super::native::results(
@@ -1305,6 +1306,9 @@ impl Run<'_> {
                         &result_text,
                         policy.max_result_bytes as usize,
                     );
+                    if let Some(text) = blocks[0]["content"].as_str() {
+                        told = text.into(); // or that it was too long
+                    }
                     (blocks.to_string(), ChatMessage::user_blocks(blocks))
                 }
                 (None, true) => bail!("a native reply with a call has no echo"),
@@ -1331,7 +1335,7 @@ impl Run<'_> {
             };
             let prover = AgentProver::TlsSingleShot(TlsSingleShotProver::new(nc));
             info!("  [{index}] notarised model call (step {n})");
-            self.asks_model(n, &super::run_file::result_text(&result_text));
+            self.tells_model(n, &told);
             let t0 = std::time::Instant::now();
             let files = with_input_source(source, prover.run(&config))
                 .await
@@ -1663,12 +1667,14 @@ fn check_tool_call(tools: &[LoopTool], tc: &ToolCall) -> Result<()> {
     Ok(())
 }
 
+pub const NO_ROOM: &str = "the slot has no room left";
+
 /// Refuse a call when the loop could not end within the bounds: `cap` loop
 /// entries after the call and the next model call, `needed` notarised steps.
 fn ensure_room(steps: &[LoopStep], cap: usize, needed: u32, max_steps: u32) -> Result<()> {
     ensure!(
         steps.len() + 2 <= cap && needed <= max_steps,
-        "the model asked for another call but the slot has no room left \
+        "the model asked for another call but {NO_ROOM} \
          ({} loop entries, at most {cap}; {needed} notarised steps needed, fetch.maxSteps {max_steps})",
         steps.len()
     );

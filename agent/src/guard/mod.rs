@@ -1023,8 +1023,8 @@ impl Run<'_> {
         );
 
         if let (Some(duty), Some(p)) = (&duty, &prepared) {
-            let note = (p.max_memory_bytes > 0).then_some(p.memory.as_str());
-            self.start_run_file(duty, &slot_dir, &user, note);
+            // An old note can still be in the request when the limit is 0.
+            self.start_run_file(duty, &slot_dir, &user, &p.memory, p.max_memory_bytes > 0);
         }
 
         // Prove the model call
@@ -1302,6 +1302,15 @@ impl Run<'_> {
             }
         };
         let void = envelope.is_none();
+        let full = looped.as_ref().is_some_and(|(lo, _)| {
+            lo.void
+                .as_ref()
+                .is_some_and(|v| v.contains(fetchloop::NO_ROOM))
+        });
+        let why_void = void.then_some(match full {
+            true => run_file::NO_ROOM,
+            false => run_file::NO_DECISION,
+        });
         if let (None, Some(p), Some(t), Some(_)) =
             (&looped, &prepared, &self.trace, &self.committed)
         {
@@ -1524,7 +1533,7 @@ impl Run<'_> {
                 warn!("  {own_label}: rejected outcome NOT abandoned (--no-abandon)");
             }
         }
-        self.ended(end, void, accepted);
+        self.ended(end, why_void, accepted);
         if !accepted {
             bail!(
                 "slot {slot} rejected ({}): {}",
