@@ -1,4 +1,4 @@
-//! A local drand beacon for demos and tests (session label v1.2, spec H):
+//! A local drand beacon for demos and tests:
 //! drand's quicknet scheme (`bls-unchained-g1-rfc9380`) with a TEST secret
 //! key, serving drand's HTTP API:
 //!

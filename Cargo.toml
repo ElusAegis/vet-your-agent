@@ -5,7 +5,7 @@ members = ["agent",
     "notary",
     "proxy-server",
 ]
-exclude = ["stock-notary", "vendor"]
+exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]

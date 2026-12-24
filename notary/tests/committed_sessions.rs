@@ -3,9 +3,7 @@
 //! a stand-in for L1 with its session log, a local drand beacon, and a notary
 //! that knows nothing of GUARD.
 //!
-//! The notary is `$STOCK_NOTARY_BIN` (`stock-notary/`, the unmodified
-//! TLSNotary release) if set, else this crate's `notary` without any GUARD
-//! option, which speaks the same protocol. Needs the `openssl` tool.
+//! The notary is this crate's `notary`. Needs the `openssl` tool.
 
 use ai_passport::commit::events::EventLog;
 use ai_passport::commit::random::{connect_drand, BeaconNode, Random, Source};
@@ -487,19 +485,8 @@ impl Harness {
 
         let notary_port = free_port();
         let key = concat!(env!("CARGO_MANIFEST_DIR"), "/notary/notary.key");
-        let mut notary = match std::env::var_os("STOCK_NOTARY_BIN") {
-            Some(bin) => {
-                println!("notary: {}", bin.to_string_lossy());
-                let mut c = Command::new(bin);
-                c.args(["--listen", &format!("127.0.0.1:{notary_port}")]);
-                c
-            }
-            None => {
-                let mut c = Command::new(env!("CARGO_BIN_EXE_notary"));
-                c.args(["--listen", "127.0.0.1", "--port", &notary_port.to_string()]);
-                c
-            }
-        };
+        let mut notary = Command::new(env!("CARGO_BIN_EXE_notary"));
+        notary.args(["--listen", "127.0.0.1", "--port", &notary_port.to_string()]);
         notary.args(["--signing-key", key]);
         let notary = spawn(&mut notary, notary_port).await;
 

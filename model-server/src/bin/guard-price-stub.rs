@@ -1,18 +1,14 @@
-//! `guard-price-stub`: a stand-in price API for GUARD trace tests and the
-//! local demo, so that no witness or agent ever calls a real API.
+//! `guard-price-stub`: a stand-in price API for tests and the local demo, so
+//! that no agent there calls a real API.
 //!
 //!   GET  /markets            [{"question", "outcomes", "outcomePrices", ...}]  (Polymarket Gamma `/markets` shape)
 //!   GET  <any other path>    {"ethereum":{"usd":<price>}}   (CoinGecko `simple/price` shape)
 //!   POST /set?usd=<price>&yes=<p>   change the price / the market's Yes price (e.g. between slots)
 //!
-//! With `--tls-cert/--tls-key` it serves HTTPS (TLS 1.2 and 1.3): the trace
-//! v2 agent's notarised fetches (guard `docs/FETCH.md`) need a TLS server
-//! whose certificate chains to a root the prover trusts (a test CA via
-//! `TLSN_EXTRA_ROOT_CA`, as for the stand-in model server).
-//!
-//! A trace AID points its oracle step at it, e.g.
-//! `GET http://127.0.0.1:7070/simple/price?ids=ethereum&vs_currencies=usd#/ethereum/usd*1e8`,
-//! and each witness runs with `--observe-allow http://127.0.0.1:7070/`.
+//! With `--tls-cert/--tls-key` it serves HTTPS (TLS 1.2 and 1.3): the agent's
+//! notarised fetches need a TLS server whose certificate chains to a root the
+//! prover trusts (a test CA via `TLSN_EXTRA_ROOT_CA`, as for the stand-in model
+//! server).
 
 use anyhow::{Context, Result};
 use axum::extract::{Query, State};
