@@ -882,11 +882,11 @@ is a 1.1 plus the rules of the commitments (section 2 there):
 "commitment": { "type": "ethereum", "every": "step", "random": "beacon", "firstStepSecs": 120, "stepSecs": 90 }
 ```
 
-`random` is the source of the random value: `beacon` or `blockhash` (the block
+`every` is `step`, or `run` (see the end of this section). `random` is the source of the random value: `beacon` or `blockhash` (the block
 after the commitment) or `drand`. If the `Committed` event names another one,
 the agent stops before it sends the request.
 
-For every notarised step (model call or fetch) the prover
+With `step`, for every notarised step (model call or fetch) the prover
 
 1. sets up the MPC session with the notary, and picks the first L1 slot, with
    start time `T`, that is at least `connect_lead_secs` ahead. If the next block
@@ -969,8 +969,37 @@ beacon_url = "http://127.0.0.1:5052"  # random = "beacon"; without it a step wai
   else: another transaction from it can take the commitment's nonce.
 - `drand-local`'s test chain is refused without `--allow-test-beacon`.
 - `scripts/e2e-committed.sh` runs all of it on anvil and prints the times of
-  every commitment; `BENCH=1 REPEAT=4 LEAD=2` only measures, and
-  `RANDOM_FROM=blockhash` or `drand` takes another random value.
+  every commitment; `BENCH=1 REPEAT=4 LEAD=2` only measures,
+  `RANDOM_FROM=blockhash` or `drand` takes another random value, and
+  `EVERY=run` makes one commitment for a run.
+
+### One commitment for a run
+
+With `"every": "run"` the agent commits to one connection, to the model API,
+and makes all model calls of the run on it (section 9 of `docs/SESSIONS.md`).
+Only the first one holds V. For a page the agent connects to its server, sends
+the commitment `c` to that connection as a token count on the model connection,
+and puts a hash of the raw reply into the page's request. A page then takes
+under a second instead of three slots.
+
+- `stepSecs` is the longest time from the commitment to the first model reply,
+  and from each model reply to the next.
+- If the model connection fails, the run has failed. It is never tried again on
+  another connection, also not when the server closes it between two calls.
+- The room for a run is set up in advance, used or not: about 11 MB of traffic
+  between agent and notary for each KB, sent or received. The agent takes what
+  the AID's `maxSteps`, `maxTokens` and `maxResultBytes` allow, but no more than
+  `[notary] max_sent_kib` and `max_recv_kib` (64 each), and warns if that is
+  less. Each model call sends the whole conversation again, so the room for sent
+  bytes grows with the square of `maxSteps`. The notary's own limit
+  (`stock-notary --max-bytes`, 64 KB each way) must be as high.
+- The notary's session is as long as the run (`stock-notary` allows 600 s).
+
+The slot directory has `commitment-0.json`, `run.presentation.tlsn` with the
+whole model connection (only the API key is hidden, in each request), and for
+the page at notary step `n` the usual two presentations and `page-<n>.json`: its
+salt, randoms, key, commitment, the hash of the announcement's reply and the
+value in its request. The event log has one more kind, `announce`.
 
 ## Running it
 
