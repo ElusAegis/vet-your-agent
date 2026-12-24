@@ -1,5 +1,5 @@
-//! Proven HTTPS GET for GUARD trace v2 `fetch` steps (guard `docs/FETCH.md`
-//! section 4; this repo's `docs/guard-fetch.md`).
+//! Proven HTTPS GET for the pages that a GUARD agent reads (guard
+//! `docs/PROOF.md`, section 6).
 //!
 //! The request is exactly
 //!

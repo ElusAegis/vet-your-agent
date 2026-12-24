@@ -19,7 +19,7 @@ pub struct AccountView<'a> {
 }
 
 /// `TraceVerifier.config(account)`, or the same fields of
-/// `ZkSlotVerifier.config(account, aidHash)` (guard `docs/ZK-SLOT.md`).
+/// `ZkSlotVerifier.config(account, aidHash)` (guard `docs/PROOF.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierConfig {
     /// TraceVerifier: the inner verifier; ZkSlotVerifier: the SP1 verifier.
