@@ -1,4 +1,4 @@
-//! The hash chain of guard `docs/TRACE.md` section 2.
+//! The hash chain of guard `docs/PROOF.md`, section 4.
 
 use crate::guard::eth::{keccak256, u128_word, Address};
 

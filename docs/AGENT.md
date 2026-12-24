@@ -4,6 +4,8 @@
 page is about the agent's side: the program that asks the model, reads the pages and records everything for the proof.
 GUARD's `docs/USE.md` covers the contracts, and its `docs/SESSIONS.md` the exact bytes.
 
+> Not final: GUARD's proof program still changes, and no real proof of it has been made yet. Its demo checks a mock proof.
+
 **The quickest way to see it** is GUARD's `scripts/demo-sessions.sh`. It starts every part on a local chain, with stand-ins for the model
 and the pages.
 

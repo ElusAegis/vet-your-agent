@@ -1,6 +1,6 @@
 //! The local tools of an AID: `compute`, an `eth_call` that the slot's proof
 //! runs again; `zk`, a proof of a circuit that the account's contract checks
-//! (guard `docs/FETCH.md`); and `inside`, a function that the slot's proof
+//! (guard `docs/AID.md`); and `inside`, a function that the slot's proof
 //! computes itself, so its arguments are in no contract call.
 //!
 //! Arguments are decimal strings at fixed point 1e8.
