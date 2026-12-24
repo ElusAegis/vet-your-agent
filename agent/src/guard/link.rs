@@ -6,7 +6,7 @@
 //! late costs the stake, so a provider measures this before it joins.
 
 use super::fetch::HOLD_ROOM;
-use super::{committed, load_agent, Agent};
+use super::{committed, load_agent};
 use crate::settings::Settings;
 use ai_passport::commit::hold;
 use ai_passport::commit::random::Random;
@@ -46,11 +46,7 @@ fn left(room: u64, set_up: f64, clock: &SlotClock) -> (f64, f64) {
 /// Sets up connections with the notary and the model's server for the largest
 /// request that the AID allows, and compares the time with the AID's limit.
 pub async fn check(s: &Settings) -> Result<()> {
-    let Agent {
-        aid,
-        sizes: largest,
-        ..
-    } = load_agent(s)?;
+    let (aid, largest) = load_agent(s)?;
     let step_secs = u64::from(aid.commitment.step_secs);
     let clock = committed::clock(s)?;
     let room = room(aid.commitment.random, step_secs, &clock);

@@ -51,7 +51,7 @@ impl Run<'_> {
         }
         let mut input = input.to_owned();
         if self.private() {
-            header["prompt"] = json!(self.system_prompt);
+            header["prompt"] = json!(self.aid.system_prompt);
         } else {
             input = without_note(&input, note);
         }

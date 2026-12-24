@@ -1,7 +1,9 @@
 //! The tool that ends a slot: what its answer decides.
 
+use super::eth::keccak256;
 use super::numbers::decimal;
 use super::Intent;
+use guard_aid::Hole;
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -26,7 +28,7 @@ pub struct Choice {
     pub word: String,
     /// The call that it stands for; `None`: no action.
     pub intent: Option<Intent>,
-    /// The words of the call data that get a number.
+    /// The words of the call data that get a number, or the hash of a text, from the reply.
     pub holes: Vec<Hole>,
 }
 
@@ -37,23 +39,6 @@ pub struct Number {
     pub min: u128,
     pub max: u128,
     pub unit: u128,
-}
-
-/// A word of call data that a number fills.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Hole {
-    /// The byte where the word starts.
-    pub at: usize,
-    /// The place in [`EndTool::numbers`].
-    pub number: usize,
-}
-
-impl Hole {
-    /// Writes `word`, 64 hex digits, into `data`, which starts with `0x`.
-    pub fn fill(&self, data: &mut String, word: &str) {
-        let from = 2 + 2 * self.at;
-        data.replace_range(from..from + 64, word);
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,12 +96,20 @@ impl EndTool {
         let mut intent = choice.intent.clone();
         if let Some(intent) = &mut intent {
             for hole in &choice.holes {
-                let rule = &self.numbers[hole.number];
-                let value = number(&rule.arg)
-                    .filter(|n| (rule.min..=rule.max).contains(n))
-                    .and_then(|n| n.checked_mul(rule.unit))
-                    .ok_or("a number outside its range")?;
-                hole.fill(&mut intent.data, &format!("{value:064x}"));
+                let rule = self.numbers.iter().find(|n| n.arg == hole.arg);
+                let word = if let Some(rule) = rule {
+                    let value = number(&rule.arg)
+                        .filter(|n| (rule.min..=rule.max).contains(n))
+                        .and_then(|n| n.checked_mul(rule.unit))
+                        .ok_or("a number outside its range")?;
+                    format!("{value:064x}")
+                } else {
+                    let text = input[&hole.arg].as_str().ok_or(WANT)?;
+                    hex::encode(keccak256(text.as_bytes()))
+                };
+                // Two hex digits a byte, after `0x`.
+                let from = 2 + 2 * hole.offset;
+                intent.data.replace_range(from..from + 64, &word);
             }
         }
         let mut memory = None;
@@ -152,7 +145,10 @@ mod tests {
             choices: vec![Choice {
                 word: String::new(),
                 intent: Some(intent),
-                holes: vec![Hole { at: 36, number: 0 }],
+                holes: vec![Hole {
+                    offset: 36,
+                    arg: "share".into(),
+                }],
             }],
             numbers: vec![Number {
                 arg: "share".into(),
@@ -190,6 +186,45 @@ mod tests {
         for raw in ["{}", "{\"share\": 7, \"x\": 1}", "7", "[7]"] {
             let input = serde_json::from_str(raw).unwrap();
             assert!(end.decision(&input, raw).is_err(), "{raw}");
+        }
+    }
+
+    /// The hash is of the text that the reply spells, whatever its escapes. guard's `zk/turns` has
+    /// the same cases.
+    #[test]
+    fn a_text_goes_into_the_call_as_its_hash() {
+        let intent = Intent {
+            target: "0xaa".into(),
+            value: "0".into(),
+            data: format!("0x11223344{}", "0".repeat(64)),
+            gas_limit: 1,
+        };
+        let end = EndTool {
+            name: "vote".into(),
+            args: vec!["option".into()],
+            choices: vec![Choice {
+                word: String::new(),
+                intent: Some(intent),
+                holes: vec![Hole {
+                    offset: 4,
+                    arg: "option".into(),
+                }],
+            }],
+            ..EndTool::default()
+        };
+        let vote = |option: &str| {
+            let raw = format!("{{\"option\": {option}}}");
+            end.decision(&serde_json::from_str(&raw).unwrap(), &raw)
+        };
+        // cast keccak yes
+        let hash = "90dfb8fa37079daea9a1acb3e423e2351f0ba3fb27cf55bfa41ad2f8c58baea9";
+        for option in ["\"yes\"", "\"\\u0079es\""] {
+            let data = vote(option).unwrap().intent.unwrap().data;
+            assert_eq!(data, format!("0x11223344{hash}"), "{option}");
+        }
+        assert_ne!(vote("\"yes \""), vote("\"yes\""));
+        for option in ["1", "null", "[\"yes\"]"] {
+            assert!(vote(option).is_err(), "{option}");
         }
     }
 }

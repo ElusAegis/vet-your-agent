@@ -9,13 +9,13 @@ rand = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "process", "io-util"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-serde_path_to_error = "0.1"
 regex = { workspace = true }
 anyhow = { workspace = true }
 dotenvy = { workspace = true }
 clap = { workspace = true }
 
 ai-passport = { path = "../cli" }
+guard-aid = { path = "../aid" }
 
 # --- Logging ---
 tracing = { workspace = true }

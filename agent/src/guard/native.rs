@@ -375,7 +375,7 @@ mod tests {
                 choice: "action".into(),
                 note: Some("note".into()),
                 choices: vec![choice("buy", Some(intent)), choice("hold", None)],
-                numbers: vec![],
+                ..EndTool::default()
             },
             ..ToolTable::default()
         }

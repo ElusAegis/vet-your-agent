@@ -636,6 +636,22 @@ mod tests {
         }
     }
 
+    /// Replies with odd framing, the same five as in guard `zk/rules/tests/fetch.rs`.
+    #[test]
+    fn a_part_ends_with_the_page_however_it_is_framed() {
+        for reply in [
+        "HTTP/1.0 200 OK\r\ncontent-length: 7\r\n\r\na\u{e9}b\u{20ac}",
+        "HTTP/1.1 200 OK\r\ncontent-length: 99\r\ncontent-length: 7\r\n\r\na\u{e9}b\u{20ac}",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: gzip\r\ntransfer-encoding: chunked\r\n\r\n7\r\na\u{e9}b\u{20ac}\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ncontent-length: 99\r\ntransfer-encoding: chunked\r\n\r\n7\r\na\u{e9}b\u{20ac}\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n7\r\na\u{e9}b\u{20ac}\r\n0\r\nx: y\r\n\r\n",
+        ] {
+            assert!(check_complete(reply.as_bytes()).is_ok(), "{reply}");
+            let e = extract(reply.as_bytes(), &Extractor::Part { from: 1, to: 900 }, 100);
+            assert_eq!((e.ok, &*e.text), (true, "\u{e9}b\u{20ac}"), "{reply}");
+        }
+    }
+
     #[test]
     fn only_complete_final_answers_count() {
         let ok = |s: &str| check_complete(s.as_bytes()).is_ok();

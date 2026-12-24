@@ -14,21 +14,12 @@ pub fn decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
     plain.then(|| text.parse().ok()).flatten()
 }
 
-/// `text` (digits only) as a `uint256` word.
-pub fn uint_word(text: &str) -> Option<[u8; 32]> {
-    padded(&digits(text)?.to_bytes_be(), 0)
-}
-
 /// `n` as an `int256` word.
 pub fn int_word(n: &BigInt) -> Option<[u8; 32]> {
-    let fill = if n.sign() == Sign::Minus { 0xff } else { 0 };
-    padded(&n.to_signed_bytes_be(), fill)
-}
-
-fn padded(bytes: &[u8], fill: u8) -> Option<[u8; 32]> {
-    let mut word = [fill; 32];
+    let bytes = n.to_signed_bytes_be();
+    let mut word = [if n.sign() == Sign::Minus { 0xff } else { 0 }; 32];
     let start = word.len().checked_sub(bytes.len())?;
-    word[start..].copy_from_slice(bytes);
+    word[start..].copy_from_slice(&bytes);
     Some(word)
 }
 
@@ -44,14 +35,6 @@ mod tests {
 
     #[test]
     fn words_have_256_bits() {
-        assert_eq!(uint_word("0"), Some([0; 32]));
-        assert_eq!(uint_word("258"), Some(u128_word(258)));
-        let max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
-        assert_eq!(uint_word(max), Some([0xff; 32]));
-        assert_eq!(uint_word(&max.replace("935", "936")), None);
-        for bad in ["", "-1", "+1", "1_000", " 1", "0x1"] {
-            assert_eq!(uint_word(bad), None, "{bad}");
-        }
         assert_eq!(int_word(&(-1).into()), Some([0xff; 32]));
         assert_eq!(int_word(&5.into()), Some(u128_word(5)));
         let min = BigInt::from(-1) << 255;

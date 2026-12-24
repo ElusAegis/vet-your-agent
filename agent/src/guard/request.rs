@@ -213,7 +213,7 @@ pub fn http_body(msg: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::guard::aid::{tests::TRADING, Aid};
+    use crate::guard::aid::Aid;
 
     fn body(model: &Model) -> Value {
         json!({"model": model.model, "max_tokens": model.max_tokens, "temperature": model.temperature,
@@ -223,7 +223,9 @@ pub(crate) mod tests {
     }
 
     fn check<T>(f: impl FnOnce(Expected<'_>) -> T) -> T {
-        let model = Aid::parse(TRADING).unwrap().model;
+        let model = Aid::parse(guard_aid::examples::TRADING, None)
+            .unwrap()
+            .model;
         f(Expected {
             auth_headers: &["x-api-key"],
             model: &model,

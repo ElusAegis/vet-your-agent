@@ -263,7 +263,7 @@ mod tests {
     async fn dust_allowance_required_with_a_penalty() {
         let token = Address([0x11; 20]);
         let plan = spec(vec![read("usdc", token, &[(0, "uint")])]).unwrap();
-        let plan = plan.for_account(&ACCOUNT);
+        let plan = plan.for_account(&ACCOUNT, None).unwrap();
         let calls = Calls::default();
         let node = fake_node(calls.clone(), json!([]), Arc::default()).await;
         let check = || async { view(&node).check_dust_allowances(&plan, &VERIFIER, 0).await };

@@ -47,6 +47,7 @@ proof convinces nobody else. [docs/CLI.md](docs/CLI.md) shows how to run a real 
 |---|---|
 | `cli/` | the `ai-passport` program, and the library that proves and verifies |
 | `agent/` | the trading agent, and the agent for GUARD accounts |
+| `aid/` | the document that says who a GUARD agent is and what it may do: format, checks, hash, for Rust and for websites |
 | `notary/` | a notary made only of TLSNotary's released code |
 | `proxy-server/` | a proxy that signs what passes through it: faster, but you trust the proxy |
 | `model-server/` | a stand-in for the model API, for tests |

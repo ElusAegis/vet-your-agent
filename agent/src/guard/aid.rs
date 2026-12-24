@@ -1,0 +1,442 @@
+//! What an agent does, from its Agent Identity Document (`guard-aid/2`, guard
+//! `docs/AID.md`). The library `guard-aid` reads and checks the document, for
+//! this agent as for everybody else. [`Aid`] is what a slot works with: the
+//! model call, the reads of the trace ([`PlanSpec`]), the fetch policy, and
+//! the table that [`super::native`] reads replies with.
+
+use super::end_tool::{Choice, EndTool, Number};
+use super::eth::{hex0x, Address, CallData};
+use super::fetch::FetchPolicy;
+use super::local::{LocalTool, ToolKind};
+use super::native::{Readings, ToolTable};
+use super::trace::plan::{ContextWords, PlanSpec, ReadSpec};
+use super::Intent;
+use ai_passport::commit::random::Random;
+use ai_passport::NativeRequest;
+use anyhow::{anyhow, ensure, Context, Result};
+use guard_aid::{
+    Action, Compute, ComputeProof, Document, Fetch, Finish, LinksFrom, PageFormat, Read, ReadTarget,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+/// Where the requests of an AID's one API go.
+pub const MODEL_PATH: &str = "/v1/messages";
+
+/// An agent with one of the models that its AID allows.
+#[derive(Debug, Clone)]
+pub struct Aid {
+    pub name: String,
+    /// The document, unless it is private.
+    pub public: Option<Value>,
+    /// Keccak-256 of the canonical document.
+    pub hash: [u8; 32],
+    /// The chain of the account.
+    pub chain_id: u64,
+    pub model: Model,
+    pub system_prompt: String,
+    /// Compressed secp256k1 keys in hex.
+    pub notary_keys: Vec<String>,
+    /// From the block that starts the run to the answer on chain.
+    pub deadline_secs: u64,
+    pub commitment: AidCommitment,
+    pub plan: PlanSpec,
+    pub fetch: FetchPolicy,
+    /// How a reply calls the tools.
+    pub tools: ToolTable,
+}
+
+/// The model call.
+#[derive(Debug, Clone)]
+pub struct Model {
+    pub server: String,
+    pub model: String,
+    /// Sent as `temperature`, as written.
+    pub temperature: serde_json::Number,
+    /// Sent as `max_tokens`.
+    pub max_tokens: u32,
+    /// `tools`, `tool_choice` and `thinking` as sent (guard docs/TOOL-CALLS.md).
+    pub native: NativeRequest,
+}
+
+/// How each notarised step is committed on chain (guard docs/SESSIONS.md
+/// section 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AidCommitment {
+    pub random: Random,
+    /// From the draw to the first commitment.
+    pub first_step_secs: u32,
+    /// From each commitment to the next.
+    pub step_secs: u32,
+}
+
+/// Refuses an API key that no slot proof can hide. A provider must know this
+/// before it joins: without a proof it loses its stake.
+pub fn check_key(key: &str) -> Result<()> {
+    let length = guard_aid::API_KEY_BYTES;
+    ensure!(
+        key.len() == length as usize,
+        "MODEL_API_KEY has {} characters, but the proof works only with keys of {length}",
+        key.len()
+    );
+    Ok(())
+}
+
+impl Aid {
+    /// `model`: the one to run, if the AID allows several.
+    pub fn load(path: &Path, model: Option<&str>) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading AID {}", path.display()))?;
+        Self::parse(&text, model).with_context(|| format!("parsing AID {}", path.display()))
+    }
+
+    pub fn parse(text: &str, model: Option<&str>) -> Result<Self> {
+        let aid = guard_aid::Aid::parse(text)?;
+        let doc = &aid.document;
+        check_built(doc)?;
+        let public = doc.private.is_none();
+        let public = public.then(|| serde_json::from_str(&aid.canonical));
+        let model = doc.model(model).map_err(|e| anyhow!(e))?;
+        Ok(Self {
+            name: doc.name.clone(),
+            public: public.transpose()?,
+            hash: aid.hash,
+            chain_id: doc.chain.0,
+            model: Model {
+                server: doc.agent.server.clone(),
+                model: model.model.clone(),
+                temperature: model.temperature.clone(),
+                max_tokens: model.max_tokens,
+                native: NativeRequest {
+                    tools: doc.definitions(),
+                    tool_choice: doc.tool_choice(model),
+                    thinking: json!(model.thinking),
+                },
+            },
+            system_prompt: doc.agent.system_prompt.clone(),
+            notary_keys: doc.notaries.iter().map(|key| hex0x(&key.0)).collect(),
+            deadline_secs: doc.time.deadline_secs.get(),
+            commitment: AidCommitment {
+                random: match doc.commit.with {
+                    guard_aid::Random::Ethereum => Random::Beacon,
+                    guard_aid::Random::EthereumBlockhash => Random::Blockhash,
+                    guard_aid::Random::Drand => Random::Drand,
+                },
+                first_step_secs: doc.time.first_commit_secs.get(),
+                step_secs: doc.time.next_commit_secs.get(),
+            },
+            plan: plan(doc)?,
+            fetch: fetch_policy(doc)?,
+            tools: ToolTable {
+                fetch: doc.fetch().map(|fetch| fetch.name.clone()),
+                user_agent: doc
+                    .fetch()
+                    .map_or_else(String::new, |f| f.user_agent.clone()),
+                local: doc.computes().map(local_tool).collect::<Result<_>>()?,
+                end: end_tool(doc.finish())?,
+                readings: doc.reads().map(readings).collect(),
+            },
+        })
+    }
+
+    pub fn hash_hex(&self) -> String {
+        hex0x(&self.hash)
+    }
+
+    /// Whether the AID names `key` (compressed, hex) as a notary's.
+    pub fn trusts_notary(&self, key: &str) -> bool {
+        self.notary_keys.iter().any(|k| same_key(k, key))
+    }
+}
+
+/// What this agent cannot run yet, though the proof can check it.
+fn check_built(doc: &Document) -> Result<()> {
+    let pages = doc.fetch().map_or(1, |fetch| fetch.limits.pages_at_once);
+    ensure!(pages == 1, "limits.pagesAtOnce above 1 is not built");
+    ensure!(
+        doc.notebook().is_none(),
+        "the agent's side of the notebook is not built"
+    );
+    Ok(())
+}
+
+fn plan(doc: &Document) -> Result<PlanSpec> {
+    let start = &doc.run.start_from;
+    let tool = doc.reads().find(|tool| tool.name == *start);
+    let word = |name: &str| {
+        let shown = tool.and_then(|tool| tool.shows.iter().find(|s| s.name == name));
+        let word = shown.map(|shown| shown.word);
+        word.with_context(|| format!("run.startFrom '{start}' shows no {name}"))
+    };
+    let context = ContextWords {
+        step: start.clone(),
+        block_word: word("block")?,
+        time_word: word("time")?,
+    };
+    let reads = doc.reads().map(read).collect::<Result<_>>()?;
+    PlanSpec::new(reads, context, doc.note().map_or(0, |n| n.limits.bytes))
+}
+
+fn read(tool: &Read) -> Result<ReadSpec> {
+    let (selector, words) = tool.call.data().map_err(|e| anyhow!(e))?;
+    let mut data = CallData::new(selector);
+    for word in words {
+        match word {
+            Some(word) => data.push(&word),
+            None => data.push_account(),
+        }
+    }
+    let shows = tool.shows.iter();
+    let words = shows.map(|shown| Ok((shown.word, shown.format.parse()?)));
+    Ok(ReadSpec {
+        name: tool.name.clone(),
+        target: match tool.call.target {
+            ReadTarget::Contract(target) => Some(Address(target.0)),
+            ReadTarget::Asker => None,
+        },
+        data,
+        words: words.collect::<Result<_>>()?,
+    })
+}
+
+fn readings(tool: &Read) -> Readings {
+    Readings {
+        step: tool.name.clone(),
+        values: tool.shows.iter().map(|shown| shown.name.clone()).collect(),
+    }
+}
+
+fn fetch_policy(doc: &Document) -> Result<FetchPolicy> {
+    let mut policy = FetchPolicy::default();
+    if let Some(Fetch { limits, .. }) = doc.fetch() {
+        let format = |format: &PageFormat| match format {
+            PageFormat::Json => "json".to_owned(),
+            PageFormat::Text => "text".to_owned(),
+        };
+        policy = FetchPolicy {
+            sites: limits.sites.clone(),
+            links_from: match &limits.links_from {
+                LinksFrom::Any => None,
+                LinksFrom::Tool(name) => Some(name.clone()),
+            },
+            formats: limits.formats.iter().map(format).collect(),
+            calls: limits.max_calls.into(),
+            request_bytes: limits.request_bytes,
+            page_bytes: limits.page_bytes,
+            result_bytes: limits.result_bytes,
+            all_results_bytes: limits.all_results_bytes,
+            ..policy
+        };
+    }
+    policy.max_steps = doc.run.max_steps.into();
+    policy.validate()?;
+    Ok(policy)
+}
+
+fn local_tool(tool: &Compute) -> Result<LocalTool> {
+    let call = &tool.call;
+    let target = || call.target.map(|t| Address(t.0)).context("call.target");
+    let function = || call.function.as_deref().context("call.function");
+    let tool = LocalTool {
+        name: tool.name.clone(),
+        args: call.args.clone(),
+        kind: match &tool.proof {
+            ComputeProof::Rerun => ToolKind::compute(target()?, function()?)?,
+            ComputeProof::Zk(circuit) => ToolKind::zk(target()?, circuit)?,
+            ComputeProof::Inside => ToolKind::inside(function()?)?,
+        },
+    };
+    tool.check_name()?;
+    Ok(tool)
+}
+
+fn end_tool(tool: &Finish) -> Result<EndTool> {
+    let numbers = tool.numbers.iter().map(|(arg, rule)| {
+        Ok(Number {
+            arg: arg.clone(),
+            min: rule.from.into(),
+            max: rule.to.into(),
+            unit: rule.unit()?,
+        })
+    });
+    let choice = |(word, action): (&str, Option<&Action>)| {
+        let (mut intent, mut holes) = (None, Vec::new());
+        if let Some(action) = action {
+            let (data, places) = action.data(tool)?;
+            holes = places;
+            intent = Some(Intent {
+                target: Address(action.target.0).to_hex(),
+                value: "0".into(),
+                data: hex0x(&data),
+                gas_limit: action.gas_limit,
+            });
+        }
+        let word = word.to_owned();
+        Ok(Choice {
+            word,
+            intent,
+            holes,
+        })
+    };
+    let choices = tool.actions().into_iter().map(choice);
+    Ok(EndTool {
+        name: tool.name.clone(),
+        args: tool.definition.input_schema.required.clone(),
+        choice: tool.choice().unwrap_or_default().to_owned(),
+        note: tool.saves.clone(),
+        choices: choices
+            .collect::<Result<_, String>>()
+            .map_err(|e| anyhow!(e))?,
+        numbers: numbers
+            .collect::<Result<_, String>>()
+            .map_err(|e| anyhow!(e))?,
+    })
+}
+
+/// Whether two hex keys are the same, with or without `0x`.
+pub fn same_key(a: &str, b: &str) -> bool {
+    a.trim()
+        .trim_start_matches("0x")
+        .eq_ignore_ascii_case(b.trim().trim_start_matches("0x"))
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex0x(&Sha256::digest(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guard_aid::examples::{DAO, TRADING};
+
+    /// Expected values: guard's `guard-session-host settings` on the same files.
+    #[test]
+    fn reads_the_examples_as_guard_does() {
+        let account = Address::parse("0x00000000000000000000000000000000000000aa").unwrap();
+        let asker = Address::parse("0x00000000000000000000000000000000000000bb").unwrap();
+        for (text, hash, plan) in [
+            (
+                TRADING,
+                "0x787da194d3bcaefa0f20d19427501946667268635dc26c9f17dc24d219e4137f",
+                "0x7020a3d57e7f23093236c03d36eb2592d168703c1dac2efc140319ffdea3b5dc",
+            ),
+            (
+                DAO,
+                "0x986e44f29cfa30dc74b84313f5a7ff44e10c79e7da2f13154e93d2a8739273e5",
+                "0xefad00800e39e636715d142395fbfb8a17618b201bf3d3698a258f80c341de4a",
+            ),
+        ] {
+            let aid = Aid::parse(text, None).unwrap();
+            assert_eq!(aid.hash_hex(), hash);
+            let asker = aid.plan.needs_asker().then_some(&asker);
+            assert_eq!(
+                hex0x(&aid.plan.for_account(&account, asker).unwrap().hash),
+                plan
+            );
+        }
+    }
+
+    #[test]
+    fn tools_become_the_table() {
+        let aid = Aid::parse(TRADING, None).unwrap();
+        let table = &aid.tools;
+        assert_eq!(table.fetch.as_deref(), Some("read_page"));
+        assert_eq!(table.local[0].args, ["before", "after"]);
+        let wallet = "slot usdc weth most_per_swap left_today block time";
+        assert_eq!(table.readings[0].values.join(" "), wallet);
+        assert_eq!(table.end.note.as_deref(), Some("note"));
+        let buy = table.end.choices.iter().find(|c| c.word == "buy").unwrap();
+        let buy = buy.intent.as_ref().unwrap();
+        assert!(buy.data.starts_with("0xdf791e50") && buy.data.len() == 2 + 8 + 3 * 64);
+        let native = &aid.model.native;
+        assert_eq!(native.tools.as_array().unwrap().len(), 3);
+        assert_eq!(native.tool_choice["disable_parallel_tool_use"], true);
+        let dao = Aid::parse(DAO, None).unwrap();
+        assert_eq!(dao.fetch.max_steps, 7);
+        assert_eq!(dao.commitment.step_secs, 90);
+    }
+
+    fn changed(text: &str, changes: &[(&str, Value)]) -> Value {
+        let mut aid: Value = serde_json::from_str(text).unwrap();
+        for (path, new) in changes {
+            let (parent, member) = path.rsplit_once('/').unwrap();
+            aid.pointer_mut(parent).unwrap()[member] = new.clone();
+        }
+        aid
+    }
+
+    #[test]
+    fn an_aid_may_allow_any_site_and_plain_text() {
+        let any = ("/tools/1/limits/sites", json!(["*"]));
+        let text = ("/tools/1/limits/formats", json!(["json", "text"]));
+        let aid = changed(DAO, &[any, text]).to_string();
+        let fetch = Aid::parse(&aid, None).unwrap().fetch;
+        assert_eq!(fetch.formats, ["json", "text"]);
+        assert_eq!(fetch.links_from.as_deref(), Some("proposal"));
+        let two = changed(DAO, &[("/tools/1/limits/pagesAtOnce", json!(2))]);
+        let e = Aid::parse(&two.to_string(), None).unwrap_err();
+        assert!(e.to_string().contains("not built"), "{e}");
+    }
+
+    /// One call for every answer, with what the model gives in it.
+    #[test]
+    fn values_of_the_model_get_words_of_the_call() {
+        let end = |text| Aid::parse(text, None).unwrap().tools.end;
+        let holes = |end: &EndTool| {
+            let holes = end.choices[0].holes.iter();
+            let holes = holes.map(|h| (h.offset, h.arg.clone()));
+            holes.collect::<Vec<_>>()
+        };
+        let dao = end(DAO);
+        assert_eq!(
+            holes(&dao),
+            [(4, "option".to_owned()), (36, "confidence".to_owned())]
+        );
+        assert_eq!((dao.numbers[0].max, dao.numbers[0].unit), (100, 1));
+        let trading = end(TRADING);
+        assert_eq!(holes(&trading)[0].0, 4 + 64);
+        assert_eq!(trading.numbers[0].unit, 1_000_000);
+    }
+
+    #[test]
+    fn a_private_aid_computes_inside_and_stays_private() {
+        let secret = format!("0x{}", "5a".repeat(32));
+        let mut aid = changed(TRADING, &[("/private", json!({"salt": secret}))]);
+        let error = Aid::parse(&aid.to_string(), None).unwrap_err().to_string();
+        assert!(error.contains("tools[3].proof"), "{error}");
+        aid["tools"][3]["proof"] = json!("inside");
+        let call = aid["tools"][3]["call"].as_object_mut().unwrap();
+        call.remove("target");
+        let read = Aid::parse(&aid.to_string(), None).unwrap();
+        assert_eq!(read.tools.local[0].kind, ToolKind::Inside);
+        assert!(read.public.is_none());
+        assert!(!format!("{read:?}").contains("5a5a"));
+        // An error may be logged.
+        aid["private"]["salt"] = json!(&secret[..60]);
+        let error = format!("{:#}", Aid::parse(&aid.to_string(), None).unwrap_err());
+        assert!(!error.contains("5a5a"), "{error}");
+        assert!(Aid::parse(TRADING, None).unwrap().public.is_some());
+    }
+
+    #[test]
+    fn a_provider_picks_the_model_by_name() {
+        let mut aid: Value = serde_json::from_str(DAO).unwrap();
+        let models = aid["agent"]["models"].as_array_mut().unwrap();
+        let mut other = models[0].clone();
+        other["model"] = json!("claude-sonnet-5-5");
+        models.push(other);
+        let read = |model| Aid::parse(&aid.to_string(), model);
+        assert!(read(None).is_err());
+        let sonnet = read(Some("claude-sonnet-5-5")).unwrap();
+        assert_eq!(sonnet.model.model, "claude-sonnet-5-5");
+        assert!(read(Some("claude-opus-5-6")).is_err());
+    }
+
+    #[test]
+    fn a_key_must_have_the_length_that_the_proof_hides() {
+        check_key(&"k".repeat(guard_aid::API_KEY_BYTES as usize)).unwrap();
+        let e = check_key("short").unwrap_err().to_string();
+        assert!(e.contains("5 characters") && !e.contains("short"), "{e}");
+    }
+}

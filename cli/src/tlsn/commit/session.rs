@@ -103,12 +103,32 @@ pub async fn read_operator(
     account: &[u8; 20],
     block: u64,
 ) -> Result<[u8; 20]> {
+    read_address(chain, pool, "operatorOf(address)", account, block).await
+}
+
+/// The contract that `account` answers to in `pool` at `block`. Zero if it answers to none.
+pub async fn read_asker(
+    chain: &RpcChainView,
+    pool: &[u8; 20],
+    account: &[u8; 20],
+    block: u64,
+) -> Result<[u8; 20]> {
+    read_address(chain, pool, "askerOf(address)", account, block).await
+}
+
+async fn read_address(
+    chain: &RpcChainView,
+    pool: &[u8; 20],
+    function: &str,
+    account: &[u8; 20],
+    block: u64,
+) -> Result<[u8; 20]> {
     let out = chain
-        .call_with(pool, "operatorOf(address)", &[word(account)], block)
+        .call_with(pool, function, &[word(account)], block)
         .await?;
     ensure!(
         out.len() == 32 && out[..12] == [0; 12],
-        "operatorOf(address) did not return an address"
+        "{function} did not return an address"
     );
     Ok(out[12..].try_into()?)
 }

@@ -1,7 +1,7 @@
 //! One notarised model call: the request, its session, and what its
 //! presentation must show.
 
-use super::aid::{Model, MODEL_PATH};
+use super::aid::{check_key, Model, MODEL_PATH};
 use super::checks::{check_requests, TEST_NOTARY_PUBKEY};
 use super::committed::{finished_native, take_value};
 use super::context::check_session_time;
@@ -103,7 +103,7 @@ pub(super) fn model_config(
     proofs_dir: &Path,
     messages: &[ChatMessage],
 ) -> Result<(ProveConfig, usize)> {
-    model.check_key(&api_key)?;
+    check_key(&api_key)?;
     let provider = ApiProvider::builder()
         .kind(&s.model_provider)?
         .domain(s.api_domain.clone())
@@ -149,7 +149,7 @@ impl Slot<'_> {
         let (config, len) = model_config(
             run.s,
             &run.aid.model,
-            &run.system_prompt,
+            &run.aid.system_prompt,
             api_key,
             &proofs,
             &conversation.messages,
@@ -235,7 +235,7 @@ impl Slot<'_> {
         let expected = Expected {
             auth_headers: config.provider.request_censor_headers(),
             model,
-            system: &self.run.system_prompt,
+            system: &self.run.aid.system_prompt,
             messages: &conversation.contents,
         };
         p.extend(expected.problems(summary));
@@ -248,7 +248,7 @@ impl Slot<'_> {
         let mut p = Vec::new();
         let key = hex0x(&summary.notary_key);
         if !self.run.aid.trusts_notary(&key) {
-            p.push(format!("notary key {key} is not in the AID's run.notaries"));
+            p.push(format!("notary key {key} is not one of the AID's notaries"));
         }
         if key == TEST_NOTARY_PUBKEY && !self.run.s.insecure_test_notary {
             p.push("presentation is signed by TLSNotary's public test key".into());

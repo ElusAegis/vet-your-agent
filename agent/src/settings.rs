@@ -159,10 +159,6 @@ impl Settings {
 
         let mut guard = file.guard.clone();
         guard.aid = args.aid.clone().or(guard.aid.map(|p| rel(&p)));
-        guard.system_prompt = args
-            .system_prompt
-            .clone()
-            .or(guard.system_prompt.map(|p| rel(&p)));
         guard.out_dir = args.out_dir.clone().or(guard.out_dir.map(|p| rel(&p)));
         guard.slot = args.slot.or(guard.slot);
         guard.rpc_url = args.rpc_url.clone().or(guard.rpc_url);
