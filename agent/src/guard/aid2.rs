@@ -32,6 +32,15 @@ struct Document {
     agent: Agent,
     tools: Vec<Tool>,
     run: Run,
+    #[serde(default, deserialize_with = "present")]
+    private: Option<Private>,
+}
+
+/// The AID is its owner's secret, and the chain has only hashes of it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Private {
+    salt: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,6 +167,8 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Op
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Call {
+    /// Absent only for a tool with the proof `inside`.
+    #[serde(default)]
     target: String,
     function: Option<String>,
     args: Vec<String>,
@@ -234,6 +245,7 @@ pub fn lower(raw: &Value) -> Result<AidDoc> {
         agent,
         tools,
         run,
+        private,
     } = serde_path_to_error::deserialize(raw)
         .map_err(|e| anyhow!("{}: {}", e.path(), e.inner()))?;
     ensure!(version == VERSION, "AID version '{version}'");
@@ -247,6 +259,19 @@ pub fn lower(raw: &Value) -> Result<AidDoc> {
     let chain_id = chain.strip_prefix("eip155:").and_then(|id| id.parse().ok());
     let chain_id = chain_id.with_context(|| format!("chain '{chain}' is not eip155:<number>"))?;
     run.check().context("run")?;
+    if let Some(Private { salt }) = private {
+        let bytes = salt.strip_prefix("0x").and_then(|s| hex::decode(s).ok());
+        ensure!(
+            bytes.is_some_and(|b| b.len() == 32 && b != [0; 32]),
+            "private.salt must be 32 random bytes in hex"
+        );
+        ensure!(
+            tools
+                .iter()
+                .all(|t| t.does != "compute" || t.proof == Some(json!("inside"))),
+            "a compute tool of a private AID needs the proof \"inside\""
+        );
+    }
     let mut parts = Parts::default();
     for tool in tools {
         let name = tool.name.clone();
@@ -340,7 +365,9 @@ impl Parts {
         let known = match (&*tool.does, &*tool.when) {
             ("chain.read" | "note", "start") => proof == "reread",
             ("web.fetch", "asked") => proof == "notary",
-            ("compute", "asked") => proof == "rerun" || proof["zk"].is_string(),
+            ("compute", "asked") => {
+                proof == "rerun" || proof == "inside" || proof["zk"].is_string()
+            }
             ("chain.call", "end") => proof.is_null(),
             (does, when) => bail!("a tool that does '{does}' at '{when}' is not built"),
         };
@@ -431,8 +458,16 @@ impl Parts {
         args.sort_unstable();
         defined.sort_unstable();
         ensure!(args == defined, "call.args must name each argument once");
+        let inside = proof == "inside";
+        ensure!(
+            inside == call.target.is_empty(),
+            "call.target goes with every proof but \"inside\""
+        );
         self.loop_tools
             .push(match (proof["zk"].as_str(), &call.function) {
+                (None, Some(function)) if inside => json!({
+                    "name": tool.name, "kind": "inside", "signature": function,
+                }),
                 (None, Some(function)) => json!({
                     "name": tool.name, "kind": "compute", "target": call.target,
                     "signature": function, "selector": hex0x(&selector(function)),
@@ -440,7 +475,7 @@ impl Parts {
                 (Some(circuit), None) => json!({
                     "name": tool.name, "kind": "zk", "verifier": call.target, "circuit": circuit,
                 }),
-                _ => bail!("call.function goes with the proof \"rerun\", and only with it"),
+                _ => bail!("call.function goes with every proof but a circuit's"),
             });
         self.table.local.push(LocalTool {
             name: tool.name,
@@ -910,6 +945,29 @@ mod tests {
             let mut aid = good.clone();
             aid.pointer_mut(path).unwrap()[member] = value;
             assert!(Aid::parse(&aid.to_string()).is_err(), "{path}/{member}");
+        }
+    }
+
+    #[test]
+    fn a_private_aid_computes_inside() {
+        let mut aid: Value = serde_json::from_str(TRADING).unwrap();
+        aid["private"] = json!({"salt": format!("0x{}", "5a".repeat(32))});
+        let error = |aid: &Value| format!("{:#}", Aid::parse(&aid.to_string()).unwrap_err());
+        assert!(error(&aid).contains("needs the proof \"inside\""));
+        aid["tools"][3]["proof"] = json!("inside");
+        assert!(error(&aid).contains("call.target"));
+        let call = aid["tools"][3]["call"].as_object_mut().unwrap();
+        call.remove("target");
+        let tools = Aid::parse(&aid.to_string()).unwrap().doc.tools;
+        let tools = super::super::fetchloop::loop_tools(&tools).unwrap();
+        assert_eq!(tools[0].name(), "pct_change");
+        assert!(tools[0].describe().contains("kind=inside"));
+        let mut other = aid.clone();
+        other["tools"][3]["call"]["function"] = json!("sma(int256[])");
+        assert!(error(&other).contains("only pctChange"));
+        for salt in ["", "0x00", &format!("0x{}", "00".repeat(32))] {
+            aid["private"]["salt"] = json!(salt);
+            assert!(error(&aid).contains("32 random bytes"), "{salt}");
         }
     }
 }
