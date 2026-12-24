@@ -36,8 +36,6 @@ pub struct ToolTable {
     pub fetch: Option<String>,
     /// The `User-Agent` of its requests.
     pub user_agent: String,
-    /// The longest result, in bytes once escaped.
-    pub max_result: usize,
     pub local: Vec<LocalTool>,
     pub end: EndTool,
     /// The names of the values that each step of the plan shows.

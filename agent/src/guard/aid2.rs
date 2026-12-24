@@ -13,7 +13,7 @@ use super::native::{Choice, EndTool, LocalTool, Readings, ToolTable};
 use ai_passport::commit::random::Random;
 use ai_passport::session_label::observe::dec_to_u256;
 use anyhow::{bail, ensure, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -27,8 +27,7 @@ const MEMORY: &str = "memory";
 struct Document {
     version: String,
     name: String,
-    #[serde(rename = "chain")]
-    _chain: String,
+    chain: String,
     agent: Agent,
     tools: Vec<Tool>,
     run: Run,
@@ -93,7 +92,7 @@ struct Tool {
     when: String,
     does: String,
     proof: Option<Value>,
-    definition: Option<Value>,
+    definition: Option<Definition>,
     call: Option<Call>,
     shows: Option<Vec<Shown>>,
     limits: Option<Value>,
@@ -106,13 +105,58 @@ struct Tool {
     _owner_confirms: Option<String>,
 }
 
+/// What the model is told about a tool, as sent.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Definition {
+    description: String,
+    input_schema: Schema,
+}
+
+/// A flat object of required strings, the only form that guard's proof reads.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Schema {
+    #[serde(rename = "type")]
+    kind: String,
+    properties: BTreeMap<String, Argument>,
+    required: Vec<String>,
+    #[serde(rename = "additionalProperties")]
+    additional: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Argument {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    description: Option<String>,
+    #[serde(
+        rename = "enum",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    words: Option<Vec<String>>,
+}
+
+/// A member that may be absent, but not `null`: guard's tool would leave it
+/// out of the pinned request.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(from).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Call {
     target: String,
     function: Option<String>,
     args: Vec<String>,
-    value: Option<String>,
     gas: Option<u64>,
 }
 
@@ -159,10 +203,10 @@ pub fn lower(raw: &Value) -> Result<AidDoc> {
     let Document {
         version,
         name,
+        chain,
         agent,
         tools,
         run,
-        ..
     } = serde_json::from_value(raw.clone())?;
     ensure!(version == VERSION, "AID version '{version}'");
     ensure!(agent.api == API, "agent.api '{}' is not built", agent.api);
@@ -172,6 +216,8 @@ pub fn lower(raw: &Value) -> Result<AidDoc> {
         choice == "any" || choice == "auto",
         "agent.request.tool_choice must be any or auto"
     );
+    let chain_id = chain.strip_prefix("eip155:").and_then(|id| id.parse().ok());
+    let chain_id = chain_id.with_context(|| format!("chain '{chain}' is not eip155:<number>"))?;
     run.check().context("run")?;
     let mut parts = Parts::default();
     for tool in tools {
@@ -186,9 +232,6 @@ pub fn lower(raw: &Value) -> Result<AidDoc> {
         "a note tool and the end tool's saves need each other"
     );
     let context = parts.context(&run.start_from)?;
-    parts.table.max_result = parts.fetch.as_ref().map_or(0, |f| {
-        f["maxResultBytes"].as_u64().unwrap_or_default() as usize
-    });
     let mut fetch = parts
         .fetch
         .unwrap_or_else(|| json!({"allow": [], "maxFetchesPerSlot": 0}));
@@ -215,6 +258,7 @@ pub fn lower(raw: &Value) -> Result<AidDoc> {
         "fetch": fetch,
     }))?;
     doc.session = Some(Session {
+        chain_id,
         commitment: AidCommitment {
             random: run.commit.random,
             first_step_secs: run.first_step_secs,
@@ -265,6 +309,7 @@ impl Parts {
             (does, when) => bail!("a tool that does '{does}' at '{when}' is not built"),
         };
         ensure!(known, "proof {proof} does not go with '{}'", tool.does);
+        tool.check_members()?;
         match &*tool.does {
             "chain.read" => self.read(tool),
             "note" => {
@@ -368,21 +413,17 @@ impl Parts {
             "another tool ends the run already"
         );
         let args = self.define(&tool)?;
-        let properties =
-            &tool.definition.as_ref().context("definition")?["input_schema"]["properties"];
+        let properties = &tool.definition.as_ref().context("definition")?.input_schema;
         let with_words: Vec<_> = args
             .iter()
-            .filter_map(|arg| Some((arg, properties[arg]["enum"].as_array()?)))
+            .filter_map(|arg| Some((arg, properties.properties[arg].words.as_ref()?)))
             .collect();
         let [(choice, words)] = with_words[..] else {
             bail!("exactly one argument must have an enum, the words of choices");
         };
         let actions = tool.choices.context("choices")?;
         ensure!(
-            actions.len() == words.len()
-                && words
-                    .iter()
-                    .all(|w| w.as_str().is_some_and(|w| actions.contains_key(w))),
+            actions.len() == words.len() && words.iter().all(|w| actions.contains_key(w)),
             "choices must have the words of the enum of '{choice}'"
         );
         let mut choices = Vec::new();
@@ -416,21 +457,27 @@ impl Parts {
         }));
         Ok(json!({
             "target": Address::parse(&call.target)?.to_hex(), "data": data,
-            "value": call.value.as_deref().unwrap_or("0"),
+            "value": "0",
             "gasLimit": call.gas.context("gas")?,
         }))
     }
 
     /// Adds what the model is told about `tool`; returns its arguments.
     fn define(&mut self, tool: &Tool) -> Result<Vec<String>> {
-        let mut definition = tool.definition.clone().context("definition")?;
-        let schema = &definition["input_schema"];
-        let args: Vec<String> = serde_json::from_value(schema["required"].clone())?;
-        let properties = schema["properties"].as_object().context("properties")?;
+        let definition = tool.definition.as_ref().context("definition")?;
+        let schema = &definition.input_schema;
+        let (args, properties) = (schema.required.clone(), &schema.properties);
         ensure!(
-            args.len() == properties.len() && args.iter().all(|a| properties.contains_key(a)),
+            args.len() == properties.len() && properties.keys().all(|a| args.contains(a)),
             "definition: every argument must be required, once"
         );
+        ensure!(
+            schema.kind == "object"
+                && !schema.additional
+                && properties.values().all(|a| a.kind == "string"),
+            "definition: only an object of strings, without additionalProperties"
+        );
+        let mut definition = json!(definition);
         definition["name"] = json!(tool.name);
         self.definitions.push(definition);
         Ok(args)
@@ -448,6 +495,37 @@ impl Parts {
             anyhow::Ok(step["words"][at]["index"].clone())
         };
         Ok(json!({"step": start, "blockWord": word("block")?, "timeWord": word("time")?}))
+    }
+}
+
+impl Tool {
+    /// Refuses a member that this kind of tool would ignore.
+    fn check_members(&self) -> Result<()> {
+        let own: &[&str] = match &*self.does {
+            "chain.read" => &["call", "shows"],
+            "note" => &["limits"],
+            "web.fetch" => &["definition", "limits", "userAgent"],
+            "compute" => &["definition", "call"],
+            _ => &["definition", "limits", "choices", "saves"],
+        };
+        for (member, there) in [
+            ("definition", self.definition.is_some()),
+            ("call", self.call.is_some()),
+            ("shows", self.shows.is_some()),
+            ("limits", self.limits.is_some()),
+            ("userAgent", self.user_agent.is_some()),
+            ("choices", self.choices.is_some()),
+            ("saves", !self.saves.is_empty()),
+        ] {
+            ensure!(
+                !there || own.contains(&member),
+                "'{member}' does not go with '{}'",
+                self.does
+            );
+        }
+        let gas = self.call.as_ref().and_then(|call| call.gas);
+        ensure!(gas.is_none(), "only a call of choices has gas");
+        Ok(())
     }
 }
 
@@ -528,7 +606,6 @@ mod tests {
         assert_eq!(table.local[0].args, ["before", "after"]);
         assert_eq!(table.readings[0].values, ["slot", "block", "time"]);
         assert_eq!(table.end.note.as_deref(), Some("note"));
-        assert_eq!(table.max_result, 1024);
         let buy = table.end.choices.iter().find(|c| c.word == "buy").unwrap();
         let buy = buy.intent.as_ref().unwrap();
         let data = buy["data"].as_str().unwrap();
@@ -540,6 +617,25 @@ mod tests {
         let dao = Aid::parse(DAO).unwrap();
         assert_eq!(dao.doc.fetch.unwrap().max_steps, 7);
         assert_eq!(dao.doc.session.unwrap().commitment.step_secs, 90);
+    }
+
+    /// The model is told what the AID says, word for word. guard's importer has
+    /// the same test, so the proof pins what this agent sends.
+    #[test]
+    fn definitions_are_sent_as_they_stand() {
+        for text in [TRADING, DAO] {
+            let raw: Value = serde_json::from_str(text).unwrap();
+            let tools = raw["tools"].as_array().unwrap().iter();
+            let want: Vec<Value> = tools
+                .filter_map(|tool| {
+                    let mut definition = tool.get("definition")?.clone();
+                    definition["name"] = tool["name"].clone();
+                    Some(definition)
+                })
+                .collect();
+            let aid = Aid::parse(text).unwrap();
+            assert_eq!(aid.doc.model.native.unwrap().tools, Value::from(want));
+        }
     }
 
     #[test]
@@ -572,6 +668,17 @@ mod tests {
                 "words of the enum",
             ),
             ("/tools/4/saves", json!({}), "need each other"),
+            ("/chain", json!("mainnet"), "not eip155"),
+            (
+                "/tools/2/definition/input_schema/properties/url/description",
+                Value::Null,
+                "invalid type: null",
+            ),
+            (
+                "/tools/2/definition/input_schema/additionalProperties",
+                json!(true),
+                "additionalProperties",
+            ),
         ] {
             let mut aid = good.clone();
             *aid.pointer_mut(path).unwrap() = new;
@@ -591,6 +698,15 @@ mod tests {
             aid.pointer_mut(path).unwrap()["extra"] = json!(1);
             let e = format!("{:#}", Aid::parse(&aid.to_string()).unwrap_err());
             assert!(e.contains("unknown field `extra`"), "{path}: {e}");
+        }
+        for (path, member, value) in [
+            ("/tools/0", "limits", json!({"bytes": 1})),
+            ("/tools/1", "userAgent", json!("x")),
+            ("/tools/0/call", "gas", json!(1)),
+        ] {
+            let mut aid = good.clone();
+            aid.pointer_mut(path).unwrap()[member] = value;
+            assert!(Aid::parse(&aid.to_string()).is_err(), "{path}/{member}");
         }
     }
 }

@@ -59,7 +59,7 @@ use ai_passport::{
     GuardSession, InputSource, NotaryMode, PresentationSummary, ProveConfig, Prover, ProverKind,
     Provider, TlsSingleShotProver, BYTES_PER_TOKEN,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -380,6 +380,14 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
     let system_prompt = std::fs::read_to_string(sp_path)
         .with_context(|| format!("reading system prompt {}", sp_path.display()))?;
     aid.check_system_prompt(&system_prompt)?;
+    if let Some(session) = &aid.doc.session {
+        let ours = *required(&g.chain_id, "chain_id")?;
+        ensure!(
+            session.chain_id == ours,
+            "the AID is for chain {}, [guard] chain_id is {ours}",
+            session.chain_id
+        );
+    }
 
     if !matches!(s.prover, ProverKind::TlsSingleShot) {
         bail!(

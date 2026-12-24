@@ -54,6 +54,8 @@ pub struct AidDoc {
 /// What an AID of committed sessions says beyond the rest.
 #[derive(Debug, Clone)]
 pub struct Session {
+    /// The chain of the account.
+    pub chain_id: u64,
     pub commitment: AidCommitment,
     /// How a reply calls the tools.
     pub tools: super::native::ToolTable,
