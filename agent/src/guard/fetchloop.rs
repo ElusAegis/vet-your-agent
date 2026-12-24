@@ -1191,6 +1191,9 @@ impl Run<'_> {
                             fo.session_ms,
                             fo.response_len
                         );
+                        if let Some(c) = &self.committed {
+                            c.log_page(n, &v["extract"], &fo.extracted.text);
+                        }
                         let st = LoopStep {
                             index,
                             kind: KIND_FETCH,
