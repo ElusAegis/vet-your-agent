@@ -107,7 +107,8 @@
         "calls": 3,
         "requestBytes": 1024,
         "pageBytes": 49152,
-        "resultBytes": 12288
+        "resultBytes": 16384,
+        "allResultsBytes": 36864
       },
       "proof": "notary"
     },
