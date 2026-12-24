@@ -281,6 +281,11 @@ have the GUARD v1.1 shape (only `model`, `system`, `messages`, `max_tokens`,
 `MODEL_SERVER_CHUNKED=1` makes both completion routes answer with
 `transfer-encoding: chunked` (at least 3 chunks), as api.anthropic.com does.
 
+When the trader's `decide` tool has an `amount` argument, a buy carries the
+whole USDC written in the file `MODEL_SERVER_TRADE_AMOUNT_FILE` (read at each
+decision; default 1000), and a hold carries `"0"`. guard's
+`scripts/backtest-trading.sh` sets it per slot.
+
 ---
 
 ## Sample Agent (VeriTrade)

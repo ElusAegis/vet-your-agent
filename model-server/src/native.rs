@@ -4,6 +4,9 @@
 //! The tools of the request say which of guard's two example agents (`aids/`) is asked: the trader
 //! has `decide`, the DAO's reviewer has `answer`. The stand-in follows the rule of that agent's
 //! prompt literally and reads the values by the names they have in the first message.
+//!
+//! A trader's `decide` with an `amount` argument gets the whole USDC of a buy from the file named
+//! by `MODEL_SERVER_TRADE_AMOUNT_FILE`, read at each decision, else [`BUY_AMOUNT`]; a hold gets "0".
 
 use serde_json::{json, Value};
 
@@ -25,6 +28,12 @@ const KEYS: &[&str] = &[
 
 /// The change since BASE, in basis points, from which the trader buys.
 const BUY_FROM_BPS: i64 = 300;
+
+/// Whole USDC of a buy when no amount file is set.
+const BUY_AMOUNT: &str = "1000";
+
+/// Environment variable naming the file with the whole USDC of the next buy.
+const AMOUNT_FILE: &str = "MODEL_SERVER_TRADE_AMOUNT_FILE";
 
 const QUESTION: Answers = Answers {
     yes: "yes",
@@ -51,7 +60,12 @@ pub fn reply(req: &Value) -> Result<Vec<Value>, String> {
         tools.clone().any(|t| t["name"] == name)
     };
     let (said, name, input) = if has("decide") {
-        trade(req["system"].as_str().unwrap_or_default(), &talk)?
+        let amount = asks_amount(req).then(buy_amount).transpose()?;
+        trade(
+            req["system"].as_str().unwrap_or_default(),
+            &talk,
+            amount.as_deref(),
+        )?
     } else if has("answer") {
         review(&talk)?
     } else {
@@ -65,6 +79,25 @@ pub fn reply(req: &Value) -> Result<Vec<Value>, String> {
 }
 
 type Call = (String, &'static str, Value);
+
+/// True if the request's `decide` tool has an `amount` argument.
+fn asks_amount(req: &Value) -> bool {
+    let tools = req["tools"].as_array().into_iter().flatten();
+    tools
+        .filter(|t| t["name"] == "decide")
+        .any(|t| t["input_schema"]["properties"].get("amount").is_some())
+}
+
+/// The whole USDC of a buy: the trimmed text of the amount file, else [`BUY_AMOUNT`].
+fn buy_amount() -> Result<String, String> {
+    let Ok(path) = std::env::var(AMOUNT_FILE) else {
+        return Ok(BUY_AMOUNT.into());
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!("cannot read {AMOUNT_FILE} {path}: {e}; write a whole number there")
+    })?;
+    Ok(text.trim().to_owned())
+}
 
 /// What the conversation says so far.
 struct Talk<'a> {
@@ -130,7 +163,8 @@ fn read_page(url: &str, pointer: &str) -> Call {
 }
 
 /// The trader: the price, the prediction market, the change since BASE, then the decision.
-fn trade(system: &str, talk: &Talk) -> Result<Call, String> {
+/// `amount`: the whole USDC of a buy, for a `decide` that has an `amount` argument.
+fn trade(system: &str, talk: &Talk, amount: Option<&str>) -> Result<Call, String> {
     let page = |label: &str| {
         let line = system.lines().find_map(|l| l.strip_prefix(label))?;
         let (url, rest) = line.split_once(" (pointer ")?;
@@ -142,7 +176,10 @@ fn trade(system: &str, talk: &Talk) -> Result<Call, String> {
     };
     let old = talk.text("memory")?;
     let end = |why: &str, action: &str, note: &str| {
-        let input = json!({"action": action, "note": note});
+        let mut input = json!({"action": action, "note": note});
+        if let Some(buy) = amount {
+            input["amount"] = json!(if action == "buy" { buy } else { "0" });
+        }
         Ok((format!("{why}."), "decide", input))
     };
     let price = match &talk.results[..] {
@@ -245,6 +282,32 @@ mod tests {
         assert_eq!(after(Err(())), decided("hold", "BASE=2400"));
         let failed = run("BASE=2400", &[Err(()), read[1]]);
         assert_eq!(failed, decided("hold", "BASE=2400"));
+    }
+
+    #[test]
+    fn the_trader_names_an_amount_when_decide_asks_for_one() {
+        let system = "- ETH price: https://p/eth (pointer /ethereum/usd)\n- prediction market: https://m/x (pointer /0/outcomePrices)\n";
+        let first =
+            "Slot context: a\n\nMemory and readings:\nmemory: \"BASE=2400\"\nEnd of readings.";
+        let talk = |results: Vec<Option<String>>| Talk { first, results };
+        let done = |r: &[&str]| talk(r.iter().map(|t| Some((*t).to_owned())).collect());
+        let input = |change: &str| {
+            trade(system, &done(&["2500", "[1]", change]), Some("7000"))
+                .unwrap()
+                .2
+        };
+        assert_eq!(
+            input("300"),
+            json!({"action": "buy", "amount": "7000", "note": "BASE=2500"})
+        );
+        assert_eq!(
+            input("299"),
+            json!({"action": "hold", "amount": "0", "note": "BASE=2400"})
+        );
+        let req =
+            json!({"tools": [{"name": "decide", "input_schema": {"properties": {"amount": {}}}}]});
+        assert!(asks_amount(&req));
+        assert!(!asks_amount(&json!({"tools": [{"name": "decide"}]})));
     }
 
     #[test]
