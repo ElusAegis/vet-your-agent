@@ -226,9 +226,8 @@ fn private_with_notebook() -> Value {
     let mut aid = value(examples::TRADING);
     aid["private"] = json!({"salt": format!("0x{}", "5a".repeat(32))});
     let tools = aid["tools"].as_array_mut().unwrap();
-    tools[1] =
-        json!({"name": "notebook", "does": "notebook", "limits": {"bytes": 4096}, "proof": "root"});
-    tools[3]["proof"] = json!("inside");
+    tools[1] = json!({"name": "notebook", "does": "notebook", "limits": {"bytes": 4096}, "proof": {"type": "zk-program"}});
+    tools[3]["proof"] = json!({"type": "zk-program"});
     tools[3]["call"].as_object_mut().unwrap().remove("target");
     let finish = tools[4].as_object_mut().unwrap();
     finish.remove("saves");
@@ -269,8 +268,16 @@ fn a_private_aid_tells_the_chain_nothing() {
             json!(8193),
             "tools[1].limits.bytes",
         ),
-        ("/tools/1/proof", json!("reread"), "tools[1].proof"),
-        ("/tools/3/proof", json!("rerun"), "tools[3].call.target"),
+        (
+            "/tools/1/proof",
+            json!({"type": "onchain-hash"}),
+            "tools[1].proof.type",
+        ),
+        (
+            "/tools/3/proof",
+            json!({"type": "onchain-compute"}),
+            "tools[3].call.target",
+        ),
         (
             "/tools/3/call/target",
             json!(format!("0x{}", "11".repeat(20))),
@@ -548,7 +555,11 @@ fn the_schema_explains_the_examples() {
         }
         Ok(())
     }
-    let schema = value(include_str!("../schema.json"));
+    let schema = include_str!("../schema.json");
+    for old in ["\"inside", "rerun", "reread", "nextCommitSecs"] {
+        assert!(!schema.contains(old), "{old}");
+    }
+    let schema = value(schema);
     for example in [examples::TRADING, examples::DAO] {
         fits(&schema, &value(example)).unwrap();
     }

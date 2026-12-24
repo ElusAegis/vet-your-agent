@@ -169,7 +169,7 @@ pub fn check_proving_room(
         left >= least,
         "decision window has {left}s left, less than {least}s ({SESSION_BUDGET_SECS}s of sessions + the account's \
          {DELIVERY_RETRY_WINDOW_SECS}s retry window): evidence could never be delivered before the retry window, \
-         so no failed delivery would be excused; raise the AID's time.deadlineSecs (no session opened)"
+         so no failed delivery would be excused; raise the AID's run.deadlineSecs (no session opened)"
     );
     let Some(p) = zk_proving_secs else {
         if zk_slot {
@@ -185,7 +185,7 @@ pub fn check_proving_room(
     ensure!(
         left >= need,
         "decision window has {left}s left, the slot proof needs {need}s ({SESSION_BUDGET_SECS}s of sessions + 2 x \
-         zk_proving_secs {p}s + the {DELIVERY_RETRY_WINDOW_SECS}s retry window); raise the AID's time.deadlineSecs"
+         zk_proving_secs {p}s + the {DELIVERY_RETRY_WINDOW_SECS}s retry window); raise the AID's run.deadlineSecs"
     );
     Ok(())
 }

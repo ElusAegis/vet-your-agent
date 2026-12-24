@@ -48,6 +48,25 @@ impl Aid {
         if version != Some(VERSION) {
             return Err(Problems::one("version", format!("is not {VERSION}")));
         }
+        // An earlier layout of the same version, which nobody else knows.
+        for (member, now) in [
+            (
+                "commit",
+                "agent.proof.commit and the proof of each page tool",
+            ),
+            (
+                "time",
+                "run.firstCommitSecs, run.deadlineSecs and proof.commit.withinSecs",
+            ),
+            (
+                "notaries",
+                "agent.proof.notaries and the proof of each page tool",
+            ),
+        ] {
+            if value.get(member).is_some() {
+                return Err(Problems::one(member, format!("stands in {now} now")));
+            }
+        }
         let canonical = json::canonical(&value)?;
         let document = Document::read(value)?;
         check::check(&document)?;

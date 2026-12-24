@@ -98,6 +98,7 @@ impl Aid {
         let public = doc.private.is_none();
         let public = public.then(|| serde_json::from_str(&aid.canonical));
         let model = doc.model(model).map_err(|e| anyhow!(e))?;
+        let proof = doc.notary_proof();
         Ok(Self {
             name: doc.name.clone(),
             public: public.transpose()?,
@@ -115,16 +116,16 @@ impl Aid {
                 },
             },
             system_prompt: doc.agent.system_prompt.clone(),
-            notary_keys: doc.notaries.iter().map(|key| hex0x(&key.0)).collect(),
-            deadline_secs: doc.time.deadline_secs.get(),
+            notary_keys: proof.notaries.iter().map(|key| hex0x(&key.0)).collect(),
+            deadline_secs: doc.run.deadline_secs.get(),
             commitment: AidCommitment {
-                random: match doc.commit.with {
+                random: match proof.commit.with {
                     guard_aid::Random::Ethereum => Random::Beacon,
                     guard_aid::Random::EthereumBlockhash => Random::Blockhash,
                     guard_aid::Random::Drand => Random::Drand,
                 },
-                first_step_secs: doc.time.first_commit_secs.get(),
-                step_secs: doc.time.next_commit_secs.get(),
+                first_step_secs: doc.run.first_commit_secs.get(),
+                step_secs: proof.commit.within_secs.get(),
             },
             plan: plan(doc)?,
             fetch: fetch_policy(doc)?,
@@ -242,9 +243,9 @@ fn local_tool(tool: &Compute) -> Result<LocalTool> {
         name: tool.name.clone(),
         args: call.args.clone(),
         kind: match &tool.proof {
-            ComputeProof::Rerun => ToolKind::compute(target()?, function()?)?,
-            ComputeProof::Zk(circuit) => ToolKind::zk(target()?, circuit)?,
-            ComputeProof::Inside => ToolKind::inside(function()?)?,
+            ComputeProof::Onchain => ToolKind::compute(target()?, function()?)?,
+            ComputeProof::Circuit(circuit) => ToolKind::zk(target()?, circuit)?,
+            ComputeProof::Program => ToolKind::inside(function()?)?,
         },
     };
     tool.check_name()?;
@@ -318,12 +319,12 @@ mod tests {
         for (text, hash, plan) in [
             (
                 TRADING,
-                "0x787da194d3bcaefa0f20d19427501946667268635dc26c9f17dc24d219e4137f",
+                "0x523f85ade689cfb93715959d404972a5e2c5c0e8a170f9b697729545c8aa2dbd",
                 "0x7020a3d57e7f23093236c03d36eb2592d168703c1dac2efc140319ffdea3b5dc",
             ),
             (
                 DAO,
-                "0x2a49a3c4ae0f82926cbd3b332924dc5bf49d0d847ae786b12a72ef3771bd779e",
+                "0xba62e6e88829a3d3d128a3336f66fbe2f34a37df90e9ce3a16511b8eae234857",
                 "0xb3e11fb5a3e69f31a5eb48bb22a45bdb0ba9d94b734d5b8f34166298555e1148",
             ),
         ] {
@@ -425,7 +426,7 @@ mod tests {
         let mut aid = changed(TRADING, &[("/private", json!({"salt": secret}))]);
         let error = Aid::parse(&aid.to_string(), None).unwrap_err().to_string();
         assert!(error.contains("tools[3].proof"), "{error}");
-        aid["tools"][3]["proof"] = json!("inside");
+        aid["tools"][3]["proof"] = json!({"type": "zk-program"});
         let call = aid["tools"][3]["call"].as_object_mut().unwrap();
         call.remove("target");
         let read = Aid::parse(&aid.to_string(), None).unwrap();

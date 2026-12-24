@@ -108,7 +108,7 @@ attestations with it, so use it only for local tests. The in-process
 |------|-----|---------|-------------|
 | `--max-streams` | `NOTARY_MAX_STREAMS` | `3072` | Live streams per session (512 to 4096); one more ends the session |
 | `--max-sent`, `--max-recv` | `NOTARY_MAX_SENT`, `NOTARY_MAX_RECV` | `65536` | Bytes per session. At least the `[notary] max_sent_kib` and `max_recv_kib` of the agents you serve |
-| `--setup-timeout-secs` | `NOTARY_SETUP_TIMEOUT_SECS` | `90` | Longest time from the connection to the end of the MPC set-up. A set-up that takes longer than the AID's `time.nextCommitSecs` is of no use |
+| `--setup-timeout-secs` | `NOTARY_SETUP_TIMEOUT_SECS` | `90` | Longest time from the connection to the end of the MPC set-up. A set-up that takes longer than the AID's `commit.withinSecs` is of no use |
 | `--session-timeout-secs` | `NOTARY_SESSION_TIMEOUT_SECS` | `300` | Longest session: set-up, wait for the commitment, reply and proof. An agent that is cut off here may lose its stake. An interactive `tls-single` chat is one session, so give it more |
 | `--max-connections` | `NOTARY_MAX_CONNECTIONS` | `8` | Sessions at once; one more is closed |
 | `--max-connections-per-ip` | `NOTARY_MAX_CONNECTIONS_PER_IP` | `4` | Sessions at once from one IPv4 address or one IPv6 /64 |
