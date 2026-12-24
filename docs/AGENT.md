@@ -34,7 +34,7 @@ GUARD_HOST_KEY=0x... MODEL_API_KEY=... target/release/agent --config agent.toml
 the notary, or a key of another length than the proof hides. `--check-link` sets up three connections of the largest size that the
 AID allows, sends nothing on them, and says whether your link is fast enough for a step. Run both before you put down a deposit.
 
-A run holds one connection to the notary at a time. The notary's limits (sizes, time for the set-up, connections at once) are in
+A run holds up to two connections to the notary at a time, so count two for each agent behind one address. The notary's limits (sizes, time for the set-up, connections at once) are in
 [CLI.md](CLI.md#notary-server).
 
 Copy [`agent.example.toml`](../agent/agent.example.toml) to `agent.toml` and change these settings:
@@ -86,6 +86,19 @@ For each model call and each page, the agent
 5. sends the request with V where such requests hold random text anyway: in
    `metadata.user_id` of a model call, or in a last query parameter `_=V` of a
    fetch.
+
+**Two steps at once.** After a page the next request always goes to the model. So with `ethereum` and `ethereum-blockhash`
+the agent does 1 to 3 for that model call as soon as the page's commitment is on chain, while the page still waits for its
+random value. The request itself leaves only once the page has been read, and after the model call's own random value.
+After a model call the agent waits for the reply, because only the reply says which page comes next, or that none does.
+
+- The contract's rules stay the same: one connection per step, committed in order, before its random value is known.
+- The size of the page's result is not known yet, so the session has room for the longest one that the AID allows. That is
+  about 11 MB more traffic to the notary for each KB that the result stays below it.
+- If the early connection fails before its commitment, the agent opens another one after the page.
+- The time for the step after the model call counts from the earlier commitment. A page that takes more than about 12 s to
+  read and prove therefore shortens the time for the model's reply.
+- The times of the commitments are public. Two that are one or two slots apart show that the first was a page.
 
 If the block at `T` lacks the commitment, that is a miss: the connection is
 dropped and the step starts over with a new one, as long as the AID's windows
