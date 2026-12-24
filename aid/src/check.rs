@@ -272,9 +272,9 @@ impl Checker {
         for (i, tool) in document.tools.iter().enumerate() {
             match tool {
                 Tool::Compute(tool) => self.need(
-                    tool.proof == ComputeProof::Inside,
+                    tool.proof == ComputeProof::Program,
                     &format!("tools[{i}].proof"),
-                    "is not \"inside\": with any other, the arguments of a private AID go on chain",
+                    "is not \"zk-program\": with any other, the arguments of a private AID go on chain",
                 ),
                 Tool::Read(tool) => {
                     self.need(
@@ -400,37 +400,37 @@ impl Checker {
             format!("has not 1 to {MAX_COMPUTE_ARGS} arguments"),
         );
         // The proof takes the zero address for a function of its own.
-        let inside = tool.proof == ComputeProof::Inside;
+        let inside = tool.proof == ComputeProof::Program;
         self.need(
             match tool.call.target {
                 None => inside,
                 Some(target) => !inside && target.0 != [0; 20],
             },
             &format!("{path}.call.target"),
-            "is a contract, and only a tool with the proof \"inside\" has none",
+            "is a contract, and only a tool with the proof \"zk-program\" has none",
         );
         let function = format!("{path}.call.function");
         match (&tool.proof, &tool.call.function) {
-            (ComputeProof::Rerun, Some(signature)) => {
+            (ComputeProof::Onchain, Some(signature)) => {
                 let types = types(signature).unwrap_or_default();
                 let fits = types == ["int256[]"]
                     || (types.len() == count && types.iter().all(|t| *t == "int256"));
                 let message = format!("{signature:?} is not name(int256,...) with {count} arguments, or name(int256[])");
                 self.need(fits, &function, message);
             }
-            (ComputeProof::Zk(circuit), None) => self.need(
+            (ComputeProof::Circuit(circuit), None) => self.need(
                 circuit == CIRCUIT,
-                &format!("{path}.proof.zk"),
+                &format!("{path}.proof.circuit"),
                 format!("{circuit:?} is not a circuit that the proof knows ({CIRCUIT})"),
             ),
-            (ComputeProof::Inside, Some(signature)) => self.need(
+            (ComputeProof::Program, Some(signature)) => self.need(
                 signature == INSIDE && count == 2,
                 &function,
                 format!("{signature:?} is not {INSIDE}, the one function of the proof program"),
             ),
             _ => self.add(
                 function,
-                "goes with the proofs \"rerun\" and \"inside\", and only with them",
+                "goes with the proofs \"onchain-compute\" and \"zk-program\", and only with them",
             ),
         }
     }
@@ -625,8 +625,19 @@ impl Checker {
             "run.maxSteps",
             format!("together with the chain.read tools it is more than {MAX_TRACE_STEPS} steps"),
         );
-        self.need(!document.notaries.is_empty(), "notaries", "is empty");
-        self.once(&document.notaries, "notaries");
+        let proof = document.notary_proof();
+        let path = "agent.proof.notaries";
+        self.need(!proof.notaries.is_empty(), path, "is empty");
+        self.once(&proof.notaries, path);
+        for (i, tool) in document.tools.iter().enumerate() {
+            let Tool::Fetch(fetch) = tool else { continue };
+            self.need(
+                fetch.proof == *proof,
+                &format!("tools[{i}].proof"),
+                "differs from agent.proof: a run has one list of notaries, one source of random numbers and one time \
+                 limit between commitments",
+            );
+        }
         let from = &run.start_from;
         let Some(start) = document.reads().find(|read| read.name == *from) else {
             return self.add("run.startFrom", format!("{from:?} is no chain.read tool"));

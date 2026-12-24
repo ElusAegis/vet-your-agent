@@ -48,8 +48,8 @@ pub fn lower(aid: &Document, model: Option<&str>) -> Result<AidDoc> {
         },
         "systemPromptSha256": sha256_hex(aid.agent.system_prompt.as_bytes()),
         "tools": aid.computes().map(loop_tool).collect::<Vec<_>>(),
-        "notaryKeys": aid.notaries.iter().map(|key| hex0x(&key.0)).collect::<Vec<_>>(),
-        "freshness": {"maxStalenessSecs": aid.time.deadline_secs, "maxDecisionAgeSecs": aid.time.deadline_secs},
+        "notaryKeys": aid.notary_proof().notaries.iter().map(|key| hex0x(&key.0)).collect::<Vec<_>>(),
+        "freshness": {"maxStalenessSecs": aid.run.deadline_secs, "maxDecisionAgeSecs": aid.run.deadline_secs},
         "actions": {"calls": actions.calls},
         "trace": {
             "version": "guard.trace.v1", "memory": {"maxBytes": aid.note().map_or(0, |note| note.limits.bytes)},
@@ -65,17 +65,18 @@ pub fn lower(aid: &Document, model: Option<&str>) -> Result<AidDoc> {
     if let Some(fetch) = &mut doc.fetch {
         fetch.pages = Some(PageRules { links_from });
     }
+    let commit = aid.notary_proof().commit;
     doc.session = Some(Session {
         chain_id: aid.chain.0,
         system_prompt: aid.agent.system_prompt.clone(),
         commitment: AidCommitment {
-            random: match aid.commit.with {
+            random: match commit.with {
                 guard_aid::Random::Ethereum => Random::Beacon,
                 guard_aid::Random::EthereumBlockhash => Random::Blockhash,
                 guard_aid::Random::Drand => Random::Drand,
             },
-            first_step_secs: aid.time.first_commit_secs.get(),
-            step_secs: aid.time.next_commit_secs.get(),
+            first_step_secs: aid.run.first_commit_secs.get(),
+            step_secs: commit.within_secs.get(),
         },
         tools: ToolTable {
             fetch: fetch.map(|fetch| fetch.name.clone()),
@@ -154,13 +155,13 @@ fn local_tool(tool: &Compute) -> LocalTool {
 fn loop_tool(tool: &Compute) -> Value {
     let target = tool.call.target.map(|target| hex0x(&target.0));
     match (&tool.proof, &tool.call.function) {
-        (ComputeProof::Zk(circuit), _) => {
+        (ComputeProof::Circuit(circuit), _) => {
             json!({"name": tool.name, "kind": "zk", "verifier": target, "circuit": circuit})
         }
-        (ComputeProof::Inside, function) => {
+        (ComputeProof::Program, function) => {
             json!({"name": tool.name, "kind": "inside", "signature": function})
         }
-        (ComputeProof::Rerun, function) => json!({
+        (ComputeProof::Onchain, function) => json!({
             "name": tool.name, "kind": "compute", "target": target, "signature": function,
             "selector": function.as_ref().map(|function| hex0x(&guard_aid::selector(function))),
         }),
@@ -368,7 +369,7 @@ mod tests {
         let mut aid = changed(TRADING, &[("/private", salt)]);
         let error = Aid::parse(&aid.to_string()).unwrap_err().to_string();
         assert!(error.contains("tools[3].proof"), "{error}");
-        aid["tools"][3]["proof"] = json!("inside");
+        aid["tools"][3]["proof"] = json!({"type": "zk-program"});
         aid["tools"][3]["call"]
             .as_object_mut()
             .unwrap()

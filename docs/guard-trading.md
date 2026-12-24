@@ -882,11 +882,11 @@ the AID, so `[guard] system_prompt` stays away. If the AID allows several models
 `[model] model` says which one this account runs. If a read has the target
 `<asker>`, the agent asks the pool for it (`askerOf(account)`).
 
-The AID says how the commitments work:
+The AID says how the commitments work, in the `proof` of the agent and of the tool
+that reads pages, which must be the same:
 
 ```json
-"commit": { "every": "step", "with": "ethereum" },
-"time": { "firstCommitSecs": 120, "nextCommitSecs": 90, "deadlineSecs": 1800 }
+"proof": { "type": "notary", "notaries": ["0x02..."], "commit": { "with": "ethereum", "withinSecs": 90 } }
 ```
 
 `with` is the source of the random value: `ethereum` (the beacon root of the block
@@ -934,7 +934,7 @@ Each step leaves in the slot directory:
 | `drand-<k>.json` | with `drand` only: `round` and `sigG1`, the arguments of `DrandBeacon.submit(uint64,bytes)`. The agent does not send it: the round must be on chain before the proof is |
 
 The next commitment comes three or four slots after the last one (two or three
-with `ethereum-blockhash`, one or two with `drand`); `time.deadlineSecs` must cover that
+with `ethereum-blockhash`, one or two with `drand`); `run.deadlineSecs` must cover that
 for `run.maxSteps` steps. The notary's limit on
 received bytes must leave 4 KB for the reply to the hold request. With `drand`
 the server waits about 10 s for the request (with a lead of 3 s), without a hold
@@ -943,7 +943,7 @@ request; api.anthropic.com gives up after 15 s.
 The slot is the account's duty in the provider pool (`dutyOf`); without one the
 agent opens nothing. The tool that `run.startFrom` names must show the
 duty's `block` and `time` (`OracleMinSwap.openedState` or `DaoQuestions.proposalOf`), and the pool's
-deadline must be that time plus `time.deadlineSecs`. The files are those of trace v1
+deadline must be that time plus `run.deadlineSecs`. The files are those of trace v1
 or v2, in `slot-<slot>-block-<block>/`, plus `"void"` in `trace-bundle.json`
 and `manifest.json`: a whole reply without a valid decision ends the slot with
 `"void": true`, no action and exit code 0. So does a valid call that the limits
