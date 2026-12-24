@@ -179,6 +179,11 @@ impl Aid {
     pub fn parse(text: &str) -> Result<Self> {
         let raw: Value = serde_json::from_str(text)?;
         let doc = if raw["version"] == super::aid2::VERSION {
+            // Of a key given twice, readers may take either value.
+            ensure!(
+                !super::fetchloop::has_duplicate_keys(text),
+                "the AID has a key twice in one object"
+            );
             super::aid2::lower(&raw)?
         } else {
             serde_json::from_value::<AidDoc>(raw.clone())?

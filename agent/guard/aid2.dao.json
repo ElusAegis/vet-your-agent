@@ -13,11 +13,11 @@
         "type": "disabled"
       },
       "tool_choice": {
-        "type": "any"
+        "type": "auto"
       }
     },
     "apiKeyBytes": 108,
-    "systemPromptSha256": "0x9b4d5a1f34806527a271f60ed7363d6011ea6f4212c5c1653a7bfa9c28695db9",
+    "systemPromptSha256": "0x6f988e41e23b9bc9b3f43551df05bae37f65b0c3f9806b99be0e83b1cad6a861",
     "proof": "notary"
   },
   "tools": [
@@ -77,7 +77,7 @@
       "when": "asked",
       "does": "web.fetch",
       "definition": {
-        "description": "Reads one value from one of the question's two sources.",
+        "description": "Reads one value from one of the question's two sources. A value that is too large is refused.",
         "input_schema": {
           "type": "object",
           "properties": {
@@ -87,7 +87,7 @@
             },
             "pointer": {
               "type": "string",
-              "description": "JSON pointer (RFC 6901) to the value; \"\" for the whole document."
+              "description": "JSON pointer (RFC 6901) to the smallest value that answers the question, for example \"/raw\" or \"/time\". \"\" is the whole document and is often too large."
             }
           },
           "required": [
@@ -117,14 +117,10 @@
       "when": "end",
       "does": "chain.call",
       "definition": {
-        "description": "Gives your final answer: first the reason, then the verdict.",
+        "description": "Gives your final verdict. Write the reason as plain text before this call.",
         "input_schema": {
           "type": "object",
           "properties": {
-            "reason": {
-              "type": "string",
-              "description": "Two to four short sentences, at most 600 characters: the evidence that decided the question."
-            },
             "verdict": {
               "type": "string",
               "description": "Your answer.",
@@ -136,7 +132,6 @@
             }
           },
           "required": [
-            "reason",
             "verdict"
           ],
           "additionalProperties": false

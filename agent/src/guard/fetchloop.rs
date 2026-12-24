@@ -29,7 +29,7 @@ use super::context::{check_session_time, GuardContext};
 use super::eth::{hex0x, keccak256, Address};
 use super::request::{conversation_presentation_problems, response_usage};
 use super::trace::{step_hash, tool_id};
-use super::{OneShot, Run};
+use super::{sites, OneShot, Run};
 use ai_passport::commit::session::Duty;
 use ai_passport::fetch::{
     dechunk, notarised_get, parse_https_url, request_bytes, traced_request, Extractor, FetchUrl,
@@ -114,7 +114,9 @@ pub enum FetchUrls {
 /// True if `url` is a JSON string value that `user0`'s block shows: in a step line
 /// (`step 1 docket = 5,"https://..."`), or in a native first message (guard
 /// `docs/TOOL-CALLS.md`) alone after its name (`docket.source: "https://..."`).
-pub fn url_in_trace(user0: &str, url: &str) -> bool {
+///
+/// With `step`, only that step's lines of a native first message count.
+pub fn url_in_trace(user0: &str, step: Option<&str>, url: &str) -> bool {
     let native = !user0.lines().any(|l| l == "GUARD-TRACE-BEGIN v1");
     let (begin, end) = match native {
         false => ("GUARD-TRACE-BEGIN v1", "GUARD-TRACE-END"),
@@ -130,6 +132,7 @@ pub fn url_in_trace(user0: &str, url: &str) -> bool {
         // The line after the label is the memory.
         .skip(2)
         .take_while(|l| *l != end)
+        .filter(|l| step.is_none_or(|s| l.strip_prefix(s).is_some_and(|l| l.starts_with('.'))))
         .filter_map(values)
         .any(|v| v.iter().any(|v| v.as_str() == Some(url)))
 }
@@ -168,6 +171,17 @@ pub struct AidFetch {
     /// guard-aid/2 has it.
     #[serde(default = "d_all_results")]
     pub all_results_bytes: u32,
+    /// What only a guard-aid/2 has; its reader sets it.
+    #[serde(skip)]
+    pub pages: Option<PageRules>,
+}
+
+/// How a guard-aid/2 reads its pages: `allow` holds rules for websites ([`sites`]), and a part of a
+/// text ends with the page at the latest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageRules {
+    /// With `urls` = `trace`: the start tool whose values may be the addresses.
+    pub links_from: Option<String>,
 }
 
 fn valid_host(h: &str) -> bool {
@@ -234,6 +248,9 @@ impl AidFetch {
             self.max_response_bytes >= 256 && self.max_request_bytes >= 64,
             "maxRequestBytes / maxResponseBytes too small"
         );
+        if self.pages.is_some() {
+            return Ok(());
+        }
         for h in &self.allow {
             let ok = match h.rsplit_once(':') {
                 Some((host, port)) => {
@@ -250,8 +267,24 @@ impl AidFetch {
     }
 
     pub fn allows_host(&self, u: &FetchUrl) -> bool {
+        if self.pages.is_some() {
+            return sites::allows(&self.allow, &u.url);
+        }
         let k = allow_key(u);
         self.allow.iter().any(|a| a == "*" || *a == k)
+    }
+}
+
+impl AidFetch {
+    fn links_from(&self) -> Option<&str> {
+        self.pages.as_ref()?.links_from.as_deref()
+    }
+
+    fn extractor(&self, wanted: &ExtractSpec) -> Extractor {
+        match (wanted.extractor(), &self.pages) {
+            (Extractor::Text { from, to }, Some(_)) => Extractor::Part { from, to },
+            (extractor, _) => extractor,
+        }
     }
 }
 
@@ -1180,7 +1213,9 @@ impl Run<'_> {
                     fetches += 1;
                     let agent = native.then_some(table.user_agent.as_str());
                     Some(preflight(policy, fc, fetches, agent).and_then(|u| {
-                        match policy.urls == FetchUrls::Any || url_in_trace(x.user0, &fc.url) {
+                        match policy.urls == FetchUrls::Any
+                            || url_in_trace(x.user0, policy.links_from(), &fc.url)
+                        {
                             true => Ok(u),
                             false => Err((Some(Box::new(u)), refusals::URL)),
                         }
@@ -1228,7 +1263,7 @@ impl Run<'_> {
                         let fo = notarised_get(
                             &nc,
                             &u,
-                            &fc.extract.extractor(),
+                            &policy.extractor(&fc.extract),
                             policy.max_result_bytes as usize,
                             policy.disclose == FetchDisclose::Full,
                             &out,
@@ -1775,7 +1810,7 @@ mod tests {
     #[test]
     fn url_must_be_a_whole_string_value_of_the_trace() {
         let t = "GUARD-CONTEXT x\n\nGUARD-TRACE-BEGIN v1\nmemory: \"https://m/\"\nstep 1 docket = 7,\"see https://t/\",\"https://a/x,1\",\"https://b/y\"\nGUARD-TRACE-END\nstep 9 x = \"https://h/\"";
-        assert!(url_in_trace(t, "https://a/x,1") && url_in_trace(t, "https://b/y"));
+        assert!(url_in_trace(t, None, "https://a/x,1") && url_in_trace(t, None, "https://b/y"));
         for bad in [
             "https://a/",
             "https://a/x",
@@ -1784,7 +1819,7 @@ mod tests {
             "https://h/",
             "",
         ] {
-            assert!(!url_in_trace(t, bad), "{bad}");
+            assert!(!url_in_trace(t, None, bad), "{bad}");
         }
         // native slots: the same block under neutral labels
         let names = super::super::native::Readings {
@@ -1794,8 +1829,8 @@ mod tests {
                 .into(),
         };
         let n = super::super::native::neutral(t, &[names]).unwrap();
-        assert!(url_in_trace(&n, "https://a/x,1") && url_in_trace(&n, "https://b/y"));
-        assert!(!url_in_trace(&n, "https://h/") && !url_in_trace(&n, "https://m/"));
+        assert!(url_in_trace(&n, None, "https://a/x,1") && url_in_trace(&n, None, "https://b/y"));
+        assert!(!url_in_trace(&n, None, "https://h/") && !url_in_trace(&n, None, "https://m/"));
     }
 
     #[test]

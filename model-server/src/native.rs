@@ -176,8 +176,8 @@ fn review(talk: &Talk) -> Result<Call, String> {
         talk.text("docket.second_source")?,
     ];
     let answer = |verdict: &str, why: &str| {
-        let input = json!({"reason": format!("Stand-in: {why}."), "verdict": verdict});
-        ("I can answer now.".to_owned(), "answer", input)
+        let input = json!({"verdict": verdict});
+        (format!("Stand-in: {why}."), "answer", input)
     };
     if talk.value("docket.question_number") == Some("0") {
         return Ok(answer("unclear", "there is no question"));
