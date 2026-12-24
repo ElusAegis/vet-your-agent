@@ -51,11 +51,11 @@ Ethereum stands behind all of these, and anybody can add them later from the con
 1. **The file proves nothing by itself.** The contract checks the proof, the notary's key and the commitments. A viewer has to say so.
 2. **`standIns` is honest.** The agent names what it can tell by itself, and whoever publishes the run adds the rest. A mock proof, a test page, a local chain or a jumped clock is named there, and a mock proof has `type: "stand-in"`.
 3. **No secrets.** No API key, even if a page or a reply repeats it (the agent writes `[key]` instead), no authorization header, no cookie, no account id of the model's API. A writer leaves headers out completely.
-4. **Private agents.** `aid` and `prompt` may be left out; `aidHash` stays.
+4. **Private agents.** `aid` and `prompt` may be left out; `aidHash` stays. The Rust agent writes no run file for a private AID, unless `run_file_private = true`: then the file holds all of it, the salt too.
 5. **One AID, several DAOs.** If the AID says `<asker>` in place of the question contract, each run names that contract in `asker`. So runs can be grouped by DAO.
 6. A page's value may be cut. Then `length` gives its full length.
 7. **Answers with numbers.** `word` holds the chosen word, `values` everything else, such as a percentage for each option.
-8. **Private text needs a choice.** The agent writes the prompt and its note between runs only with `run_file_private = true`. Otherwise the prompt is missing and the note reads `[private]`. Claude's own words can still give a note away. A new private text, such as a notebook, has to follow the same switch.
+8. **Private text needs a choice.** The agent writes its note between runs only with `run_file_private = true`. Otherwise the note reads `[private]`. The prompt of an AID that is not private is public: `aid` holds it, and `prompt` repeats it only with the same setting. Claude's own words can still give a note away. A new private text, such as a notebook, has to follow the same switch.
 9. **`failed` and `void`** come with an `error`, which a decision never has.
 10. **Texts of web pages** go in without payment addresses and email addresses, and so do Claude's words. Web addresses stay as they are.
 11. Readers skip fields they don't know, and refuse kinds they don't know. A new kind means a new version.
