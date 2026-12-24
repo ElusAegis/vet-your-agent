@@ -133,7 +133,7 @@ impl ChainInfo {
 }
 
 fn round_time(genesis: u64, period: u64, round: u64) -> u64 {
-    genesis + round.saturating_sub(1) * period
+    genesis.saturating_add(round.saturating_sub(1).saturating_mul(period))
 }
 
 fn round_at(genesis: u64, period: u64, t: u64) -> u64 {
