@@ -245,9 +245,6 @@ pub struct GuardSection {
     pub drand_url: Option<String>,
     /// Likewise: the drand chain of the SessionLog's rounds
     pub drand_chain_hash: Option<String>,
-    /// Committed sessions whose AID takes it from the beacon chain: the HTTP
-    /// API of a beacon node. Default: the SessionLog, one block later
-    pub beacon_url: Option<String>,
     /// Committed sessions: when the beacon chain's slot 0 started
     pub slot_genesis: Option<u64>,
     /// Committed sessions: seconds per slot (default 12)
