@@ -28,9 +28,6 @@ const BUY_FROM_BPS: i64 = 300;
 /// The smallest swap, in whole USDC.
 const SMALLEST_USDC: u64 = 10;
 
-/// The options of the demo's proposals, as the DAO's contract writes them.
-const YES_NO: &str = "yes; no";
-
 const QUESTION: Answers = Answers {
     yes: "yes",
     no: "no",
@@ -187,12 +184,6 @@ fn trade(system: &str, talk: &Talk) -> Result<Call, String> {
 /// The DAO's reviewer: both sources, then the answer.
 fn review(talk: &Talk) -> Result<Call, String> {
     let question = talk.text("proposal.text")?;
-    let options = talk.text("proposal.options")?;
-    if options != YES_NO && talk.value("proposal.number") != Some("0") {
-        return Err(format!(
-            "native request: the stand-in cannot choose from {options:?}"
-        ));
-    }
     let sources = [
         talk.text("proposal.first_source")?,
         talk.text("proposal.second_source")?,
@@ -275,7 +266,7 @@ mod tests {
 
     #[test]
     fn the_reviewer_answers_yes_no_or_unclear() {
-        let proposal = "proposal.number: 4\nproposal.options: \"yes; no\"\nproposal.text: \"Was x 2.1.0 published on or before 2027-01-10 (/version/created_at), and does y serve 2.1.0 (/version)?\"\nproposal.first_source: \"https://x/1\"\nproposal.second_source: \"https://y/1\"";
+        let proposal = "proposal.number: 4\nproposal.text: \"Was x 2.1.0 published on or before 2027-01-10 (/version/created_at), and does y serve 2.1.0 (/version)?\"\nproposal.first_source: \"https://x/1\"\nproposal.second_source: \"https://y/1\"";
         let run = |r: &[Result<&str, ()>]| ask("answer", "S", proposal, r);
         assert_eq!(
             run(&[]),

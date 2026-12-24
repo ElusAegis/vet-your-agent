@@ -513,11 +513,21 @@ impl Checker {
             .filter_map(|(arg, a)| Some((arg, a.words.as_ref()?)));
         let with_words: Vec<_> = with_words.collect();
         match (&tool.choices, &tool.call) {
-            (None, Some(_)) => self.need(
-                with_words.iter().all(|(arg, _)| tool.hashes.contains(arg)),
-                &format!("{path}.call"),
-                "with `call` only an argument in `hashes` has an enum: other words need `choices`",
-            ),
+            (None, Some(_)) => {
+                self.need(
+                    with_words.iter().all(|(arg, _)| tool.hashes.contains(arg)),
+                    &format!("{path}.call"),
+                    "with `call` only an argument in `hashes` has an enum: other words need `choices`",
+                );
+                for (arg, words) in with_words {
+                    let once: BTreeSet<_> = words.iter().collect();
+                    self.need(
+                        once.len() == words.len(),
+                        &format!("{path}.definition.input_schema.properties.{arg}.enum"),
+                        "has a word twice",
+                    );
+                }
+            }
             (Some(choices), None) => {
                 let [(_, words)] = with_words[..] else {
                     let message = "exactly one argument must have an enum, the words of `choices`";

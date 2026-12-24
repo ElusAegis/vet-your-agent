@@ -456,6 +456,12 @@ fn an_answer_may_be_a_text_that_the_contract_knows() {
         );
     }
 
+    let mut aid = value(examples::DAO);
+    let words = "/tools/2/definition/input_schema/properties/verdict/enum";
+    set(&mut aid, words, json!(["yes", "no", "yes"]));
+    let problems = parse(&aid).unwrap_err().to_string();
+    assert!(problems.contains("has a word twice"), "{problems}");
+
     // Only the hashed text may have a list of words beside `call`, and it is never the word of `choices`.
     let mut aid = value(examples::DAO);
     set(&mut aid, "/tools/2/hashes", json!([]));

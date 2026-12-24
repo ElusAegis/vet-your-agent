@@ -242,8 +242,8 @@ mod tests {
             ),
             (
                 DAO,
-                "0x770bc53b02d86dde6a6d7b1aca21c8700863449c2bc2c084e224f80ff8188dbe",
-                "0xefad00800e39e636715d142395fbfb8a17618b201bf3d3698a258f80c341de4a",
+                "0x2a49a3c4ae0f82926cbd3b332924dc5bf49d0d847ae786b12a72ef3771bd779e",
+                "0xb3e11fb5a3e69f31a5eb48bb22a45bdb0ba9d94b734d5b8f34166298555e1148",
             ),
         ] {
             let mut aid = Aid::parse(text).unwrap();
