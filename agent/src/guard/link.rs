@@ -14,7 +14,6 @@ use ai_passport::commit::session::SlotClock;
 use ai_passport::setup::measure_setup;
 use anyhow::{ensure, Context, Result};
 use std::time::Duration;
-use tracing::{info, warn};
 
 /// Kept free for the page or reply of the step before, and its proof data.
 const REPLY_SECS: u64 = 10;
@@ -56,7 +55,7 @@ pub async fn check(s: &Settings) -> Result<()> {
     notary.max_total_sent = largest.request + fetchloop::HOLD_ROOM;
     notary.max_total_recv = largest.reply + hold::MAX_REPLY;
     (notary.max_decrypted_online, notary.defer_decryption) = (0, true); // as for each step
-    info!(
+    println!(
         "setting up a connection with the notary for a request of {} bytes, the largest that the AID allows",
         largest.request
     );
@@ -70,12 +69,12 @@ pub async fn check(s: &Settings) -> Result<()> {
     // A block that lacks the commitment costs one more slot, the time to see that, and one more set-up.
     let again = Duration::from_secs(room.saturating_sub(clock.slot_secs + clock.settle_secs)) / 2;
     if took > again {
-        warn!(
-            "the set-up took {secs:.1} s of about {room} s. A step with the largest request can't be tried again \
+        println!(
+            "warning: the set-up took {secs:.1} s of about {room} s. A step with the largest request can't be tried again \
              after a missed slot, which would lose the stake"
         );
     } else {
-        info!("the set-up took {secs:.1} s of about {room} s, with time for a second try");
+        println!("the set-up took {secs:.1} s of about {room} s, with time for a second try");
     }
     Ok(())
 }
