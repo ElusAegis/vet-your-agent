@@ -112,13 +112,13 @@ out_dir = "guard-out"
 # sessions = "committed"
 # pool = "0x..."                               # ProviderPool: names the slot that is due
 # session_log = "0x..."                        # SessionLog: takes the commitments
-# beacon_url = "http://127.0.0.1:5052"         # AID random = "beacon"; without it a step waits for one more block
 # drand_url = "https://api.drand.sh"           # AID random = "drand": GET <drand_url>/<drand_chain_hash>/public/<round>
 # drand_chain_hash = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"   # quicknet
 # slot_genesis = 1606824023                    # slot 0 of the beacon chain; mainnet (Sepolia: 1655733600)
 # slot_secs = 12
 # connect_lead_secs = 3                        # connect to the server this long before the slot
-# settle_secs = 4                              # not with drand: send this long after the next block's slot starts
+# settle_secs = 4                              # not with drand: send this long into the slot of the block that gives
+                                             # the value; 10 after the Glamsterdam upgrade
 # min_priority_fee_gwei = 2                    # the commitment must be in the very next block
 # event_log = "events.jsonl"                   # append one JSON line per event, for a live view
 
