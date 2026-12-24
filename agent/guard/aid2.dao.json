@@ -106,7 +106,7 @@
         "linksFrom": "docket",
         "calls": 3,
         "requestBytes": 1024,
-        "pageBytes": 16384,
+        "pageBytes": 49152,
         "resultBytes": 12288
       },
       "proof": "notary"
