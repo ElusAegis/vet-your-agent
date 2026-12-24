@@ -22,6 +22,8 @@ use serde_json::{json, Value};
 /// The text block that ends every user message after the first.
 pub const NEXT_TEXT: &str = "continue";
 pub const MAX_INPUT: usize = 1536;
+/// The most steps of a JSON pointer, as in guard's proof (`MAX_POINTER_STEPS`).
+const MAX_POINTER_STEPS: usize = 32;
 pub const MAX_ECHO: usize = 4096;
 const MAX_ID: usize = 128;
 
@@ -252,6 +254,10 @@ fn tool_use(
         let [url, pointer] = arguments(input, &["url", "pointer"])?[..] else {
             return Err(WRONG_ARGUMENTS);
         };
+        let steps = pointer.matches('/').count();
+        if matches!(wanted(pointer), Extractor::Json(_)) && steps > MAX_POINTER_STEPS {
+            return Err("a pointer of more steps than MAX_POINTER_STEPS");
+        }
         Call::Fetch {
             url: url.into(),
             pointer: pointer.into(),
@@ -524,6 +530,18 @@ mod tests {
             super::read(twice, &table()),
             Reply::Void("body is not JSON")
         );
+    }
+
+    /// guard has the same test for the proof.
+    #[test]
+    fn a_pointer_has_a_bounded_number_of_steps() {
+        let read = |steps: usize| {
+            let input = json!({"url": "https://a.b/x", "pointer": "/0".repeat(steps)});
+            let content = json!([call("t", "read_page", input)]);
+            read(&reply("tool_use", content), &table())
+        };
+        assert!(!matches!(read(MAX_POINTER_STEPS), Reply::Void(_)));
+        assert!(matches!(read(MAX_POINTER_STEPS + 1), Reply::Void(why) if why.contains("pointer")));
     }
 
     /// The names of the values, and values that look like something else.
