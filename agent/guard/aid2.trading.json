@@ -96,7 +96,8 @@
         "calls": 3,
         "requestBytes": 2048,
         "pageBytes": 32768,
-        "resultBytes": 1024
+        "resultBytes": 1024,
+        "allResultsBytes": 7168
       },
       "proof": "notary"
     },
@@ -105,7 +106,7 @@
       "when": "asked",
       "does": "compute",
       "definition": {
-        "description": "The exact change between two prices, in basis points (300 = 3 %).",
+        "description": "The exact change between two prices, in basis points (300 = 3 %). It is also 0 if the first price is 0 or the change is too large to compute.",
         "input_schema": {
           "type": "object",
           "properties": {

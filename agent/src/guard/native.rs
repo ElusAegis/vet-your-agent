@@ -11,6 +11,8 @@
 //! The first message also changes: GUARD labels become ordinary words and each value gets its
 //! name ([`neutral`]), which the program turns back one to one.
 
+use std::collections::HashMap;
+
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -54,11 +56,22 @@ pub struct LocalTool {
 pub struct EndTool {
     pub name: String,
     pub args: Vec<String>,
-    /// The argument that holds the word of a [`Choice`].
+    /// The argument that holds the word of a [`Choice`]. Empty: the one choice, with an empty word,
+    /// is what every answer does.
     pub choice: String,
     /// The argument that becomes the new memory.
     pub note: Option<String>,
     pub choices: Vec<Choice>,
+    pub numbers: Vec<Number>,
+}
+
+/// An argument that holds a whole number from `min` to `max`. The call gets it times `unit`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Number {
+    pub arg: String,
+    pub min: u128,
+    pub max: u128,
+    pub unit: u128,
 }
 
 /// What one word does.
@@ -67,6 +80,9 @@ pub struct Choice {
     pub word: String,
     /// The `intent` of the decision; `None`: no action.
     pub intent: Option<Value>,
+    /// The words of the intent's data that get a number: the byte where each starts, and its place in
+    /// [`EndTool::numbers`].
+    pub holes: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -202,14 +218,14 @@ pub fn read(body: &str, tools: &ToolTable) -> Read {
         match block.get("type").and_then(Value::as_str) {
             Some("text" | "thinking" | "redacted_thinking") => {}
             Some("tool_use") => {
-                let input_len = serde_json::from_str::<RawBlock<'_>>(raw.get())
+                let input = serde_json::from_str::<RawBlock<'_>>(raw.get())
                     .ok()
                     .and_then(|b| b.input)
-                    .map_or(0, |i| i.get().len());
-                if input_len > MAX_INPUT {
+                    .map_or("", RawValue::get);
+                if input.len() > MAX_INPUT {
                     return Read::void("a tool input longer than MAX_INPUT");
                 }
-                match tool_use(block, tools) {
+                match tool_use(block, input, tools) {
                     Ok(c) => calls.push(c),
                     Err(why) => return Read::void(why),
                 }
@@ -248,7 +264,8 @@ pub fn read(body: &str, tools: &ToolTable) -> Read {
     }
 }
 
-fn tool_use(block: &Value, tools: &ToolTable) -> Result<(String, Call), &'static str> {
+/// `raw`: the text of the block's `input`.
+fn tool_use(block: &Value, raw: &str, tools: &ToolTable) -> Result<(String, Call), &'static str> {
     let id = block["id"].as_str().ok_or("tool_use without id")?;
     let id_ok = !id.is_empty()
         && id.len() <= MAX_ID
@@ -262,11 +279,15 @@ fn tool_use(block: &Value, tools: &ToolTable) -> Result<(String, Call), &'static
     let input = block.get("input").ok_or("tool_use without input")?;
     let call = if tools.fetch.as_deref() == Some(name) {
         let values = arguments(input, &["url", "pointer"])?;
-        Call::Fetch(json!({"url": values[0], "extract": {"json": values[1]}}))
+        let extract = match text_range(values[1]) {
+            Some((from, to)) => json!({"text": [from, to]}),
+            None => json!({"json": values[1]}),
+        };
+        Call::Fetch(json!({"url": values[0], "extract": extract}))
     } else if let Some(tool) = tools.local.iter().find(|t| t.name == name) {
         Call::Tool(json!({"name": name, "args": arguments(input, &tool.args)?}))
     } else if tools.end.name == name {
-        Call::Decision(tools.end.decision(input)?)
+        Call::Decision(tools.end.decision(input, raw)?)
     } else {
         return Err("an unknown tool");
     };
@@ -286,23 +307,78 @@ fn arguments<'a>(
         .ok_or("tool input is not an object with exactly the pinned arguments as strings")
 }
 
+/// The number that `text` writes in decimal digits alone, without leading zeros.
+fn decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
+    let plain = text.bytes().all(|b| b.is_ascii_digit()) && (text == "0" || !text.starts_with('0'));
+    plain.then(|| text.parse().ok()).flatten()
+}
+
+/// The first byte and the one after the last of `bytes=<first>-<last>`, the spelling of an HTTP
+/// range: that part of a plain text page. A JSON pointer never starts like this.
+fn text_range(text: &str) -> Option<(u64, u64)> {
+    let (first, last) = text.strip_prefix("bytes=")?.split_once('-')?;
+    Some((decimal(first)?, decimal::<u64>(last)?.checked_add(1)?))
+}
+
+/// The value of a JSON integer without sign, fraction or exponent, or of a string that holds one. Read
+/// from the text of the JSON, as the proof reads it.
+fn whole(raw: &RawValue) -> Option<u128> {
+    match serde_json::from_str::<String>(raw.get()) {
+        Ok(text) => decimal(&text),
+        Err(_) => decimal(raw.get()),
+    }
+}
+
 impl EndTool {
-    /// The body of the guard block that `input` stands for.
-    fn decision(&self, input: &Value) -> Result<String, &'static str> {
-        let values = arguments(input, &self.args)?;
+    /// The body of the guard block that `input`, whose text is `raw`, stands for.
+    fn decision(&self, input: &Value, raw: &str) -> Result<String, &'static str> {
+        const WANT: &str =
+            "the end tool's input is not an object with exactly the pinned arguments";
+        let members: HashMap<String, &RawValue> = serde_json::from_str(raw).map_err(|_| WANT)?;
+        let number = |arg: &str| members.get(arg).and_then(|raw| whole(raw));
+        let fits = |arg: &String| match self.numbers.iter().any(|n| n.arg == *arg) {
+            true => number(arg).is_some(),
+            false => input[arg].is_string(),
+        };
+        if members.len() != self.args.len() || !self.args.iter().all(fits) {
+            return Err(WANT);
+        }
+        let word = match self.choice.as_str() {
+            "" => "",
+            arg => input[arg].as_str().unwrap_or_default(),
+        };
+        let choice = self.choices.iter().find(|c| c.word == word);
+        let choice = choice.ok_or("a word that is none of the choices")?;
         let mut decision = json!({});
-        for (name, value) in self.args.iter().zip(values) {
-            if *name == self.choice {
-                let choice = self.choices.iter().find(|c| c.word == value);
-                match &choice.ok_or("a word that is none of the choices")?.intent {
-                    Some(intent) => decision["intent"] = intent.clone(),
-                    None => decision["noAction"] = json!(true),
+        match &choice.intent {
+            None => decision["noAction"] = json!(true),
+            Some(intent) => {
+                let mut data = intent["data"].as_str().unwrap_or_default().to_owned();
+                for &(offset, at) in &choice.holes {
+                    let Number {
+                        arg,
+                        min,
+                        max,
+                        unit,
+                    } = &self.numbers[at];
+                    let value = number(arg)
+                        .filter(|n| (min..=max).contains(&n))
+                        .and_then(|n| n.checked_mul(*unit))
+                        .ok_or("a number outside its range")?;
+                    // Two hex digits a byte, after `0x`.
+                    let from = 2 + 2 * offset;
+                    data.replace_range(from..from + 64, &format!("{value:064x}"));
                 }
-            } else if self.note.as_ref() == Some(name) {
-                decision["memory"] = json!(value);
+                decision["intent"] = intent.clone();
+                decision["intent"]["data"] = json!(data);
+            }
+        }
+        for name in self.args.iter().filter(|name| **name != self.choice) {
+            if self.note.as_ref() == Some(name) {
+                decision["memory"] = input[name].clone();
             } else {
-                // As in the proof: it stays in the reply and out of the action.
-                tracing::info!("  {name}: {value}");
+                // As in the proof: it stays in the reply. Only a number of the choice is in the action.
+                tracing::info!("  {name}: {}", input[name]);
             }
         }
         Ok(decision.to_string())
@@ -311,15 +387,22 @@ impl EndTool {
 
 /// The error result for a result longer than the bound once escaped (as the proof).
 pub const TOO_LONG: &str = "result too large once escaped";
+/// The error result for one that the earlier results of the run leave no room for.
+pub const NO_ROOM: &str = "no room left for this result";
 
 /// The user message after a call: its result under the call's id, then [`NEXT_TEXT`]. A result
 /// longer than `max_result` (the AID's maxResultBytes) once escaped is answered with [`TOO_LONG`]
-/// as an error, as in the proof.
-pub fn results(id: &str, ok: bool, text: &str, max_result: usize) -> Value {
+/// as an error, and one longer than `room`, what the run has left for all results, with
+/// [`NO_ROOM`], as in the proof. Any other takes its length from `room`.
+pub fn results(id: &str, ok: bool, text: &str, max_result: usize, room: &mut usize) -> Value {
     let escaped = serde_json::to_string(text).map_or(usize::MAX, |s| s.len() - 2);
-    let (ok, text) = match escaped <= max_result {
-        true => (ok, text),
-        false => (false, TOO_LONG),
+    let (ok, text) = if escaped > max_result {
+        (false, TOO_LONG)
+    } else if escaped > *room {
+        (false, NO_ROOM)
+    } else {
+        *room -= escaped;
+        (ok, text)
     };
     let mut result = json!({"content": text, "tool_use_id": id, "type": "tool_result"});
     if !ok {
@@ -354,6 +437,7 @@ mod tests {
         let choice = |word: &str, intent| Choice {
             word: word.into(),
             intent,
+            holes: vec![],
         };
         ToolTable {
             fetch: Some("read_page".into()),
@@ -367,6 +451,7 @@ mod tests {
                 choice: "action".into(),
                 note: Some("note".into()),
                 choices: vec![choice("buy", Some(intent)), choice("hold", None)],
+                numbers: vec![],
             },
             ..ToolTable::default()
         }
@@ -377,6 +462,99 @@ mod tests {
             &reply("tool_use", json!([call("t", "decide", input)])),
             &table(),
         )
+    }
+
+    /// The cases of guard `zk/turns/tests/claude.rs`.
+    #[test]
+    fn a_number_fills_its_word_of_the_call() {
+        let zeros = "0".repeat(64);
+        let intent = json!({"data": format!("0x11223344{zeros}{zeros}"), "gasLimit": 1, "target": "0xaa",
+            "value": "0"});
+        let mut table = table();
+        table.end = EndTool {
+            name: "vote".into(),
+            args: vec!["share".into()],
+            choices: vec![Choice {
+                word: String::new(),
+                intent: Some(intent),
+                holes: vec![(36, 0)],
+            }],
+            numbers: vec![Number {
+                arg: "share".into(),
+                min: 1,
+                max: 100,
+                unit: 10,
+            }],
+            ..EndTool::default()
+        };
+        let vote = |raw: &str| {
+            let body = reply(
+                "tool_use",
+                json!([call("t", "vote", json!({"share": "$"}))]),
+            );
+            read(&body.replace("\"$\"", raw), &table)
+        };
+        for raw in ["75", "\"75\""] {
+            let word = format!("{:064x}", 750);
+            let r = vote(raw);
+            assert!(
+                r.text.contains(&format!("0x11223344{zeros}{word}\"")),
+                "{raw}: {r:?}"
+            );
+        }
+        for raw in [
+            "0",
+            "101",
+            "7.0",
+            "7e0",
+            "-7",
+            "\"07\"",
+            "\"\"",
+            "\" 7\"",
+            "null",
+            "[7]",
+            "99999999999999999999999",
+        ] {
+            assert!(vote(raw).void.is_some(), "{raw}");
+        }
+    }
+
+    /// Only the full spelling of a range asks for a part of a text; anything else is a JSON pointer.
+    #[test]
+    fn a_range_asks_for_a_part_of_a_text() {
+        let fetch = |pointer: &str| {
+            let input = json!({"url": "https://a.org/x", "pointer": pointer});
+            let r = read(
+                &reply("tool_use", json!([call("t", "read_page", input)])),
+                &table(),
+            );
+            let json = r.text.lines().nth(1).unwrap().to_owned();
+            serde_json::from_str::<Value>(&json).unwrap()["extract"].clone()
+        };
+        assert_eq!(fetch("bytes=0-499"), json!({"text": [0, 500]}));
+        assert_eq!(fetch("bytes=5-2"), json!({"text": [5, 3]}));
+        for pointer in [
+            "",
+            "/a",
+            "bytes=0-",
+            "bytes=01-2",
+            "bytes=-5",
+            "bytes=0-18446744073709551615",
+        ] {
+            assert_eq!(fetch(pointer), json!({"json": pointer}));
+        }
+    }
+
+    /// Without a forced call: Claude may write before it calls, but a reply without a call is void.
+    #[test]
+    fn text_before_the_call_says_nothing() {
+        let text = json!({"type": "text", "text": "Both sources agree, so ```guard hold."});
+        let hold = json!({"reason": "r", "action": "hold", "note": ""});
+        let both = json!([text, call("t", "decide", hold.clone())]);
+        assert_eq!(read(&reply("tool_use", both), &table()), decide(hold));
+        for stop in ["end_turn", "tool_use"] {
+            assert!(read(&reply(stop, json!([text])), &table()).void.is_some());
+        }
     }
 
     /// The word gives the pinned call, the note the memory, and the reason nothing.
@@ -502,25 +680,42 @@ mod tests {
 
     #[test]
     fn results_count_escaped_bytes() {
+        let bounded = |id, ok, text, max| results(id, ok, text, max, &mut { usize::MAX });
         assert_eq!(
-            results("t", true, "2500.12", 1024).to_string(),
+            bounded("t", true, "2500.12", 1024).to_string(),
             r#"[{"content":"2500.12","tool_use_id":"t","type":"tool_result"},{"text":"continue","type":"text"}]"#
         );
         let long = "<p>\"post\"</p>\n".repeat(800);
         assert_eq!(
-            results("t", true, &long, 16384)[0]["content"],
+            bounded("t", true, &long, 16384)[0]["content"],
             long.as_str()
         );
-        assert!(results("t", true, &long, 16384)[0]
+        assert!(bounded("t", true, &long, 16384)[0]
             .get("is_error")
             .is_none());
         // escaped bytes count: 100 quotes are 200 bytes
         let quotes = "\"".repeat(100);
         assert_eq!(
-            results("t", true, &quotes, 200)[0]["content"],
+            bounded("t", true, &quotes, 200)[0]["content"],
             quotes.as_str()
         );
-        assert_eq!(results("t", true, &quotes, 199)[0]["content"], TOO_LONG);
-        assert_eq!(results("t", true, &quotes, 199)[0]["is_error"], true);
+        assert_eq!(bounded("t", true, &quotes, 199)[0]["content"], TOO_LONG);
+        assert_eq!(bounded("t", true, &quotes, 199)[0]["is_error"], true);
+    }
+    /// guard has the same test for the proof (zk/turns), so both build the same request.
+    #[test]
+    fn results_share_one_room() {
+        let mut room = 10;
+        let mut next = |ok, text| {
+            let sent = results("t", ok, text, 8, &mut room);
+            let error = sent[0].get("is_error").is_some();
+            (sent[0]["content"].as_str().unwrap().to_owned(), error, room)
+        };
+        // An error result takes room too, a fixed error does not.
+        assert_eq!(next(false, "HTTP"), ("HTTP".into(), true, 6));
+        assert_eq!(next(true, "123456789"), (TOO_LONG.into(), true, 6));
+        assert_eq!(next(true, "\"\"\"\""), (NO_ROOM.into(), true, 6));
+        assert_eq!(next(true, "123456"), ("123456".into(), false, 0));
+        assert_eq!(next(true, "1"), (NO_ROOM.into(), true, 0));
     }
 }

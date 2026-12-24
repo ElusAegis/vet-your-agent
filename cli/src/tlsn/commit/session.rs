@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 const COMMIT_SIG: &str = "commit(address,uint32,bytes32,uint64)";
-const COMMITTED_SIG: &str = "Committed(address,uint256,uint32,bytes32,uint8,uint64)";
+const COMMITTED_SIG: &str = "Committed(bytes32,address,uint256,uint32,bytes32,uint8,uint64)";
 const RANDOMNESS_SIG: &str = "randomness(address,uint256,uint32)";
 /// Gas cannot be estimated: outside block `T` the call reverts. A commitment
 /// takes about 125,000, and about 300,000 once new storage costs more
@@ -679,12 +679,8 @@ fn calldata(o: &Opening, slot_time: u64) -> Vec<u8> {
 
 /// Source and position of the random value in the `Committed` event for `o`.
 fn committed_event(receipt: &Receipt, o: &Opening) -> Option<(u64, u64)> {
-    let topics = [
-        keccak256(COMMITTED_SIG.as_bytes()),
-        word(&o.account),
-        o.question.to_be_bytes(),
-    ]
-    .map(|t| hex0x(&t));
+    let signature = hex0x(&keccak256(COMMITTED_SIG.as_bytes()));
+    let run = [word(&o.account), o.question.to_be_bytes()].map(|t| hex0x(&t));
     receipt.logs.iter().find_map(|log| {
         let data = hex::decode(log.data.trim_start_matches("0x")).ok()?;
         let words: Vec<_> = data.chunks(32).collect();
@@ -692,7 +688,8 @@ fn committed_event(receipt: &Receipt, o: &Opening) -> Option<(u64, u64)> {
             return None;
         };
         (log.address.eq_ignore_ascii_case(&hex0x(&o.session_log))
-            && log.topics == topics
+            // The second topic is the AID's hash, a search key for others.
+            && matches!(&log.topics[..], [s, _aid, rest @ ..] if *s == signature && *rest == run)
             && step == word(&o.step.to_be_bytes())
             && c == o.commitment())
         .then(|| Some((decode_u64(random).ok()?, decode_u64(at).ok()?)))?

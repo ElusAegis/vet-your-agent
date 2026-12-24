@@ -385,7 +385,7 @@ impl Chain {
             _ => t.block,
         };
         let source = word(self.random as u64) + &word(at);
-        let event = "Committed(address,uint256,uint32,bytes32,uint8,uint64)";
+        let event = "Committed(bytes32,address,uint256,uint32,bytes32,uint8,uint64)";
         let data = [arg(1), arg(2)].concat();
         json!({
             "status": if t.fate == Fate::Reverted { "0x0" } else { "0x1" },
@@ -393,7 +393,8 @@ impl Chain {
             "logs": [{
                 "address": hex0x(&SESSION_LOG),
                 "topics": [
-                    hex0x(&keccak256(event.as_bytes())), hex0x(arg(0)), format!("0x{}", word(QUESTION)),
+                    hex0x(&keccak256(event.as_bytes())), hex0x(&[0xa1; 32]), hex0x(arg(0)),
+                    format!("0x{}", word(QUESTION)),
                 ],
                 "data": format!("0x{}{source}", hex::encode(data)),
             }],
