@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 #[path = "committed/run.rs"]
 mod run;
@@ -472,6 +473,10 @@ async fn serve_drand(genesis: u64) -> (String, ChainInfo) {
     (serve(app).await, info)
 }
 
+/// Two harnesses at a time: with more, a machine with few cores takes longer
+/// for the MPC than a slot has, and every step misses its slot.
+static TURNS: Semaphore = Semaphore::const_new(2);
+
 struct Harness {
     dir: PathBuf,
     server_port: u16,
@@ -481,6 +486,7 @@ struct Harness {
     committer: Arc<Committer>,
     drand: ChainInfo,
     _notary: Process,
+    _turn: SemaphorePermit<'static>,
 }
 
 impl Harness {
@@ -490,6 +496,7 @@ impl Harness {
 
     /// `beacon_node`: whether there is one.
     async fn with(name: &str, random: Random, beacon_node: bool) -> Self {
+        let turn = TURNS.acquire().await.unwrap();
         // Before the children start: they need the CA.
         tls_dir();
         let dir =
@@ -563,6 +570,7 @@ impl Harness {
             committer,
             drand,
             _notary: notary,
+            _turn: turn,
         }
     }
 
@@ -633,13 +641,21 @@ impl Harness {
         Evidence::read(&self.dir.join(format!("commitment-{step}.json"))).unwrap()
     }
 
+    /// The connections that got a request, one for each step. A step has more
+    /// connections when it missed a slot.
+    fn sent(&self) -> Vec<Seen> {
+        let mut seen = self.seen.lock().unwrap().clone();
+        seen.retain(|s| !s.request.is_empty());
+        seen
+    }
+
     /// What holds for every committed step: the server got the value in
     /// its place, after the random value was out, and all of it follows from
     /// the presentation. Returns the request that the server got.
     fn check(&self, step: u32, presentation: &Path) -> Vec<u8> {
         let mut p = inspect_presentation(presentation).unwrap();
         let e = self.evidence(step);
-        let seen = self.seen.lock().unwrap()[(step + e.misses) as usize].clone();
+        let seen = self.sent()[step as usize].clone();
         remove_value(&seen.request, &e.value).unwrap();
 
         // Everything is shown but the API key's value in each request.
@@ -755,7 +771,7 @@ async fn fetch_and_model_call_are_committed_first() {
     std::fs::remove_file(h.dir.join("commitment-0.json")).unwrap();
     let e = h.fetch(0).await.unwrap_err();
     assert!(format!("{e:#}").contains("by an earlier run"), "{e:#}");
-    assert_eq!(h.seen.lock().unwrap().len(), 4);
+    assert_eq!(h.sent().len(), 4);
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
 
@@ -854,9 +870,9 @@ async fn session_log_tells_the_beacon_root_a_block_later() {
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
 
-/// When the first byte of the request on connection `n` arrived.
-fn sent_at(h: &Harness, n: usize) -> u64 {
-    h.seen.lock().unwrap()[n].first_byte.unwrap().1
+/// When the first byte of the request of step `step` arrived.
+fn sent_at(h: &Harness, step: usize) -> u64 {
+    h.sent()[step].first_byte.unwrap().1
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
