@@ -55,7 +55,7 @@ Ethereum stands behind all of these, and anybody can add them later from the con
 5. **One AID, several DAOs.** If the AID says `<asker>` in place of the question contract, each run names that contract in `asker`. So runs can be grouped by DAO.
 6. A page's value may be cut. Then `length` gives its full length.
 7. **Answers with numbers.** `word` holds the chosen word, `values` everything else, such as a percentage for each option.
-8. **Private text needs a choice.** The agent writes its note between runs only with `run_file_private = true`. Otherwise the note reads `[private]`. The prompt of an AID that is not private is public: `aid` holds it, and `prompt` repeats it only with the same setting. Claude's own words can still give a note away. A new private text, such as a notebook, has to follow the same switch.
+8. **Private text needs a choice.** The agent writes its note between runs only with `run_file_private = true`. Otherwise the note reads `[private]`. The prompt of an AID that is not private is public: `aid` holds it, and `prompt` repeats it only with the same setting. Claude's own words and the arguments of a calculation can still give a note away, such as the price that the trading example keeps in it. A new private text, such as a notebook, has to follow the same switch.
 9. **`failed` and `void`** come with an `error`, which a decision never has.
 10. **Texts of web pages** go in without payment addresses and email addresses, and so do Claude's words. Web addresses stay as they are.
 11. Readers skip fields they don't know, and refuse kinds they don't know. A new kind means a new version.

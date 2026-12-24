@@ -2,7 +2,7 @@
  "$schema": "https://json-schema.org/draft/2020-12/schema",
  "$id": "guard-run/2",
  "title": "A run of a GUARD agent (guard-run/2, draft)",
- "description": "What an agent did, written by the agent itself. Who stands behind each kind of event is in RUN.md. The file proves nothing by itself. This schema is for the one-file shape. A JSON-lines file has the same content: its first line holds the header with host, account and question, and each later line one event.",
+ "description": "What an agent did, written by the agent itself. Who stands behind each kind of event is in RUN-FILE.md. The file proves nothing by itself. This schema is for the one-file shape. A JSON-lines file has the same content: its first line holds the header with host, account and question, and each later line one event.",
  "type": "object",
  "required": [
   "format",
