@@ -22,6 +22,7 @@ make up a reply that the server didn't send. **You trust the notary not to work 
 ## Try it
 
 You need [Rust](https://rustup.rs/) and an API key for Anthropic, OpenAI (through RedPill), Mistral or Fireworks.
+On Linux, also install a C compiler, `pkg-config` and the OpenSSL headers (`apt install build-essential pkg-config libssl-dev`).
 
 ```bash
 git clone -b claude/integration https://github.com/ElusAegis/vet-your-agent.git && cd vet-your-agent
@@ -48,8 +49,7 @@ proof convinces nobody else. [docs/CLI.md](docs/CLI.md) shows how to run a real 
 | `cli/` | the `ai-passport` program, and the library that proves and verifies |
 | `agent/` | the trading agent, and the agent for GUARD accounts |
 | `aid/` | the document that says who a GUARD agent is and what it may do: format, checks, hash, for Rust and for websites |
-| `stock-notary/` | a notary made only of TLSNotary's released code |
-| `notary/`, `vendor/` | an earlier notary, with a changed copy of TLSNotary |
+| `notary/` | a notary made only of TLSNotary's released code |
 | `proxy-server/` | a proxy that signs what passes through it: faster, but you trust the proxy |
 | `model-server/` | a stand-in for the model API, for tests |
 

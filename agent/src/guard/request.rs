@@ -1,24 +1,17 @@
-//! The model request shape and the presentation's disclosure (GUARD action
-//! envelope v1.1, rules 2 and 3), checked on the bytes the presentation
-//! actually discloses, i.e. on what the attester will see.
+//! The model request and what its presentation discloses, checked on the bytes
+//! that the presentation discloses, i.e. on what a verifier sees.
 
-use super::aid::AidModel;
+use super::aid::{Model, MODEL_PATH};
+use ai_passport::fetch::dechunk;
 use ai_passport::http_response::response_body;
 use ai_passport::PresentationSummary;
-use serde_json::Value;
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
 use std::ops::Range;
 
-/// Which chat API the request follows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApiShape {
-    /// `/v1/messages`: `system` top-level field.
-    Anthropic,
-    /// `/v1/chat/completions`: one leading `system` message.
-    OpenAi,
-}
-
-/// Top-level keys a GUARD request may carry (`stream` only as `false`).
-pub const ALLOWED_KEYS: &[&str] = &[
+/// Top-level keys that a request may carry (`stream` only as `false`), besides
+/// the AID's `tools`, `tool_choice` and `thinking`.
+const KEYS: [&str; 6] = [
     "model",
     "system",
     "messages",
@@ -27,149 +20,146 @@ pub const ALLOWED_KEYS: &[&str] = &[
     "stream",
 ];
 
-/// The text of a message `content`: a string, or a single text block.
-fn content_text(c: &Value) -> Option<&str> {
-    match c {
-        Value::String(s) => Some(s),
-        Value::Array(b) if b.len() == 1 && b[0]["type"] == "text" => b[0]["text"].as_str(),
-        _ => None,
+/// The request that the agent meant to send.
+#[derive(Clone, Copy)]
+pub struct Expected<'a> {
+    /// The headers with the API key.
+    pub auth_headers: &'a [&'static str],
+    pub model: &'a Model,
+    pub system: &'a str,
+    /// Role and content of each message.
+    pub messages: &'a [(&'static str, Value)],
+}
+
+impl Expected<'_> {
+    /// What differs in a presentation: only the value of an auth header may be
+    /// hidden (rule 3), and it must show exactly one request, this one, and
+    /// exactly one response (rule 2).
+    pub fn problems(&self, s: &PresentationSummary) -> Vec<String> {
+        let mut p = Vec::new();
+        if !undisclosed(&s.recv_disclosed, s.recv.len()).is_empty() {
+            p.push("the response is not fully disclosed".into());
+        }
+        if let Err(e) = response_body(&s.recv) {
+            p.push(format!(
+                "the session must hold exactly one well-formed response: {e:#}"
+            ));
+        }
+        let head_end = find(&s.sent, b"\r\n\r\n").map(|i| i + 4);
+        p.extend(self.hidden_problem(s, head_end));
+        let Some(end) = head_end else {
+            p.push("request has no header terminator".into());
+            return p;
+        };
+        let (head, body) = s.sent.split_at(end);
+        p.extend(head_problems(&String::from_utf8_lossy(head), body.len()));
+        match serde_json::from_slice::<Value>(body) {
+            Ok(body) => p.extend(self.body_problems(&body)),
+            Err(e) => p.push(format!("request body is not JSON: {e}")),
+        }
+        p
+    }
+
+    fn hidden_problem(&self, s: &PresentationSummary, head_end: Option<usize>) -> Option<String> {
+        let hidden = undisclosed(&s.sent_disclosed, s.sent.len());
+        let ([r], Some(end)) = (&hidden[..], head_end) else {
+            return Some(format!(
+                "the request must hide exactly one range (the auth header value), hides {hidden:?}"
+            ));
+        };
+        let line_start = s.sent[..r.start].windows(2).rposition(|w| w == b"\r\n");
+        let line = String::from_utf8_lossy(&s.sent[line_start.map_or(0, |i| i + 2)..r.start]);
+        let auth = line.trim_end().strip_suffix(':').is_some_and(|name| {
+            self.auth_headers
+                .iter()
+                .any(|h| name.eq_ignore_ascii_case(h))
+        });
+        let whole = r.end <= end && s.sent[r.end..].starts_with(b"\r\n");
+        (!auth || !whole).then(|| {
+            format!("the undisclosed request bytes {r:?} are not exactly an auth header value")
+        })
+    }
+
+    fn body_problems(&self, body: &Value) -> Vec<String> {
+        let Some(object) = body.as_object() else {
+            return vec!["request body is not a JSON object".into()];
+        };
+        let mut p = Vec::new();
+        let native = &self.model.native;
+        let pinned = [
+            ("tools", &native.tools),
+            ("tool_choice", &native.tool_choice),
+            ("thinking", &native.thinking),
+        ];
+        for key in object.keys() {
+            if !KEYS.contains(&&**key) && !pinned.iter().any(|(k, _)| k == key) {
+                p.push(format!("request has disallowed top-level key '{key}'"));
+            }
+        }
+        for (key, value) in pinned {
+            if object.get(key) != Some(value) {
+                p.push(format!("request `{key}` is not the AID's"));
+            }
+        }
+        if object.get("stream").is_some_and(|s| *s != json!(false)) {
+            p.push("request has stream other than false".into());
+        }
+        if body["model"] != *self.model.model {
+            p.push(format!("request model is not '{}'", self.model.model));
+        }
+        let temperature = body["temperature"].as_f64();
+        if temperature.is_none() || temperature != self.model.temperature.as_f64() {
+            p.push(format!(
+                "request temperature {} is not {}",
+                body["temperature"], self.model.temperature
+            ));
+        }
+        if body["max_tokens"] != self.model.max_tokens {
+            p.push(format!(
+                "request max_tokens {} is not {}",
+                body["max_tokens"], self.model.max_tokens
+            ));
+        }
+        if body["system"] != *self.system {
+            p.push("request `system` is not the AID's system prompt".into());
+        }
+        p.extend(self.message_problem(&body["messages"]));
+        p
+    }
+
+    fn message_problem(&self, sent: &Value) -> Option<String> {
+        let sent = sent.as_array().map_or(&[][..], Vec::as_slice);
+        let meant = self.messages;
+        let same = |(s, (role, content)): (&Value, &(&str, Value))| {
+            s["role"] == **role && s["content"] == *content
+        };
+        if sent.len() != meant.len() {
+            return Some(format!(
+                "request has {} messages, not the {} of the conversation",
+                sent.len(),
+                meant.len()
+            ));
+        }
+        let at = sent.iter().zip(meant).position(|pair| !same(pair))?;
+        Some(format!("message {at} is not the one the agent sent"))
     }
 }
 
-/// Top-level keys a native tool-call request carries besides [`ALLOWED_KEYS`], each exactly as
-/// the AID gives it.
-pub const NATIVE_KEYS: &[&str] = &["tools", "tool_choice", "thinking"];
-
-/// Whether message `m` carries `text`: its text, or, for native tool calls, the JSON of its
-/// content blocks.
-fn carries(m: &Value, text: &str, native: bool) -> bool {
-    match native {
-        true => serde_json::from_str::<Value>(text).is_ok_and(|v| v == m["content"]),
-        false => content_text(&m["content"]) == Some(text),
-    }
-}
-
-/// Violations of rule 2 by a request body, given the AID's model section and
-/// the exact system prompt and user message the agent meant to send.
-#[cfg(test)]
-pub fn request_shape_problems(
-    body: &Value,
-    shape: ApiShape,
-    model: &AidModel,
-    system: &str,
-    user: &str,
-) -> Vec<String> {
-    conversation_shape_problems(body, shape, model, system, &[("user", user)])
-}
-
-/// As [`request_shape_problems`] for a trace v2 loop step: after the
-/// system prompt, exactly the `expected` `(role, text)` messages (the
-/// append-only conversation: user, assistant, user GUARD-RESULT, ...).
-pub fn conversation_shape_problems(
-    body: &Value,
-    shape: ApiShape,
-    model: &AidModel,
-    system: &str,
-    expected: &[(&str, &str)],
-) -> Vec<String> {
+fn head_problems(head: &str, body_len: usize) -> Vec<String> {
     let mut p = Vec::new();
-    let Some(obj) = body.as_object() else {
-        return vec!["request body is not a JSON object".into()];
-    };
-    let native = model.native.as_ref();
-    for k in obj.keys() {
-        let allowed = ALLOWED_KEYS.contains(&k.as_str())
-            || (native.is_some() && NATIVE_KEYS.contains(&k.as_str()));
-        if !allowed {
-            p.push(format!("request has disallowed top-level key '{k}'"));
-        }
+    let line = format!("POST {MODEL_PATH} HTTP/1.1");
+    if !head.starts_with(&format!("{line}\r\n")) {
+        p.push(format!("request line is not {line}"));
     }
-    if let Some(n) = native {
-        let want = [&n.tools, &n.tool_choice, &n.thinking];
-        for (k, v) in NATIVE_KEYS.iter().zip(want) {
-            if obj.get(*k) != Some(v) {
-                p.push(format!("request `{k}` is not the AID's"));
-            }
-        }
-    }
-    if obj.get("stream").is_some_and(|s| s != &Value::Bool(false)) {
-        p.push("request has stream other than false".into());
-    }
-    if obj.get("model").and_then(Value::as_str) != Some(model.model.as_str()) {
+    let length = head.split("\r\n").find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        let length = k.eq_ignore_ascii_case("content-length").then_some(v)?;
+        length.trim().parse::<usize>().ok()
+    });
+    if length != Some(body_len) {
         p.push(format!(
-            "request model is not aid.model.model '{}'",
-            model.model
+            "content-length {length:?} != {body_len} body bytes: the session must hold exactly one request"
         ));
-    }
-    let temp = obj.get("temperature").and_then(Value::as_f64);
-    if temp.is_none() || temp != model.temperature.as_f64() {
-        p.push(format!(
-            "request temperature {:?} is not aid.model.temperature {}",
-            obj.get("temperature"),
-            model.temperature
-        ));
-    }
-    if obj.get("max_tokens").and_then(Value::as_u64) != Some(model.max_tokens as u64) {
-        p.push(format!(
-            "request max_tokens {:?} is not aid.model.maxTokens {}",
-            obj.get("max_tokens"),
-            model.max_tokens
-        ));
-    }
-    let msgs = obj
-        .get("messages")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let user_msgs = match shape {
-        ApiShape::Anthropic => {
-            if obj.get("system").and_then(Value::as_str) != Some(system) {
-                p.push("request `system` is not the AID's system prompt".into());
-            }
-            msgs
-        }
-        ApiShape::OpenAi => {
-            if obj.contains_key("system") {
-                p.push("OpenAI-shaped request must not have a top-level `system`".into());
-            }
-            match msgs.split_first() {
-                Some((first, rest))
-                    if first["role"] == "system"
-                        && content_text(&first["content"]) == Some(system) =>
-                {
-                    rest
-                }
-                _ => {
-                    p.push("first message is not the AID's system prompt (role system)".into());
-                    msgs
-                }
-            }
-        }
-    };
-    match (user_msgs, expected) {
-        ([m], [(_, user)]) if m["role"] == "user" => {
-            if !carries(m, user, native.is_some()) {
-                p.push("the user message is not the one the agent built".into());
-            }
-        }
-        (_, [_]) => p.push(format!(
-            "request must carry exactly one user message after the system prompt, got {} message(s)",
-            user_msgs.len()
-        )),
-        (msgs, exp) if msgs.len() == exp.len() => {
-            for (i, (m, (role, text))) in msgs.iter().zip(exp).enumerate() {
-                if m["role"] != *role || !carries(m, text, native.is_some()) {
-                    p.push(format!(
-                        "message {i} is not the {role} message of the conversation the agent built"
-                    ));
-                }
-            }
-        }
-        (msgs, exp) => p.push(format!(
-            "request must carry the {} messages of the conversation, got {}",
-            exp.len(),
-            msgs.len()
-        )),
     }
     p
 }
@@ -204,187 +194,84 @@ pub fn response_usage(recv: &[u8]) -> Option<Value> {
     usage.is_object().then_some(usage)
 }
 
-/// Check a presentation of one GUARD model call: rule 3 (only the auth header
-/// value undisclosed) and rule 2 (exactly one request, of the right shape, and
-/// exactly one response).
-pub fn presentation_problems(
-    s: &PresentationSummary,
-    auth_headers: &[&str],
-    path: &str,
-    shape: ApiShape,
-    model: &AidModel,
-    system: &str,
-    user: &str,
-) -> Vec<String> {
-    // Native: the first message is one text block.
-    let blocks = serde_json::json!([{"text": user, "type": "text"}]).to_string();
-    let user = if model.native.is_some() {
-        &blocks
-    } else {
-        user
-    };
-    conversation_presentation_problems(
-        s,
-        auth_headers,
-        path,
-        shape,
-        model,
-        system,
-        &[("user", user)],
-    )
-}
-
-/// As [`presentation_problems`] for a request carrying the conversation
-/// `expected` (trace v2 loop steps).
-pub fn conversation_presentation_problems(
-    s: &PresentationSummary,
-    auth_headers: &[&str],
-    path: &str,
-    shape: ApiShape,
-    model: &AidModel,
-    system: &str,
-    expected: &[(&str, &str)],
-) -> Vec<String> {
-    let mut p = Vec::new();
-    if !undisclosed(&s.recv_disclosed, s.recv.len()).is_empty() {
-        p.push("the response is not fully disclosed".into());
-    }
-    if let Err(e) = response_body(&s.recv) {
-        p.push(format!(
-            "the session must hold exactly one well-formed response: {e:#}"
-        ));
-    }
-    let hidden = undisclosed(&s.sent_disclosed, s.sent.len());
-    let head_end = find(&s.sent, b"\r\n\r\n").map(|i| i + 4);
-    match (hidden.as_slice(), head_end) {
-        ([r], Some(end)) if r.end <= end => {
-            let line_start = s.sent[..r.start]
-                .windows(2)
-                .rposition(|w| w == b"\r\n")
-                .map_or(0, |i| i + 2);
-            let prefix = String::from_utf8_lossy(&s.sent[line_start..r.start]);
-            let name = prefix.trim_end().trim_end_matches(':');
-            let ok_name = prefix.trim_end().ends_with(':')
-                && auth_headers.iter().any(|h| name.eq_ignore_ascii_case(h));
-            if !ok_name || !s.sent[r.end..].starts_with(b"\r\n") {
-                p.push(format!(
-                    "the undisclosed request bytes {r:?} are not exactly an auth header value"
-                ));
-            }
-        }
-        _ => p.push(format!(
-            "the request must hide exactly one range (the auth header value), hides {hidden:?}"
-        )),
-    }
-    let Some(end) = head_end else {
-        p.push("request has no header terminator".into());
-        return p;
-    };
-    let head = String::from_utf8_lossy(&s.sent[..end]);
-    let body = &s.sent[end..];
-    if !head.starts_with(&format!("POST {path} HTTP/1.1\r\n")) {
-        p.push(format!("request line is not POST {path} HTTP/1.1"));
-    }
-    let content_length = head.split("\r\n").find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        k.eq_ignore_ascii_case("content-length")
-            .then(|| v.trim().parse::<usize>().ok())?
+/// The body of an HTTP message: after the first `\r\n\r\n`, de-chunked if
+/// the head says `transfer-encoding: chunked`.
+pub fn http_body(msg: &[u8]) -> Result<Vec<u8>> {
+    let end = find(msg, b"\r\n\r\n").context("HTTP message has no head")? + 4;
+    let head = String::from_utf8_lossy(&msg[..end]).to_ascii_lowercase();
+    let chunked = head.split("\r\n").any(|l| {
+        l.split_once(':')
+            .is_some_and(|(k, v)| k.trim() == "transfer-encoding" && v.trim() == "chunked")
     });
-    if content_length != Some(body.len()) {
-        p.push(format!(
-            "content-length {content_length:?} != {} body bytes: the session must hold exactly one request",
-            body.len()
-        ));
+    if chunked {
+        dechunk(msg, end).context("malformed chunked body")
+    } else {
+        Ok(msg[end..].to_vec())
     }
-    match serde_json::from_slice::<Value>(body) {
-        Ok(v) => p.extend(conversation_shape_problems(
-            &v, shape, model, system, expected,
-        )),
-        Err(e) => p.push(format!("request body is not JSON: {e}")),
-    }
-    p
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::guard::aid::Aid;
 
-    fn model() -> AidModel {
-        serde_json::from_value(json!({"server": "s", "path": "/v1/messages", "model": "m", "temperature": 0, "maxTokens": 512})).unwrap()
+    fn body(model: &Model) -> Value {
+        json!({"model": model.model, "max_tokens": model.max_tokens, "temperature": model.temperature,
+            "tools": model.native.tools, "tool_choice": model.native.tool_choice,
+            "thinking": model.native.thinking, "stream": false, "system": "SYS",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "U"}]}]})
     }
 
-    fn anthropic() -> Value {
-        json!({"model": "m", "max_tokens": 512, "temperature": 0, "stream": false, "system": "SYS",
-               "messages": [{"role": "user", "content": "U"}]})
-    }
-
-    #[test]
-    fn accepts_the_anthropic_shape() {
-        let m = model();
-        assert!(
-            request_shape_problems(&anthropic(), ApiShape::Anthropic, &m, "SYS", "U").is_empty()
-        );
-        let mut b = anthropic();
-        b.as_object_mut().unwrap().remove("stream");
-        b["messages"][0]["content"] = json!([{"type": "text", "text": "U"}]);
-        assert!(request_shape_problems(&b, ApiShape::Anthropic, &m, "SYS", "U").is_empty());
-    }
-
-    #[test]
-    fn rejects_deviations() {
-        let m = model();
-        let bad = |f: &dyn Fn(&mut Value)| {
-            let mut b = anthropic();
-            f(&mut b);
-            !request_shape_problems(&b, ApiShape::Anthropic, &m, "SYS", "U").is_empty()
-        };
-        assert!(bad(&|b| b["tools"] = json!([])));
-        assert!(bad(&|b| b["top_p"] = json!(1)));
-        assert!(bad(&|b| b["stream"] = json!(true)));
-        assert!(bad(&|b| b["temperature"] = json!(0.5)));
-        assert!(bad(&|b| {
-            b.as_object_mut().unwrap().remove("temperature");
-        }));
-        assert!(bad(&|b| b["max_tokens"] = json!(513)));
-        assert!(bad(&|b| b["system"] = json!("other")));
-        assert!(bad(&|b| b["model"] = json!("x")));
-        assert!(bad(&|b| b["messages"]
-            .as_array_mut()
+    fn check<T>(f: impl FnOnce(Expected<'_>) -> T) -> T {
+        let model = Aid::parse(guard_aid::examples::TRADING, None)
             .unwrap()
-            .push(json!({"role": "assistant", "content": "a"}))));
-        assert!(bad(&|b| b["messages"][0]["role"] = json!("system")));
-        assert!(bad(
-            &|b| b["messages"][0]["content"] =
-                json!([{"type": "text", "text": "U"}, {"type": "text", "text": "V"}])
-        ));
+            .model;
+        f(Expected {
+            auth_headers: &["x-api-key"],
+            model: &model,
+            system: "SYS",
+            messages: &[("user", json!([{"text": "U", "type": "text"}]))],
+        })
     }
 
     #[test]
-    fn openai_shape() {
-        let m = model();
-        let b = json!({"model": "m", "max_tokens": 512, "temperature": 0,
-            "messages": [{"role": "system", "content": "SYS"}, {"role": "user", "content": "U"}]});
-        assert!(request_shape_problems(&b, ApiShape::OpenAi, &m, "SYS", "U").is_empty());
-        let mut two_sys = b.clone();
-        two_sys["messages"]
-            .as_array_mut()
-            .unwrap()
-            .insert(1, json!({"role": "system", "content": "SYS"}));
-        assert!(!request_shape_problems(&two_sys, ApiShape::OpenAi, &m, "SYS", "U").is_empty());
-        let mut dev = b.clone();
-        dev["messages"][0]["role"] = json!("developer");
-        assert!(!request_shape_problems(&dev, ApiShape::OpenAi, &m, "SYS", "U").is_empty());
+    fn deviations_are_problems() {
+        check(|e| {
+            let whole = body(e.model);
+            assert_eq!(e.body_problems(&whole), Vec::<String>::new());
+            let mut no_stream = whole.clone();
+            no_stream.as_object_mut().unwrap().remove("stream");
+            assert_eq!(e.body_problems(&no_stream), Vec::<String>::new());
+            let turn = json!({"role": "assistant", "content": "a"});
+            for (at, value) in [
+                ("/tools", json!([])),
+                ("/tool_choice", json!({"type": "none"})),
+                ("/thinking", json!({"type": "other"})),
+                ("/stream", json!(true)),
+                ("/temperature", json!(0.625)),
+                ("/max_tokens", json!(5)),
+                ("/system", json!("other")),
+                ("/model", json!("x")),
+                ("/messages", json!([whole["messages"][0], turn])),
+                ("/messages", json!([])),
+                ("/messages/0/role", json!("system")),
+                ("/messages/0/content", json!("U")),
+            ] {
+                let mut bad = whole.clone();
+                *bad.pointer_mut(at).unwrap() = value;
+                assert_eq!(e.body_problems(&bad).len(), 1, "{at}");
+            }
+            let mut more = whole.clone();
+            more["top_p"] = json!(1);
+            assert_eq!(e.body_problems(&more).len(), 1);
+        });
     }
 
     pub(crate) fn summary(sent: &str, hidden: Range<usize>) -> PresentationSummary {
         let mut bytes = sent.as_bytes().to_vec();
         bytes[hidden.clone()].fill(0);
         PresentationSummary {
-            guard_sessions: vec![],
-            guard_steps: vec![],
             attestation_hash: [0; 32],
-            client_random: None,
             handshake: None,
             notary_key: vec![],
             signature_alg: String::new(),
@@ -402,44 +289,47 @@ pub(crate) mod tests {
 
     #[test]
     fn presentation_disclosure() {
-        let body = anthropic().to_string();
-        let sent = format!(
-            "POST /v1/messages HTTP/1.1\r\nhost: s\r\nx-api-key: secret\r\ncontent-length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let at = sent.find("secret").unwrap();
-        let m = model();
-        let check = |s: &PresentationSummary| {
-            presentation_problems(
-                s,
-                &["x-api-key"],
-                "/v1/messages",
-                ApiShape::Anthropic,
-                &m,
-                "SYS",
-                "U",
-            )
-        };
-        assert_eq!(check(&summary(&sent, at..at + 6)), Vec::<String>::new());
-        // Hiding a different header, or a part of the body, is rejected.
-        let host = sent.find("host: s").unwrap() + 6;
-        assert!(!check(&summary(&sent, host..host + 1)).is_empty());
-        let b = sent.find("\"SYS\"").unwrap();
-        assert!(!check(&summary(&sent, b..b + 3)).is_empty());
-        // A second request in the session is rejected.
-        let twice = format!("{sent}{sent}");
-        assert!(!check(&summary(&twice, at..at + 6)).is_empty());
-        // A chunked response is accepted, a truncated or a second one rejected.
-        let respond = |recv: &str| {
-            let mut s = summary(&sent, at..at + 6);
-            s.recv = recv.as_bytes().to_vec();
-            s.recv_disclosed = std::iter::once(0..recv.len()).collect();
-            check(&s)
-        };
-        let chunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
-        assert_eq!(respond(chunked), Vec::<String>::new());
-        assert!(!respond(chunked.trim_end()).is_empty());
-        assert!(!respond(&chunked.repeat(2)).is_empty());
+        check(|e| {
+            let body = body(e.model).to_string();
+            let sent = format!(
+                "POST /v1/messages HTTP/1.1\r\nhost: s\r\nx-api-key: secret\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let at = sent.find("secret").unwrap();
+            let key = at..at + 6;
+            let good = e.problems(&summary(&sent, key.clone()));
+            assert_eq!(good, Vec::<String>::new());
+            // Hiding a different header, or a part of the body, is rejected.
+            let host = sent.find("host: s").unwrap() + 6;
+            assert!(!e.problems(&summary(&sent, host..host + 1)).is_empty());
+            let b = sent.find("\"SYS\"").unwrap();
+            assert!(!e.problems(&summary(&sent, b..b + 3)).is_empty());
+            // A second request in the session is rejected.
+            let twice = format!("{sent}{sent}");
+            assert!(!e.problems(&summary(&twice, key.clone())).is_empty());
+            // A chunked response is accepted, a truncated or a second one rejected.
+            let respond = |recv: &str| {
+                let mut s = summary(&sent, key.clone());
+                s.recv = recv.as_bytes().to_vec();
+                s.recv_disclosed = std::iter::once(0..recv.len()).collect();
+                e.problems(&s)
+            };
+            let chunked =
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+            assert_eq!(respond(chunked), Vec::<String>::new());
+            assert!(!respond(chunked.trim_end()).is_empty());
+            assert!(!respond(&chunked.repeat(2)).is_empty());
+        });
+    }
+
+    #[test]
+    fn bodies() {
+        let body = |msg: &str| String::from_utf8(http_body(msg.as_bytes()).unwrap()).unwrap();
+        assert_eq!(body("POST / HTTP/1.1\r\nA: b\r\n\r\n{}"), "{}");
+        let chunks = "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        let chunked = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}");
+        assert_eq!(body(&chunked), "abcde");
+        assert!(http_body(b"HTTP/1.1 200 OK\r\n").is_err());
     }
 
     #[test]

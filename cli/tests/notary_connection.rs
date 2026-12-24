@@ -5,7 +5,7 @@ mod common;
 
 use ai_passport::notary::{
     notarize, session_config, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS,
-    DEFAULT_SESSION_TIMEOUT,
+    DEFAULT_SESSION_TIMEOUT, DEFAULT_SETUP_TIMEOUT,
 };
 use ai_passport::Disclosure;
 use anyhow::{Context, Result};
@@ -38,8 +38,8 @@ fn policy(max_streams: usize) -> NotaryPolicy {
         signing_key: [0x4e; 32],
         signatures: vec![NotarySignature::Secp256k1Eth],
         root_store: RSA_SERVER.roots(),
-        replay_cache: None,
         max_streams,
+        setup_timeout: DEFAULT_SETUP_TIMEOUT,
         session_timeout: DEFAULT_SESSION_TIMEOUT,
     }
 }
@@ -152,12 +152,10 @@ async fn session_with_backlog(max_streams: usize) -> (Result<()>, Result<()>) {
         let _ = prover_write.shutdown().await;
     });
 
-    let notary = tokio::spawn(async move {
-        notarize(notary_io.compat(), &policy(max_streams), None, None).await
-    });
+    let notary =
+        tokio::spawn(async move { notarize(notary_io.compat(), &policy(max_streams)).await });
     let prover = async {
-        let (session, _) =
-            common::exchange(prover_io.compat(), full_exchange()?, None, None).await?;
+        let (session, _) = common::exchange(prover_io.compat(), full_exchange()?).await?;
         hold.store(true, Ordering::Relaxed);
         let disclosure = Disclosure::AllButAuthHeader;
         ai_passport::notarise::notarise_session(session, disclosure, &["x-api-key"]).await?;
@@ -208,25 +206,34 @@ async fn until_closed(mut io: DuplexStream) -> Result<()> {
 
 #[tokio::test]
 async fn stalled_session_ends_at_its_deadline() {
-    let (peer, notary_io) = tokio::io::duplex(PIPE);
-    let policy = NotaryPolicy {
-        session_timeout: Duration::from_millis(200),
+    const SHORT: Duration = Duration::from_millis(200);
+    let idle = NotaryPolicy {
+        setup_timeout: SHORT,
         ..policy(DEFAULT_MAX_STREAMS)
     };
-    let err = within(10, notarize(notary_io.compat(), &policy, None, None))
-        .await
-        .expect("the notary hangs")
-        .unwrap_err();
-    assert!(err.to_string().contains("deadline of 0.2 s"), "{err:#}");
-    until_closed(peer).await.unwrap();
+    let session = NotaryPolicy {
+        session_timeout: SHORT,
+        ..policy(DEFAULT_MAX_STREAMS)
+    };
+    for (policy, part) in [(idle, "setup"), (session, "session")] {
+        let (peer, notary_io) = tokio::io::duplex(PIPE);
+        let err = within(10, notarize(notary_io.compat(), &policy))
+            .await
+            .expect("the notary hangs")
+            .unwrap_err();
+        let expected = format!("{part} exceeded its deadline of 0.2 s");
+        assert!(err.to_string().contains(&expected), "{err:#}");
+        until_closed(peer).await.unwrap();
+    }
 }
 
 #[tokio::test]
 async fn aborted_session_closes_its_connection() {
     let (peer, notary_io) = tokio::io::duplex(PIPE);
-    let notary = tokio::spawn(async move {
-        notarize(notary_io.compat(), &policy(DEFAULT_MAX_STREAMS), None, None).await
-    });
+    let notary =
+        tokio::spawn(
+            async move { notarize(notary_io.compat(), &policy(DEFAULT_MAX_STREAMS)).await },
+        );
     tokio::time::sleep(Duration::from_millis(100)).await;
     notary.abort();
     until_closed(peer).await.unwrap();

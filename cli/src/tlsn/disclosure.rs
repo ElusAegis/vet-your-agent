@@ -5,8 +5,7 @@
 //! fields, ...) and the presentation reveals everything except the values of
 //! the provider's auth header and of a few tracking response headers.
 //!
-//! [`Disclosure::AllButAuthHeader`] is what the GUARD action envelope (v1.1,
-//! rule 3) requires: the session holds exactly one request and one response,
+//! [`Disclosure::AllButAuthHeader`] is what GUARD mode needs: the session holds exactly one request and one response,
 //! and every byte of both is disclosed except one contiguous range, the value
 //! of the single auth header (`x-api-key` or `authorization`). The prover
 //! commits to exactly the ranges it reveals: `sent = [0, a) ∪ [b, len)` with

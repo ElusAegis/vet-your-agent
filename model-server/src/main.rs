@@ -11,23 +11,21 @@
 //! - `MODEL_API_KEY` (optional): API key for authentication
 //! - `MODEL_SERVER_TLS_CERT` (required): Path to TLS certificate
 //! - `MODEL_SERVER_TLS_KEY` (required): Path to TLS private key
-//! - `MODEL_SERVER_GUARD_POLICY` (optional): how `/v1/messages` answers a
-//!   request with a `GUARD-CONTEXT` line: `first-candidate` (default),
-//!   `no-action`, `candidate:<id>` or `arbiter` (see the `guard` module)
 //! - `MODEL_SERVER_CHUNKED` (optional): `1` answers completions with
 //!   `transfer-encoding: chunked`, at least 3 chunks per body
 //! - `MODEL_SERVER_THINKING` (optional): `1` starts each `/v1/messages` reply
 //!   with an empty `thinking` block, as models that think by default do
 //!
 //! Routes: `GET /v1/models`, `POST /v1/chat/completions` (OpenAI shape) and
-//! `POST /v1/messages` (Anthropic Messages shape; accepts `x-api-key`), and
+//! `POST /v1/messages` (Anthropic Messages shape; accepts `x-api-key`; a request with
+//! `tools` gets one tool call), and
 //! `POST /v1/messages/count_tokens` for the hold request of a committed
 //! session. As api.anthropic.com, the server closes a connection that says
 //! nothing for 15 s after the TLS handshake, but not one that has had a reply.
 
 mod chunked;
 mod config;
-mod guard;
+mod evidence;
 mod handlers;
 mod middleware;
 mod native;
@@ -70,14 +68,12 @@ async fn main() -> Result<()> {
     info!(
         addr = %config.bind_addr,
         api_key = config.api_key.is_some(),
-        guard_policy = ?config.guard_policy,
         chunked = config.chunked,
         "starting model server"
     );
 
     let state = AppState {
         models: Arc::new(demo_models()),
-        guard_policy: config.guard_policy.clone(),
         thinking: config.thinking,
     };
 

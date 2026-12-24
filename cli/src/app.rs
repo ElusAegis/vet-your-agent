@@ -27,18 +27,6 @@ pub async fn run() -> anyhow::Result<()> {
             let config = VerifyConfig::setup(verify_args)?;
             run_verify(&config)
         }
-        Command::EncodeOnchain(a) => {
-            let presentation = std::fs::read(&a.presentation)?;
-            let start = a.session_start.as_ref().map(std::fs::read).transpose()?;
-            let header = hex::decode(a.block_header.trim().trim_start_matches("0x"))?;
-            let out = crate::tlsn::onchain::encode(&presentation, start.as_deref(), &header)?;
-            let json = serde_json::to_string_pretty(&out)?;
-            match &a.out {
-                Some(p) => std::fs::write(p, json)?,
-                None => println!("{json}"),
-            }
-            Ok(())
-        }
         Command::BeaconArgs(a) => {
             let info: serde_json::Value = serde_json::from_slice(&std::fs::read(&a.drand_info)?)?;
             let pk = hex::decode(
@@ -46,7 +34,7 @@ pub async fn run() -> anyhow::Result<()> {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("drand info: no public_key"))?,
             )?;
-            let g2 = crate::tlsn::onchain::g2_eip2537(&pk)?;
+            let g2 = crate::eip2537::g2_eip2537(&pk)?;
             println!(
                 "{}",
                 serde_json::json!({

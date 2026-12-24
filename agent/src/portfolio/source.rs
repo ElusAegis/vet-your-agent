@@ -2,15 +2,14 @@
 //!
 //! - `simulated` (default): `portfolio.state_file` if it exists, else the
 //!   configured assets' initial amounts, else [`PortfolioState::sample`].
-//!   Executed decisions are applied and written back to the state file.
 //! - `rpc`: ERC-20 `balanceOf(account)` of each configured asset via
-//!   `eth_call` (read-only; decisions are not applied locally).
+//!   `eth_call`.
 
 use super::{PortfolioState, Position};
 use crate::config::AssetConfig;
-use crate::guard::context::eth_call;
-use crate::guard::eth::{be_to_u128, encode_call, Address};
-use anyhow::{bail, Context, Result};
+use crate::guard::eth::{encode_call, word_at, Address};
+use crate::guard::rpc::eth_call;
+use anyhow::{bail, ensure, Context, Result};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -31,25 +30,6 @@ impl PortfolioSource {
             }
         }
         Ok(pf)
-    }
-
-    /// Persist the simulated state (no-op for `rpc`).
-    pub fn save(&self, pf: &PortfolioState) -> Result<()> {
-        if let Self::Simulated {
-            state_file: Some(path),
-        } = self
-        {
-            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(path, serde_json::to_string_pretty(pf)?)
-                .with_context(|| format!("writing {}", path.display()))?;
-        }
-        Ok(())
-    }
-
-    pub fn is_simulated(&self) -> bool {
-        matches!(self, Self::Simulated { .. })
     }
 }
 
@@ -79,7 +59,6 @@ async fn load_rpc(url: &str, account: Address, assets: &[AssetConfig]) -> Result
         bail!("portfolio.source = \"rpc\" needs [[portfolio.assets]] with addresses");
     }
     let mut positions = Vec::new();
-    let mut raw_balances = Vec::new();
     for a in assets {
         let token = Address::parse(
             a.address
@@ -89,20 +68,23 @@ async fn load_rpc(url: &str, account: Address, assets: &[AssetConfig]) -> Result
         let data = encode_call("balanceOf(address)", &[account.word()]);
         let raw = eth_call(url, &token, &data, "latest")
             .await
-            .and_then(|out| be_to_u128(&out))
+            .and_then(|out| balance(&out))
             .with_context(|| format!("balanceOf for {}", a.symbol))?;
         positions.push(Position {
             symbol: a.symbol.clone(),
             amount: raw as f64 / 10f64.powi(a.decimals as i32),
             price_usd: a.price_usd,
         });
-        raw_balances.push((a.symbol.clone(), raw));
     }
-    let mut pf = PortfolioState::from_positions(positions);
-    for (symbol, raw) in &raw_balances {
-        pf.set_raw_balance(symbol, *raw);
-    }
-    Ok(pf)
+    Ok(PortfolioState::from_positions(positions))
+}
+
+/// The `uint256` that `balanceOf` returned.
+fn balance(out: &[u8]) -> Result<u128> {
+    let word = word_at(out, 0)?;
+    let (high, low) = word.split_at(16);
+    ensure!(high.iter().all(|b| *b == 0), "more than 2^128 token units");
+    Ok(u128::from_be_bytes(low.try_into()?))
 }
 
 #[cfg(test)]
@@ -120,7 +102,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn simulated_roundtrip() {
+    async fn the_state_file_comes_before_the_assets() {
         let dir = std::env::temp_dir().join(format!("vet-pf-{}", std::process::id()));
         let file = dir.join("state.json");
         let _ = std::fs::remove_file(&file);
@@ -132,11 +114,19 @@ mod tests {
         assert_eq!(pf.get("USDC").unwrap().amount, 100.0);
         assert!(pf.get("WETH").is_some());
         pf.execute_swap("USDC", "WETH", 50.0).unwrap();
-        src.save(&pf).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, serde_json::to_string(&pf).unwrap()).unwrap();
         let pf2 = src.load(&assets).await.unwrap();
         assert_eq!(pf2.get("USDC").unwrap().amount, 50.0);
         assert!((pf2.get("WETH").unwrap().amount - 0.025).abs() < 1e-12);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn balances_have_128_bits() {
+        assert_eq!(balance(&[[0; 31].as_slice(), &[7]].concat()).unwrap(), 7);
+        assert!(balance(&[1; 32]).is_err());
+        assert!(balance(&[]).is_err());
     }
 
     #[tokio::test]

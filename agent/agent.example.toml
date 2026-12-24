@@ -2,7 +2,7 @@
 # Precedence: flags > environment variables > this file > defaults.
 # The model API key is read only from MODEL_API_KEY.
 
-# trade: free-form trading loop; guard: one GUARD action envelope per slot
+# trade: free-form trading loop; guard: one proved decision per slot (docs/AGENT.md)
 mode = "guard"
 rounds = 1              # trade rounds, or consecutive slots in guard mode
 round_delay_secs = 0
@@ -11,10 +11,8 @@ round_delay_secs = 0
 provider = "anthropic"  # auto | anthropic | openai | custom | fireworks | mistral | redpill
 domain = "api.anthropic.com"
 port = 443
-# model = "claude-sonnet-5-5"   # guard mode defaults to (and requires) aid.model.model
-# max_request_kib = 24  # request budget; unset, guard mode sizes the MPC-TLS session to its prompt + 4 KiB
-                        # (notary memory and prover-to-notary traffic grow with this budget, ~11 KB per byte)
-max_response_kib = 4
+# model = "claude-haiku-5-5"    # guard mode: which of the AID's models, if it allows several
+max_response_kib = 4    # guard mode: at least what the AID's max_tokens takes
 
 [prover]
 kind = "tls-single"     # direct | proxy | tls-single | tls-per-message
@@ -27,30 +25,9 @@ port = 7047
 signature = "secp256k1eth"  # secp256k1 | secp256k1eth (ecrecover-compatible; needed by GUARD)
 max_sent_kib = 64
 max_recv_kib = 64
-# GUARD session label v1.2: the notary (run with --session-log --session-rpc --drand-url, and
-# --allow-account <chainId>:<account> for this account: M1 notaries serve listed accounts only) admits
-# only the first session per (chainId, account, slot), for the account's sessionHost and its
-# current slot, takes the latest drand round and a nonce, signs a SessionStart
-# (manifest.sessionStart) and hands out the TLS client random the prover must use. The host key
-# is read from the environment variable named by [guard] host_key_env (default GUARD_HOST_KEY).
-# Needs mode = "remote" (TLS to the notary; the notary runs with --tls-cert/--tls-key).
-# session_label = true
-# The notary's public session feed: after a run that failed without a clear refusal the
-# agent asks it whether the slot was started and keeps the SessionStart.
-# session_feed = "http://localhost:7050"
-# Pin the drand chain (its /info JSON, e.g. drand-local --write-info): the agent verifies the
-# notary's round and stops if it is not fresh for startedAt (also --drand-chain).
-# drand_chain = "drand-info.json"
 # The public local test beacon (drand-local's default key) is refused unless this is set
 # (also --allow-test-beacon): anyone can sign its rounds. Tests and demos only.
 # allow_test_beacon = false
-# Longest session from its drand round to the notary's finishedAt (default 60 s, as the
-# attesters' --max-session-age; over a slow link to the notary a session can take longer).
-# max_session_age_secs = 60
-# Estimate of one session, admission to finishedAt (default 20 s). No slot is requested unless
-# 2 drand periods (the notary's round age bound) + this fit in max_session_age_secs: run the
-# notary in the same region as the agent (cross-continent sessions took ~65 s).
-# expected_session_secs = 20
 
 [proxy]                 # attestation (TEE) proxy: tools with attestation = "proxy", prover = "proxy"
 host = "localhost"
@@ -82,52 +59,29 @@ amount = 2.0
 price_usd = 3500.0
 
 [guard]
-aid = "guard/aid.example.json"
-system_prompt = "guard/system-prompt.txt"   # not with a guard-aid/2, which has it inside
+aid = "../aid/examples/trading.json"         # guard-aid/2
 chain_id = 31337
-# host_key_env = "GUARD_HOST_KEY"   # session label: env var with the sessionHost secret key
 account = "0x00000000000000000000000000000000000000a1"
 identity_registry = "0x00000000000000000000000000000000000000b1"
 agent_id = "1"
-target = "0x00000000000000000000000000000000000000d1"   # the DEX (here MockDex)
-# venue = "uniswap-v3"     # mock (default) | uniswap-v3 (target = SwapRouter02)
-# pool_fee = 500           # uniswap-v3 only, required: fee tier of the pool to trade
-# slot = 0                 # offline only; default: the account's nextSlot() via rpc_url
-validity_secs = 600        # capped at aid.freshness.maxDecisionAgeSecs
-gas_limit = 200000
-fractions_bps = [2500, 5000]
-slippage_bps = 100
 rpc_url = "http://127.0.0.1:8545"
-# Offline freshness block instead of RPC:
-# block_number = 1
-# block_hash = "0x..."
-# block_timestamp = 1700000000
+# host_key_env = "GUARD_HOST_KEY"          # the variable with the operator's secret key, which pays a transaction per step
+# delivery_address = "0x..."               # if another key delivers the evidence
+pool = "0x00000000000000000000000000000000000000d1"             # ProviderPool: names the slot that is due
+session_log = "0x00000000000000000000000000000000000000d2"      # SessionLog: takes the commitments
+trace_verifier = "0x00000000000000000000000000000000000000d3"   # TraceVerifier (also --trace-verifier)
+# trace_logs_from_block = 0                # where to search MemoryWritten logs
+# zk_proving_secs = 900                    # the time of one slot proof; needed if the account's verifier wants one
 out_dir = "guard-out"
-# Trace v1 (an AID with a "trace" section, see docs/guard-trace.md):
-# trace_verifier = "0x..."                     # TraceVerifier (also --trace-verifier)
-# observe_witnesses = ["http://127.0.0.1:7061", "http://127.0.0.1:7062"]   # POST <url>/observe
-# trace_logs_from_block = 0                    # where to search MemoryWritten logs
-# Commit-first sessions with an unmodified TLSNotary notary (docs/guard-trading.md, "Committed sessions"). The key in
-# host_key_env is then the operator's and pays a transaction per step, and [notary] session_label stays off:
-# sessions = "committed"
-# pool = "0x..."                               # ProviderPool: names the slot that is due
-# session_log = "0x..."                        # SessionLog: takes the commitments
-# drand_url = "https://api.drand.sh"           # AID commit.with = "drand": GET <drand_url>/<drand_chain_hash>/public/<round>
+# slot = 0                                 # default: the account's nextSlot()
+# zk_prover = "..."                        # command that proves a zk tool's call (also --zk-prover)
+# fetch_resolve = ["HOST=127.0.0.1:8443"]  # connect to a stand-in for a page's server
+# drand_url = "https://api.drand.sh"       # AID commit.with = "drand": GET <drand_url>/<drand_chain_hash>/public/<round>
 # drand_chain_hash = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"   # quicknet
-# slot_genesis = 1606824023                    # slot 0 of the beacon chain; mainnet (Sepolia: 1655733600)
+slot_genesis = 1606824023                  # slot 0 of the beacon chain; mainnet (Sepolia: 1655733600)
 # slot_secs = 12
-# connect_lead_secs = 3                        # connect to the server this long before the slot
-# settle_secs = 4                              # not with drand: send this long into the slot of the block that gives
-                                             # the value; 10 after the Glamsterdam upgrade
-# min_priority_fee_gwei = 2                    # the commitment must be in the very next block
-# run_file_private = true                       # put the note into run.jsonl, and write one for a private AID too
-
-# Prices from a Uniswap v3 pool, read through guard.rpc_url. They replace price_usd above.
-# Remove coingecko from [tools] enabled: only one price source is allowed.
-# [market]
-# source = "uniswap-v3"
-# pool = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"
-# base = "WETH"            # symbol in [[portfolio.assets]] that the pool prices
-# quote = "USDC"           # numeraire, valued at 1.0
-# history_blocks = [300, 1800, 7200, 21600, 50400]   # look-backs, in blocks before the anchor
-# anchor_block = 26464163  # default: the freshness block (also --market-block)
+# connect_lead_secs = 3                    # connect to the server this long before the slot
+# settle_secs = 4                          # not with drand: send this long into the slot of the block that gives the
+                                           # value; 10 after the Glamsterdam upgrade
+# min_priority_fee_gwei = 2                # the commitment must be in the very next block
+# run_file_private = true                  # put the note into run.jsonl, and write one for a private AID too

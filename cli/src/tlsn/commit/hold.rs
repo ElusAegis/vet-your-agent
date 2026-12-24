@@ -282,9 +282,6 @@ mod tests {
             recv: recv.as_bytes().to_vec(),
             sent_disclosed: shown,
             recv_disclosed: std::iter::once(0..recv.len()).collect(),
-            guard_sessions: vec![],
-            guard_steps: vec![],
-            client_random: None,
             handshake: None,
             attestation_hash: [0; 32],
         }

@@ -5,12 +5,13 @@
 //! email addresses.
 
 use super::native::ToolTable;
-use super::request::response_usage;
+use super::request::{http_body, response_usage};
 use super::Run;
 use crate::settings::Settings;
 use ai_passport::commit::events::EventLog;
 use ai_passport::commit::session::Duty;
-use ai_passport::session_label::hex0x;
+use ai_passport::encoding::hex0x;
+use ai_passport::fetch::Extractor;
 use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -21,16 +22,16 @@ pub const RUN_FILE: &str = "run.jsonl";
 const MAX_TEXT: usize = 4000;
 
 impl Run<'_> {
-    /// The run file, if the AID has committed sessions.
-    pub(super) fn events(&self) -> Option<&EventLog> {
-        self.committed.as_ref().map(|c| &c.committer.events)
+    fn events(&self) -> &EventLog {
+        &self.committed.committer.events
     }
 
     /// Starts the file of `duty` in `dir`, with what the agent read before its
     /// first request. `keeps_note`: whether the agent has a note at all.
     ///
     /// A private AID gets a file only with `run_file_private`, since its tools,
-    /// notebook and pages are as private as its prompt.
+    /// notebook and pages are as private as its prompt. Even then the document
+    /// stays out, because it holds the salt.
     pub(super) fn start_run_file(
         &self,
         duty: &Duty,
@@ -39,25 +40,25 @@ impl Run<'_> {
         note: &str,
         keeps_note: bool,
     ) {
-        let (Some(events), Some(c)) = (self.events(), &self.committed) else {
-            return;
-        };
-        if !writes_file(&self.aid.raw, self.private()) {
+        if !writes_file(self.aid.public.is_some(), self.private()) {
             return;
         }
+        let (events, committer) = (self.events(), &self.committed.committer);
         let mut header = json!({
             "format": "guard-run/2",
             "aidHash": self.aid.hash_hex(),
-            "aid": self.aid.raw,
-            "chain": format!("eip155:{}", c.committer.chain_id),
-            "host": hex0x(&c.committer.operator.address),
-            "account": hex0x(&c.committer.account),
+            "chain": format!("eip155:{}", committer.chain_id),
+            "host": hex0x(&committer.operator.address),
+            "account": hex0x(&committer.account),
             "question": duty.question.to_string(),
-            "standIns": stand_ins(self.s, c.committer.chain_id),
+            "standIns": stand_ins(self.s, committer.chain_id),
         });
+        if let Some(aid) = &self.aid.public {
+            header["aid"] = aid.clone();
+        }
         let mut input = input.to_owned();
         if self.private() {
-            header["prompt"] = json!(self.system_prompt);
+            header["prompt"] = json!(self.aid.system_prompt);
         } else {
             input = without_note(&input, note);
         }
@@ -77,43 +78,43 @@ impl Run<'_> {
 
     /// The request of `step` goes to the model; `added` is new in it.
     pub(super) fn asks_model(&self, step: u32, added: &str) {
-        let Some(events) = self.events() else { return };
-        let what = json!({"to": "model", "model": self.aid.doc.model.model, "added": added});
+        let events = self.events();
+        let what = json!({"to": "model", "model": self.aid.model.model, "added": added});
         events.know("request", step, what);
         events.know(
             "signed",
             step,
-            json!({"file": super::fetchloop::step_file(step)}),
+            json!({"file": super::step::step_file(step)}),
         );
     }
 
     /// The request of `step` tells the model what a tool gave.
     pub(super) fn tells_model(&self, step: u32, result: &str) {
-        let Some(events) = self.events() else { return };
+        let events = self.events();
         let (text, _) = shortened(&cleaned(&events.without_key(result)));
         self.asks_model(step, &text);
     }
 
     /// The request of `step` goes to a page.
-    pub(super) fn asks_page(&self, step: u32, url: &str, extract: &Value) {
-        let Some(events) = self.events() else { return };
-        let what = json!({"to": "page", "url": url, "pointer": pointer(extract)});
+    pub(super) fn asks_page(&self, step: u32, url: &str, wanted: &Extractor) {
+        let events = self.events();
+        let what = json!({"to": "page", "url": url, "pointer": pointer(wanted)});
         events.know("request", step, what);
         events.know(
             "signed",
             step,
-            json!({"file": super::fetchloop::step_file(step)}),
+            json!({"file": super::step::step_file(step)}),
         );
     }
 
     /// The model's response of `step`. If it calls the tool that ends the run,
     /// returns the `end` event.
     pub(super) fn model_replied(&self, step: u32, recv: &[u8]) -> Option<Value> {
-        let events = self.events()?;
-        let body = super::fetchloop::http_body(recv).unwrap_or_default();
+        let events = self.events();
+        let body = http_body(recv).unwrap_or_default();
         let message: Value = serde_json::from_slice(&body).unwrap_or_default();
         let mut reply = said(&message);
-        let tools = self.tool_table();
+        let tools = &self.aid.tools;
         if !self.private() {
             hide_note(&mut reply, tools);
         }
@@ -128,22 +129,22 @@ impl Run<'_> {
 
     /// What the agent took from the page of `step`.
     pub(super) fn page_replied(&self, step: u32, ok: bool, text: &str) {
-        let Some(events) = self.events() else { return };
+        let events = self.events();
         events.log_step("reply", step, page_value(ok, &events.without_key(text)));
     }
 
     pub(super) fn computed(&self, name: &str, args: &[String], result: &str) {
-        let Some(events) = self.events() else { return };
+        let events = self.events();
         events.log(
             "compute",
             json!({"name": name, "input": args, "result": result}),
         );
     }
 
-    pub(super) fn refused(&self, url: &str, extract: &Value, error: &str) {
-        let Some(events) = self.events() else { return };
-        let name = self.tool_table().fetch.as_deref();
-        let input = json!({"url": url, "pointer": pointer(extract)});
+    pub(super) fn refused(&self, url: &str, wanted: &Extractor, error: &str) {
+        let events = self.events();
+        let name = self.aid.tools.fetch.as_deref();
+        let input = json!({"url": url, "pointer": pointer(wanted)});
         let name = name.unwrap_or("fetch");
         events.log(
             "refused",
@@ -154,14 +155,14 @@ impl Run<'_> {
     /// The run ended: `end` of the last reply, unless the run is `void` or the
     /// agent's own checks refuse it.
     pub(super) fn ended(&self, end: Option<Value>, void: Option<&str>, accepted: bool) {
-        let Some(events) = self.events() else { return };
+        let events = self.events();
         events.finish("end", ending(end, void, accepted));
     }
 
     /// The run stopped with an error, which is in the agent's log: it can hold
     /// private text. Does nothing for a run that has no file.
     pub(super) fn failed(&self) {
-        let Some(events) = self.events() else { return };
+        let events = self.events();
         events.finish(
             "end",
             json!({"word": "failed", "error": "the agent stopped"}),
@@ -198,18 +199,18 @@ fn stand_ins(s: &Settings, chain_id: u64) -> Vec<&'static str> {
             s.guard.fetch_resolve.is_some(),
             "the web pages (test servers)",
         ),
-        (
-            super::fetchloop::HostAttack::simulated(),
-            "a simulated attack of the host",
-        ),
     ]
     .into_iter()
     .filter_map(|(is, what)| is.then_some(what))
     .collect()
 }
 
-fn pointer(extract: &Value) -> &str {
-    extract["json"].as_str().unwrap_or_default()
+/// The JSON pointer that a page is read with; empty for a part of a text.
+fn pointer(wanted: &Extractor) -> &str {
+    match wanted {
+        Extractor::Json(pointer) => pointer,
+        Extractor::Text { .. } | Extractor::Part { .. } => "",
+    }
 }
 
 /// The words and the tool call of an Anthropic message.
@@ -224,24 +225,17 @@ fn said(message: &Value) -> Value {
     reply
 }
 
-/// The `end` event of a call of the tool that ends the run.
-///
-/// Its word is the argument that chooses the action. If every answer makes the
-/// same call, it is the one text that goes into the call as a hash, such as the
-/// verdict of a DAO's reviewer, or else the name of the tool.
+/// The `end` event of a call of the tool that ends the run. Its word is that of
+/// [`EndTool::word_arg`](super::end_tool::EndTool::word_arg), or else the name of the tool.
 fn end_of(call: &Value, tools: &ToolTable) -> Option<Value> {
     let input = call["input"].as_object()?;
     if call["name"] != tools.end.name.as_str() {
         return None;
     }
-    let chosen = match (tools.end.choice.as_str(), tools.end.hashes.as_slice()) {
-        ("", [text]) => Some(text.as_str()),
-        ("", _) => None,
-        (choice, _) => Some(choice),
-    };
+    let chosen = tools.end.word_arg();
     let word = match chosen {
-        Some(arg) => input.get(arg)?.clone(),
-        None => json!(tools.end.name),
+        Some(arg) => input.get(arg)?,
+        None => &call["name"],
     };
     let mut end = json!({"word": word});
     let mut values = Map::new();
@@ -281,9 +275,9 @@ fn without_note(input: &str, note: &str) -> String {
     }
 }
 
-/// Whether a run of `aid` may have a run file; `private`: `run_file_private`.
-fn writes_file(aid: &Value, private: bool) -> bool {
-    private || aid.get("private").is_none()
+/// Whether a run may have a file; `switch`: `run_file_private`.
+const fn writes_file(aid_is_public: bool, switch: bool) -> bool {
+    aid_is_public || switch
 }
 
 fn hide_note(reply: &mut Value, tools: &ToolTable) {
@@ -353,7 +347,8 @@ fn page_value(ok: bool, text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guard::native::EndTool;
+    use crate::guard::end_tool::EndTool;
+    use guard_aid::Hole;
 
     fn message(blocks: Value) -> Value {
         json!({"content": blocks})
@@ -390,24 +385,36 @@ mod tests {
         let other = json!({"name": "read_page", "input": input});
         assert_eq!(end_of(&other, &tools), None);
         assert_eq!(end_of(&Value::Null, &tools), None);
+        // One call for every answer: no word to choose.
+        let end = EndTool {
+            name: "vote".into(),
+            ..Default::default()
+        };
+        let tools = ToolTable {
+            end,
+            ..Default::default()
+        };
+        let call = json!({"name": "vote", "input": {"share": 70}});
+        let end = json!({"word": "vote", "values": {"share": 70}});
+        assert_eq!(end_of(&call, &tools), Some(end));
     }
 
     #[test]
-    fn an_answer_that_always_makes_the_same_call_has_a_word_too() {
-        let aid = super::super::aid::Aid::parse(guard_aid::examples::DAO).unwrap();
-        let mut tools = aid.doc.session.unwrap().tools;
+    fn a_text_that_goes_in_as_a_hash_is_the_word() {
+        let aid = super::super::aid::Aid::parse(guard_aid::examples::DAO, None).unwrap();
+        let mut tools = aid.tools;
         let call = json!({"name": "answer", "input": {"verdict": "unclear", "share": 70}});
         let end = json!({"word": "unclear", "values": {"share": 70}});
         assert_eq!(end_of(&call, &tools), Some(end));
         let empty = json!({"name": "answer", "input": {}});
         assert_eq!(end_of(&empty, &tools), None);
-
-        tools.end.hashes.push("share".into());
+        // Two such texts: neither is the word.
+        let hole = Hole {
+            offset: 36,
+            arg: "share".into(),
+        };
+        tools.end.choices[0].holes.push(hole);
         let end = json!({"word": "answer", "values": {"verdict": "unclear", "share": 70}});
-        assert_eq!(end_of(&call, &tools), Some(end));
-        tools.end.hashes.clear();
-        let call = json!({"name": "answer", "input": {"share": 70}});
-        let end = json!({"word": "answer", "values": {"share": 70}});
         assert_eq!(end_of(&call, &tools), Some(end));
     }
 
@@ -489,10 +496,9 @@ mod tests {
 
     #[test]
     fn a_private_aid_needs_the_switch() {
-        let (open, secret) = (json!({}), json!({"private": {"salt": "0x5a"}}));
-        assert!(writes_file(&open, false));
-        assert!(!writes_file(&secret, false));
-        assert!(writes_file(&secret, true));
+        assert!(writes_file(true, false));
+        assert!(!writes_file(false, false));
+        assert!(writes_file(false, true));
     }
 
     #[test]

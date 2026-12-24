@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Local end-to-end run of commit-first sessions (guard docs/SESSIONS.md, docs/guard-trading.md "Committed sessions")
-# against an UNMODIFIED TLSNotary notary (stock-notary/):
+# with the notary of the unmodified TLSNotary release:
 #
 #   anvil with 12 s slots and stand-in contracts (scripts/committed-stub), drand-local with a round 1, 4, 7 and 10 s
-#   into each slot, stock-notary, the stand-in model server and guard-price-stub over HTTPS (throw-away CA).
+#   into each slot, notary, the stand-in model server and guard-price-stub over HTTPS (throw-away CA).
 #
 #   slot 100: model -> fetch -> model -> fetch -> model -> compute (local) -> model: buy, and a note; run REPEAT
 #             times (slots 100, 101, ...)
@@ -15,13 +15,11 @@
 #   scripts/e2e-committed.sh [BIN_DIR]      # default: target/release
 #   REPEAT=1 LEAD=3 (connect_lead_secs) BENCH=1 (only the first slots)
 #   RANDOM_FROM=beacon (told by the session log), blockhash or drand: commit.with of the AID (ethereum, ethereum-blockhash or drand)
-#   STOCK_NOTARY_BIN: default stock-notary/target/release/stock-notary (cd stock-notary && cargo build --release)
 #   KEEP_E2E=1 keeps the work directory; needs jq, openssl, curl and Foundry (anvil, cast, forge)
 set -euo pipefail
 
 BIN_DIR="$(cd "${1:-target/release}" && pwd)"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-STOCK_NOTARY_BIN="${STOCK_NOTARY_BIN:-$REPO/stock-notary/target/release/stock-notary}"
 WORK="$(mktemp -d)"
 MODEL_PORT="${MODEL_PORT:-3455}"
 DATA_PORT="${DATA_PORT:-7444}"
@@ -38,7 +36,6 @@ case "$RANDOM_FROM" in
   *) echo "RANDOM_FROM?"; exit 1 ;;
 esac
 for t in jq openssl curl anvil cast forge; do command -v "$t" > /dev/null || { echo "needs $t"; exit 1; }; done
-[ -x "$STOCK_NOTARY_BIN" ] || { echo "no $STOCK_NOTARY_BIN: cd stock-notary && cargo build --release"; exit 1; }
 PIDS=()
 cleanup() {
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
@@ -56,7 +53,7 @@ wait_port() {
 }
 die() { echo "FAIL: $*" >&2; exit 1; }
 
-echo "=== setup: CA, model server, data stub (HTTPS), stock notary, anvil, drand"
+echo "=== setup: CA, model server, data stub (HTTPS), notary, anvil, drand"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -keyout ca.key -out ca.pem -days 2 -subj "/CN=VET e2e CA" \
   -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" 2>/dev/null
@@ -110,7 +107,7 @@ open_slot() { # SLOT: the pool asks for it; sets SLOT_DIR
 
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp256k1 -out notary.key 2>/dev/null
 NOTARY_PUB="0x$(openssl ec -in notary.key -pubout -conv_form compressed -outform DER 2>/dev/null | tail -c 33 | od -An -v -tx1 | tr -d ' \n')"
-"$STOCK_NOTARY_BIN" --listen "127.0.0.1:$NOTARY_PORT" --signing-key notary.key > notary.log 2>&1 & PIDS+=($!)
+"$BIN_DIR/notary" --listen 127.0.0.1 --port "$NOTARY_PORT" --signing-key notary.key > notary.log 2>&1 & PIDS+=($!)
 for p in "$MODEL_PORT" "$DATA_PORT" "$NOTARY_PORT"; do wait_port "$p"; done
 
 PRICE_PATH="/api/v3/simple/price?ids=ethereum&vs_currencies=usd" MARKET_PATH="/markets?limit=1&active=true&closed=false"
@@ -146,34 +143,15 @@ mode = "remote_non_tls"
 domain = "127.0.0.1"
 port = $NOTARY_PORT
 signature = "secp256k1eth"
-[tools]
-enabled = ["portfolio"]
-[portfolio]
-source = "simulated"
-state_file = "out/portfolio.json"
-[[portfolio.assets]]
-symbol = "USDC"
-address = "0x00000000000000000000000000000000000000c1"
-decimals = 6
-amount = 10000.0
-price_usd = 1.0
-[[portfolio.assets]]
-symbol = "WETH"
-address = "0x00000000000000000000000000000000000000e1"
-decimals = 18
-amount = 1.0
-price_usd = 2000.0
 [guard]
 aid = "$1.aid.json"
 chain_id = 31337
 account = "$ACCOUNT"
 identity_registry = "0x00000000000000000000000000000000000000b1"
 agent_id = "1"
-target = "$DEX"
 rpc_url = "$RPC"
 trace_verifier = "$VERIFIER"
 out_dir = "out"
-sessions = "committed"
 pool = "$POOL"
 session_log = "$SESSION_LOG"
 drand_url = "http://127.0.0.1:$DRAND_PORT"
@@ -280,8 +258,8 @@ check_slot true model,fetch,model
 grep -q "no room left" agent-202.log || die "slot 202 is void for another reason"
 
 echo "=== refused: that slot again; a slot without a duty"
-if timeout 60 "$BIN_DIR/agent" --config short.toml --allow-test-beacon --slot 202 --force > again.log 2>&1; then die "slot 202 ran twice"; fi
-grep -q "cannot run again" again.log || { tail again.log; die "expected the refusal of --force"; }
+if timeout 60 "$BIN_DIR/agent" --config short.toml --allow-test-beacon --slot 202 > again.log 2>&1; then die "slot 202 ran twice"; fi
+grep -q "cannot run again" again.log || { tail again.log; die "expected a refusal"; }
 issued=$(grep -c "attestation issued" notary.log)
 cast send --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$POOL" 'close()' > /dev/null
 if timeout 60 "$BIN_DIR/agent" --config good.toml --allow-test-beacon --slot 203 > none.log 2>&1; then die "a slot ran without a duty"; fi

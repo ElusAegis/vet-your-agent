@@ -9,11 +9,11 @@
 use super::events::EventLog;
 use super::random::{drand_round, Random, Source};
 use super::{evidence_file, save_new, Evidence, Handshake, Opening, Timings};
-use crate::tlsn::onchain::g1_eip2537;
-use crate::tlsn::session_label::chain::{
-    decode_u64, selector, signed_eip1559_tx, BlockHead, NodeError, Receipt, RpcChainView, TxFees,
-};
-use crate::tlsn::session_label::{hex0x, keccak256, SessionSigner};
+use crate::eip2537::g1_eip2537;
+use crate::encoding::{hex0x, keccak256};
+use crate::eth::rpc::{decode_u64, selector, BlockHead, NodeError, Receipt, RpcChainView};
+use crate::eth::tx::{signed_eip1559_tx, TxFees};
+use crate::eth::SessionSigner;
 use alloy_primitives::U256;
 use anyhow::{bail, ensure, Context, Result};
 use rand::TryRngCore;
@@ -458,7 +458,9 @@ impl CommitSession {
             return Ok(Seen::NotYet);
         }
         while block.timestamp > t.slot_time {
-            block = c.rpc.block_head(Some(block.number - 1)).await?;
+            let before = block.number.checked_sub(1);
+            let before = before.context("the first block is after the commitment's slot")?;
+            block = c.rpc.block_head(Some(before)).await?;
         }
         let holds = |b: &BlockHead| {
             b.transactions

@@ -2,6 +2,7 @@
 name = "model-server"
 version = "0.1.0"
 edition.workspace = true
+default-run = "model-server"
 
 [dependencies]
 # --- Error handling & utilities ---
@@ -11,6 +12,11 @@ regex = { workspace = true }
 subtle = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
+
+# --- The stand-in services in src/bin ---
+ai-passport = { path = "../cli" }
+clap = { workspace = true }
+hex = { workspace = true }
 
 # --- Async runtime & server ---
 axum = { workspace = true }
@@ -29,3 +35,6 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 rand = { workspace = true }
+
+[dev-dependencies]
+reqwest = { version = "0.12.23", features = ["json"] }

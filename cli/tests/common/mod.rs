@@ -1,7 +1,6 @@
 //! An in-process MPC-TLS prover and a TLS 1.2 server for `test-server.io`.
 
 use ai_passport::notary::{NotaryIo, NotarySignature};
-use ai_passport::session_label::SessionStart;
 use ai_passport::setup::{PeerConnection, ProverSession};
 use anyhow::Result;
 use http_body_util::BodyExt;
@@ -90,22 +89,13 @@ pub struct Exchange {
 }
 
 /// Runs `exchange` over the notary connection `io` and returns the session,
-/// ready to notarise, with the response body. `client_random` replaces the
-/// one of `start`.
-pub async fn exchange<S: NotaryIo>(
-    io: S,
-    exchange: Exchange,
-    start: Option<SessionStart>,
-    client_random: Option<[u8; 32]>,
-) -> Result<(ProverSession, Vec<u8>)> {
+/// ready to notarise, with the response body.
+pub async fn exchange<S: NotaryIo>(io: S, exchange: Exchange) -> Result<(ProverSession, Vec<u8>)> {
     let io: Box<dyn NotaryIo> = Box::new(io);
     let (driver, mut handle) = Session::new_with_config(io, exchange.session).split();
     let connection = PeerConnection::new("notary", tokio::spawn(driver));
     let prover = handle.new_prover(ProverConfig::builder().build()?)?;
-    let prover = match client_random {
-        Some(cr) => prover.commit_with_client_random(exchange.mpc, cr).await?,
-        None => prover.commit(exchange.mpc).await?,
-    };
+    let prover = prover.commit(exchange.mpc).await?;
     let (server_io, server_sock) = tokio::io::duplex(1 << 16);
     let server = tokio::spawn(tls_server(server_sock, exchange.server, exchange.reply));
     let tls = TlsClientConfig::builder()
@@ -126,12 +116,7 @@ pub async fn exchange<S: NotaryIo>(
         connection,
         server_name: SERVER_DOMAIN.into(),
         signature: NotarySignature::Secp256k1Eth,
-        session_start: start,
-        step_start: None,
         committed: None,
-        client_acks: None,
-        expect_receipt: false,
-        receipt_dir: None,
     };
     Ok((session, body))
 }

@@ -3,19 +3,19 @@
 //! a stand-in for L1 with its session log, a local drand beacon, and a notary
 //! that knows nothing of GUARD.
 //!
-//! The notary is `$STOCK_NOTARY_BIN` (`stock-notary/`, the unmodified
-//! TLSNotary release) if set, else this crate's `notary` without any GUARD
-//! option, which speaks the same protocol. Needs the `openssl` tool.
+//! The notary is this crate's `notary`. Needs the `openssl` tool.
 
 use ai_passport::commit::events::EventLog;
 use ai_passport::commit::random::{connect_drand, Random, Source};
 use ai_passport::commit::session::{CommitSession, Committer, SlotClock};
 use ai_passport::commit::{hold, insert_parameter, metadata, remove_value, Evidence};
+use ai_passport::drand::{Beacon, ChainInfo, LocalBeacon, LOCAL_TEST_SECRET};
+use ai_passport::encoding::{hex0x, keccak256};
+use ai_passport::eth::rpc::{selector, RpcChainView};
+use ai_passport::eth::SessionSigner;
 use ai_passport::fetch::{notarised_get, parse_https_url, request_bytes, Extractor};
 use ai_passport::notary::{NotarySignature, EXTRA_ROOT_CA_ENV};
-use ai_passport::session_label::chain::{selector, RpcChainView};
-use ai_passport::session_label::drand::{Beacon, ChainInfo, LocalBeacon, LOCAL_TEST_SECRET};
-use ai_passport::session_label::{hex0x, keccak256, unix_now, SessionSigner};
+use ai_passport::utils::unix_now;
 use ai_passport::{
     inspect_presentation, with_input_source, ApiProvider, Disclosure, NotaryConfig, NotaryMode,
     ProveConfig, Prover, TlsSingleShotProver, VecInputSource,
@@ -476,19 +476,8 @@ impl Harness {
 
         let notary_port = free_port();
         let key = concat!(env!("CARGO_MANIFEST_DIR"), "/notary/notary.key");
-        let mut notary = match std::env::var_os("STOCK_NOTARY_BIN") {
-            Some(bin) => {
-                println!("notary: {}", bin.to_string_lossy());
-                let mut c = Command::new(bin);
-                c.args(["--listen", &format!("127.0.0.1:{notary_port}")]);
-                c
-            }
-            None => {
-                let mut c = Command::new(env!("CARGO_BIN_EXE_notary"));
-                c.args(["--listen", "127.0.0.1", "--port", &notary_port.to_string()]);
-                c
-            }
-        };
+        let mut notary = Command::new(env!("CARGO_BIN_EXE_notary"));
+        notary.args(["--listen", "127.0.0.1", "--port", &notary_port.to_string()]);
         notary.args(["--signing-key", key]);
         let notary = spawn(&mut notary, notary_port).await;
 
@@ -671,7 +660,6 @@ impl Harness {
             e.timings
         );
 
-        assert!(p.guard_sessions.is_empty() && p.guard_steps.is_empty());
         assert_eq!(p.signature_alg, "secp256k1eth");
         let text = std::fs::read_to_string(presentation).unwrap();
         assert!(!text.contains("guard."), "no extension of ours");
