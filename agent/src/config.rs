@@ -189,8 +189,8 @@ pub struct GuardSection {
     pub settle_secs: Option<u64>,
     /// Least priority fee of a commitment (default 2)
     pub min_priority_fee_gwei: Option<u64>,
-    /// Put the system prompt and the note that the agent
-    /// keeps between runs into the run file (default false)
+    /// Put the system prompt and the note that the agent keeps between runs
+    /// into the run file, and write one for a private AID too (default false)
     pub run_file_private: Option<bool>,
 }
 

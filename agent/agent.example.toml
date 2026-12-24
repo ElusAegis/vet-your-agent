@@ -2,7 +2,7 @@
 # Precedence: flags > environment variables > this file > defaults.
 # The model API key is read only from MODEL_API_KEY.
 
-# trade: free-form trading loop; guard: one proved decision per slot (docs/guard-trading.md)
+# trade: free-form trading loop; guard: one proved decision per slot (docs/AGENT.md)
 mode = "guard"
 rounds = 1              # trade rounds, or consecutive slots in guard mode
 round_delay_secs = 0

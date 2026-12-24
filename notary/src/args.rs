@@ -69,8 +69,8 @@ pub struct Args {
     pub max_streams: usize,
 
     /// How long a prover may take from its connection to the end of the MPC
-    /// set-up, in seconds; the larger step limit of an AID (time.firstCommitSecs,
-    /// time.nextCommitSecs) is always enough
+    /// set-up, in seconds; the larger step limit of an AID (run.firstCommitSecs,
+    /// commit.withinSecs) is always enough
     #[arg(long, env = "NOTARY_SETUP_TIMEOUT_SECS", default_value_t = DEFAULT_SETUP_TIMEOUT.as_secs(), value_parser = value_parser!(u64).range(1..))]
     pub setup_timeout_secs: u64,
 
