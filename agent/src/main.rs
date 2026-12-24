@@ -27,7 +27,7 @@
 //!
 //! `agent --mode guard` answers one question per slot, for an account and an
 //! agent described by an AID, with a TLSNotary presentation per step and a
-//! manifest; see [`guard`] and `docs/guard-trading.md`.
+//! manifest; see [`guard`] and `docs/AGENT.md`.
 
 mod cli;
 mod config;

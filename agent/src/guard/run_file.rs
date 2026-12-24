@@ -42,7 +42,7 @@ impl Run<'_> {
         note: &str,
         keeps_note: bool,
     ) {
-        if self.aid.public.is_none() && !self.private() {
+        if !writes_file(self.aid.public.is_some(), self.private()) {
             return;
         }
         let (events, committer) = (self.events(), &self.committed.committer);
@@ -277,6 +277,11 @@ fn without_note(input: &str, note: &str) -> String {
     }
 }
 
+/// Whether a run may have a file; `switch`: `run_file_private`.
+const fn writes_file(aid_is_public: bool, switch: bool) -> bool {
+    aid_is_public || switch
+}
+
 /// Hides the note that `reply` leaves, and what it writes into the notebook.
 fn hide_notes(reply: &mut Value, tools: &ToolTable) {
     if reply["call"]["name"]
@@ -499,6 +504,13 @@ mod tests {
         let mut words = json!({"words": "w"});
         hide_notes(&mut words, &tools);
         assert_eq!(words, json!({"words": "w"}));
+    }
+
+    #[test]
+    fn a_private_aid_needs_the_switch() {
+        assert!(writes_file(true, false));
+        assert!(!writes_file(false, false));
+        assert!(writes_file(false, true));
     }
 
     #[test]

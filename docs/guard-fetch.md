@@ -1,8 +1,7 @@
 # GUARD trace v2 in the agent: proven fetches, multi-step slots, local tools
 
-> **Attester removed (22 Dec 2026).** The GUARD repository's `guard-attester` is gone; its SP1 slot proof
-> (`ZkSlotVerifier`, guard `docs/ZK-SLOT.md`, `scripts/demo-zk.sh`) is the main check. "Attester" below means a
-> Profile A/B validator.
+> **Out of date.** This page describes the code of milestone 1, most of which is gone. For the agent as it is now, read
+> [AGENT.md](AGENT.md).
 
 Trace v2 (normative spec: guard `docs/FETCH.md`) keeps trace v1's prefix (memory, `chain.read`, `oracle`; see
 `guard-trace.md`) and adds a **loop**: the model asks for data, the agent gets it in a provable way, and the
@@ -86,7 +85,7 @@ In process, debug build (`cli/tests/guard_steps_mpc.rs`): step 0 6.3 s, step 1 7
 - `fetch` present = the slot runs the loop; it needs the `trace` section (and the attester needs at least one
   prefix step). `allow`: exact lower-case hosts, `host:port` for a port other than 443, or `"*"`.
   `"urls": "trace"` limits fetches to URLs that are a string value of the GUARD-TRACE block. `"disclose": "full"`
-  shows the whole response and accepts only final, complete answers (200 with a proven length, 404, 410); anything
+  shows the whole response and accepts only final, complete answers (200 with a proven length, 301, 308, 400, 404, 410, 414); anything
   else ends the run without an outcome.
   `maxSteps` (1..16) bounds the notarised steps (model calls and fetches); `maxFetchesPerSlot` counts refused
   fetches too. Unknown keys are refused (as the attester does).
@@ -234,7 +233,7 @@ target?, data?, seen?, verifier?, publicInputs?, publicOutputs?, proof?, toolId,
   disclosed ranges and the gaps between them, over the whole request and the whole response, whatever the
   response's framing (gzip, HTTP/1.0, a repeated `content-length`, chunk trailers, invalid JSON, no length).
   Such a response is a step with the extractor's result (often `status=error`); with `"disclose": "full"` one
-  that is not a complete final answer (`check_complete`: no proven length, a status other than 200/404/410) is
+  that is not a complete final answer (`check_complete`: no proven length, a status other than 200/301/308/400/404/410/414) is
   refused after the TLS session. Model calls keep the strict parser.
 - **A notarised step that fails ends the slot**: an MPC session error (including a response over
   `maxResponseBytes`), a compute call that reverts, a zk prover failure, an unknown tool, malformed tool
