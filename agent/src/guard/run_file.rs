@@ -28,6 +28,10 @@ impl Run<'_> {
 
     /// Starts the file of `duty` in `dir`, with what the agent read before its
     /// first request. `keeps_note`: whether the agent has a note at all.
+    ///
+    /// A private AID gets a file only with `run_file_private`, since its tools,
+    /// notebook and pages are as private as its prompt. Even then the document
+    /// stays out, because it holds the salt.
     pub(super) fn start_run_file(
         &self,
         duty: &Duty,
@@ -36,6 +40,9 @@ impl Run<'_> {
         note: &str,
         keeps_note: bool,
     ) {
+        if self.aid.public.is_none() && !self.private() {
+            return;
+        }
         let (events, committer) = (self.events(), &self.committed.committer);
         let mut header = json!({
             "format": "guard-run/2",
