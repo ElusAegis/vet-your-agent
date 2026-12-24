@@ -52,7 +52,6 @@ rpc_url = "http://127.0.0.1:8545"
 pool = "0x..."                        # who opens rounds: WalletRounds or ProviderPool
 session_log = "0x..."                 # takes the commitments
 trace_verifier = "0x..."              # CommittedSlotVerifier
-beacon_url = "http://127.0.0.1:5052"
 zk_proving_secs = 900                 # time that your machine needs for the proof
 out_dir = "guard-out"
 ```

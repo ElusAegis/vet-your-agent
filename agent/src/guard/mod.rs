@@ -28,6 +28,7 @@ pub mod context;
 pub mod envelope;
 pub mod eth;
 pub mod fetchloop;
+pub mod link;
 pub mod market;
 pub mod native;
 pub mod request;
@@ -303,7 +304,7 @@ pub async fn print_plan(s: &Settings) -> Result<()> {
         aid.doc.model.check_key(&key)?;
     }
     if let (Some(_), Some(prompt)) = (&aid.doc.session, &prompt) {
-        check_sizes(&aid.doc, prompt, s)?;
+        sizes(&aid.doc, prompt, s)?;
     }
     let account = Address::parse(required(&s.guard.account, "account")?)?;
     let mut d = t.plan(&account).context("aid.trace")?.describe(&account);
@@ -312,14 +313,22 @@ pub async fn print_plan(s: &Settings) -> Result<()> {
     Ok(())
 }
 
+/// The largest model request that an AID allows, and the room for its reply.
+#[derive(Debug)]
+struct Sizes {
+    request: usize,
+    reply: usize,
+}
+
 /// Whether the connections that a committed-session AID allows fit what the
 /// notary takes. The slot checks its own bytes again, but by then the host is
 /// drawn and has a stake at risk, so `--print-plan` checks before it joins.
 /// The first request is built as in a slot, with the longest text that each
-/// reading, the note and the slot's own numbers can have.
-fn check_sizes(doc: &aid::AidDoc, system_prompt: &str, s: &Settings) -> Result<()> {
+/// reading, the note and the slot's own numbers can have. `None` for an AID
+/// without committed sessions.
+fn sizes(doc: &aid::AidDoc, system_prompt: &str, s: &Settings) -> Result<Option<Sizes>> {
     let (Some(session), Some(trace)) = (&doc.session, &doc.trace) else {
-        return Ok(());
+        return Ok(None);
     };
     let plan = trace.plan(&Address([0xff; 20])).context("aid.trace")?;
     let user = format!("{}\n\n{}", GuardContext::longest().line(), plan.longest());
@@ -368,7 +377,10 @@ fn check_sizes(doc: &aid::AidDoc, system_prompt: &str, s: &Settings) -> Result<(
          pageBytes, or [model] a lower max_response_kib",
         hold::MAX_REPLY
     );
-    Ok(())
+    Ok(Some(Sizes {
+        request: worst.max(request),
+        reply: largest,
+    }))
 }
 
 /// The checked `[market]`, if configured. Refuses a second price source.
@@ -506,7 +518,7 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
             session.chain_id
         );
     }
-    check_sizes(&aid.doc, &system_prompt, s)?;
+    sizes(&aid.doc, &system_prompt, s)?;
 
     if !matches!(s.prover, ProverKind::TlsSingleShot) {
         bail!(
@@ -2291,10 +2303,10 @@ mod tests {
     #[test]
     fn a_provider_learns_before_it_joins_that_a_request_can_be_too_large() {
         let s = settings(AgentArgs::default(), "[notary]\nmode = \"remote\"\n");
-        let sizes = |raw: &serde_json::Value| {
+        let check_sizes = |raw: &serde_json::Value| {
             let mut doc = Aid::parse(&raw.to_string()).unwrap().doc;
             doc.trace.as_mut().unwrap().set_asker(&Address([1; 20]));
-            check_sizes(&doc, &doc.session.as_ref().unwrap().system_prompt, &s)
+            sizes(&doc, &doc.session.as_ref().unwrap().system_prompt, &s)
         };
         for (text, page) in [
             (guard_aid::examples::TRADING, "/tools/2/limits"),
@@ -2307,7 +2319,7 @@ mod tests {
                     *raw.pointer_mut(&path.replace("/resultBytes", "/allResultsBytes"))
                         .unwrap() = json!(60_000);
                 }
-                sizes(&raw).map_err(|e| e.to_string())
+                check_sizes(&raw).map_err(|e| e.to_string())
             };
             check("/run/maxSteps", json!(7)).unwrap();
             for (path, new, why) in [
@@ -2337,7 +2349,7 @@ mod tests {
             let text = guard_aid::examples::DAO;
             let mut raw: serde_json::Value = serde_json::from_str(text).unwrap();
             *raw.pointer_mut(path).unwrap() = new;
-            sizes(&raw)
+            check_sizes(&raw)
         };
         check("/agent/models/0/model", json!("m".repeat(100))).unwrap();
         assert!(check("/agent/models/0/model", json!("m".repeat(5000))).is_err());
