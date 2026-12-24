@@ -16,26 +16,20 @@ dotenvy = { workspace = true }
 clap = { workspace = true }
 
 ai-passport = { path = "../cli" }
+guard-aid = { path = "../aid" }
 
 # --- Logging ---
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 # --- Networking (HTTP) ---
-# Direct HTTP client (for non-attested requests)
 reqwest = { version = "0.12.23", features = ["json", "gzip", "brotli", "deflate"] }
 async-trait = "0.1.88"
 
-# Proxy client dependencies (for attested requests)
-hyper = { workspace = true }
-hyper-util = { workspace = true }
-http-body-util = { workspace = true }
-rustls = { workspace = true }
-tokio-rustls = { workspace = true }
-webpki-roots = { workspace = true }
 # --- Config & GUARD mode ---
 toml = "0.8"
 hex = { workspace = true }
+alloy-primitives = "1"
 sha2 = "0.10"
 tiny-keccak = { version = "2", features = ["keccak"] }
 

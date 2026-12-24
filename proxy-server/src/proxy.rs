@@ -4,21 +4,40 @@
 //! records transcripts, and serves attestations.
 
 use crate::transcript::{Attestation, TranscriptEntry};
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use backend::{connection_id, Backend, ConnectionId};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
+use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, HOST};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use k256::ecdsa::SigningKey;
+use keys::{load_certs, load_key, load_signing_key};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use session::{Memory, Session, TooLarge};
+use stall::StallTimeout;
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
-use tokio_rustls::{rustls, TlsAcceptor, TlsConnector};
-use tracing::{debug, error, info};
+use tokio::sync::{Mutex, Semaphore};
+use tokio::time::timeout;
+use tokio_rustls::{rustls, TlsAcceptor};
+use tracing::{debug, error, info, warn};
+
+mod backend;
+mod keys;
+mod session;
+mod stall;
+
+/// Path that returns the attestation of the connection instead of being forwarded.
+const ATTEST_PATH: &str = "/__attest";
+
+/// Names, separated by commas, of the headers to censor in the attestation.
+const CENSOR_HEADER: HeaderName = HeaderName::from_static("x-censor-headers");
 
 /// Configuration for the proxy server.
 #[derive(Debug, Clone)]
@@ -29,96 +48,67 @@ pub struct ProxyConfig {
     pub signing_key_path: String,
 }
 
-/// Shared state for backend connections.
-struct BackendClient {
-    tls_connector: TlsConnector,
+/// What one client, and all of them together, may use.
+#[derive(Debug, Clone)]
+struct Limits {
+    /// Connections served at once; more wait to be accepted.
+    connections: usize,
+    /// For the TLS handshake of a client.
+    handshake: Duration,
+    /// Until the headers of the next request are complete. Long, because a
+    /// person may be typing the next message.
+    idle: Duration,
+    /// To read one request, forward it and read the response.
+    exchange: Duration,
+    /// For a write that makes no progress because the peer does not read.
+    stall: Duration,
+    /// Memory of all requests and responses of a connection, which are kept
+    /// for the attestation.
+    session_bytes: usize,
+    /// The same of all connections together, which could otherwise take
+    /// `connections * session_bytes`, and of the attestations being sent.
+    /// Forwarding a message or making an attestation takes a few times its
+    /// size on top, for a short time.
+    total_bytes: usize,
 }
 
-impl BackendClient {
-    fn new() -> Self {
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs supports the default TLS versions")
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-
+impl Default for Limits {
+    fn default() -> Self {
         Self {
-            tls_connector: TlsConnector::from(Arc::new(tls_config)),
+            connections: 256,
+            handshake: Duration::from_secs(10),
+            idle: Duration::from_secs(60 * 60),
+            exchange: Duration::from_secs(10 * 60),
+            stall: Duration::from_secs(60),
+            session_bytes: 32 * 1024 * 1024,
+            total_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
-
-    async fn forward(
-        &self,
-        host: &str,
-        method: &str,
-        path: &str,
-        headers: &[(String, String)],
-        body: Bytes,
-    ) -> Result<Response<Incoming>> {
-        let (hostname, port) = parse_host(host);
-
-        debug!("Forwarding to {}:{}{}", hostname, port, path);
-
-        let stream = TcpStream::connect((hostname, port))
-            .await
-            .with_context(|| format!("Failed to connect to {}:{}", hostname, port))?;
-
-        let server_name = hostname
-            .to_string()
-            .try_into()
-            .context("Invalid server name")?;
-
-        let tls_stream = self
-            .tls_connector
-            .connect(server_name, stream)
-            .await
-            .context("Backend TLS handshake failed")?;
-
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
-            .await
-            .context("Backend HTTP handshake failed")?;
-
-        tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                debug!("Backend connection closed: {}", e);
-            }
-        });
-
-        let mut req_builder = Request::builder().method(method).uri(path);
-
-        for (name, value) in headers {
-            if !is_hop_by_hop(name) {
-                req_builder = req_builder.header(name.as_str(), value.as_str());
-            }
-        }
-
-        let request = req_builder
-            .body(Full::new(body))
-            .context("Failed to build backend request")?;
-
-        sender
-            .send_request(request)
-            .await
-            .context("Backend request failed")
-    }
 }
 
-/// Per-connection session state.
-struct Session {
-    transcript: Vec<TranscriptEntry>,
-    target_host: Option<String>,
+/// What the connections share.
+struct Server {
+    tls_acceptor: TlsAcceptor,
+    backend: Backend,
+    signing_key: SigningKey,
+    memory: Memory,
+    limits: Limits,
 }
 
-impl Session {
-    fn new() -> Self {
+impl Server {
+    fn new(
+        tls_acceptor: TlsAcceptor,
+        roots: rustls::RootCertStore,
+        signing_key: SigningKey,
+        limits: Limits,
+        allow_private: bool,
+    ) -> Self {
         Self {
-            transcript: Vec::new(),
-            target_host: None,
+            tls_acceptor,
+            backend: Backend::new(roots, limits.stall, allow_private),
+            signing_key,
+            memory: Memory::new(limits.total_bytes, limits.session_bytes),
+            limits,
         }
     }
 }
@@ -128,8 +118,23 @@ pub async fn run_server(config: ProxyConfig) -> Result<()> {
     let certs = load_certs(&config.cert_path)?;
     let key = load_key(&config.key_path)?;
     let signing_key = load_signing_key(&config.signing_key_path)?;
-    let signing_key = Arc::new(signing_key);
 
+    let roots = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+    let acceptor = tls_acceptor(certs, key)?;
+    let server = Server::new(acceptor, roots, signing_key, Limits::default(), false);
+
+    let listener = TcpListener::bind(config.listen_addr)
+        .await
+        .with_context(|| format!("Failed to listen on {}", config.listen_addr))?;
+    info!("Proxy server listening on {}", config.listen_addr);
+    serve(listener, server).await;
+    Ok(())
+}
+
+fn tls_acceptor(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<TlsAcceptor> {
     let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -138,306 +143,245 @@ pub async fn run_server(config: ProxyConfig) -> Result<()> {
     .with_no_client_auth()
     .with_single_cert(certs, key)
     .context("Failed to build server TLS config")?;
+    Ok(TlsAcceptor::from(Arc::new(tls_config)))
+}
 
-    let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
-    let backend = Arc::new(BackendClient::new());
-    let listener = TcpListener::bind(&config.listen_addr).await?;
-
-    info!("Proxy server listening on {}", config.listen_addr);
+/// Accept connections for ever.
+async fn serve(listener: TcpListener, server: Server) {
+    let slots = Arc::new(Semaphore::new(server.limits.connections));
+    let server = Arc::new(server);
 
     loop {
-        let (stream, peer_addr) = listener.accept().await?;
-        let tls_acceptor = tls_acceptor.clone();
-        let backend = backend.clone();
-        let signing_key = signing_key.clone();
+        let slot = slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed");
+        let (stream, peer_addr) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            // Of one connection, or for want of file descriptors: go on.
+            Err(e) => {
+                warn!("Failed to accept a connection: {}", e);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let server = server.clone();
 
         tokio::spawn(async move {
-            if let Err(e) =
-                handle_connection(stream, peer_addr, tls_acceptor, backend, signing_key).await
-            {
-                error!("Connection error from {}: {}", peer_addr, e);
+            debug!("New connection from {}", peer_addr);
+            match handle_connection(stream, server).await {
+                Ok(()) => debug!("Connection closed from {}", peer_addr),
+                Err(e) => error!("Connection error from {}: {:#}", peer_addr, e),
             }
+            drop(slot);
         });
     }
 }
 
-async fn handle_connection(
-    stream: TcpStream,
-    peer_addr: SocketAddr,
-    tls_acceptor: TlsAcceptor,
-    backend: Arc<BackendClient>,
-    signing_key: Arc<SigningKey>,
-) -> Result<()> {
-    debug!("New connection from {}", peer_addr);
-
-    let tls_stream = tls_acceptor
-        .accept(stream)
+async fn handle_connection(stream: TcpStream, server: Arc<Server>) -> Result<()> {
+    let stream = StallTimeout::new(stream, server.limits.stall);
+    let tls_stream = timeout(server.limits.handshake, server.tls_acceptor.accept(stream))
         .await
+        .context("TLS handshake timed out")?
         .context("TLS handshake failed")?;
 
-    let session = Arc::new(Mutex::new(Session::new()));
+    let idle = server.limits.idle;
+    let id = connection_id(tls_stream.get_ref().1)?;
+    let session = Arc::new(Mutex::new(Session::new(server.memory.clone())));
 
     http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(idle)
         .preserve_header_case(true)
         .serve_connection(
             TokioIo::new(tls_stream),
-            service_fn({
-                let session = session.clone();
-                let signing_key = signing_key.clone();
-                move |req| {
-                    let session = session.clone();
-                    let backend = backend.clone();
-                    let signing_key = signing_key.clone();
-                    async move { handle_request(req, session, backend, signing_key).await }
-                }
+            service_fn(move |req| {
+                let (server, session) = (server.clone(), session.clone());
+                async move { Ok::<_, Infallible>(handle_request(req, id, &session, &server).await) }
             }),
         )
         .await
-        .context("HTTP connection error")?;
-
-    debug!("Connection closed from {}", peer_addr);
-    Ok(())
+        .context("HTTP connection error")
 }
 
 async fn handle_request(
     req: Request<Incoming>,
-    session: Arc<Mutex<Session>>,
-    backend: Arc<BackendClient>,
-    signing_key: Arc<SigningKey>,
-) -> Result<Response<Full<Bytes>>, hyper::Error> {
-    let path = req.uri().path();
-
-    if path == "/__attest" {
-        return Ok(handle_attestation(req, session, &signing_key).await);
+    id: ConnectionId,
+    session: &Mutex<Session>,
+    server: &Server,
+) -> Response<Full<Bytes>> {
+    // Would forward the request to itself until all connections are taken.
+    if server.backend.is_own(&id) {
+        return respond(
+            StatusCode::BAD_GATEWAY,
+            "Proxy error: the host is this proxy",
+        );
     }
 
-    match handle_proxy(req, session, backend).await {
-        Ok(response) => Ok(response),
-        Err(e) => {
-            error!("Proxy error: {}", e);
-            Ok(Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Full::new(Bytes::from(format!("Proxy error: {}", e))))
-                .unwrap())
-        }
+    // hyper serves the requests of a connection one after the other.
+    let mut session = session.lock().await;
+
+    if req.uri().path() == ATTEST_PATH {
+        return handle_attestation(req.headers(), &session, server);
     }
+
+    let exchange = handle_proxy(req, &mut session, server);
+    let result = timeout(server.limits.exchange, exchange)
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("timed out")));
+    result.unwrap_or_else(|e| {
+        error!("Proxy error: {:#}", e);
+        respond(StatusCode::BAD_GATEWAY, format!("Proxy error: {e:#}"))
+    })
 }
 
-async fn handle_attestation(
-    req: Request<Incoming>,
-    session: Arc<Mutex<Session>>,
-    signing_key: &SigningKey,
+fn respond(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(body.into()));
+    *response.status_mut() = status;
+    response
+}
+
+/// The header names in all `x-censor-headers` headers of an attestation request.
+fn censored_names(headers: &HeaderMap) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for value in headers.get_all(CENSOR_HEADER) {
+        let value = value.to_str().context("x-censor-headers is not ASCII")?;
+        names.extend(value.split(',').map(|name| name.trim().to_owned()));
+    }
+    Ok(names)
+}
+
+fn handle_attestation(
+    headers: &HeaderMap,
+    session: &Session,
+    server: &Server,
 ) -> Response<Full<Bytes>> {
-    let censor_headers: Vec<String> = req
-        .headers()
-        .get("x-censor-headers")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').map(|h| h.trim().to_string()).collect())
-        .unwrap_or_default();
-
-    let (transcript, target_host) = {
-        let session = session.lock().await;
-        (
-            session.transcript.clone(),
-            session.target_host.clone().unwrap_or_default(),
-        )
+    // Sign nothing if it is unclear what to censor.
+    let censored = match censored_names(headers) {
+        Ok(names) => names,
+        Err(e) => return respond(StatusCode::BAD_REQUEST, format!("{e}")),
     };
+    let attestation = Attestation::build_and_sign(
+        session.transcript.clone(),
+        session.target_host.clone(),
+        &censored,
+        &server.signing_key,
+    );
 
-    let attestation =
-        Attestation::build_and_sign(transcript, target_host, &censor_headers, signing_key);
-
-    match serde_json::to_string_pretty(&attestation) {
-        Ok(json) => Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(json)))
-            .unwrap(),
-        Err(e) => Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Full::new(Bytes::from(format!("JSON error: {}", e))))
-            .unwrap(),
+    let json = serde_json::to_vec_pretty(&attestation).expect("strings and numbers serialize");
+    // The client may read it slowly.
+    match server.memory.hold(json) {
+        Ok(json) => {
+            let mut response = respond(StatusCode::OK, json);
+            let json_type = HeaderValue::from_static("application/json");
+            response.headers_mut().insert(CONTENT_TYPE, json_type);
+            response
+        }
+        Err(e) => respond(e.status(), e.to_string()),
     }
 }
 
 async fn handle_proxy(
     req: Request<Incoming>,
-    session: Arc<Mutex<Session>>,
-    backend: Arc<BackendClient>,
+    session: &mut Session,
+    server: &Server,
 ) -> Result<Response<Full<Bytes>>> {
-    let host = req
-        .headers()
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .context("Missing Host header")?
-        .to_string();
-
-    let method = req.method().to_string();
+    let mut hosts = req.headers().get_all(HOST).iter();
+    // With two, the API could read another one than the attestation names.
+    let (Some(host), None) = (hosts.next(), hosts.next()) else {
+        bail!("a request needs one Host header");
+    };
+    let host = host.to_str().context("Host is not ASCII")?.to_owned();
     let path = req
         .uri()
         .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/")
+        .map_or("/", |pq| pq.as_str())
         .to_string();
 
-    let headers: Vec<(String, String)> = req
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
-
-    let body_bytes = req.collect().await?.to_bytes();
-    let body_str = String::from_utf8_lossy(&body_bytes).to_string();
-
-    // Record request
-    {
-        let mut session = session.lock().await;
-        session.target_host = Some(host.clone());
-        session.transcript.push(TranscriptEntry::request(
-            method.clone(),
-            path.clone(),
-            headers.clone(),
-            body_str,
-        ));
-    }
-
-    // Forward to backend
-    let response = backend
-        .forward(&host, &method, &path, &headers, body_bytes)
-        .await?;
-
-    let status = response.status().as_u16();
-    let resp_headers: Vec<(String, String)> = response
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
-
-    let resp_body_bytes = response.collect().await?.to_bytes();
-    let resp_body_str = String::from_utf8_lossy(&resp_body_bytes).to_string();
-
-    // Record response
-    {
-        let mut session = session.lock().await;
-        session.transcript.push(TranscriptEntry::response(
-            status,
-            resp_headers.clone(),
-            resp_body_str,
-        ));
-    }
-
-    // Build client response
-    let mut builder = Response::builder().status(status);
-    for (name, value) in &resp_headers {
-        if !is_hop_by_hop(name) {
-            builder = builder.header(name.as_str(), value.as_str());
+    let (head, mut body) = req.into_parts();
+    let entry = |body| {
+        let (method, path) = (head.method.to_string(), path.clone());
+        TranscriptEntry::request(method, path, recorded(&head.headers), body)
+    };
+    let body = match receive(&mut body, session, entry).await {
+        Ok(body) => body,
+        Err(e) => {
+            let status = e.downcast_ref::<TooLarge>().map(TooLarge::status);
+            let Some(status) = status else { return Err(e) };
+            // Read the rest, or the connection closes and with it the session.
+            while let Some(Ok(_)) = body.frame().await {}
+            return Ok(respond(status, format!("{e:#}")));
         }
-    }
+    };
+    session.target_host = host.clone();
 
-    Ok(builder.body(Full::new(resp_body_bytes)).unwrap())
+    let mut request = Request::builder()
+        .method(head.method)
+        .uri(path)
+        .body(Full::new(body))
+        .context("Failed to build backend request")?;
+    *request.headers_mut() = end_to_end(&head.headers);
+
+    let response = server.backend.forward(&host, request).await?;
+    let (head, mut body) = response.into_parts();
+    let entry =
+        |body| TranscriptEntry::response(head.status.as_u16(), recorded(&head.headers), body);
+    let body = receive(&mut body, session, entry)
+        .await
+        .context("The API answered, but its response is lost")?;
+
+    let mut response = respond(head.status, body);
+    *response.headers_mut() = end_to_end(&head.headers);
+    Ok(response)
 }
 
-fn parse_host(host: &str) -> (&str, u16) {
-    match host.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse().unwrap_or(443)),
-        None => (host, 443),
-    }
+/// Read `body` and record the `entry` it belongs to. If they do not fit in the
+/// session, the error is [`TooLarge`] and the session stays as it was.
+async fn receive(
+    body: &mut Incoming,
+    session: &mut Session,
+    entry: impl FnOnce(String) -> TranscriptEntry,
+) -> Result<Bytes> {
+    let (body, reserved) = session.read(body).await?;
+    let entry = entry(String::from_utf8_lossy(&body).into_owned());
+    session.record(entry, reserved)?;
+    Ok(body.into())
 }
 
-fn is_hop_by_hop(name: &str) -> bool {
+/// Headers as the transcript shows them.
+fn recorded(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes());
+            (name.to_string(), value.into_owned())
+        })
+        .collect()
+}
+
+/// The headers to pass on.
+fn end_to_end(headers: &HeaderMap) -> HeaderMap {
+    headers
+        .iter()
+        .filter(|(name, _)| !is_hop_by_hop(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+fn is_hop_by_hop(name: &HeaderName) -> bool {
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        name.as_str(),
         "connection"
             | "keep-alive"
             | "proxy-authenticate"
             | "proxy-authorization"
             | "te"
-            | "trailers"
+            | "trailer"
             | "transfer-encoding"
             | "upgrade"
     )
 }
 
-fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
-    let file = std::fs::File::open(path).with_context(|| format!("Failed to open {}", path))?;
-    rustls_pemfile::certs(&mut std::io::BufReader::new(file))
-        .collect::<Result<Vec<_>, _>>()
-        .context("Failed to parse certificates")
-}
-
-/// Load the TLS private key.
-fn load_key(path: &str) -> Result<PrivateKeyDer<'static>> {
-    let file = std::fs::File::open(path).with_context(|| format!("Failed to open {}", path))?;
-    let mut reader = std::io::BufReader::new(file);
-
-    loop {
-        match rustls_pemfile::read_one(&mut reader)? {
-            Some(rustls_pemfile::Item::Pkcs1Key(key)) => return Ok(key.into()),
-            Some(rustls_pemfile::Item::Pkcs8Key(key)) => return Ok(key.into()),
-            Some(rustls_pemfile::Item::Sec1Key(key)) => return Ok(key.into()),
-            None => anyhow::bail!("No private key found in {}", path),
-            _ => continue,
-        }
-    }
-}
-
-/// Load the ECDSA secp256k1 signing key from a PEM file.
-fn load_signing_key(path: &str) -> Result<SigningKey> {
-    use k256::SecretKey;
-
-    let pem = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read signing key from {}", path))?;
-
-    // Try to parse as SEC1 PEM (EC PRIVATE KEY - from openssl ecparam)
-    if let Ok(secret_key) = SecretKey::from_sec1_pem(&pem) {
-        return SigningKey::from_bytes(&secret_key.to_bytes())
-            .context("Failed to convert SEC1 key to signing key");
-    }
-
-    // Try to parse as PKCS8 PEM (PRIVATE KEY)
-    use k256::pkcs8::DecodePrivateKey;
-    if let Ok(secret_key) = SecretKey::from_pkcs8_pem(&pem) {
-        return SigningKey::from_bytes(&secret_key.to_bytes())
-            .context("Failed to convert PKCS8 key to signing key");
-    }
-
-    anyhow::bail!("Failed to parse signing key from {}. Expected SEC1 (EC PRIVATE KEY) or PKCS8 (PRIVATE KEY) PEM format.", path)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn host_and_port() {
-        assert_eq!(parse_host("api.example.com"), ("api.example.com", 443));
-        assert_eq!(parse_host("localhost:3443"), ("localhost", 3443));
-        assert_eq!(parse_host("h:notaport"), ("h", 443));
-    }
-
-    #[test]
-    fn hop_by_hop_headers() {
-        assert!(is_hop_by_hop("Connection"));
-        assert!(is_hop_by_hop("transfer-encoding"));
-        assert!(!is_hop_by_hop("content-type"));
-        assert!(!is_hop_by_hop("x-api-key"));
-    }
-
-    #[test]
-    fn signing_key_formats() {
-        // PKCS#8 (the notary fixture key)
-        let pkcs8 = concat!(env!("CARGO_MANIFEST_DIR"), "/../notary/notary/notary.key");
-        load_signing_key(pkcs8).unwrap();
-        // SEC1, as written by `openssl ecparam -genkey`
-        use k256::elliptic_curve::pkcs8::LineEnding;
-        let sec1 = k256::SecretKey::from_slice(&[5u8; 32])
-            .unwrap()
-            .to_sec1_pem(LineEnding::LF)
-            .unwrap();
-        let path = std::env::temp_dir().join(format!("proxy-sec1-{}.pem", std::process::id()));
-        std::fs::write(&path, sec1.as_bytes()).unwrap();
-        load_signing_key(path.to_str().unwrap()).unwrap();
-        std::fs::write(&path, "not a key").unwrap();
-        assert!(load_signing_key(path.to_str().unwrap()).is_err());
-        std::fs::remove_file(&path).unwrap();
-    }
-}
+mod tests;

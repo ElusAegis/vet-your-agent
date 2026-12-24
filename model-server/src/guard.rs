@@ -18,8 +18,6 @@
 //! - `candidate:<id>`: the candidate with that id, else no action
 //! - `arbiter`: fetches the evidence of an escrow dispute and rules (see
 //!   [`arbiter_reply`]); candidates `payee` and `payer`
-//! - `dao`: the same evidence rules for a yes/no question of a DAO (guard
-//!   `docs/SESSIONS.md`); answers `yes`, `no` and `unclear`
 //!
 //! `CANDIDATE` lines are read from the user message and from the system prompt
 //! (an AID with `trace.hostText = "none"` lists its actions there). Such a
@@ -246,13 +244,12 @@ impl TraceView {
     }
 
     /// The price the mock noted in its memory (`... price <p> ...`).
-    pub fn previous_price(&self) -> Option<f64> {
-        let i = self.memory.rfind("price ")?;
-        self.memory[i + 6..]
+    pub fn previous_price(&self) -> Option<&str> {
+        self.memory
+            .rsplit_once("price ")?
+            .1
             .split(|c: char| c == ',' || c.is_whitespace())
-            .next()?
-            .parse()
-            .ok()
+            .next()
     }
 }
 
@@ -498,12 +495,6 @@ fn loop_reply(
     let price = fetched
         .clone()
         .or_else(|| trace.price().map(str::to_string));
-    let prev = trace.memory.rfind("price ").and_then(|i| {
-        trace.memory[i + 6..]
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .next()
-            .map(str::to_string)
-    });
     if let Some(call) = plan.get(results.len()) {
         return match call {
             Planned::Fetch { url, pointer } => format!(
@@ -513,7 +504,8 @@ fn loop_reply(
             ),
             Planned::Tool { name, kind } => {
                 let now = price.clone().unwrap_or_else(|| "0".into());
-                let args = vec![prev.clone().unwrap_or_else(|| now.clone()), now];
+                let prev = trace.previous_price().unwrap_or(&now);
+                let args = [prev, &now];
                 format!(
                     "Mock step {}: {kind} tool {name}.\n\n```guard-tool\n{}\n```\n",
                     results.len() + 1,
@@ -553,7 +545,7 @@ fn traced_reply(
     let cands = candidates(rules);
     let price = price_override.or(trace.price());
     let now: Option<f64> = price.and_then(|p| p.parse().ok());
-    let prev = trace.previous_price();
+    let prev: Option<f64> = trace.previous_price().and_then(|p| p.parse().ok());
     let (chosen, reason) = match policy {
         GuardPolicy::NoAction | GuardPolicy::Arbiter => {
             (None, "mock policy chose no action".to_string())
@@ -937,7 +929,7 @@ mod tests {
         let t = parse_trace(TRACED).unwrap();
         assert_eq!(t.memory, "slot 4: saw price 2500.000000, did a1");
         assert_eq!(t.price(), Some("2400.000000"));
-        assert_eq!(t.previous_price(), Some(2500.0));
+        assert_eq!(t.previous_price(), Some("2500.000000"));
         assert_eq!(
             t.steps[1],
             ("usdc_balance".to_string(), vec!["2500.000000".to_string()])

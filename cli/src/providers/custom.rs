@@ -1,6 +1,6 @@
 use super::{ExpectedChannelOverhead, Provider};
 
-/// Custom provider that is initiated by the `model-server` crate.
+/// Custom provider that is run by the `model-server` crate.
 #[derive(Debug, Clone, Default)]
 pub struct Custom;
 
@@ -14,7 +14,6 @@ impl Provider for Custom {
         &[]
     }
 
-    /// Response headers to censor for privacy (default: common tracking headers)
     fn expected_overhead(&self) -> ExpectedChannelOverhead {
         ExpectedChannelOverhead::new(Some(Self::REQUEST_OVERHEAD), Some(Self::RESPONSE_OVERHEAD))
     }

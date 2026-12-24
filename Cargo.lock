@@ -70,31 +70,27 @@ name = "agent"
 version = "0.1.0"
 dependencies = [
  "ai-passport",
+ "alloy-primitives",
  "anyhow",
  "async-trait",
  "axum",
  "chrono",
  "clap",
  "dotenvy",
+ "guard-aid",
  "hex",
- "http-body-util",
- "hyper",
- "hyper-util",
  "rand 0.9.4",
  "regex",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "sha2 0.10.9",
  "tiny-keccak",
  "tokio",
- "tokio-rustls",
  "toml",
  "tracing",
  "tracing-subscriber",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -2227,6 +2223,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "guard-aid"
+version = "0.1.0"
+dependencies = [
+ "k256",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tiny-keccak",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3931,7 +3938,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "k256",
- "rustls",
  "rustls-pemfile 2.2.0",
  "serde",
  "serde_json",

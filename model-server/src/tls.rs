@@ -1,13 +1,13 @@
 //! TLS configuration loading.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use axum_server::accept::Accept;
 use axum_server::tls_rustls::RustlsConfig;
 use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{version, ServerConfig};
-use rustls_pemfile::{certs, pkcs8_private_keys, rsa_private_keys};
+use rustls_pemfile::{certs, private_key};
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, BufReader};
@@ -18,26 +18,12 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{sleep, Sleep};
 
-/// Load the first private key found in `path` (PKCS#8 -> PKCS#1 -> SEC1).
+/// Load the first private key found in `path` (PKCS#8, PKCS#1 or SEC1).
 fn load_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
-    // Try PKCS#8 first
-    {
-        let mut r = BufReader::new(File::open(path).with_context(|| format!("open {}", path))?);
-        let keys: Vec<_> = pkcs8_private_keys(&mut r).flatten().collect();
-        if let Some(key) = keys.into_iter().next() {
-            return Ok(PrivateKeyDer::from(key));
-        }
-    }
-    // Then PKCS#1 (RSA)
-    {
-        let mut r = BufReader::new(File::open(path).with_context(|| format!("open {}", path))?);
-        let keys: Vec<_> = rsa_private_keys(&mut r).flatten().collect();
-        if let Some(key) = keys.into_iter().next() {
-            return Ok(PrivateKeyDer::from(key));
-        }
-    }
-
-    bail!("no private key found in {path} (tried PKCS#8, PKCS#1, SEC1)");
+    let mut r = BufReader::new(File::open(path).with_context(|| format!("open {}", path))?);
+    private_key(&mut r)
+        .with_context(|| format!("parse {}", path))?
+        .with_context(|| format!("no private key found in {path} (tried PKCS#8, PKCS#1, SEC1)"))
 }
 
 /// Load a cert chain into rustls-compatible types.
@@ -137,6 +123,24 @@ mod tests {
     use super::*;
     use axum_server::accept::DefaultAcceptor;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn private_key_formats() {
+        // The labels decide; the content is not checked here.
+        let path = std::env::temp_dir().join(format!("model-server-key-{}", std::process::id()));
+        for (label, ok) in [
+            ("PRIVATE KEY", true),
+            ("RSA PRIVATE KEY", true),
+            ("EC PRIVATE KEY", true),
+            ("CERTIFICATE", false),
+        ] {
+            let pem = format!("-----BEGIN {label}-----\nAAAA\n-----END {label}-----\n");
+            std::fs::write(&path, pem).unwrap();
+            let key = load_private_key(path.to_str().unwrap());
+            assert_eq!(key.is_ok(), ok, "{label}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[tokio::test]
     async fn only_silent_connections_are_closed() {

@@ -585,7 +585,7 @@ pub struct AidTraceWord {
 }
 
 /// The `<account>` placeholder in `chain.read` data.
-pub const ACCOUNT_PLACEHOLDER: &str = "<account>";
+pub use guard_aid::ACCOUNT as ACCOUNT_PLACEHOLDER;
 
 /// One resolved plan step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -683,7 +683,26 @@ pub fn mask_hex(mask: &[u8; 32]) -> String {
 impl AidTrace {
     /// Check the section (any account).
     pub fn validate(&self) -> Result<()> {
-        self.plan(&Address([0; 20])).map(|_| ())
+        let mut any = self.clone();
+        any.set_asker(&Address([0; 20]));
+        any.plan(&Address([0; 20])).map(|_| ())
+    }
+
+    /// Whether a read is still of [`super::aid2::ASKER_PLACEHOLDER`].
+    pub fn needs_asker(&self) -> bool {
+        let mut targets = self.steps.iter().filter_map(|step| step.target.as_deref());
+        targets.any(|target| target == super::aid2::ASKER_PLACEHOLDER)
+    }
+
+    /// Fills in the contract that the account answers to.
+    pub fn set_asker(&mut self, asker: &Address) {
+        let targets = self
+            .steps
+            .iter_mut()
+            .filter_map(|step| step.target.as_mut());
+        for target in targets.filter(|target| *target == super::aid2::ASKER_PLACEHOLDER) {
+            *target = asker.to_hex();
+        }
     }
 
     /// Resolve the plan for `account` (`<account>` substituted) and its hash.

@@ -83,7 +83,7 @@ price_usd = 3500.0
 
 [guard]
 aid = "guard/aid.example.json"
-system_prompt = "guard/system-prompt.txt"
+system_prompt = "guard/system-prompt.txt"   # not with a guard-aid/2, which has it inside
 chain_id = 31337
 # host_key_env = "GUARD_HOST_KEY"   # session label: env var with the sessionHost secret key
 account = "0x00000000000000000000000000000000000000a1"
@@ -112,7 +112,7 @@ out_dir = "guard-out"
 # sessions = "committed"
 # pool = "0x..."                               # ProviderPool: names the slot that is due
 # session_log = "0x..."                        # SessionLog: takes the commitments
-# drand_url = "https://api.drand.sh"           # AID random = "drand": GET <drand_url>/<drand_chain_hash>/public/<round>
+# drand_url = "https://api.drand.sh"           # AID commit.with = "drand": GET <drand_url>/<drand_chain_hash>/public/<round>
 # drand_chain_hash = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"   # quicknet
 # slot_genesis = 1606824023                    # slot 0 of the beacon chain; mainnet (Sepolia: 1655733600)
 # slot_secs = 12
@@ -120,7 +120,7 @@ out_dir = "guard-out"
 # settle_secs = 4                              # not with drand: send this long into the slot of the block that gives
                                              # the value; 10 after the Glamsterdam upgrade
 # min_priority_fee_gwei = 2                    # the commitment must be in the very next block
-# run_file_private = true                       # put the prompt and the note into run.jsonl
+# run_file_private = true                       # put the note into run.jsonl, and write one for a private AID too
 
 # Prices from a Uniswap v3 pool, read through guard.rpc_url. They replace price_usd above.
 # Remove coingecko from [tools] enabled: only one price source is allowed.

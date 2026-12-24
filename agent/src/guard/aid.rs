@@ -58,6 +58,7 @@ pub struct AidDoc {
 pub struct Session {
     /// The chain of the account.
     pub chain_id: u64,
+    pub system_prompt: String,
     pub commitment: AidCommitment,
     /// How a reply calls the tools.
     pub tools: super::native::ToolTable,
@@ -172,23 +173,27 @@ pub struct AidCall {
 pub const AID_VERSION: &str = "guard-aid/1.1";
 
 impl Aid {
-    pub fn load(path: &Path) -> Result<Self> {
+    /// `model`: which of the models of a `guard-aid/2` runs, if it allows several.
+    pub fn load(path: &Path, model: Option<&str>) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading AID {}", path.display()))?;
-        Self::parse(&text).with_context(|| format!("parsing AID {}", path.display()))
+        Self::parse_for(&text, model).with_context(|| format!("parsing AID {}", path.display()))
     }
 
+    #[cfg(test)]
     pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_for(text, None)
+    }
+
+    /// See [`Aid::load`].
+    pub fn parse_for(text: &str, model: Option<&str>) -> Result<Self> {
         let raw: Value = serde_json::from_str(text)?;
-        let doc = if raw["version"] == super::aid2::VERSION {
-            // Of a key given twice, readers may take either value.
-            ensure!(
-                !super::fetchloop::has_duplicate_keys(text),
-                "the AID has a key twice in one object"
-            );
-            super::aid2::lower(&raw)?
+        let (doc, hash) = if raw["version"] == super::aid2::VERSION {
+            let aid = guard_aid::Aid::parse(text)?;
+            (super::aid2::lower(&aid.document, model)?, aid.hash)
         } else {
-            serde_json::from_value::<AidDoc>(raw.clone())?
+            let doc = serde_json::from_value::<AidDoc>(raw.clone())?;
+            (doc, keccak256(jcs(&raw)?.as_bytes()))
         };
         if doc.session.is_none() && doc.version != AID_VERSION {
             bail!(
@@ -234,7 +239,6 @@ impl Aid {
             .as_ref()
             .map(SwapPolicy::from_aid)
             .transpose()?;
-        let hash = keccak256(jcs(&raw)?.as_bytes());
         Ok(Self {
             doc,
             raw,

@@ -26,7 +26,7 @@ struct ModelList {
 }
 
 /// Fetches the model list from the API and allows the user to select a model interactively.
-/// Fa pub(crate)lls back to manual entry if fetching fails.
+/// Falls back to manual entry if fetching fails.
 pub(crate) async fn load_model_id(api_provider: &ApiProvider) -> Result<String> {
     let fetched_model_list = with_spinner_future(
         "Waiting to load model list…",
@@ -83,8 +83,8 @@ fn non_empty<T>(v: Vec<T>) -> Result<Vec<T>> {
     }
 }
 
-fn prompt_from_list(model_list: Vec<String>, term: &Term) -> Result<String> {
-    let mut options: Vec<String> = model_list;
+fn prompt_from_list(mut options: Vec<String>, term: &Term) -> Result<String> {
+    let manual = options.len();
     options.push("Enter model ID manually...".to_string());
 
     let selection = FuzzySelect::with_theme(&ColorfulTheme::default())
@@ -95,10 +95,10 @@ fn prompt_from_list(model_list: Vec<String>, term: &Term) -> Result<String> {
         .interact()
         .context("Failed to get user selection")?;
 
-    let model_id = if options[selection] == "Enter custom model ID..." {
+    let model_id = if selection == manual {
         prompt_manual(term)?
     } else {
-        options[selection].clone()
+        options.swap_remove(selection)
     };
 
     term.clear_last_lines(1)?;

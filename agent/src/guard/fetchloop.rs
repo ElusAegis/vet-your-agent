@@ -40,6 +40,7 @@ use ai_passport::{
     inspect_presentation, with_input_source, AgentProver, ChatMessage, GuardStep,
     PresentationSummary, Prover, TlsSingleShotProver,
 };
+use alloy_primitives::I256;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -57,6 +58,8 @@ pub const MODEL_STEP_NAME: &str = "model";
 /// Loop entries per slot (`TraceVerifier.MAX_LOOP_STEPS`); also the cap on
 /// `fetch.maxSteps`.
 pub const MAX_LOOP_STEPS: u32 = 16;
+/// The one function that guard's program of committed sessions computes itself.
+pub const PCT_CHANGE: &str = "pctChange(int256,int256)";
 /// Tool arguments are decimals at fixed point `10^TOOL_DECIMALS`.
 pub const TOOL_DECIMALS: usize = 8;
 pub const MAX_TOOL_ARGS: usize = 16;
@@ -336,12 +339,15 @@ pub enum LoopTool {
         circuit: String,
         result: ResultFormat,
     },
+    /// [`PCT_CHANGE`], computed by guard's program: the arguments are in no
+    /// contract call.
+    Inside { name: String },
 }
 
 impl LoopTool {
     pub fn name(&self) -> &str {
         match self {
-            Self::Compute { name, .. } | Self::Zk { name, .. } => name,
+            Self::Compute { name, .. } | Self::Zk { name, .. } | Self::Inside { name } => name,
         }
     }
 
@@ -355,6 +361,9 @@ impl LoopTool {
             ),
             Self::Zk { name, circuit, .. } => format!(
                 "GUARD-TOOL {name} kind=zk circuit={circuit} args=1..16 non-negative decimal prices (their average)"
+            ),
+            Self::Inside { name } => format!(
+                "GUARD-TOOL {name} kind=inside call={PCT_CHANGE} args=decimal strings (fixed point 1e8)"
             ),
         }
     }
@@ -458,7 +467,20 @@ pub fn loop_tools(tools: &[super::aid::AidTool]) -> Result<Vec<LoopTool>> {
                     result,
                 }
             }
-            k => bail!("tool {}: unknown kind '{k}' (compute or zk)", t.name),
+            "inside" => {
+                ensure!(
+                    t.signature.as_deref() == Some(PCT_CHANGE),
+                    "tool {}: guard's program computes only {PCT_CHANGE}",
+                    t.name
+                );
+                LoopTool::Inside {
+                    name: t.name.clone(),
+                }
+            }
+            k => bail!(
+                "tool {}: unknown kind '{k}' (compute, zk or inside)",
+                t.name
+            ),
         });
     }
     Ok(out)
@@ -792,6 +814,17 @@ pub fn compute_calldata(selector: [u8; 4], layout: ArgLayout, words: &[[u8; 32]]
         d.extend_from_slice(w);
     }
     d
+}
+
+/// guard's `GuardMath.pctChange` of two words of [`parse_fixed`]: basis points,
+/// rounded towards zero, and 0 if the first is zero. Each is below 2^226, so
+/// nothing here overflows.
+fn pct_change(from: &[u8; 32], to: &[u8; 32]) -> [u8; 32] {
+    let (from, to) = (I256::from_be_bytes(*from), I256::from_be_bytes(*to));
+    if from.is_zero() {
+        return [0; 32];
+    }
+    ((to - from) * I256::unchecked_from(10_000) / from.abs()).to_be_bytes()
 }
 
 /// `sma_v1`'s public inputs: the prices (non-negative, below 2^64 at 1e8)
@@ -1583,6 +1616,34 @@ impl Run<'_> {
                 };
                 Ok(("zk", text, true, st))
             }
+            LoopTool::Inside { name } => {
+                let words = tool_words(&tc.args)?;
+                let [from, to] = &words[..] else {
+                    bail!(
+                        "tool {name} takes 2 arguments, the call gives {}",
+                        words.len()
+                    );
+                };
+                let output = pct_change(from, to);
+                let text = render_words(&output, ResultFormat::Int);
+                info!("  [{index}] inside {name}({}) = {text}", tc.args.join(","));
+                let selector = super::eth::selector(PCT_CHANGE);
+                let data = compute_calldata(selector, ArgLayout::Static(2), &words);
+                let st = LoopStep {
+                    index,
+                    kind: KIND_COMPUTE,
+                    name: name.clone(),
+                    ok: true,
+                    result: Some(text.clone()),
+                    tool_id: tool_id(name),
+                    input_hash: compute_input_hash(&Address([0; 20]), &data),
+                    output_hash: keccak256(&output),
+                    notary_step: None,
+                    // Another kind than `compute`: guard's importer takes no output for it.
+                    record: json!({"kind": "inside", "request": v}),
+                };
+                Ok(("compute", text, true, st))
+            }
         }
     }
 
@@ -1710,6 +1771,10 @@ fn check_tool_call(tools: &[LoopTool], tc: &ToolCall) -> Result<()> {
         }
         LoopTool::Zk { .. } => {
             sma_v1_inputs(&tc.args)?;
+        }
+        LoopTool::Inside { .. } => {
+            let n = tool_words(&tc.args)?.len();
+            ensure!(n == 2, "tool {} takes 2 arguments", tc.name);
         }
     }
     Ok(())
@@ -2078,6 +2143,27 @@ mod tests {
         ] {
             let t: Vec<super::super::aid::AidTool> = serde_json::from_value(bad).unwrap();
             assert!(loop_tools(&t).is_err());
+        }
+    }
+
+    /// The values of guard's `zk/session/src/inside.rs`.
+    #[test]
+    fn pct_change_is_guards() {
+        let change = |from: &str, to: &str| {
+            let output = pct_change(&parse_fixed(from).unwrap(), &parse_fixed(to).unwrap());
+            render_words(&output, ResultFormat::Int)
+        };
+        let largest = "9".repeat(60);
+        for (from, to, want) in [
+            ("2390.5", "2610", "918"),
+            ("3", "2", "-3333"),
+            ("-3", "-2", "3333"),
+            ("-100", "100", "20000"),
+            ("7", "7", "0"),
+            ("0", "5", "0"),
+            (&largest, &format!("-{largest}"), "-20000"),
+        ] {
+            assert_eq!(change(from, to), want, "{from} to {to}");
         }
     }
 }

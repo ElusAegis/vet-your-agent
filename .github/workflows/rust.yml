@@ -25,6 +25,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -38,6 +39,9 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --locked
+
+      - name: Build the AID check for web pages
+        run: cargo build -p guard-aid --target wasm32-unknown-unknown --locked
 
       - name: Build binaries
         run: cargo build --workspace --bins --locked

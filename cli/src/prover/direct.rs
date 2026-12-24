@@ -31,57 +31,47 @@ impl DirectProver {
     pub fn new() -> Self {
         Self {}
     }
+}
 
-    async fn setup_connection(config: &ProveConfig) -> Result<SendRequest<String>> {
-        // Same trust roots as the TLS provers (webpki + TLSN_EXTRA_ROOT_CA).
-        let mut root_store = rustls::RootCertStore::empty();
-        for cert in crate::tlsn::roots::root_store()?.roots {
-            root_store
-                .add(rustls::pki_types::CertificateDer::from(cert.0))
-                .context("adding root certificate")?;
-        }
-
-        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs supports the default TLS versions")
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-
-        let connector = TlsConnector::from(Arc::new(tls_config));
-
-        // Connect to the server
-        let domain = &config.provider.domain;
-        let port = config.provider.port;
-
-        let tcp_stream = TcpStream::connect((domain.as_str(), port))
-            .await
-            .context("Failed to connect to server")?;
-
-        let server_name = ServerName::try_from(domain.clone()).context("Invalid server name")?;
-
-        let tls_stream = connector
-            .connect(server_name, tcp_stream)
-            .await
-            .context("TLS handshake failed")?;
-
-        // Wrap with hyper's TokioIo adapter
-        let io = TokioIo::new(tls_stream);
-
-        // Create HTTP/1.1 connection
-        let (request_sender, connection) = hyper::client::conn::http1::handshake(io)
-            .await
-            .context("HTTP handshake failed")?;
-
-        // Spawn the connection task
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                debug!("HTTP connection error: {}", e);
-            }
-        });
-        Ok(request_sender)
+/// Open an HTTP/1.1 connection over TLS.
+///
+/// Trusts the same roots as the TLS provers (webpki and `TLSN_EXTRA_ROOT_CA`).
+pub(super) async fn connect(host: &str, port: u16) -> Result<SendRequest<String>> {
+    let mut root_store = rustls::RootCertStore::empty();
+    for cert in crate::tlsn::roots::root_store()?.roots {
+        root_store
+            .add(rustls::pki_types::CertificateDer::from(cert.0))
+            .context("adding root certificate")?;
     }
+
+    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("aws-lc-rs supports the default TLS versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+
+    let tcp_stream = TcpStream::connect((host, port))
+        .await
+        .with_context(|| format!("Failed to connect to {host}:{port}"))?;
+
+    let server_name = ServerName::try_from(host.to_owned()).context("Invalid server name")?;
+    let tls_stream = TlsConnector::from(Arc::new(tls_config))
+        .connect(server_name, tcp_stream)
+        .await
+        .context("TLS handshake failed")?;
+
+    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+        .await
+        .context("HTTP handshake failed")?;
+
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            debug!("HTTP connection error: {}", e);
+        }
+    });
+    Ok(sender)
 }
 
 #[async_trait]
@@ -94,7 +84,7 @@ impl Prover for DirectProver {
         let mut budget = ChannelBudget::unlimited();
         debug!("budget: using unlimited (direct/passthrough mode)");
 
-        let mut request_sender = Self::setup_connection(config).await?;
+        let mut request_sender = connect(&config.provider.domain, config.provider.port).await?;
 
         // Interaction loop
         let mut messages = vec![];

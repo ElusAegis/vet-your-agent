@@ -8,7 +8,7 @@ use tracing::info;
 
 const API_DOMAIN_ENV_VAR: &str = "MODEL_API_DOMAIN";
 
-const DEFAULT_API_DOMAIN: &str = "api.red-pill.ai"; // No default domain
+const DEFAULT_API_DOMAIN: &str = "api.red-pill.ai";
 
 /// Loads the Model API domain from the environment or interactively prompts the user.
 /// The domain must not include a protocol (http:// or https://).

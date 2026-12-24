@@ -23,9 +23,9 @@ use super::prompt::build_system_prompt;
 /// Agent input source that provides tool context as "user" messages
 /// and processes LLM responses to execute trades.
 pub struct AgentInputSource {
-    /// Current round number (1-indexed)
+    /// Rounds started so far
     round: usize,
-    /// Maximum rounds to run
+    /// Rounds to run (at least 1)
     max_rounds: usize,
     /// Portfolio state (mutable for trade execution)
     portfolio: PortfolioState,
@@ -35,10 +35,6 @@ pub struct AgentInputSource {
     tool_attestation: ToolAttestationMode,
     /// Optional delay between rounds
     round_delay: Option<Duration>,
-    /// Whether this is the first message (needs system prompt context)
-    first_message: bool,
-    /// Whether we should stop after processing the last response
-    should_stop: bool,
 }
 
 impl AgentInputSource {
@@ -52,13 +48,11 @@ impl AgentInputSource {
     ) -> Self {
         Self {
             round: 0,
-            max_rounds,
+            max_rounds: max_rounds.max(1),
             portfolio,
             tools,
             tool_attestation,
             round_delay,
-            first_message: true,
-            should_stop: false,
         }
     }
 
@@ -133,9 +127,7 @@ impl AgentInputSource {
         // Log portfolio state after trades
         if !decision.trades.is_empty() {
             info!("Portfolio state after trades:");
-            for line in self.portfolio.format_detailed().lines() {
-                info!("{}", line);
-            }
+            self.log_portfolio_state();
         }
 
         Ok(())
@@ -154,46 +146,18 @@ impl InputSource for AgentInputSource {
         &mut self,
         _budget: &ChannelBudget,
         _config: &ProveConfig,
-        past_messages: &[ChatMessage],
+        _past_messages: &[ChatMessage],
     ) -> anyhow::Result<Option<ChatMessage>> {
-        // If we should stop, return None
-        if self.should_stop {
-            info!("Final portfolio state:");
-            self.log_portfolio_state();
+        if self.round >= self.max_rounds {
             return Ok(None);
         }
 
-        // Process the previous assistant response (if any)
-        if let Some(last_msg) = past_messages.last() {
-            // The last message should be from the assistant
-            trace!(
-                response_size = last_msg.content().len(),
-                "LLM response:\n{}",
-                last_msg.content()
-            );
-
-            if let Err(e) = self.process_response(last_msg.content()) {
-                tracing::error!("Failed to process response: {}", e);
-                // Continue anyway - don't stop the loop
-            }
-
-            // Check if we've completed all rounds
-            if self.round >= self.max_rounds {
-                self.should_stop = true;
-                // We need to signal stop, but also allow the final response processing
-                // Return None to end the loop
-                info!("Final portfolio state:");
-                self.log_portfolio_state();
-                return Ok(None);
-            }
-
-            // Apply delay between rounds (if configured)
-            if let Some(delay) = self.round_delay {
-                info!("Waiting {:?} before next round...", delay);
-                // Note: This is blocking in the sync context of InputSource
-                // For proper async support, we'd need to refactor the InputSource trait
-                std::thread::sleep(delay);
-            }
+        // Apply delay between rounds (if configured)
+        if let Some(delay) = self.round_delay.filter(|_| self.round > 0) {
+            info!("Waiting {:?} before next round...", delay);
+            // Note: This is blocking in the sync context of InputSource
+            // For proper async support, we'd need to refactor the InputSource trait
+            std::thread::sleep(delay);
         }
 
         // Increment round counter
@@ -217,8 +181,7 @@ impl InputSource for AgentInputSource {
         let mut context_msg = self.build_context_message(&tool_outputs);
 
         // For the first message, prepend the system prompt context
-        if self.first_message {
-            self.first_message = false;
+        if self.round == 1 {
             // Log initial state
             info!("Initial portfolio state:");
             self.log_portfolio_state();
@@ -235,20 +198,64 @@ impl InputSource for AgentInputSource {
 
         Ok(Some(ChatMessage::user(context_msg)))
     }
+
+    // Here and not in `next_message`, which a prover does not call again after
+    // the last reply.
+    fn on_response(&mut self, reply: &ChatMessage) {
+        trace!(
+            response_size = reply.content().len(),
+            "LLM response:\n{}",
+            reply.content()
+        );
+
+        if let Err(e) = self.process_response(reply.content()) {
+            tracing::error!("Failed to process response: {:#}", e);
+            // Continue anyway - don't stop the loop
+        }
+
+        if self.round >= self.max_rounds {
+            info!("Final portfolio state:");
+            self.log_portfolio_state();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ai_passport::ApiProvider;
 
-    #[test]
-    fn test_agent_input_source_creation() {
-        let portfolio = PortfolioState::sample();
-        let tools: Vec<Arc<dyn Tool>> = vec![];
-        let source = AgentInputSource::new(portfolio, tools, 3, ToolAttestationMode::Direct, None);
+    #[tokio::test(flavor = "multi_thread")]
+    async fn trades_of_every_reply_are_executed_once() {
+        let provider = ApiProvider::builder()
+            .domain("api.example")
+            .api_key("k")
+            .build()
+            .unwrap();
+        let config = ProveConfig::builder()
+            .provider(provider)
+            .model_id("m")
+            .build()
+            .unwrap();
+        let budget = ChannelBudget::unlimited();
+        let mode = ToolAttestationMode::Direct;
+        let mut source = AgentInputSource::new(PortfolioState::sample(), vec![], 2, mode, None);
+        let usdt = |s: &AgentInputSource| s.portfolio.get("USDT").unwrap().amount;
 
-        assert_eq!(source.round, 0);
-        assert_eq!(source.max_rounds, 3);
-        assert!(!source.should_stop);
+        let mut messages = Vec::new();
+        for left in [9000.0, 8000.0] {
+            let next = source.next_message(&budget, &config, &messages);
+            messages.push(next.unwrap().expect("another round"));
+            let reply = ChatMessage::assistant(
+                r#"{"summary": "s", "trades": [{"from": "USDT", "to": "BTC", "amount_usd": 1000, "reason": "r"}]}"#,
+            );
+            source.on_response(&reply);
+            messages.push(reply);
+            assert_eq!(usdt(&source), left);
+        }
+        // Only some provers ask again after the last reply.
+        let next = source.next_message(&budget, &config, &messages).unwrap();
+        assert!(next.is_none());
+        assert_eq!(usdt(&source), 8000.0);
     }
 }
