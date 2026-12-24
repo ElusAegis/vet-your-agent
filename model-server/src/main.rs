@@ -13,7 +13,7 @@
 //! - `MODEL_SERVER_TLS_KEY` (required): Path to TLS private key
 //! - `MODEL_SERVER_GUARD_POLICY` (optional): how `/v1/messages` answers a
 //!   request with a `GUARD-CONTEXT` line: `first-candidate` (default),
-//!   `no-action` or `candidate:<id>`
+//!   `no-action`, `candidate:<id>` or `arbiter` (see the `guard` module)
 //! - `MODEL_SERVER_CHUNKED` (optional): `1` answers completions with
 //!   `transfer-encoding: chunked`, at least 3 chunks per body
 //! - `MODEL_SERVER_THINKING` (optional): `1` starts each `/v1/messages` reply

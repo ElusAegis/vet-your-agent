@@ -11,7 +11,8 @@ use subtle::ConstantTimeEq;
 
 /// Middleware to require API key authentication.
 ///
-/// If `config.api_key` is set, requires `Authorization: Bearer <key>` header.
+/// If `config.api_key` is set, requires an `Authorization: Bearer <key>` or
+/// `x-api-key: <key>` header.
 /// Uses constant-time comparison to prevent timing attacks.
 pub async fn require_api_key(
     State(cfg): State<Arc<Config>>,

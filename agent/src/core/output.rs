@@ -48,16 +48,13 @@ pub struct Trade {
 }
 
 impl TradeDecision {
-    /// Parse a trade decision from an LLM response string.
+    /// Parse and validate a trade decision from an LLM response string.
     pub fn parse(response: &str) -> Result<Self> {
-        // Try to extract JSON from the response
         let json_str = extract_json(response)?;
 
-        // Parse the JSON
         let decision: TradeDecision =
-            serde_json::from_str(&json_str).context("Failed to parse JSON as TradeDecision")?;
+            serde_json::from_str(json_str).context("Failed to parse JSON as TradeDecision")?;
 
-        // Validate the decision
         decision.validate()?;
 
         Ok(decision)
@@ -102,19 +99,19 @@ impl TradeDecision {
 }
 
 /// Extract JSON from a potentially markdown-wrapped response.
-fn extract_json(response: &str) -> Result<String> {
+fn extract_json(response: &str) -> Result<&str> {
     let trimmed = response.trim();
 
     // If it starts with {, assume it's raw JSON
     if trimmed.starts_with('{') {
-        return Ok(trimmed.to_string());
+        return Ok(trimmed);
     }
 
     // Try to find JSON in markdown code blocks
     if let Some(start) = trimmed.find("```json") {
         let after_marker = &trimmed[start + 7..];
         if let Some(end) = after_marker.find("```") {
-            return Ok(after_marker[..end].trim().to_string());
+            return Ok(after_marker[..end].trim());
         }
     }
 
@@ -125,7 +122,7 @@ fn extract_json(response: &str) -> Result<String> {
             let content = &after_marker[..end];
             // Find the start of JSON within the code block
             if let Some(json_start) = content.find('{') {
-                return Ok(content[json_start..].trim().to_string());
+                return Ok(content[json_start..].trim());
             }
         }
     }
@@ -134,7 +131,7 @@ fn extract_json(response: &str) -> Result<String> {
     if let Some(start) = trimmed.find('{') {
         if let Some(end) = trimmed.rfind('}') {
             if end > start {
-                return Ok(trimmed[start..=end].to_string());
+                return Ok(&trimmed[start..=end]);
             }
         }
     }

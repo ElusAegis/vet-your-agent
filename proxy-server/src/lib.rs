@@ -7,7 +7,10 @@
 //! ## Usage
 //!
 //! The proxy accepts HTTPS connections and forwards requests based on the `Host` header.
-//! To get an attestation, send a request to `/__attest`.
+//! To get an attestation, send a request to `/__attest` on the same connection.
+//!
+//! Hosts without a public address are refused. A connection may send and receive
+//! 32 MiB in all, take 10 minutes for one request and be idle for an hour.
 //!
 //! ## Example Flow
 //!

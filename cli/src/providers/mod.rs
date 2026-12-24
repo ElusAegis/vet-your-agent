@@ -21,6 +21,7 @@ pub use message::ChatMessage;
 pub use mistral::Mistral;
 pub use redpill::Redpill;
 use serde_json::{json, Value};
+use std::fmt;
 use strum::IntoStaticStr;
 use tracing::info;
 pub use unknown::Unknown;
@@ -90,9 +91,9 @@ pub trait Provider {
         "/v1/models"
     }
 
-    /// Provider-specific headers for models endpoint (default: Bearer token)
+    /// Provider-specific headers for models endpoint (default: those of the chat endpoint)
     fn models_headers_with_key(&self, api_key: &str) -> Vec<(&'static str, String)> {
-        vec![("Authorization", format!("Bearer {}", api_key))]
+        self.chat_headers_with_key(api_key)
     }
 
     /// Request headers to censor for privacy (default: authorization)
@@ -100,7 +101,7 @@ pub trait Provider {
         &["authorization"]
     }
 
-    /// Response headers to censor for privacy (default: common tracking headers)
+    /// Response headers to censor for privacy
     fn response_censor_headers(&self) -> &'static [&'static str];
 
     /// Expected HTTP overhead for capacity planning.
@@ -114,7 +115,7 @@ pub trait Provider {
     }
 }
 
-#[derive(Debug, Clone, Builder, Delegate)]
+#[derive(Clone, Builder, Delegate)]
 #[delegate(Provider, target = "provider")]
 pub struct ApiProvider {
     /// The domain of the provider hosting the model API
@@ -131,6 +132,17 @@ pub struct ApiProvider {
     /// The API key for authentication with the model API
     #[builder(setter(into))]
     pub(crate) api_key: String,
+}
+
+impl fmt::Debug for ApiProvider {
+    /// Without the API key.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiProvider")
+            .field("domain", &self.domain)
+            .field("port", &self.port)
+            .field("provider", &self.provider)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ApiProvider {
@@ -217,7 +229,7 @@ impl ApiProviderInner {
             );
             info!(target: "plain",
                 "{}",
-                style("  If this fails, specify --model-chat-route and --model-list-route manually.").dim()
+                style("  If this fails, name the API with --model-provider.").dim()
             );
             Unknown.into()
         }

@@ -1,7 +1,4 @@
-//! Shared interaction logic for TLS-based provers.
-//!
-//! This module contains the core request/response handling that is shared
-//! between [`TlsSingleShotProver`] and [`TlsPerMessageProver`].
+//! The request/response round that all provers share.
 
 use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
@@ -41,20 +38,17 @@ pub async fn single_interaction_round(
     budget: &mut ChannelBudget,
     commitment: Option<&[u8; 32]>,
 ) -> Result<bool> {
-    // 1) Read user input (with budget info displayed)
     let Some(user_message) =
         get_new_user_message(budget, config, messages).context("failed to read user input")?
     else {
         return Ok(true);
     };
 
-    // 2) Add user message to history
     messages.push(user_message);
     let user_messages_len: usize = serde_json::to_string(&messages)
         .expect("Failed to serialize messages to calculate their size")
         .len();
 
-    // 4) Build request with budget-aware max_tokens
     let (request, request_total_len) =
         generate_request_with_limit(messages, config, close_connection, budget, commitment)
             .context("Error generating request")?;
@@ -62,7 +56,6 @@ pub async fn single_interaction_round(
     trace!("Request: {:?}", request);
     trace!("Sending request to Model's API...");
 
-    // 6) Send request and get response (with optional timeout)
     let response_future = with_spinner_future(
         "processing...",
         get_response_with_sizes(request_sender, request, config, commitment.is_some()),
@@ -73,11 +66,10 @@ pub async fn single_interaction_round(
         .expect("Failed to serialize assistant message to calculate its size")
         .len();
 
-    // 8) Record sent and received bytes with content size (updates overhead tracking)
+    // This also updates the overhead estimates.
     budget.record_sent(request_total_len, user_messages_len);
     budget.record_recv(response_total_len, assistant_message_len);
 
-    // 10) Add assistant message to history
     notify_response(&received_assistant_message);
     messages.push(received_assistant_message);
 
@@ -303,6 +295,14 @@ fn request_head(config: &ProveConfig, close_connection: bool) -> request::Builde
     for (name, value) in config.provider.chat_headers() {
         builder = builder.header(name, value);
     }
+    // Keep the API key out of the logs, which show requests with `Debug`.
+    if let Some(headers) = builder.headers_mut() {
+        for name in config.provider.request_censor_headers() {
+            if let Some(value) = headers.get_mut(*name) {
+                value.set_sensitive(true);
+            }
+        }
+    }
 
     builder
 }
@@ -392,6 +392,29 @@ mod tests {
             buf.extend_from_slice(&chunk[..n]);
         }
         buf.len()
+    }
+
+    #[test]
+    fn debug_output_hides_the_api_key() {
+        for kind in ["anthropic", "openai", "redpill"] {
+            let provider = ApiProvider::builder()
+                .kind(kind)
+                .unwrap()
+                .domain("api.example")
+                .api_key("sk-test")
+                .build()
+                .unwrap();
+            assert!(!format!("{provider:?}").contains("sk-test"));
+
+            let mut config = native_config();
+            config.provider = provider;
+            config.native = None;
+            let messages = [ChatMessage::user("hi")];
+            let request = build_request(&messages, &config, true, None, None).unwrap();
+            let shown = format!("{request:?}");
+            assert!(shown.contains("Sensitive"), "{shown}");
+            assert!(!shown.contains("sk-test"), "{shown}");
+        }
     }
 
     #[tokio::test]

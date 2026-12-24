@@ -132,6 +132,9 @@ impl PortfolioState {
 
         // Get the 'to' position (or create it)
         let to_price = self.get(to).map(|p| p.price_usd).unwrap_or(1.0);
+        if to_price <= 0.0 {
+            anyhow::bail!("Asset '{}' has no price", to);
+        }
 
         // Reduce 'from' position
         if let Some(pos) = self.get_mut(from) {
@@ -288,6 +291,22 @@ mod tests {
 
         let result = portfolio.execute_swap("USDT", "BTC", 1000.0);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn an_asset_without_a_price_is_not_bought() {
+        let position = |symbol: &str, amount, price_usd| Position {
+            symbol: symbol.to_string(),
+            amount,
+            price_usd,
+        };
+        let mut portfolio = PortfolioState::from_positions(vec![
+            position("USDT", 100.0, 1.0),
+            position("X", 0.0, 0.0),
+        ]);
+        assert!(portfolio.execute_swap("USDT", "X", 50.0).is_err());
+        assert_eq!(portfolio.get("USDT").unwrap().amount, 100.0);
+        assert_eq!(portfolio.get("X").unwrap().amount, 0.0);
     }
 
     #[test]

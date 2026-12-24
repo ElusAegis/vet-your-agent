@@ -1,44 +1,43 @@
 [package]
 name = "proxy-server"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
 description = "Attestation proxy server for AI Passport"
 
 [dependencies]
 # Async runtime
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync"] }
+tokio = { workspace = true, features = ["net", "sync", "time"] }
 
 # HTTP
-hyper = { version = "1", features = ["server", "client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http-body-util = "0.1"
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
 
 # TLS
-tokio-rustls = "0.26"
-rustls = "0.23"
-rustls-pemfile = "2"
-webpki-roots = "0.26"
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+webpki-roots = { workspace = true }
 
 # Serialization
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 # Signing
-k256 = { version = "0.13", features = ["ecdsa", "pem"] }
-hex = "0.4"
+k256 = { workspace = true, features = ["ecdsa", "pem"] }
+hex = { workspace = true }
 
 # Time
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+chrono = { workspace = true, features = ["clock"] }
 
 # Error handling
-anyhow = "1"
+anyhow = { workspace = true }
 
 # Logging
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 # CLI
-clap = { version = "4", features = ["derive", "env"] }
+clap = { workspace = true }
 
 # Environment
-dotenvy = "0.15"
+dotenvy = { workspace = true }
