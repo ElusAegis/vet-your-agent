@@ -16,7 +16,7 @@
 #   REPEAT=1 LEAD=3 (connect_lead_secs) BENCH=1 (only the first slots)
 #   RANDOM_FROM=beacon (told by the session log), blockhash or drand: run.commit.random of the AID
 #   STOCK_NOTARY_BIN: default stock-notary/target/release/stock-notary (cd stock-notary && cargo build --release)
-#   KEEP_E2E=1 keeps the work directory; needs python3, jq, openssl, curl and Foundry (anvil, cast, forge)
+#   KEEP_E2E=1 keeps the work directory; needs jq, openssl, curl and Foundry (anvil, cast, forge)
 set -euo pipefail
 
 BIN_DIR="$(cd "${1:-target/release}" && pwd)"
@@ -32,7 +32,7 @@ LEAD="${LEAD:-3}"
 REPEAT="${REPEAT:-1}"
 RANDOM_FROM="${RANDOM_FROM:-beacon}"
 case "$RANDOM_FROM" in beacon) SOURCE=1 ;; blockhash) SOURCE=2 ;; drand) SOURCE=3 ;; *) echo "RANDOM_FROM?"; exit 1 ;; esac
-for t in python3 jq openssl curl anvil cast forge; do command -v "$t" > /dev/null || { echo "needs $t"; exit 1; }; done
+for t in jq openssl curl anvil cast forge; do command -v "$t" > /dev/null || { echo "needs $t"; exit 1; }; done
 [ -x "$STOCK_NOTARY_BIN" ] || { echo "no $STOCK_NOTARY_BIN: cd stock-notary && cargo build --release"; exit 1; }
 PIDS=()
 cleanup() {
@@ -226,20 +226,18 @@ check_slot() { # VOID LOOP: bundle, manifest, presentations and commitments of S
   done
   [ ! -e "$d/commitment-$s.json" ] || die "$d: more than $s steps"
 }
-report() { # the commitments of all slots
-  python3 - "$LEAD" <<'PY'
-import glob, json, statistics, sys
-
-rows = [json.load(open(f)) for f in sorted(glob.glob("out/slot-*/commitment-*[0-9].json")) if ".try-" not in f]
-keys = ["mpcSetup", "handshake", "connectToCommitment", "connectToRandom", "connectToRequest", "idle"]
-print("    slotTime    step " + " ".join(f"{k:>20}" for k in keys) + "  misses     gas")
-for r in rows:
-    print(f"    {r['slotTime']} {r['step']:>5} " + " ".join(f"{r['timings'][k]:>20}" for k in keys), f"{r['misses']:>7} {r['gasUsed']:>7}")
-for name, f in [("median", statistics.median), ("max", max)]:
-    print(f"    {name:>16} " + " ".join(f"{f([r['timings'][k] for r in rows]):>20.0f}" for k in keys))
-misses = sum(r["misses"] for r in rows)
-print(f"    connect_lead_secs {sys.argv[1]}: {len(rows)} commitments, {misses} misses in {len(rows) + misses} tries (times in ms)")
-PY
+report() { # the commitments of all slots, times in ms
+  find out/slot-* -name 'commitment-*.json' ! -name '*.try-*' | sort | xargs jq -rs --arg lead "$LEAD" '
+    ["mpcSetup", "handshake", "connectToCommitment", "connectToRandom", "connectToRequest", "idle"] as $keys
+    | def median: sort | (.[(length - 1) / 2 | floor] + .[length / 2 | floor]) / 2 | round;
+    def right($n): tostring | (" " * ($n - length)) + .;
+    def times(f): . as $rows | $keys | map(. as $k | $rows | map(.timings[$k]) | f | right(20)) | join(" ");
+    (map(.misses) | add) as $misses
+    | "        slotTime step \($keys | map(right(20)) | join(" "))  misses     gas",
+      (.[] | "    \(.slotTime | right(12)) \(.step | right(4)) \([.] | times(.[0])) \(.misses | right(7)) \(.gasUsed | right(7))"),
+      "    \("median" | right(17)) \(times(median))",
+      "    \("max" | right(17)) \(times(max))",
+      "    connect_lead_secs \($lead): \(length) commitments, \($misses) misses in \(length + $misses) tries"'
 }
 phase() { # how long after the start of its slot the next block is there
   local n; n=$(cast block-number --rpc-url "$RPC")
