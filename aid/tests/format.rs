@@ -86,9 +86,10 @@ fn every_member_is_needed() {
         for path in all {
             let mut aid = value(example);
             take(&mut aid, &path);
-            // A hint to the model may be missing.
+            // A hint to the model may be missing, and a number without a unit goes into the call as it is.
             let hint = path.contains("/properties/") && path.ends_with("/description");
-            assert_eq!(parse(&aid).is_ok(), hint, "{path}");
+            let optional = hint || path.ends_with("/unit");
+            assert_eq!(parse(&aid).is_ok(), optional, "{path}");
         }
     }
 }
@@ -388,16 +389,7 @@ fn a_number_of_the_model_goes_into_the_call() {
 /// The DAO agent that answers with numbers alone: one call, without words.
 #[test]
 fn an_answer_may_be_numbers_alone() {
-    let mut aid = value(examples::DAO);
-    let tool = &mut aid["tools"][2];
-    let mut call = tool["choices"]["yes"].clone();
-    call["args"] = json!(["<option>"]);
-    tool.as_object_mut().unwrap().remove("choices");
-    tool["call"] = call;
-    tool["numbers"] = json!({"option": {"from": 0, "to": 16}});
-    tool["definition"]["input_schema"]["properties"] = json!({"option": {"type": "integer"}});
-    tool["definition"]["input_schema"]["required"] = json!(["option"]);
-    let aid = parse(&aid).unwrap().document;
+    let aid = Aid::parse(examples::DAO).unwrap().document;
     assert_eq!(aid.finish().choice(), None);
     assert_eq!(aid.finish().actions()[0].0, "");
     assert_eq!(aid.finish().actions().len(), 1);

@@ -236,13 +236,13 @@ mod tests {
         for (text, hash, plan) in [
             (
                 TRADING,
-                "0x6a7f1a56d487b9655324d7c4c18b93182c18f628b84374b036785912871aeea4",
-                "0x506cae882c71a4a77100afcb412c3b89d43b3aecbb13e4c48177fb481daccbe8",
+                "0x6698a4d6ac265b57a17ca406c1013470489d2c401e41c49329213e09d29d6be0",
+                "0x7020a3d57e7f23093236c03d36eb2592d168703c1dac2efc140319ffdea3b5dc",
             ),
             (
                 DAO,
-                "0x9ca00f6faa39c7e0fd973a4103729e9de50159d7cb9c7bf0b13f4fcf5d449fb3",
-                "0x6b1d14f96d33f34be685dfa9931ac4138c3031a34d94e24b77ad06d58410c038",
+                "0x387fc0ff7336706541eb5396c6d572651ae2520ad098241264a82533699abdc0",
+                "0xefad00800e39e636715d142395fbfb8a17618b201bf3d3698a258f80c341de4a",
             ),
         ] {
             let mut aid = Aid::parse(text).unwrap();
@@ -260,7 +260,18 @@ mod tests {
         let table = &session.tools;
         assert_eq!(table.fetch.as_deref(), Some("read_page"));
         assert_eq!(table.local[0].args, ["before", "after"]);
-        assert_eq!(table.readings[0].values, ["slot", "block", "time"]);
+        assert_eq!(
+            table.readings[0].values,
+            [
+                "slot",
+                "usdc",
+                "weth",
+                "most_per_swap",
+                "left_today",
+                "block",
+                "time"
+            ]
+        );
         assert_eq!(table.end.note.as_deref(), Some("note"));
         let buy = table.end.choices.iter().find(|c| c.word == "buy").unwrap();
         let buy = buy.intent.as_ref().unwrap();
@@ -315,23 +326,17 @@ mod tests {
         assert!(e.to_string().contains("not built"), "{e}");
     }
 
-    /// One call for every answer, with a number of the model in it.
+    /// One call for every answer, with the numbers of the model in it.
     #[test]
     fn a_number_of_the_model_gets_a_word_of_the_call() {
-        let mut aid: Value = serde_json::from_str(DAO).unwrap();
-        let tool = &mut aid["tools"][2];
-        let mut call = tool["choices"]["yes"].clone();
-        call["args"] = json!(["<share>"]);
-        tool.as_object_mut().unwrap().remove("choices");
-        tool["call"] = call;
-        tool["numbers"] = json!({"share": {"from": 1, "to": 100}});
-        let schema = &mut tool["definition"]["input_schema"];
-        schema["properties"] = json!({"share": {"type": "integer", "description": "In per cent."}});
-        schema["required"] = json!(["share"]);
-        let table = Aid::parse(&aid.to_string()).unwrap().doc.session;
-        let end = table.unwrap().tools.end;
-        assert_eq!(end.choices[0].holes, [(4, 0)]);
-        assert_eq!((end.numbers[0].max, end.numbers[0].unit), (100, 1));
+        let end = |text| Aid::parse(text).unwrap().doc.session.unwrap().tools.end;
+        let dao = end(DAO);
+        // Its numbers stand in the order of their names: the confidence, then the option.
+        assert_eq!(dao.choices[0].holes, [(4, 1), (4 + 32, 0)]);
+        assert_eq!((dao.numbers[1].max, dao.numbers[1].unit), (16, 1));
+        let trading = end(TRADING);
+        assert_eq!(trading.choices[0].holes, [(4 + 64, 0)]);
+        assert_eq!(trading.numbers[0].unit, 1_000_000);
     }
 
     #[test]

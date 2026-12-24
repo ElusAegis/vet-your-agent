@@ -25,6 +25,12 @@ const KEYS: &[&str] = &[
 
 /// The change since BASE, in basis points, from which the trader buys.
 const BUY_FROM_BPS: i64 = 300;
+/// The smallest swap, in whole USDC.
+const SMALLEST_USDC: u64 = 10;
+
+/// The options of the demo's proposals, as the DAO's contract writes them. Option 0 is that the
+/// evidence does not settle it.
+const YES_NO: &str = "1 = yes; 2 = no";
 
 const QUESTION: Answers = Answers {
     yes: "yes",
@@ -141,8 +147,17 @@ fn trade(system: &str, talk: &Talk) -> Result<Call, String> {
         return Err("native request: the prompt names no price and market page".into());
     };
     let old = talk.text("memory")?;
+    // The rule leaves the amount to the model; the stand-in takes 1,000 USDC, or what the wallet allows.
+    let limits = ["wallet.usdc", "wallet.most_per_swap", "wallet.left_today"];
+    let whole = |name: &str| talk.value(name)?.split('.').next()?.parse::<u64>().ok();
+    let most = limits
+        .iter()
+        .map(|name| whole(name).ok_or_else(|| format!("native request: no amount {name}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let amount = most.into_iter().fold(1000, u64::min);
     let end = |why: &str, action: &str, note: &str| {
-        let input = json!({"action": action, "note": note});
+        let amount = if action == "buy" { amount } else { 0 };
+        let input = json!({"action": action, "amount": amount, "note": note});
         Ok((format!("{why}."), "decide", input))
     };
     let price = match &talk.results[..] {
@@ -162,25 +177,38 @@ fn trade(system: &str, talk: &Talk) -> Result<Call, String> {
             json!({"before": base, "after": price}),
         )),
         Some(change) => match change.as_deref().and_then(|c| c.parse::<i64>().ok()) {
-            Some(bps) if bps >= BUY_FROM_BPS => end("Up by 3 % or more", "buy", &now),
-            _ => end("Up by less than 3 %", "hold", &old),
+            Some(bps) if bps >= BUY_FROM_BPS && amount >= SMALLEST_USDC => {
+                end("Up by 3 % or more", "buy", &now)
+            }
+            _ => end("No buy", "hold", &old),
         },
     }
 }
 
 /// The DAO's reviewer: both sources, then the answer.
 fn review(talk: &Talk) -> Result<Call, String> {
-    let question = talk.text("proposal.question")?;
+    let question = talk.text("proposal.text")?;
+    let options = talk.text("proposal.options")?;
+    if options != YES_NO && talk.value("proposal.number") != Some("0") {
+        return Err(format!(
+            "native request: the stand-in cannot choose from {options:?}"
+        ));
+    }
     let sources = [
         talk.text("proposal.first_source")?,
         talk.text("proposal.second_source")?,
     ];
     let answer = |verdict: &str, why: &str| {
-        let input = json!({"verdict": verdict});
+        let option = match verdict {
+            "yes" => 1,
+            "no" => 2,
+            _ => 0,
+        };
+        let input = json!({"option": option, "confidence": 90});
         (format!("Stand-in: {why}."), "answer", input)
     };
-    if talk.value("proposal.question_number") == Some("0") {
-        return Ok(answer("unclear", "there is no question"));
+    if talk.value("proposal.number") == Some("0") {
+        return Ok(answer("unclear", "there is no proposal"));
     }
     let sources = [&sources[0][..], &sources[1][..]];
     Ok(match judge(&question, sources, &talk.results, &QUESTION) {
@@ -219,11 +247,12 @@ mod tests {
     #[test]
     fn the_trader_follows_its_rule() {
         let system = "Rules.\n- ETH price: https://p/eth (pointer /ethereum/usd)\n- prediction market: https://m/x (pointer /0/outcomePrices)\n";
+        let wallet = "wallet.usdc: 9000.000000\nwallet.most_per_swap: 5000.000000\nwallet.left_today: 700.500000";
         let run = |memory: &str, r: &[Result<&str, ()>]| {
             ask(
                 "decide",
                 system,
-                &format!("memory: \"{memory}\"\nclock.slot: 1"),
+                &format!("memory: \"{memory}\"\n{wallet}"),
                 r,
             )
         };
@@ -233,7 +262,10 @@ mod tests {
         );
         let read = [Ok("2500"), Ok("\"[1]\"")];
         assert_eq!(run("", &read[..1])[1]["url"], "https://m/x");
-        let decided = |action, note| json!(["decide", {"action": action, "note": note}]);
+        let decided = |action, note| {
+            let amount = if action == "buy" { 700 } else { 0 };
+            json!(["decide", {"action": action, "amount": amount, "note": note}])
+        };
         assert_eq!(run("", &read), decided("hold", "BASE=2500"));
         assert_eq!(
             run("BASE=2400", &read),
@@ -249,24 +281,24 @@ mod tests {
 
     #[test]
     fn the_reviewer_answers_yes_no_or_unclear() {
-        let proposal = "proposal.question_number: 4\nproposal.question: \"Was x 2.1.0 published on or before 2027-01-10 (/version/created_at), and does y serve 2.1.0 (/version)?\"\nproposal.first_source: \"https://x/1\"\nproposal.second_source: \"https://y/1\"";
+        let proposal = "proposal.number: 4\nproposal.options: \"1 = yes; 2 = no\"\nproposal.text: \"Was x 2.1.0 published on or before 2027-01-10 (/version/created_at), and does y serve 2.1.0 (/version)?\"\nproposal.first_source: \"https://x/1\"\nproposal.second_source: \"https://y/1\"";
         let run = |r: &[Result<&str, ()>]| ask("answer", "S", proposal, r);
         assert_eq!(
             run(&[]),
             json!(["read_page", {"url": "https://x/1", "pointer": "/version/created_at"}])
         );
         let version = Ok("\"2.1.0\"");
-        let verdict = |a| run(&[a, version])[1]["verdict"].clone();
-        assert_eq!(verdict(Ok("\"2027-01-10T14:00:00Z\"")), "yes");
-        assert_eq!(verdict(Ok("\"2027-01-11T14:00:00Z\"")), "no");
-        assert_eq!(verdict(Err(())), "unclear");
+        let verdict = |a| run(&[a, version])[1]["option"].clone();
+        assert_eq!(verdict(Ok("\"2027-01-10T14:00:00Z\"")), 1);
+        assert_eq!(verdict(Ok("\"2027-01-11T14:00:00Z\"")), 2);
+        assert_eq!(verdict(Err(())), 0);
         let none = ask(
             "answer",
             "S",
             &proposal.replace("number: 4", "number: 0"),
             &[],
         );
-        assert_eq!(none[1]["verdict"], "unclear");
+        assert_eq!(none[1]["option"], 0);
 
         // A third pointer: one more read of the first source, then the answer.
         let proposal = proposal.replace("(/version)?", "(/version), and what is (/version/num)?");
@@ -276,6 +308,6 @@ mod tests {
             run(&[late, version]),
             json!(["read_page", {"url": "https://x/1", "pointer": "/version/num"}])
         );
-        assert_eq!(run(&[late, version, version])[1]["verdict"], "no");
+        assert_eq!(run(&[late, version, version])[1]["option"], 2);
     }
 }
