@@ -38,6 +38,9 @@ pub const VALUE_LEN: usize = 91;
 const COMMIT_TAG: &[u8; 16] = b"GUARD-COMMIT-v1\0";
 const VALUE_TAG: &[u8; 16] = b"GUARD-VALUE-v1\0\0";
 
+/// How much of the hash a commitment keeps. The contract stores it with its times in one entry.
+const COMMITMENT_LEN: usize = 22;
+
 /// An uncompressed secp256r1 point, `0x04 || x || y`.
 pub type ServerKey = [u8; 65];
 
@@ -74,17 +77,19 @@ pub struct Opening {
 }
 
 impl Opening {
-    /// `c`, which goes on chain.
+    /// `c`, which goes on chain: 22 bytes of the hash, then zeros.
     pub fn commitment(&self) -> [u8; 32] {
         let h = &self.handshake;
-        Sha256::new()
+        let mut c: [u8; 32] = Sha256::new()
             .chain_update(COMMIT_TAG)
             .chain_update(self.salt)
             .chain_update(h.client_random)
             .chain_update(h.server_random)
             .chain_update(h.server_key)
             .finalize()
-            .into()
+            .into();
+        c[COMMITMENT_LEN..].fill(0);
+        c
     }
 
     /// `V`, which the request carries.
@@ -291,11 +296,11 @@ mod tests {
         let o = opening();
         assert_eq!(
             hex0x(&o.commitment()),
-            "0xbc99a4e5affec238e685dc1a4334827b6e36e70bcd8f1bf1a379095ce788f04b"
+            "0xbc99a4e5affec238e685dc1a4334827b6e36e70bcd8f00000000000000000000"
         );
         assert_eq!(
             hex0x(&o.value(&[0x55; 32])),
-            "0x8303e883b6b20ab27cc3616a946e89a67858d66c242c34b636dde715b62508fa"
+            "0x47ea4e244b306d95ffdc701ef66802d95ae969c6fa16bed6e03c1ab27e99d456"
         );
     }
 

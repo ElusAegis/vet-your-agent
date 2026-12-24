@@ -85,6 +85,7 @@ contract SessionLogStub {
     error NoDuty();
     error WrongSlot();
     error AlreadyCommitted();
+    error LongCommitment();
     error RandomUnavailable();
 
     PoolStub internal immutable pool;
@@ -93,9 +94,9 @@ contract SessionLogStub {
     Random internal immutable source;
 
     struct Commitment {
-        bytes32 c;
-        uint64 time;
-        uint64 at;
+        bytes22 c;
+        uint40 time;
+        uint32 at;
         Random random;
     }
 
@@ -108,13 +109,14 @@ contract SessionLogStub {
     function commit(address account, uint32 step, bytes32 c, uint64 slotTime) external {
         if (block.timestamp != slotTime) revert WrongSlot();
         if (msg.sender != pool.operatorOf(account)) revert NotOperator();
+        if (c != bytes22(c)) revert LongCommitment();
         uint256 question = pool.dutyOf(account).id;
         if (question == 0) revert NoDuty();
         if (commitments[account][question][step].c != 0) revert AlreadyCommitted();
         // The first round published at or after slotTime + 6.
         uint64 round = (slotTime + 6 - genesis + period - 1) / period + 1;
         uint64 at = source == Random.Drand ? round : uint64(block.number);
-        commitments[account][question][step] = Commitment(c, slotTime, at, source);
+        commitments[account][question][step] = Commitment(bytes22(c), uint40(slotTime), uint32(at), source);
         emit Committed(account, question, step, c, source, at);
     }
 
