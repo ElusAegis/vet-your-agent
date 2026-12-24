@@ -311,15 +311,22 @@ impl EndTool {
 
 /// The error result for a result longer than the bound once escaped (as the proof).
 pub const TOO_LONG: &str = "result too large once escaped";
+/// The error result for one that the earlier results of the run leave no room for.
+pub const NO_ROOM: &str = "no room left for this result";
 
 /// The user message after a call: its result under the call's id, then [`NEXT_TEXT`]. A result
 /// longer than `max_result` (the AID's maxResultBytes) once escaped is answered with [`TOO_LONG`]
-/// as an error, as in the proof.
-pub fn results(id: &str, ok: bool, text: &str, max_result: usize) -> Value {
+/// as an error, and one longer than `room`, what the run has left for all results, with
+/// [`NO_ROOM`], as in the proof. Any other takes its length from `room`.
+pub fn results(id: &str, ok: bool, text: &str, max_result: usize, room: &mut usize) -> Value {
     let escaped = serde_json::to_string(text).map_or(usize::MAX, |s| s.len() - 2);
-    let (ok, text) = match escaped <= max_result {
-        true => (ok, text),
-        false => (false, TOO_LONG),
+    let (ok, text) = if escaped > max_result {
+        (false, TOO_LONG)
+    } else if escaped > *room {
+        (false, NO_ROOM)
+    } else {
+        *room -= escaped;
+        (ok, text)
     };
     let mut result = json!({"content": text, "tool_use_id": id, "type": "tool_result"});
     if !ok {
@@ -502,25 +509,42 @@ mod tests {
 
     #[test]
     fn results_count_escaped_bytes() {
+        let bounded = |id, ok, text, max| results(id, ok, text, max, &mut { usize::MAX });
         assert_eq!(
-            results("t", true, "2500.12", 1024).to_string(),
+            bounded("t", true, "2500.12", 1024).to_string(),
             r#"[{"content":"2500.12","tool_use_id":"t","type":"tool_result"},{"text":"continue","type":"text"}]"#
         );
         let long = "<p>\"post\"</p>\n".repeat(800);
         assert_eq!(
-            results("t", true, &long, 16384)[0]["content"],
+            bounded("t", true, &long, 16384)[0]["content"],
             long.as_str()
         );
-        assert!(results("t", true, &long, 16384)[0]
+        assert!(bounded("t", true, &long, 16384)[0]
             .get("is_error")
             .is_none());
         // escaped bytes count: 100 quotes are 200 bytes
         let quotes = "\"".repeat(100);
         assert_eq!(
-            results("t", true, &quotes, 200)[0]["content"],
+            bounded("t", true, &quotes, 200)[0]["content"],
             quotes.as_str()
         );
-        assert_eq!(results("t", true, &quotes, 199)[0]["content"], TOO_LONG);
-        assert_eq!(results("t", true, &quotes, 199)[0]["is_error"], true);
+        assert_eq!(bounded("t", true, &quotes, 199)[0]["content"], TOO_LONG);
+        assert_eq!(bounded("t", true, &quotes, 199)[0]["is_error"], true);
+    }
+    /// guard has the same test for the proof (zk/turns), so both build the same request.
+    #[test]
+    fn results_share_one_room() {
+        let mut room = 10;
+        let mut next = |ok, text| {
+            let sent = results("t", ok, text, 8, &mut room);
+            let error = sent[0].get("is_error").is_some();
+            (sent[0]["content"].as_str().unwrap().to_owned(), error, room)
+        };
+        // An error result takes room too, a fixed error does not.
+        assert_eq!(next(false, "HTTP"), ("HTTP".into(), true, 6));
+        assert_eq!(next(true, "123456789"), (TOO_LONG.into(), true, 6));
+        assert_eq!(next(true, "\"\"\"\""), (NO_ROOM.into(), true, 6));
+        assert_eq!(next(true, "123456"), ("123456".into(), false, 0));
+        assert_eq!(next(true, "1"), (NO_ROOM.into(), true, 0));
     }
 }

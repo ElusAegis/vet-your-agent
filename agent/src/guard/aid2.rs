@@ -178,6 +178,7 @@ struct FetchLimits {
     request_bytes: u32,
     page_bytes: u32,
     result_bytes: u32,
+    all_results_bytes: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -367,6 +368,10 @@ impl Parts {
             !limits.sites.iter().any(|site| site == "*"),
             "limits.sites must name the hosts"
         );
+        ensure!(
+            (1..=limits.all_results_bytes).contains(&limits.result_bytes),
+            "limits.resultBytes is not 1 to limits.allResultsBytes"
+        );
         let urls = match &*limits.links_from {
             "any" => "any",
             from if from == run.start_from => "trace",
@@ -376,6 +381,7 @@ impl Parts {
             "allow": limits.sites, "urls": urls, "disclose": "full", "extract": ["json"],
             "maxFetchesPerSlot": limits.calls, "maxRequestBytes": limits.request_bytes,
             "maxResponseBytes": limits.page_bytes, "maxResultBytes": limits.result_bytes,
+            "allResultsBytes": limits.all_results_bytes,
         }));
         self.table.user_agent = tool.user_agent.context("userAgent")?;
         self.table.fetch = Some(tool.name);
@@ -581,12 +587,12 @@ mod tests {
         for (text, hash, plan) in [
             (
                 TRADING,
-                "0x31e0535e56371337ffcf5a3303d120169bf4066a2758115105610ac516593cab",
+                "0x797544d02bcd958fc649321415ffecd60b6d85d075f71ebc7c12c25fd9abf658",
                 "0x506cae882c71a4a77100afcb412c3b89d43b3aecbb13e4c48177fb481daccbe8",
             ),
             (
                 DAO,
-                "0x20497d8a45bc9002436d004562ad63b316ad446b8ce33c824e52e197ddbc4681",
+                "0x6ddc536e3fc37f72e00b0e19e10197af85d8bdc61cfa96d1104a878ac9cc6a7e",
                 "0x87077bae52bf8d08dfe8da8b4849b9938bce8e36e0dedeca3442b9eb012943b7",
             ),
         ] {

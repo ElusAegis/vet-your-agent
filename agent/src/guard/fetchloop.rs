@@ -85,6 +85,9 @@ fn d_extract() -> Vec<String> {
 fn d_result() -> u32 {
     2048
 }
+fn d_all_results() -> u32 {
+    u32::MAX
+}
 
 /// `fetch.disclose`: with `full` the presentation shows the whole response, and a response that is cut short, badly
 /// framed or not final (anything but 200, 404 and 410) gives no result at all: the slot is void. Otherwise a host
@@ -161,6 +164,10 @@ pub struct AidFetch {
     /// Longest result text a GUARD-RESULT may carry (else status=error).
     #[serde(default = "d_result")]
     pub max_result_bytes: u32,
+    /// Most bytes that all results of a native slot add to its requests, once escaped. Only
+    /// guard-aid/2 has it.
+    #[serde(default = "d_all_results")]
+    pub all_results_bytes: u32,
 }
 
 fn valid_host(h: &str) -> bool {
@@ -186,11 +193,13 @@ impl AidFetch {
     /// each model step after the first follows one call, which adds its echo (at most
     /// [`super::native::MAX_ECHO`]), framing and result (at most `maxResultBytes` once escaped).
     /// A fetch that goes out takes two notarised steps, a refused one or a local tool one; only
-    /// fetches that go out and local tools return values, the rest short errors.
+    /// fetches that go out and local tools return values, the rest short errors. All results
+    /// together add at most `allResultsBytes`: the framing has room for the fixed errors that stand
+    /// for a result over a bound.
     pub fn worst_request(&self, first: usize, local_tools: bool) -> usize {
         let echo = super::native::MAX_ECHO + CALL_FRAMING;
-        let big = echo + (self.max_result_bytes as usize).max(SHORT_RESULT);
-        let small = echo + SHORT_RESULT;
+        let value = (self.max_result_bytes as usize).max(SHORT_RESULT);
+        let all = self.all_results_bytes as usize;
         (0..=self.max_fetches_per_slot)
             .filter_map(|fetched| {
                 // Model steps after the first: the steps left once the first and the fetches have theirs.
@@ -198,7 +207,8 @@ impl AidFetch {
                 let fetched = fetched as usize;
                 (calls >= fetched).then(|| {
                     let values = if local_tools { calls } else { fetched };
-                    first + values * big + (calls - values) * small
+                    let results = values * value + (calls - values) * SHORT_RESULT;
+                    first + calls * echo + results.min(all)
                 })
             })
             .max()
@@ -1122,6 +1132,8 @@ impl Run<'_> {
         let mut prev_att = x.summary0.attestation_hash;
         let mut notarised = 1u32;
         let mut fetches = 0u32;
+        // What is left for all results of the slot.
+        let mut room = policy.all_results_bytes as usize;
         // Native tool calls: messages are content blocks, and each reply with a call is repeated
         // as its raw content array (`echo`).
         let mut echo = x.native0.as_ref().and_then(|r| r.echo.clone());
@@ -1296,6 +1308,7 @@ impl Run<'_> {
                         ok,
                         &result_text,
                         policy.max_result_bytes as usize,
+                        &mut room,
                     );
                     (blocks.to_string(), ChatMessage::user_blocks(blocks))
                 }
@@ -1694,6 +1707,18 @@ mod tests {
             dao(3, 7).worst_request(6000, true),
             6000 + 6 * (call + 12288)
         );
+        // Longer values, but no more in total. The longest request then has two full values and
+        // two refused calls, and still fits.
+        let capped = AidFetch {
+            max_result_bytes: 16384,
+            all_results_bytes: 36864,
+            ..dao(3, 7)
+        };
+        assert_eq!(
+            capped.worst_request(6000, false),
+            6000 + 4 * call + 2 * 16384 + 2 * SHORT_RESULT
+        );
+        assert!(capped.worst_request(6000, false) <= 64 * 1024 - HOLD_ROOM);
         // Steps that only leave room for refused calls: short errors.
         assert_eq!(
             dao(0, 3).worst_request(100, false),
