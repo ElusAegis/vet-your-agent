@@ -58,7 +58,7 @@ use ai_passport::session_label::{
 use ai_passport::{
     inspect_presentation, with_input_source, AgentProver, ChannelBudget, ChatMessage, Disclosure,
     GuardSession, InputSource, NotaryMode, PresentationSummary, ProveConfig, Prover, ProverKind,
-    Provider, TlsSingleShotProver, BYTES_PER_TOKEN,
+    Provider, TlsSingleShotProver, BYTES_PER_TOKEN, MAX_BYTES_PER_TOKEN,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
@@ -278,62 +278,51 @@ pub fn print_plan(s: &Settings) -> Result<()> {
 /// Whether the connections that a committed-session AID allows fit what the
 /// notary takes. The slot checks its own bytes again, but by then the host is
 /// drawn and has a stake at risk, so `--print-plan` checks before it joins.
-/// The first message is not known yet, so its text counts as if each byte
-/// were escaped, once in its line and once more in the request.
+/// The first request is built as in a slot, with the longest text that each
+/// reading, the note and the slot's own numbers can have.
 fn check_sizes(doc: &aid::AidDoc, system_prompt: &str, s: &Settings) -> Result<()> {
-    let (Some(session), Some(fetch), Some(trace), Some(native)) =
-        (&doc.session, &doc.fetch, &doc.trace, &doc.model.native)
-    else {
+    let (Some(session), Some(trace)) = (&doc.session, &doc.trace) else {
         return Ok(());
     };
-    let readings: usize = session
-        .tools
-        .readings
-        .iter()
-        .map(|r| {
-            let names = r
-                .values
-                .iter()
-                .map(|v| r.step.len() + v.len())
-                .sum::<usize>();
-            names + 100 * r.values.len() // a number of 78 digits, its sign and the separators
-        })
-        .sum();
-    let words = trace
-        .steps
-        .iter()
-        .flat_map(|step| step.words.iter().flatten());
-    let text: usize = words
-        .map(|w| {
-            w.format
-                .parse::<trace::Format>()
-                .map_or(0, |f| f.span() * 32)
-        })
-        .sum();
-    // The request's head, its fixed members and V.
-    const FRAME: usize = 1024;
-    let first = FRAME
-        + serde_json::to_string(system_prompt)?.len()
-        + native.tools.to_string().len()
-        + readings
-        + 4 * text // no control characters in `ascii`
-        + 7 * trace.memory.max_bytes as usize;
+    let plan = trace.plan(&Address([0xff; 20])).context("aid.trace")?;
+    let user = format!("{}\n\n{}", GuardContext::longest().line(), plan.longest());
+    let user = native::neutral(&user, &session.tools.readings)?;
+    let key = "k".repeat(doc.model.auth_header_value_length.unwrap_or(256) as usize);
+    let messages = [ChatMessage::user(&user)];
+    let (config, ..) = model_config(
+        s,
+        &doc.model,
+        system_prompt,
+        key,
+        Path::new(""),
+        Vec::new(),
+        &user,
+    )?;
+    let first = ai_passport::request_len(&config, &messages, true)?;
     let room = s.notary.max_total_sent.saturating_sub(fetchloop::HOLD_ROOM);
-    let worst = fetch.worst_request(first, !session.tools.local.is_empty());
+    let worst = match &doc.fetch {
+        Some(fetch) => fetch.worst_request(first, !session.tools.local.is_empty()),
+        None => first,
+    };
     ensure!(
         worst <= room,
-        "this AID allows a request to the model of about {worst} bytes, and the notary takes {room}: \
+        "this AID allows a request to the model of up to {worst} bytes, and the notary takes {room}: \
          the AID needs a lower resultBytes, calls or maxSteps, or the notary a higher max_sent_kib"
     );
+    let (request, page) = doc.fetch.as_ref().map_or((0, 0), |f| {
+        (f.max_request_bytes as usize, f.max_response_bytes as usize)
+    });
     ensure!(
-        fetch.max_request_bytes as usize <= room,
-        "this AID allows a page request of {} bytes, and the notary takes {room}",
-        fetch.max_request_bytes
+        request <= room,
+        "this AID allows a page request of {request} bytes, and the notary takes {room}"
     );
-    // As `estimate_single_shot_capacity`: a fifth more than the reply and its head.
-    let reply = doc.model.max_tokens.saturating_mul(BYTES_PER_TOKEN);
-    let reply = (2048 + s.max_response_bytes.max(reply) as usize) * 6 / 5;
-    let largest = reply.max(fetch.max_response_bytes as usize);
+    // The room for a reply that `estimate_single_shot_capacity` makes: the head, then the usual
+    // bytes per token and a fifth more, or the most that a token takes.
+    let tokens = doc.model.max_tokens as usize;
+    let usual = tokens * BYTES_PER_TOKEN as usize;
+    let reply = ((2048 + usual.max(s.max_response_bytes as usize)) * 6 / 5)
+        .max(2048 + tokens * MAX_BYTES_PER_TOKEN);
+    let largest = reply.max(page);
     let room = s.notary.max_total_recv.saturating_sub(hold::MAX_REPLY);
     ensure!(
         largest <= room,
@@ -690,6 +679,63 @@ pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> 
     Ok(manifests)
 }
 
+/// [`Run::model_config`] for any run of this AID. `run` refuses a model other than the AID's.
+fn model_config(
+    s: &Settings,
+    aid_model: &aid::AidModel,
+    system_prompt: &str,
+    api_key: String,
+    proofs_dir: &Path,
+    history: Vec<ChatMessage>,
+    user: &str,
+) -> Result<(ProveConfig, Vec<&'static str>, ApiShape)> {
+    aid_model.check_key(&api_key)?;
+    let provider = ai_passport::ApiProvider::builder()
+        .kind(&s.model_provider)?
+        .domain(s.api_domain.clone())
+        .port(s.api_port)
+        .api_key(api_key)
+        .build()?;
+    if provider.chat_endpoint() != aid_model.path {
+        bail!(
+            "provider '{}' posts to {} but aid.model.path is {} (set [model] provider)",
+            provider.provider_name(),
+            provider.chat_endpoint(),
+            aid_model.path
+        );
+    }
+    let shape = if provider.chat_endpoint() == "/v1/messages" {
+        ApiShape::Anthropic
+    } else {
+        ApiShape::OpenAi
+    };
+    let auth_headers = provider.request_censor_headers().to_vec();
+    // Native requests: the send capacity is the exact request ([`exact_send`]).
+    let history_len = serde_json::to_string(&history)?.len();
+    let mut config = ProveConfig::builder()
+        .provider(provider)
+        .model_id(aid_model.model.clone())
+        .system_prompt(system_prompt.to_owned())
+        .proofs_dir(proofs_dir.to_path_buf())
+        .expected_exchanges(1u32)
+        .max_tokens(aid_model.max_tokens)
+        .temperature(aid_model.temperature.clone())
+        .disclosure(Disclosure::AllButAuthHeader)
+        .max_request_bytes(
+            s.max_request_bytes
+                .unwrap_or(0)
+                .max((history_len + user.len() + system_prompt.len()) as u32 + 4096),
+        )
+        .max_response_bytes(
+            s.max_response_bytes
+                .max(aid_model.max_tokens.saturating_mul(BYTES_PER_TOKEN)),
+        )
+        .history(history)
+        .build()?;
+    config.native = aid_model.native.clone();
+    Ok((config, auth_headers, shape))
+}
+
 impl Run<'_> {
     /// The notarised model call's configuration: one exchange, `history`
     /// (trace v2 loop steps: the conversation so far) then `user`, proofs
@@ -700,54 +746,16 @@ impl Run<'_> {
         history: Vec<ChatMessage>,
         user: &str,
     ) -> Result<(ProveConfig, Vec<&'static str>, ApiShape)> {
-        let s = self.s;
-        let aid_model = &self.aid.doc.model;
         let api_key = std::env::var("MODEL_API_KEY").context("MODEL_API_KEY not set")?;
-        aid_model.check_key(&api_key)?;
-        let provider = ai_passport::ApiProvider::builder()
-            .kind(&s.model_provider)?
-            .domain(s.api_domain.clone())
-            .port(s.api_port)
-            .api_key(api_key)
-            .build()?;
-        if provider.chat_endpoint() != aid_model.path {
-            bail!(
-                "provider '{}' posts to {} but aid.model.path is {} (set [model] provider)",
-                provider.provider_name(),
-                provider.chat_endpoint(),
-                aid_model.path
-            );
-        }
-        let shape = if provider.chat_endpoint() == "/v1/messages" {
-            ApiShape::Anthropic
-        } else {
-            ApiShape::OpenAi
-        };
-        let auth_headers = provider.request_censor_headers().to_vec();
-        // Native requests: the send capacity is the exact request ([`exact_send`]).
-        let history_len = serde_json::to_string(&history)?.len();
-        let mut config = ProveConfig::builder()
-            .provider(provider)
-            .model_id(self.model_id.clone())
-            .system_prompt(self.system_prompt.clone())
-            .proofs_dir(proofs_dir.to_path_buf())
-            .expected_exchanges(1u32)
-            .max_tokens(aid_model.max_tokens)
-            .temperature(aid_model.temperature.clone())
-            .disclosure(Disclosure::AllButAuthHeader)
-            .max_request_bytes(
-                s.max_request_bytes
-                    .unwrap_or(0)
-                    .max((history_len + user.len() + self.system_prompt.len()) as u32 + 4096),
-            )
-            .max_response_bytes(
-                s.max_response_bytes
-                    .max(aid_model.max_tokens.saturating_mul(BYTES_PER_TOKEN)),
-            )
-            .history(history)
-            .build()?;
-        config.native = aid_model.native.clone();
-        Ok((config, auth_headers, shape))
+        model_config(
+            self.s,
+            &self.aid.doc.model,
+            &self.system_prompt,
+            api_key,
+            proofs_dir,
+            history,
+            user,
+        )
     }
 
     /// The GUARD session settings for `label` (None without a host key).
@@ -1056,8 +1064,8 @@ impl Run<'_> {
                 p.notary.commit.is_some(),
             )?;
             // No input the AID allows may take a later request past the notary's limit: the slot
-            // would be void, and a page author could cause it. [`check_sizes`] estimates this before
-            // the host joins; here the first request is known exactly.
+            // would be void, and a page author could cause it. [`check_sizes`] checks the longest
+            // first request before the host joins; here it is known exactly.
             if let (Some(first), Some(fetch)) = (config.send_bytes, &self.aid.doc.fetch) {
                 let worst = fetch.worst_request(first, !self.tool_table().local.is_empty());
                 let room = p.notary.max_total_sent.saturating_sub(fetchloop::HOLD_ROOM);
@@ -2292,6 +2300,19 @@ mod tests {
                 assert!(e.contains(why), "{path}: {e}");
             }
         }
+        // A long member of the request counts too, and a reply at 16 bytes per token.
+        let check = |path: &str, new: serde_json::Value| {
+            let text = include_str!("../../guard/aid2.dao.json");
+            let mut raw: serde_json::Value = serde_json::from_str(text).unwrap();
+            *raw.pointer_mut(path).unwrap() = new;
+            let prompt = include_str!("../../guard/aid2.dao.prompt.txt");
+            check_sizes(&Aid::parse(&raw.to_string()).unwrap().doc, prompt, &s)
+        };
+        check("/agent/request/model", json!("m".repeat(3000))).unwrap();
+        assert!(check("/agent/request/model", json!("m".repeat(5000))).is_err());
+        let fits = (s.notary.max_total_recv - hold::MAX_REPLY - 2048) / MAX_BYTES_PER_TOKEN;
+        check("/agent/request/max_tokens", json!(fits)).unwrap();
+        assert!(check("/agent/request/max_tokens", json!(fits + 1)).is_err());
         // The trader's compute tool returns a value in one step, so its results count in full.
         let aid = Aid::parse(include_str!("../../guard/aid2.trading.json")).unwrap();
         assert!(!aid.doc.session.unwrap().tools.local.is_empty());

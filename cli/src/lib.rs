@@ -15,6 +15,7 @@ pub use config::notary::{ClientAcks, GuardSession, GuardStep, NotaryConfig, Nota
 pub use config::prove::NativeRequest;
 pub use config::ProveConfig;
 
+pub use prover::capacity::MAX_BYTES_PER_TOKEN;
 pub use prover::{
     AgentProver, AttestedResponse, DirectProver, Prover, ProverKind, ProxyConfig, ProxyProver,
     TlsPerMessageProver, TlsSingleShotProver,

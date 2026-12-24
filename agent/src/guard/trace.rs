@@ -470,6 +470,26 @@ pub fn render_int(v: &Int256, f: Format) -> Result<String> {
     render_magnitude(v.is_negative(), &v.magnitude(), f)
 }
 
+/// The longest text that a value in format `f` can have, once it is escaped in a request.
+fn longest(f: Format) -> String {
+    let most = [0xff; 32];
+    match f {
+        // Each quote is escaped, and no other printable character takes more.
+        Format::Ascii(n) => {
+            serde_json::to_string(&"\"".repeat(n as usize * 32)).expect("a string serialises")
+        }
+        Format::Int => format!("-{}", Big::pow2(255).to_dec()),
+        // A median is an int256, a word unsigned: room for the sign of either.
+        Format::Units(_) => format!("-{}", render_word(&most, f).expect("unsigned")),
+        Format::PriceSqrtX96Inv(..) => {
+            let mut one = [0; 32];
+            one[31] = 1;
+            render_word(&one, f).expect("not zero")
+        }
+        Format::Uint | Format::PriceSqrtX96(..) => render_word(&most, f).expect("unsigned"),
+    }
+}
+
 /// The block (no trailing newline):
 /// ```text
 /// GUARD-TRACE-BEGIN v1
@@ -600,6 +620,22 @@ pub struct ChainReadSpec {
 pub struct OracleSpec {
     pub source: String,
     pub format: Format,
+}
+
+impl TracePlan {
+    /// The block ([`render_block`]) with the longest note and values that the plan allows.
+    pub fn longest(&self) -> String {
+        let steps = self.steps.iter().map(|step| {
+            let values = match &step.kind {
+                StepKind::ChainRead(c) => c.words.iter().map(|(_, f)| longest(*f)).collect(),
+                StepKind::Oracle(o) => vec![longest(o.format)],
+            };
+            (step.index, step.name.clone(), values)
+        });
+        // A control character takes the most bytes.
+        let memory = "\u{1}".repeat(self.max_memory_bytes as usize);
+        render_block(&memory, &steps.collect::<Vec<_>>())
+    }
 }
 
 impl PlanStep {
@@ -2104,6 +2140,44 @@ mod tests {
     }
 
     /// `attester/tests/vectors/trace-render-v1.json`, byte for byte.
+    /// Nothing that a format renders is longer in a request than [`longest`].
+    #[test]
+    fn longest_is_an_upper_bound() {
+        let escaped = |text: &str| serde_json::to_string(text).unwrap().len();
+        let word = |bytes: &[u8]| {
+            let mut w = [0; 32];
+            w[32 - bytes.len()..].copy_from_slice(bytes);
+            w
+        };
+        let mut min = [0; 32];
+        min[0] = 0x80;
+        for f in [
+            "uint",
+            "int",
+            "units(0)",
+            "units(18)",
+            "units(77)",
+            "price_sqrtx96(0,18)",
+            "price_sqrtx96(77,0)",
+            "price_sqrtx96_inv(18,6)",
+            "price_sqrtx96_inv(0,77)",
+        ] {
+            let f: Format = f.parse().unwrap();
+            for w in [word(&[1]), word(&[0xff; 20]), [0xff; 32], min] {
+                let text = render_word(&w, f).unwrap();
+                assert!(escaped(&text) <= escaped(&longest(f)), "{f:?}: {text}");
+            }
+            if !f.is_price() && f != Format::Uint {
+                let text = render_int(&Int256(min), f).unwrap();
+                assert!(escaped(&text) <= escaped(&longest(f)), "{f:?}: {text}");
+            }
+        }
+        for text in [[b'"'; 64], [b'\\'; 64], [b'a'; 64]] {
+            let text = render_ascii(&text).unwrap();
+            assert!(escaped(&text) <= escaped(&longest(Format::Ascii(2))));
+        }
+    }
+
     #[test]
     fn render_vectors() {
         let r: Value = serde_json::from_str(RENDER).unwrap();

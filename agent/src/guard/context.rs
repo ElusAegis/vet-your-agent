@@ -93,6 +93,28 @@ impl GuardContext {
         })
     }
 
+    /// A context whose line is at least as long as any other's.
+    pub fn longest() -> Self {
+        let address = Address([0xff; 20]).to_hex();
+        let word = hex0x(&[0xff; 32]);
+        Self {
+            chain_id: u64::MAX,
+            account: address.clone(),
+            identity_registry: address,
+            agent_id: "9".repeat(78), // uint256
+            aid_hash: word.clone(),
+            slot: u64::MAX,
+            not_before: u64::MAX,
+            deadline: u64::MAX,
+            input_commitment: word.clone(),
+            block: Block {
+                number: u64::MAX,
+                hash: word,
+                timestamp: u64::MAX,
+            },
+        }
+    }
+
     /// The exact line placed in the first user message.
     pub fn line(&self) -> String {
         format!(

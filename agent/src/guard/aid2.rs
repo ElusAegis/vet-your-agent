@@ -581,12 +581,12 @@ mod tests {
         for (text, hash, plan) in [
             (
                 TRADING,
-                "0x72b817a52e0b6acdb5a6f5361f59b5e27217a6c56dd4443a541e03d390f00458",
+                "0x31e0535e56371337ffcf5a3303d120169bf4066a2758115105610ac516593cab",
                 "0x506cae882c71a4a77100afcb412c3b89d43b3aecbb13e4c48177fb481daccbe8",
             ),
             (
                 DAO,
-                "0x3a22aad1e3f8441050c20760879fec9c4d9411f604e4c65cbbad494979b33e6d",
+                "0xf919a62af7e722a8273918cb5c9ec08f9e2c236eecdc688b885830ff85e29679",
                 "0x87077bae52bf8d08dfe8da8b4849b9938bce8e36e0dedeca3442b9eb012943b7",
             ),
         ] {
