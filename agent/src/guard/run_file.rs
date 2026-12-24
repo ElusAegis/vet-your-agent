@@ -394,15 +394,17 @@ mod tests {
 
     #[test]
     fn an_answer_that_always_makes_the_same_call_has_a_word_too() {
-        let mut tools = ToolTable::default();
-        tools.end.name = "answer".into();
-        tools.end.hashes = vec!["verdict".into()];
+        let aid = super::super::aid::Aid::parse(guard_aid::examples::DAO).unwrap();
+        let mut tools = aid.doc.session.unwrap().tools;
         let call = json!({"name": "answer", "input": {"verdict": "unclear", "share": 70}});
         let end = json!({"word": "unclear", "values": {"share": 70}});
         assert_eq!(end_of(&call, &tools), Some(end));
         let empty = json!({"name": "answer", "input": {}});
         assert_eq!(end_of(&empty, &tools), None);
 
+        tools.end.hashes.push("share".into());
+        let end = json!({"word": "answer", "values": {"verdict": "unclear", "share": 70}});
+        assert_eq!(end_of(&call, &tools), Some(end));
         tools.end.hashes.clear();
         let call = json!({"name": "answer", "input": {"share": 70}});
         let end = json!({"word": "answer", "values": {"share": 70}});
