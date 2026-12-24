@@ -27,8 +27,10 @@ use tracing::{info, warn};
 const COMMIT_SIG: &str = "commit(address,uint32,bytes32,uint64)";
 const COMMITTED_SIG: &str = "Committed(address,uint256,uint32,bytes32,uint8,uint64)";
 const RANDOMNESS_SIG: &str = "randomness(address,uint256,uint32)";
-/// Gas cannot be estimated: outside block `T` the call reverts.
-const COMMIT_GAS: u64 = 300_000;
+/// Gas cannot be estimated: outside block `T` the call reverts. A commitment
+/// takes about 125,000, and about 300,000 once new storage costs more
+/// (EIP-8037 and EIP-8038).
+const COMMIT_GAS: u64 = 500_000;
 /// Nonce and fees are read this long before connecting.
 const FEES_LEAD: Duration = Duration::from_millis(700);
 pub(super) const POLL: Duration = Duration::from_millis(200);
