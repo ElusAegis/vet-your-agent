@@ -76,6 +76,7 @@ dependencies = [
  "chrono",
  "clap",
  "dotenvy",
+ "guard-aid",
  "hex",
  "http-body-util",
  "hyper",
@@ -2224,6 +2225,16 @@ dependencies = [
  "ff",
  "rand_core 0.6.4",
  "subtle",
+]
+
+[[package]]
+name = "guard-aid"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tiny-keccak",
 ]
 
 [[package]]

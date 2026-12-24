@@ -1,0 +1,534 @@
+//! What the types cannot say. All problems are collected, so that a person can fix them in one go.
+
+use std::collections::BTreeSet;
+
+use crate::call::{encode, types};
+use crate::document::{
+    ArgumentType, Compute, ComputeProof, Definition, Document, Fetch, Finish, LinksFrom, Model,
+    Note, NumberRule, Read, Shown, Tool,
+};
+use crate::json::MAX_WHOLE;
+use crate::Problems;
+
+/// The name that the prompt gives to the note of the last run.
+const MEMORY: &str = "memory";
+/// The arguments of the tool that reads a page, sorted.
+const FETCH_ARGS: [&str; 2] = ["pointer", "url"];
+/// The longest run (`MAX_LOOP_STEPS` in the contracts).
+const MAX_STEPS: u8 = 16;
+/// What is read at the start and the steps after it (`CommittedSlotVerifier.MAX_STEPS`).
+const MAX_TRACE_STEPS: usize = 32;
+const MAX_PAGES_AT_ONCE: u8 = 3;
+/// The proof voids a reply whose call is longer than 1,536 bytes, so a note must fit well within it.
+const MAX_NOTE: u32 = 1024;
+const MAX_GAS: u64 = 10_000_000;
+const MAX_MODELS: usize = 8;
+const MAX_COMPUTE_ARGS: usize = 16;
+/// The one circuit that the proof knows.
+const CIRCUIT: &str = "sma_v1";
+
+pub fn check(document: &Document) -> Result<(), Problems> {
+    let mut found = Problems::default();
+    found.agent(document);
+    found.tools(document);
+    found.run(document);
+    match found.0.is_empty() {
+        true => Ok(()),
+        false => Err(found),
+    }
+}
+
+impl Problems {
+    /// Adds `message` unless `good`.
+    fn need(&mut self, good: bool, path: &str, message: impl Into<String>) {
+        if !good {
+            self.add(path, message);
+        }
+    }
+
+    fn agent(&mut self, document: &Document) {
+        let agent = &document.agent;
+        self.need(
+            is_host(&agent.server),
+            "agent.server",
+            format!(
+                "{:?} is not a host in lower case, without a port",
+                agent.server
+            ),
+        );
+        self.need(
+            !agent.system_prompt.trim().is_empty(),
+            "agent.systemPrompt",
+            "is empty",
+        );
+        self.need(
+            (1..=MAX_MODELS).contains(&agent.models.len()),
+            "agent.models",
+            format!("has not 1 to {MAX_MODELS} models"),
+        );
+        let mut names = BTreeSet::new();
+        for (i, model) in agent.models.iter().enumerate() {
+            let path = format!("agent.models[{i}]");
+            self.model(model, &path);
+            // An account names its model by the name.
+            self.need(
+                names.insert(&model.model),
+                &path,
+                "has the model of another entry",
+            );
+        }
+    }
+
+    fn model(&mut self, model: &Model, path: &str) {
+        let name = &model.model;
+        let known = |b: u8| b.is_ascii_graphic() && !b"\"\\".contains(&b);
+        self.need(
+            !name.is_empty() && name.bytes().all(known),
+            &format!("{path}.model"),
+            format!("{name:?} is not a name of printable characters without quotes"),
+        );
+        let temperature = model.temperature.as_f64();
+        self.need(
+            temperature.is_some_and(|t| (0.0..=1.0).contains(&t)),
+            &format!("{path}.temperature"),
+            "is not 0 to 1",
+        );
+        self.need(model.max_tokens > 0, &format!("{path}.max_tokens"), "is 0");
+        self.need(
+            model.thinking["type"].is_string(),
+            &format!("{path}.thinking"),
+            "has no type",
+        );
+    }
+
+    fn tools(&mut self, document: &Document) {
+        let mut names = BTreeSet::new();
+        for (i, tool) in document.tools.iter().enumerate() {
+            let path = format!("tools[{i}]");
+            let name = tool.name();
+            self.name(name, 128, &format!("{path}.name"));
+            // `any` means something else in linksFrom, and `model` in the trace.
+            self.need(
+                !["any", "model"].contains(&name),
+                &format!("{path}.name"),
+                format!("{name:?} is a reserved name"),
+            );
+            self.need(
+                names.insert(name),
+                &format!("{path}.name"),
+                format!("two tools are called {name:?}"),
+            );
+            match tool {
+                Tool::Read(tool) => self.read(tool, &path),
+                Tool::Note(tool) => self.note(tool, &path),
+                Tool::Fetch(tool) => self.fetch(tool, document, &path),
+                Tool::Compute(tool) => self.compute(tool, &path),
+                Tool::Finish(tool) => self.finish(tool, &path),
+            }
+        }
+        let count =
+            |kind: fn(&Tool) -> bool| document.tools.iter().filter(|tool| kind(tool)).count();
+        let notes = count(|tool| matches!(tool, Tool::Note(_)));
+        let pages = count(|tool| matches!(tool, Tool::Fetch(_)));
+        let ends = count(|tool| matches!(tool, Tool::Finish(_)));
+        self.need(
+            ends > 0,
+            "tools",
+            "no tool ends the run: one needs \"does\": \"finish\"",
+        );
+        self.need(ends < 2, "tools", "more than one tool ends the run");
+        self.need(pages < 2, "tools", "more than one tool reads pages");
+        self.need(notes < 2, "tools", "more than one tool is a note");
+        self.need(
+            pages > 0 || document.computes().next().is_none(),
+            "tools",
+            "a compute tool needs a web.fetch tool, whose limits.allResultsBytes bounds its results too",
+        );
+        let saves = document.tools.iter().any(|tool| match tool {
+            Tool::Finish(tool) => tool.saves.is_some(),
+            _ => false,
+        });
+        self.need(
+            saves == (notes > 0),
+            "tools",
+            "a note tool and the `saves` of the tool that ends the run need each other",
+        );
+    }
+
+    fn read(&mut self, tool: &Read, path: &str) {
+        if let Err(error) = encode(&tool.call.function, &tool.call.args) {
+            self.add(format!("{path}.call"), error);
+        }
+        self.need(!tool.shows.is_empty(), &format!("{path}.shows"), "is empty");
+        let (mut names, mut words) = (BTreeSet::new(), BTreeSet::new());
+        for (i, shown) in tool.shows.iter().enumerate() {
+            let path = format!("{path}.shows[{i}]");
+            self.name(&shown.name, 64, &format!("{path}.name"));
+            self.need(
+                names.insert(&shown.name),
+                &path,
+                format!("{:?} is shown twice", shown.name),
+            );
+            let Some(span) = shown.span() else {
+                let known =
+                    "uint, int, units(<decimals>), ascii(<words>) or a price_sqrtx96 format";
+                self.add(
+                    format!("{path}.as"),
+                    format!("{:?} is not {known}", shown.format),
+                );
+                continue;
+            };
+            let first = usize::from(shown.word);
+            self.need(first + span <= 256, &path, "goes past word 255");
+            for word in first..first + span {
+                self.need(
+                    words.insert(word),
+                    &path,
+                    format!("word {word} is shown twice"),
+                );
+            }
+        }
+    }
+
+    fn note(&mut self, tool: &Note, path: &str) {
+        self.need(
+            tool.name == MEMORY,
+            &format!("{path}.name"),
+            format!("the prompt calls the note {MEMORY:?}, so the tool must"),
+        );
+        self.need(
+            (1..=MAX_NOTE).contains(&tool.limits.bytes),
+            &format!("{path}.limits.bytes"),
+            format!("is not 1 to {MAX_NOTE}"),
+        );
+    }
+
+    fn fetch(&mut self, tool: &Fetch, document: &Document, path: &str) {
+        self.definition(&tool.definition, path);
+        self.only_strings(&tool.definition, path);
+        let arguments = tool.definition.input_schema.properties.keys();
+        self.need(
+            arguments.eq(FETCH_ARGS),
+            &format!("{path}.definition"),
+            "its arguments are not url and pointer",
+        );
+        let agent = &tool.user_agent;
+        self.need(
+            agent.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                && agent.trim() == agent
+                && (1..=128).contains(&agent.len()),
+            &format!("{path}.userAgent"),
+            "is not 1 to 128 printable characters",
+        );
+        let limits = &tool.limits;
+        let path = format!("{path}.limits");
+        self.need(
+            !limits.sites.is_empty(),
+            &format!("{path}.sites"),
+            "is empty",
+        );
+        for (i, site) in limits.sites.iter().enumerate() {
+            self.need(
+                is_site(site),
+                &format!("{path}.sites[{i}]"),
+                format!(
+                    "{site:?} is not a host in lower case (or host:port with another port than 443), \"*.domain\", \
+                     one of them with a path, or \"*\""
+                ),
+            );
+        }
+        match &limits.links_from {
+            // A failed read costs the stake, so somebody must have chosen the address.
+            LinksFrom::Any => self.need(
+                !limits.sites.iter().any(|site| site == "*"),
+                &format!("{path}.sites"),
+                "may be \"*\" only if linksFrom names a start tool",
+            ),
+            LinksFrom::Tool(from) => self.need(
+                document.reads().any(|read| read.name == *from),
+                &format!("{path}.linksFrom"),
+                format!("{from:?} is neither \"any\" nor a chain.read tool"),
+            ),
+        }
+        self.need(
+            (1..=MAX_PAGES_AT_ONCE).contains(&limits.pages_at_once),
+            &format!("{path}.pagesAtOnce"),
+            format!("is not 1 to {MAX_PAGES_AT_ONCE}"),
+        );
+        self.need(
+            !limits.formats.is_empty(),
+            &format!("{path}.formats"),
+            "is empty",
+        );
+        // The smallest that the agent takes. The largest depends on the notary: `agent --print-plan` checks it.
+        self.need(
+            limits.request_bytes as usize >= 64 + agent.len(),
+            &format!("{path}.requestBytes"),
+            "is too small for a request",
+        );
+        self.need(
+            limits.page_bytes >= 256,
+            &format!("{path}.pageBytes"),
+            "is below 256",
+        );
+        self.need(
+            (1..=limits.all_results_bytes).contains(&limits.result_bytes),
+            &format!("{path}.resultBytes"),
+            "is not 1 to allResultsBytes",
+        );
+    }
+
+    fn compute(&mut self, tool: &Compute, path: &str) {
+        self.definition(&tool.definition, path);
+        self.only_strings(&tool.definition, path);
+        let given: BTreeSet<_> = tool.call.args.iter().collect();
+        let count = tool.call.args.len();
+        self.need(
+            given.len() == count
+                && given
+                    .into_iter()
+                    .eq(tool.definition.input_schema.properties.keys()),
+            &format!("{path}.call.args"),
+            "does not name each argument of the definition once",
+        );
+        self.need(
+            (1..=MAX_COMPUTE_ARGS).contains(&count),
+            &format!("{path}.call.args"),
+            format!("has not 1 to {MAX_COMPUTE_ARGS} arguments"),
+        );
+        let function = format!("{path}.call.function");
+        match (&tool.proof, &tool.call.function) {
+            (ComputeProof::Rerun, Some(signature)) => {
+                let types = types(signature).unwrap_or_default();
+                let fits = types == ["int256[]"]
+                    || (types.len() == count && types.iter().all(|t| *t == "int256"));
+                let message = format!("{signature:?} is not name(int256,...) with {count} arguments, or name(int256[])");
+                self.need(fits, &function, message);
+            }
+            (ComputeProof::Zk(circuit), None) => self.need(
+                circuit == CIRCUIT,
+                &format!("{path}.proof.zk"),
+                format!("{circuit:?} is not a circuit that the proof knows ({CIRCUIT})"),
+            ),
+            _ => self.add(function, "goes with the proof \"rerun\", and only with it"),
+        }
+    }
+
+    fn finish(&mut self, tool: &Finish, path: &str) {
+        self.definition(&tool.definition, path);
+        let properties = &tool.definition.input_schema.properties;
+        let integers = properties
+            .iter()
+            .filter(|(_, a)| a.kind == ArgumentType::Integer);
+        self.need(
+            integers.map(|(arg, _)| arg).eq(tool.numbers.keys()),
+            &format!("{path}.numbers"),
+            "must have a range for each integer argument, and for no other",
+        );
+        for (arg, rule) in &tool.numbers {
+            self.number(rule, &format!("{path}.numbers.{arg}"));
+        }
+        self.choices(tool, path);
+        let actions: Vec<_> = tool.actions().into_iter().filter_map(|(_, a)| a).collect();
+        for arg in tool.numbers.keys() {
+            let hole = format!("<{arg}>");
+            self.need(
+                actions.iter().any(|action| action.args.contains(&hole)),
+                &format!("{path}.numbers.{arg}"),
+                "no call uses this number",
+            );
+        }
+        if let Some(arg) = &tool.saves {
+            let free = properties.contains_key(arg)
+                && tool.choice() != Some(arg)
+                && !tool.numbers.contains_key(arg);
+            self.need(
+                free,
+                &format!("{path}.saves"),
+                format!("{arg:?} is not an argument of free text"),
+            );
+        }
+    }
+
+    fn number(&mut self, rule: &NumberRule, path: &str) {
+        self.need(
+            rule.from <= rule.to && rule.to < MAX_WHOLE,
+            path,
+            "needs from <= to < 2^53",
+        );
+        if let Err(error) = rule.largest() {
+            self.add(format!("{path}.unit"), error);
+        }
+    }
+
+    /// Either one call for every answer, or one entry for each word of the one argument with an enum.
+    fn choices(&mut self, tool: &Finish, path: &str) {
+        let properties = &tool.definition.input_schema.properties;
+        let with_words = properties.values().filter_map(|a| a.words.as_ref());
+        let with_words: Vec<_> = with_words.collect();
+        match (&tool.choices, &tool.call) {
+            (None, Some(_)) => self.need(
+                with_words.is_empty(),
+                &format!("{path}.call"),
+                "with `call` no argument has an enum: the words need `choices`",
+            ),
+            (Some(choices), None) => {
+                let [words] = with_words[..] else {
+                    let message = "exactly one argument must have an enum, the words of `choices`";
+                    return self.add(format!("{path}.definition"), message);
+                };
+                let listed: BTreeSet<_> = words.iter().collect();
+                self.need(
+                    listed.len() == words.len() && listed.into_iter().eq(choices.keys()),
+                    &format!("{path}.choices"),
+                    "must have the words of the enum, each once",
+                );
+            }
+            _ => return self.add(path, "it needs either `choices` or `call`"),
+        }
+        for (word, action) in tool.actions() {
+            let Some(action) = action else { continue };
+            let path = match word {
+                "" => format!("{path}.call"),
+                word => format!("{path}.choices.{word}"),
+            };
+            self.need(
+                (1..=MAX_GAS).contains(&action.gas_limit),
+                &format!("{path}.gasLimit"),
+                format!("is not 1 to {MAX_GAS}"),
+            );
+            if let Err(error) = action.data(&tool.numbers) {
+                self.add(path, error);
+            }
+        }
+    }
+
+    fn definition(&mut self, definition: &Definition, path: &str) {
+        let schema = &definition.input_schema;
+        let path = format!("{path}.definition.input_schema");
+        let listed: BTreeSet<_> = schema.required.iter().collect();
+        self.need(
+            listed.len() == schema.required.len()
+                && listed.into_iter().eq(schema.properties.keys()),
+            &format!("{path}.required"),
+            "every argument must be required, once",
+        );
+        self.need(
+            !schema.additional,
+            &format!("{path}.additionalProperties"),
+            "must be false",
+        );
+        for (name, argument) in &schema.properties {
+            let path = format!("{path}.properties.{name}");
+            self.name(name, 64, &path);
+            if let Some(words) = &argument.words {
+                let path = format!("{path}.enum");
+                self.need(!words.is_empty(), &path, "is empty");
+                self.need(
+                    argument.kind == ArgumentType::String,
+                    &path,
+                    "goes only with a string",
+                );
+                self.need(
+                    !words.iter().any(String::is_empty),
+                    &path,
+                    "has an empty word",
+                );
+            }
+        }
+    }
+
+    /// Only the tool that ends the run takes numbers.
+    fn only_strings(&mut self, definition: &Definition, path: &str) {
+        for (name, argument) in &definition.input_schema.properties {
+            self.need(
+                argument.kind == ArgumentType::String,
+                &format!("{path}.definition.input_schema.properties.{name}.type"),
+                "only the tool that ends the run takes integers",
+            );
+        }
+    }
+
+    fn run(&mut self, document: &Document) {
+        let run = &document.run;
+        self.need(
+            (1..=MAX_STEPS).contains(&run.max_steps),
+            "run.maxSteps",
+            format!("is not 1 to {MAX_STEPS}"),
+        );
+        self.need(
+            document.reads().count() + usize::from(run.max_steps) <= MAX_TRACE_STEPS,
+            "run.maxSteps",
+            format!("together with the chain.read tools it is more than {MAX_TRACE_STEPS} steps"),
+        );
+        self.need(!document.notaries.is_empty(), "notaries", "is empty");
+        let from = &run.start_from;
+        let Some(start) = document.reads().find(|read| read.name == *from) else {
+            return self.add("run.startFrom", format!("{from:?} is no chain.read tool"));
+        };
+        for name in ["block", "time"] {
+            let shown = start.shows.iter().find(|shown| shown.name == name);
+            self.need(
+                shown.is_some_and(|shown: &Shown| shown.format == "uint"),
+                "run.startFrom",
+                format!("the tool {from:?} does not show {name:?} as \"uint\""),
+            );
+        }
+    }
+
+    /// A name that the prompt, the API and the proof all take.
+    fn name(&mut self, name: &str, max: usize, path: &str) {
+        let known = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+        self.need(
+            (1..=max).contains(&name.len()) && name.bytes().all(known),
+            path,
+            format!("{name:?} is not 1 to {max} letters, digits, _ or -"),
+        );
+    }
+}
+
+/// A name that a certificate can be for, in lower case.
+fn is_host(text: &str) -> bool {
+    let known = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_';
+    let label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && label.bytes().all(known)
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    let last = text.rsplit('.').next().unwrap_or_default();
+    // Not an address like 127.0.0.1.
+    text.len() <= 253 && text.split('.').all(label) && !last.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A rule for websites, as guard's proof reads it (`zk/session/src/sites.rs`).
+fn is_site(rule: &str) -> bool {
+    if rule == "*" {
+        return true;
+    }
+    let (name, path) = rule.split_once('/').unwrap_or((rule, ""));
+    let segment = |s: &str| {
+        let known = |b: u8| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,=:@".contains(&b);
+        !matches!(s, "" | "." | "..") && s.bytes().all(known)
+    };
+    let good_path = path.is_empty()
+        || path
+            .strip_suffix('/')
+            .unwrap_or(path)
+            .split('/')
+            .all(segment);
+    if let Some(domain) = name.strip_prefix("*.") {
+        // `*.org` would be nearly every site.
+        return good_path && is_host(domain) && domain.contains('.');
+    }
+    let (host, port) = match name.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (name, None),
+    };
+    // A URL's default port is not part of its host, so with it a site would never match.
+    let good_port = |port: &str| {
+        let number = port.parse::<u16>().ok();
+        number.is_some_and(|n| n != 0 && n != 443 && n.to_string() == port)
+    };
+    good_path && is_host(host) && port.is_none_or(good_port)
+}

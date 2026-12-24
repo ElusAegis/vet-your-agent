@@ -1,0 +1,800 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "guard-aid/2",
+  "$comment": "x-enforcedBy says who makes sure that a value holds: the proof, the contract (account, verifier or session log), or nobody. The library checks more than this schema can say.",
+  "type": "object",
+  "description": "The identity of an agent: who thinks, what it may touch, and how a run is tied together. Its hash is pinned by the account.",
+  "x-enforcedBy": "contract",
+  "properties": {
+    "version": {
+      "const": "guard-aid/2",
+      "description": "Format of this document.",
+      "x-enforcedBy": "contract"
+    },
+    "name": {
+      "type": "string",
+      "description": "A label for people. Nobody checks it.",
+      "x-enforcedBy": "nobody"
+    },
+    "chain": {
+      "type": "string",
+      "pattern": "^eip155:[1-9][0-9]*$",
+      "description": "The blockchain it runs on, for example eip155:1 for Ethereum.",
+      "x-enforcedBy": "contract"
+    },
+    "agent": {
+      "type": "object",
+      "description": "Who thinks: the model and its instructions.",
+      "x-enforcedBy": "proof",
+      "properties": {
+        "api": {
+          "const": "anthropic-messages/2023-06-01",
+          "description": "Format of the requests and replies.",
+          "x-enforcedBy": "proof"
+        },
+        "server": {
+          "type": "string",
+          "description": "The server that answers. The proof checks its certificate.",
+          "x-enforcedBy": "proof"
+        },
+        "models": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "description": "One model and its settings.",
+            "x-enforcedBy": "proof",
+            "properties": {
+              "model": {
+                "type": "string",
+                "description": "Which Claude model.",
+                "x-enforcedBy": "proof"
+              },
+              "max_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Longest reply, in tokens.",
+                "x-enforcedBy": "proof"
+              },
+              "temperature": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "How much replies vary. 0 varies least.",
+                "x-enforcedBy": "proof"
+              },
+              "thinking": {
+                "type": "object",
+                "description": "Whether Claude thinks before it answers.",
+                "x-enforcedBy": "proof"
+              },
+              "tool_choice": {
+                "type": "object",
+                "description": "\"any\": Claude must call a tool. \"auto\": it may.",
+                "x-enforcedBy": "proof"
+              }
+            },
+            "required": [
+              "model",
+              "max_tokens",
+              "temperature",
+              "thinking",
+              "tool_choice"
+            ],
+            "additionalProperties": false
+          },
+          "description": "The models that may run this agent, each with its own settings, sent exactly as written. An account fixes one of them when it is created.",
+          "x-enforcedBy": "proof"
+        },
+        "systemPrompt": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The instructions, in full.",
+          "x-enforcedBy": "proof"
+        },
+        "proof": {
+          "const": "notary",
+          "description": "How we know the reply is real. \"notary\": a notary signs the connection.",
+          "x-enforcedBy": "proof"
+        }
+      },
+      "required": [
+        "api",
+        "server",
+        "models",
+        "systemPrompt",
+        "proof"
+      ],
+      "additionalProperties": false
+    },
+    "tools": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Reads a contract before Claude is asked. This is the input of the run.",
+            "x-enforcedBy": "contract",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "description": "Name of the tool, as Claude sees it. For the note of the last run it is \"memory\".",
+                "x-enforcedBy": "proof"
+              },
+              "does": {
+                "const": "chain.read",
+                "description": "Read a contract at the start of the run.",
+                "x-enforcedBy": "proof"
+              },
+              "call": {
+                "type": "object",
+                "description": "The contract function that is read. \"<account>\" stands for the account that runs the agent, and \"<asker>\" for the contract that this account answers to.",
+                "x-enforcedBy": "contract",
+                "properties": {
+                  "target": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^0x[0-9a-f]{40}$"
+                      },
+                      {
+                        "const": "<asker>"
+                      }
+                    ],
+                    "description": "Address of the contract, or \"<asker>\".",
+                    "x-enforcedBy": "contract"
+                  },
+                  "function": {
+                    "type": "string",
+                    "description": "Name and argument types.",
+                    "x-enforcedBy": "contract"
+                  },
+                  "args": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "The arguments, as text.",
+                    "x-enforcedBy": "contract"
+                  }
+                },
+                "required": [
+                  "target",
+                  "function",
+                  "args"
+                ],
+                "additionalProperties": false
+              },
+              "shows": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "description": "One value.",
+                  "x-enforcedBy": "proof",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "Its name in the message to Claude.",
+                      "x-enforcedBy": "proof"
+                    },
+                    "word": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Which 32-byte word of the answer it is, from 0.",
+                      "x-enforcedBy": "proof"
+                    },
+                    "as": {
+                      "type": "string",
+                      "description": "How it is written: uint, int, units(N) for a number with N decimals, ascii(N) for text of N words.",
+                      "x-enforcedBy": "proof"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "word",
+                    "as"
+                  ],
+                  "additionalProperties": false
+                },
+                "description": "The values Claude sees, one line each.",
+                "x-enforcedBy": "proof"
+              },
+              "proof": {
+                "const": "reread",
+                "description": "How we know it is real. \"reread\": the contract makes the same call again.",
+                "x-enforcedBy": "contract"
+              }
+            },
+            "required": [
+              "name",
+              "does",
+              "call",
+              "shows",
+              "proof"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "Gives Claude the note that it left in its last run.",
+            "x-enforcedBy": "contract",
+            "properties": {
+              "name": {
+                "const": "memory",
+                "description": "Always \"memory\".",
+                "x-enforcedBy": "proof"
+              },
+              "does": {
+                "const": "note",
+                "description": "Show the last note.",
+                "x-enforcedBy": "proof"
+              },
+              "limits": {
+                "type": "object",
+                "description": "Size of the note.",
+                "x-enforcedBy": "contract",
+                "properties": {
+                  "bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1024,
+                    "description": "Longest note. A longer one is dropped, and the answer still counts.",
+                    "x-enforcedBy": "contract"
+                  }
+                },
+                "required": [
+                  "bytes"
+                ],
+                "additionalProperties": false
+              },
+              "proof": {
+                "const": "reread",
+                "description": "\"reread\": the contract holds the hash of the note.",
+                "x-enforcedBy": "contract"
+              }
+            },
+            "required": [
+              "name",
+              "does",
+              "limits",
+              "proof"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "Lets Claude read one value from a web page.",
+            "x-enforcedBy": "proof",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "description": "Name of the tool, as Claude sees it. For the note of the last run it is \"memory\".",
+                "x-enforcedBy": "proof"
+              },
+              "does": {
+                "const": "web.fetch",
+                "description": "Read a page over a connection that a notary signs.",
+                "x-enforcedBy": "proof"
+              },
+              "definition": {
+                "type": "object",
+                "description": "What Claude is told about the tool, word for word as the API gets it.",
+                "x-enforcedBy": "proof",
+                "properties": {
+                  "description": {
+                    "type": "string",
+                    "description": "One sentence for Claude: what the tool does.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "The arguments. Every one is a required text.",
+                    "x-enforcedBy": "proof"
+                  }
+                },
+                "required": [
+                  "description",
+                  "input_schema"
+                ],
+                "additionalProperties": false
+              },
+              "userAgent": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "The name that the agent gives to websites.",
+                "x-enforcedBy": "proof"
+              },
+              "limits": {
+                "type": "object",
+                "description": "What the agent may read.",
+                "x-enforcedBy": "proof",
+                "properties": {
+                  "sites": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "The websites it may open: a host, a host with the start of a path, \"*.domain\" for every name under a domain, or \"*\" for all.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "linksFrom": {
+                    "type": "string",
+                    "description": "Who picks the exact address: \"any\" lets Claude pick on those sites; the name of the start tool allows only addresses that it showed.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "maxCalls": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16,
+                    "description": "How many times Claude may ask for a page. Refused requests count too.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "pagesAtOnce": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3,
+                    "description": "How many pages Claude may ask for in one reply.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "formats": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": [
+                        "json",
+                        "text"
+                      ]
+                    },
+                    "description": "How a page is read. \"json\": one value of a JSON page. \"text\": a part of a plain text page.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "requestBytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Longest request to a website.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "pageBytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Largest page. A larger one ends the run without an answer.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "resultBytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Longest single value that Claude gets. A longer one becomes an error that Claude sees.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "allResultsBytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The most that all tool results of a run may add up to. One that no longer fits becomes an error that Claude sees.",
+                    "x-enforcedBy": "proof"
+                  }
+                },
+                "required": [
+                  "sites",
+                  "linksFrom",
+                  "maxCalls",
+                  "requestBytes",
+                  "pageBytes",
+                  "resultBytes",
+                  "allResultsBytes"
+                ],
+                "additionalProperties": false
+              },
+              "proof": {
+                "const": "notary",
+                "description": "\"notary\": a notary signs the connection.",
+                "x-enforcedBy": "proof"
+              }
+            },
+            "required": [
+              "name",
+              "does",
+              "definition",
+              "userAgent",
+              "limits",
+              "proof"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "An exact calculation that Claude can ask for.",
+            "x-enforcedBy": "contract",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "description": "Name of the tool, as Claude sees it. For the note of the last run it is \"memory\".",
+                "x-enforcedBy": "proof"
+              },
+              "does": {
+                "const": "compute",
+                "description": "Calculate with a contract function or a proven circuit.",
+                "x-enforcedBy": "proof"
+              },
+              "definition": {
+                "type": "object",
+                "description": "What Claude is told about the tool, word for word as the API gets it.",
+                "x-enforcedBy": "proof",
+                "properties": {
+                  "description": {
+                    "type": "string",
+                    "description": "One sentence for Claude: what the tool does.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "The arguments. Every one is a required text.",
+                    "x-enforcedBy": "proof"
+                  }
+                },
+                "required": [
+                  "description",
+                  "input_schema"
+                ],
+                "additionalProperties": false
+              },
+              "call": {
+                "type": "object",
+                "description": "The function, and which argument of Claude goes where.",
+                "x-enforcedBy": "proof",
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "pattern": "^0x[0-9a-f]{40}$",
+                    "description": "Address of the contract.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "function": {
+                    "type": "string",
+                    "description": "Name and argument types.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "args": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Names of the arguments in the order of the function.",
+                    "x-enforcedBy": "proof"
+                  }
+                },
+                "required": [
+                  "target",
+                  "args"
+                ],
+                "additionalProperties": false
+              },
+              "proof": {
+                "oneOf": [
+                  {
+                    "const": "rerun"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "zk": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "zk"
+                    ],
+                    "additionalProperties": false
+                  }
+                ],
+                "description": "\"rerun\": the contract calculates it again. Or a named circuit with its own proof.",
+                "x-enforcedBy": "contract"
+              }
+            },
+            "required": [
+              "name",
+              "does",
+              "definition",
+              "call",
+              "proof"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "Ends the run. The proof turns the answer of Claude into the action.",
+            "x-enforcedBy": "proof",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "description": "Name of the tool, as Claude sees it. For the note of the last run it is \"memory\".",
+                "x-enforcedBy": "proof"
+              },
+              "does": {
+                "const": "finish",
+                "description": "End the run with one of the choices.",
+                "x-enforcedBy": "proof"
+              },
+              "definition": {
+                "type": "object",
+                "description": "What Claude is told about the tool, word for word as the API gets it.",
+                "x-enforcedBy": "proof",
+                "properties": {
+                  "description": {
+                    "type": "string",
+                    "description": "One sentence for Claude: what the tool does.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "The arguments. Every one is a required text.",
+                    "x-enforcedBy": "proof"
+                  }
+                },
+                "required": [
+                  "description",
+                  "input_schema"
+                ],
+                "additionalProperties": false
+              },
+              "choices": {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "type": "null",
+                      "description": "No action."
+                    },
+                    {
+                      "type": "object",
+                      "description": "The one contract call that this word stands for.",
+                      "x-enforcedBy": "proof",
+                      "properties": {
+                        "target": {
+                          "type": "string",
+                          "pattern": "^0x[0-9a-f]{40}$",
+                          "description": "Address of the contract.",
+                          "x-enforcedBy": "proof"
+                        },
+                        "function": {
+                          "type": "string",
+                          "description": "Name and argument types.",
+                          "x-enforcedBy": "proof"
+                        },
+                        "args": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "The arguments, as text.",
+                          "x-enforcedBy": "proof"
+                        },
+                        "gasLimit": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "Gas that the call may use.",
+                          "x-enforcedBy": "proof"
+                        }
+                      },
+                      "required": [
+                        "target",
+                        "function",
+                        "args",
+                        "gasLimit"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "description": "What each word does: one exact contract call, or nothing. The words are those that the definition lists.",
+                "x-enforcedBy": "proof"
+              },
+              "call": {
+                "type": "object",
+                "description": "In place of `choices`: the one contract call that ends the run. \"<name>\" stands for a number that Claude gave.",
+                "x-enforcedBy": "proof",
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "pattern": "^0x[0-9a-f]{40}$",
+                    "description": "Address of the contract.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "function": {
+                    "type": "string",
+                    "description": "Name and argument types.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "args": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "The arguments, as text.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "gasLimit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Gas that the call may use.",
+                    "x-enforcedBy": "proof"
+                  }
+                },
+                "required": [
+                  "target",
+                  "function",
+                  "args",
+                  "gasLimit"
+                ],
+                "additionalProperties": false
+              },
+              "numbers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "The range of one number.",
+                  "x-enforcedBy": "proof",
+                  "properties": {
+                    "from": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Smallest.",
+                      "x-enforcedBy": "proof"
+                    },
+                    "to": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Largest.",
+                      "x-enforcedBy": "proof"
+                    },
+                    "unit": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*$",
+                      "description": "The number is multiplied by this before it goes into the call. 1000000 for whole USDC.",
+                      "x-enforcedBy": "proof"
+                    }
+                  },
+                  "required": [
+                    "from",
+                    "to"
+                  ],
+                  "additionalProperties": false
+                },
+                "description": "The whole numbers that Claude may give, by argument. Another number ends the run without an action. The range is checked only where the chosen action uses the number.",
+                "x-enforcedBy": "proof"
+              },
+              "saves": {
+                "type": "string",
+                "description": "The argument that becomes the note for the next run.",
+                "x-enforcedBy": "proof"
+              }
+            },
+            "required": [
+              "name",
+              "does",
+              "definition"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "description": "Everything the agent can touch. Reads of the start come first, the tool that ends the run last.",
+      "x-enforcedBy": "proof"
+    },
+    "run": {
+      "type": "object",
+      "description": "Where a run starts and how long it may get.",
+      "x-enforcedBy": "proof",
+      "properties": {
+        "startFrom": {
+          "type": "string",
+          "description": "The start tool that shows the block and the time of the run.",
+          "x-enforcedBy": "proof"
+        },
+        "maxSteps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16,
+          "description": "Most connections in a run: one for each reply of Claude and one for each page.",
+          "x-enforcedBy": "proof"
+        }
+      },
+      "required": [
+        "startFrom",
+        "maxSteps"
+      ],
+      "additionalProperties": false
+    },
+    "commit": {
+      "type": "object",
+      "description": "What the provider must announce before it sees an answer, so that it cannot try again and pick.",
+      "x-enforcedBy": "contract",
+      "properties": {
+        "every": {
+          "const": "step",
+          "description": "How often: before every step.",
+          "x-enforcedBy": "contract"
+        },
+        "with": {
+          "enum": [
+            "ethereum",
+            "ethereum-blockhash",
+            "drand"
+          ],
+          "description": "Where the fresh random number comes from that follows the announcement. \"ethereum\": the beacon root of the block after it. \"ethereum-blockhash\": the hash of that block, for a chain without beacon roots. \"drand\": a public service. The announcement itself is always stored on the chain.",
+          "x-enforcedBy": "contract"
+        }
+      },
+      "required": [
+        "every",
+        "with"
+      ],
+      "additionalProperties": false
+    },
+    "time": {
+      "type": "object",
+      "description": "The time limits. A run that misses one has no answer.",
+      "x-enforcedBy": "contract",
+      "properties": {
+        "firstCommitSecs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Time to announce the first step.",
+          "x-enforcedBy": "contract"
+        },
+        "nextCommitSecs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Time from one announcement to the next.",
+          "x-enforcedBy": "contract"
+        },
+        "deadlineSecs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Time for the whole run and its proof.",
+          "x-enforcedBy": "contract"
+        }
+      },
+      "required": [
+        "firstCommitSecs",
+        "nextCommitSecs",
+        "deadlineSecs"
+      ],
+      "additionalProperties": false
+    },
+    "notaries": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^0x[0-9a-f]{66}$"
+      },
+      "description": "Public keys of the notaries whose signature counts, wherever \"proof\" says \"notary\".",
+      "x-enforcedBy": "proof"
+    }
+  },
+  "required": [
+    "version",
+    "name",
+    "chain",
+    "agent",
+    "tools",
+    "run",
+    "commit",
+    "time",
+    "notaries"
+  ],
+  "additionalProperties": false
+}
