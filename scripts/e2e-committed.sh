@@ -64,7 +64,7 @@ openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
   -out server.pem -days 2 -extfile ext.cnf 2>/dev/null
 cat server.pem ca.pem > fullchain.pem
 export MODEL_API_DOMAIN=localhost MODEL_API_PORT="$MODEL_PORT"
-export MODEL_API_KEY=$(printf 'e2e-secret%098d' 0) # as long as every key that the AID format knows
+export MODEL_API_KEY=$(printf 'e2e-secret%096d' 0) # 106 characters, as some real keys have
 export TLSN_EXTRA_ROOT_CA="$WORK/ca.pem"
 export NO_PROXY="localhost,127.0.0.1${NO_PROXY:+,$NO_PROXY}" no_proxy="localhost,127.0.0.1"
 MODEL_SERVER_TLS_CERT=fullchain.pem MODEL_SERVER_TLS_KEY=server.key \
