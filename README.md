@@ -22,6 +22,7 @@ make up a reply that the server didn't send. **You trust the notary not to work 
 ## Try it
 
 You need [Rust](https://rustup.rs/) and an API key for Anthropic, OpenAI (through RedPill), Mistral or Fireworks.
+On Linux, also install a C compiler, `pkg-config` and the OpenSSL headers (`apt install build-essential pkg-config libssl-dev`).
 
 ```bash
 git clone -b claude/integration https://github.com/ElusAegis/vet-your-agent.git && cd vet-your-agent

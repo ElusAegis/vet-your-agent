@@ -323,8 +323,8 @@ mod tests {
             ),
             (
                 DAO,
-                "0x986e44f29cfa30dc74b84313f5a7ff44e10c79e7da2f13154e93d2a8739273e5",
-                "0xefad00800e39e636715d142395fbfb8a17618b201bf3d3698a258f80c341de4a",
+                "0x2a49a3c4ae0f82926cbd3b332924dc5bf49d0d847ae786b12a72ef3771bd779e",
+                "0xb3e11fb5a3e69f31a5eb48bb22a45bdb0ba9d94b734d5b8f34166298555e1148",
             ),
         ] {
             let aid = Aid::parse(text, None).unwrap();
@@ -389,11 +389,31 @@ mod tests {
             holes.collect::<Vec<_>>()
         };
         let dao = end(DAO);
+        // One call for every answer, though Claude is told the words.
+        assert_eq!((&*dao.choice, dao.choices.len()), ("", 1));
+        assert_eq!(holes(&dao), [(4, "verdict".to_owned())]);
+
+        let schema = "/tools/2/definition/input_schema";
+        let scored = changed(
+            DAO,
+            &[
+                (
+                    &*format!("{schema}/properties"),
+                    json!({"verdict": {"type": "string", "description": "d"}, "score": {"type": "integer", "description": "d"}}),
+                ),
+                (&*format!("{schema}/required"), json!(["verdict", "score"])),
+                ("/tools/2/numbers", json!({"score": {"from": 0, "to": 100}})),
+                ("/tools/2/call/function", json!("answer(bytes32,uint8)")),
+                ("/tools/2/call/args", json!(["<verdict>", "<score>"])),
+            ],
+        )
+        .to_string();
+        let scored = end(&scored);
         assert_eq!(
-            holes(&dao),
-            [(4, "option".to_owned()), (36, "confidence".to_owned())]
+            holes(&scored),
+            [(4, "verdict".to_owned()), (36, "score".to_owned())]
         );
-        assert_eq!((dao.numbers[0].max, dao.numbers[0].unit), (100, 1));
+        assert_eq!((scored.numbers[0].max, scored.numbers[0].unit), (100, 1));
         let trading = end(TRADING);
         assert_eq!(holes(&trading)[0].0, 4 + 64);
         assert_eq!(trading.numbers[0].unit, 1_000_000);

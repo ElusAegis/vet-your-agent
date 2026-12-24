@@ -28,9 +28,6 @@ const BUY_FROM_BPS: i64 = 300;
 /// The smallest swap, in whole USDC.
 const SMALLEST_USDC: u64 = 10;
 
-/// The options of the demo's proposals, as the DAO's contract writes them.
-const YES_NO: &str = "yes; no";
-
 /// True if the request is for native tool calls.
 pub fn is_native(req: &Value) -> bool {
     req.get("tools").is_some()
@@ -181,18 +178,12 @@ fn trade(system: &str, talk: &Talk) -> Result<Call, String> {
 /// The DAO's reviewer: both sources, then the answer.
 fn review(talk: &Talk) -> Result<Call, String> {
     let question = talk.text("proposal.text")?;
-    let options = talk.text("proposal.options")?;
-    if options != YES_NO && talk.value("proposal.number") != Some("0") {
-        return Err(format!(
-            "native request: the stand-in cannot choose from {options:?}"
-        ));
-    }
     let sources = [
         talk.text("proposal.first_source")?,
         talk.text("proposal.second_source")?,
     ];
     let answer = |verdict: &str, why: &str| {
-        let input = json!({"option": verdict, "confidence": 90});
+        let input = json!({"verdict": verdict});
         (format!("Stand-in: {why}."), "answer", input)
     };
     if talk.value("proposal.number") == Some("0") {
@@ -269,14 +260,14 @@ mod tests {
 
     #[test]
     fn the_reviewer_answers_yes_no_or_unclear() {
-        let proposal = "proposal.number: 4\nproposal.options: \"yes; no\"\nproposal.text: \"Was x 2.1.0 published on or before 2027-01-10 (/version/created_at), and does y serve 2.1.0 (/version)?\"\nproposal.first_source: \"https://x/1\"\nproposal.second_source: \"https://y/1\"";
+        let proposal = "proposal.number: 4\nproposal.text: \"Was x 2.1.0 published on or before 2027-01-10 (/version/created_at), and does y serve 2.1.0 (/version)?\"\nproposal.first_source: \"https://x/1\"\nproposal.second_source: \"https://y/1\"";
         let run = |r: &[Result<&str, ()>]| ask("answer", "S", proposal, r);
         assert_eq!(
             run(&[]),
             json!(["read_page", {"url": "https://x/1", "pointer": "/version/created_at"}])
         );
         let version = Ok("\"2.1.0\"");
-        let verdict = |a| run(&[a, version])[1]["option"].clone();
+        let verdict = |a| run(&[a, version])[1]["verdict"].clone();
         assert_eq!(verdict(Ok("\"2027-01-10T14:00:00Z\"")), "yes");
         assert_eq!(verdict(Ok("\"2027-01-11T14:00:00Z\"")), "no");
         assert_eq!(verdict(Err(())), "unclear");
@@ -286,7 +277,7 @@ mod tests {
             &proposal.replace("number: 4", "number: 0"),
             &[],
         );
-        assert_eq!(none[1]["option"], "unclear");
+        assert_eq!(none[1]["verdict"], "unclear");
 
         // A third pointer: one more read of the first source, then the answer.
         let proposal = proposal.replace("(/version)?", "(/version), and what is (/version/num)?");
@@ -296,6 +287,6 @@ mod tests {
             run(&[late, version]),
             json!(["read_page", {"url": "https://x/1", "pointer": "/version/num"}])
         );
-        assert_eq!(run(&[late, version, version])[1]["option"], "no");
+        assert_eq!(run(&[late, version, version])[1]["verdict"], "no");
     }
 }

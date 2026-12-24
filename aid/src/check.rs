@@ -452,7 +452,8 @@ impl Checker {
         for (i, arg) in tool.hashes.iter().enumerate() {
             let free = properties
                 .get(arg)
-                .is_some_and(|a| a.kind == ArgumentType::String && a.words.is_none())
+                .is_some_and(|a| a.kind == ArgumentType::String)
+                && tool.choice() != Some(arg)
                 && tool.saves.as_ref() != Some(arg)
                 && !tool.hashes[..i].contains(arg);
             self.need(
@@ -507,16 +508,28 @@ impl Checker {
     /// Either one call for every answer, or one entry for each word of the one argument with an enum.
     fn choices(&mut self, tool: &Finish, path: &str) {
         let properties = &tool.definition.input_schema.properties;
-        let with_words = properties.values().filter_map(|a| a.words.as_ref());
+        let with_words = properties
+            .iter()
+            .filter_map(|(arg, a)| Some((arg, a.words.as_ref()?)));
         let with_words: Vec<_> = with_words.collect();
         match (&tool.choices, &tool.call) {
-            (None, Some(_)) => self.need(
-                with_words.is_empty(),
-                &format!("{path}.call"),
-                "with `call` no argument has an enum: the words need `choices`",
-            ),
+            (None, Some(_)) => {
+                self.need(
+                    with_words.iter().all(|(arg, _)| tool.hashes.contains(arg)),
+                    &format!("{path}.call"),
+                    "with `call` only an argument in `hashes` has an enum: other words need `choices`",
+                );
+                for (arg, words) in with_words {
+                    let once: BTreeSet<_> = words.iter().collect();
+                    self.need(
+                        once.len() == words.len(),
+                        &format!("{path}.definition.input_schema.properties.{arg}.enum"),
+                        "has a word twice",
+                    );
+                }
+            }
             (Some(choices), None) => {
-                let [words] = with_words[..] else {
+                let [(_, words)] = with_words[..] else {
                     let message = "exactly one argument must have an enum, the words of `choices`";
                     return self.add(format!("{path}.definition"), message);
                 };
