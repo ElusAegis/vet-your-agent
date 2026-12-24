@@ -584,7 +584,7 @@
           },
           "word": {
            "type": "string",
-           "description": "The word Claude chose, which is one of the words of the end tool in the AID. \"void\": the last reply was no valid decision. \"failed\": the run broke off, or the agent refused its own run."
+           "description": "The word Claude chose, which is one of the words of the end tool in the AID. \"void\": the last reply was no valid decision, or no step was left. \"failed\": the run broke off, or the agent refused its own run."
           },
           "reason": {
            "type": "string",

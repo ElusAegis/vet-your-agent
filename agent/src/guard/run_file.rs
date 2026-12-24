@@ -272,9 +272,9 @@ fn hide_note(reply: &mut Value, tools: &ToolTable) {
 /// What [`cleaned`] looks for: a web address, a payment address, an email.
 /// The last two also behind a JSON escape such as `\n`.
 static FOUND: LazyLock<Regex> = LazyLock::new(|| {
-    let web = r#"(?P<web>https?://[^\s"'<>\\]+)"#;
+    let web = r#"(?P<web>https?:(?://|\\/\\/)(?:[^\s"'<>\\]|\\/)+)"#;
     let pay = r"(?P<pay>0x[0-9a-fA-F]{40}\b)";
-    let email = r"(?P<escape>\\[nrt])?[\w.+-]+@[\w-]+(?:\.[\w-]+)+";
+    let email = r"(?P<escape>\\[nrt])?[\w.+-]{1,64}(?:@|\\u0040)[\w-]+(?:\.[\w-]+)+";
     Regex::new(&format!("{web}|{pay}|{email}")).expect("a valid pattern")
 });
 
@@ -399,9 +399,11 @@ mod tests {
             );
             serde_json::from_str::<Value>(&cleaned(&text)).unwrap();
         }
+        assert_eq!(cleaned("\"me\\u0040a.example\""), "\"[email removed]\"");
         let hash = format!("0x{}", "ab".repeat(32));
         let url = format!("https://a.example/{address}?q=a@b.example");
-        for same in ["{\"b\": 1.10, \"a\": 2}", &hash, &url] {
+        let slashes = url.replace('/', "\\/");
+        for same in ["{\"b\": 1.10, \"a\": 2}", &hash, &url, &slashes] {
             assert_eq!(cleaned(same), same);
         }
     }

@@ -41,6 +41,9 @@ impl EventLog {
         };
         if std::fs::metadata(path).map_or(true, |m| m.len() == 0) {
             self.write(&header);
+            if std::fs::metadata(path).map_or(true, |m| m.len() == 0) {
+                *self.state() = State::default(); // no file without its header
+            }
         }
     }
 
