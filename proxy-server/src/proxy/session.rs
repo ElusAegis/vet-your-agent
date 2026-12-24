@@ -3,7 +3,8 @@
 use crate::transcript::TranscriptEntry;
 use anyhow::{Context, Result};
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
+use hyper::body::{Bytes, Incoming};
+use hyper::StatusCode;
 use std::fmt;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -20,11 +21,32 @@ pub(super) struct Memory {
 /// frees the memory.
 type Reserved = OwnedSemaphorePermit;
 
+struct Held {
+    bytes: Vec<u8>,
+    #[expect(dead_code, reason = "frees the memory when dropped")]
+    reserved: Reserved,
+}
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// A message does not fit in the memory.
 #[derive(Debug, PartialEq)]
 pub(super) enum TooLarge {
     Session(usize),
     Server,
+}
+
+impl TooLarge {
+    pub(super) fn status(&self) -> StatusCode {
+        match self {
+            Self::Session(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Server => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
 }
 
 impl std::error::Error for TooLarge {}
@@ -34,7 +56,7 @@ impl fmt::Display for TooLarge {
         match self {
             Self::Session(max) => write!(
                 f,
-                "a connection may send and receive {max} bytes in all, for the attestation"
+                "a connection may take {max} bytes of memory in all, for the attestation"
             ),
             Self::Server => write!(
                 f,
@@ -50,6 +72,12 @@ impl Memory {
             free: Arc::new(Semaphore::new(total_bytes)),
             session_bytes,
         }
+    }
+
+    /// `bytes` that count as used until they are dropped.
+    pub(super) fn hold(&self, bytes: Vec<u8>) -> Result<Bytes, TooLarge> {
+        let reserved = self.reserve(bytes.len())?;
+        Ok(Bytes::from_owner(Held { bytes, reserved }))
     }
 
     fn reserve(&self, bytes: usize) -> Result<Reserved, TooLarge> {
@@ -121,27 +149,42 @@ impl Session {
 mod tests {
     use super::*;
 
+    /// An entry that takes `bytes`.
     fn entry(bytes: usize) -> TranscriptEntry {
-        TranscriptEntry::response(200, vec![], "x".repeat(bytes))
+        let empty = size_of::<TranscriptEntry>();
+        TranscriptEntry::response(200, vec![], "x".repeat(bytes - empty))
+    }
+
+    #[test]
+    fn tiny_headers_count_for_the_memory_they_take() {
+        let headers = vec![("a".to_owned(), String::new()); 100];
+        let memory = Memory::new(100_000, 5_000);
+        let mut session = Session::new(memory.clone());
+        let entry = TranscriptEntry::response(200, headers, String::new());
+        let result = session.record(entry, memory.reserve(0).unwrap());
+        assert_eq!(result, Err(TooLarge::Session(5_000)));
     }
 
     #[test]
     fn sessions_share_the_memory_and_return_it() {
-        let memory = Memory::new(150, 100);
+        let memory = Memory::new(1500, 1000);
         let nothing = || memory.reserve(0).unwrap();
         let mut a = Session::new(memory.clone());
         let mut b = Session::new(memory.clone());
 
-        a.record(entry(60), nothing()).unwrap();
-        assert_eq!(a.record(entry(41), nothing()), Err(TooLarge::Session(100)));
-        a.record(entry(40), nothing()).unwrap();
-        assert_eq!(b.record(entry(51), nothing()), Err(TooLarge::Server));
+        a.record(entry(600), nothing()).unwrap();
+        assert_eq!(
+            a.record(entry(401), nothing()),
+            Err(TooLarge::Session(1000))
+        );
+        a.record(entry(400), nothing()).unwrap();
+        assert_eq!(b.record(entry(501), nothing()), Err(TooLarge::Server));
         assert_eq!(b.transcript.len(), 0);
-        b.record(entry(50), nothing()).unwrap();
+        b.record(entry(500), nothing()).unwrap();
 
         drop(a);
-        b.record(entry(50), nothing()).unwrap();
+        b.record(entry(500), nothing()).unwrap();
         drop(b);
-        assert_eq!(memory.free.available_permits(), 150);
+        assert_eq!(memory.free.available_permits(), 1500);
     }
 }

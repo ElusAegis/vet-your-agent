@@ -12,7 +12,13 @@
 //! Hosts without a public address are refused, and so is the proxy itself. A
 //! connection may send and receive 32 MiB in all, take 10 minutes for one request
 //! and be idle for an hour. A request over the 32 MiB is answered with status 413
-//! and not forwarded; what came before it can still be attested.
+//! and not forwarded; what came before it can still be attested. The proxy serves
+//! 256 connections at once and keeps 2 GiB for all of them: a request over that is
+//! answered with status 503. A peer that reads nothing for a minute is cut off.
+//!
+//! "Public" is judged by the address alone. A private network that uses global
+//! addresses, such as IPv6 in a cloud, needs a firewall. Bodies that are not UTF-8,
+//! such as compressed ones, are attested with replacement characters.
 //!
 //! ## Example Flow
 //!

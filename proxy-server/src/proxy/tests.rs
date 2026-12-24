@@ -301,6 +301,54 @@ async fn a_full_session_can_still_be_attested() {
 }
 
 #[tokio::test]
+async fn an_attestation_counts_until_it_is_read() {
+    let limits = Limits {
+        total_bytes: 50_000_000,
+        ..Limits::default()
+    };
+    let proxy = proxy(limits, true).await;
+    let size = 20_000_000;
+    let mut slow = connect_tls(proxy).await;
+    let head = format!("POST / HTTP/1.1\r\nhost: localhost:1\r\ncontent-length: {size}\r\n\r\n");
+    slow.write_all(head.as_bytes()).await.unwrap();
+    slow.write_all(&vec![b'x'; size]).await.unwrap();
+    let attest = b"GET /__attest HTTP/1.1\r\nhost: x\r\n\r\n";
+    slow.write_all(attest).await.unwrap();
+    slow.flush().await.unwrap();
+    // Up to the first bytes of the attestation, and no further.
+    let mut read = Vec::new();
+    while !String::from_utf8_lossy(&read).contains("target_host") {
+        assert_ne!(slow.read_buf(&mut read).await.unwrap(), 0);
+    }
+
+    let headers = [("host", "localhost:1")];
+    let body = "x".repeat(15_000_000);
+    let mut other = connect(proxy).await;
+    let (status, _, text) = send(&mut other, "/", &headers, &body).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+
+    drop(slow);
+    for _ in 0..100 {
+        let (status, ..) = send(&mut other, "/", &headers, &body).await;
+        if status == StatusCode::BAD_GATEWAY {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the memory is not free again");
+}
+
+#[tokio::test]
+async fn refuses_two_hosts() {
+    let host = format!("localhost:{}", api().await);
+    let mut client = connect(proxy(Limits::default(), true).await).await;
+    let headers = [("host", &host[..]), ("host", "example.com")];
+    let (status, _, body) = send(&mut client, "/", &headers, "").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("one Host header"), "{body}");
+}
+
+#[tokio::test]
 async fn refuses_to_forward_to_itself() {
     let limits = Limits {
         connections: 4,

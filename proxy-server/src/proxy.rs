@@ -4,7 +4,7 @@
 //! records transcripts, and serves attestations.
 
 use crate::transcript::{Attestation, TranscriptEntry};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use backend::{connection_id, Backend, ConnectionId};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -62,12 +62,13 @@ struct Limits {
     exchange: Duration,
     /// For a write that makes no progress because the peer does not read.
     stall: Duration,
-    /// Bytes of all requests and responses of a connection, which are kept
+    /// Memory of all requests and responses of a connection, which are kept
     /// for the attestation.
     session_bytes: usize,
     /// The same of all connections together, which could otherwise take
-    /// `connections * session_bytes`. Forwarding a message or serving an
-    /// attestation takes a few times its size on top, for a short time.
+    /// `connections * session_bytes`, and of the attestations being sent.
+    /// Forwarding a message or making an attestation takes a few times its
+    /// size on top, for a short time.
     total_bytes: usize,
 }
 
@@ -222,7 +223,7 @@ async fn handle_request(
     let mut session = session.lock().await;
 
     if req.uri().path() == ATTEST_PATH {
-        return handle_attestation(req.headers(), &session, &server.signing_key);
+        return handle_attestation(req.headers(), &session, server);
     }
 
     let exchange = handle_proxy(req, &mut session, server);
@@ -254,7 +255,7 @@ fn censored_names(headers: &HeaderMap) -> Result<Vec<String>> {
 fn handle_attestation(
     headers: &HeaderMap,
     session: &Session,
-    signing_key: &SigningKey,
+    server: &Server,
 ) -> Response<Full<Bytes>> {
     // Sign nothing if it is unclear what to censor.
     let censored = match censored_names(headers) {
@@ -265,20 +266,19 @@ fn handle_attestation(
         session.transcript.clone(),
         session.target_host.clone(),
         &censored,
-        signing_key,
+        &server.signing_key,
     );
 
-    match serde_json::to_vec_pretty(&attestation) {
+    let json = serde_json::to_vec_pretty(&attestation).expect("strings and numbers serialize");
+    // The client may read it slowly.
+    match server.memory.hold(json) {
         Ok(json) => {
             let mut response = respond(StatusCode::OK, json);
             let json_type = HeaderValue::from_static("application/json");
             response.headers_mut().insert(CONTENT_TYPE, json_type);
             response
         }
-        Err(e) => respond(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("JSON error: {e}"),
-        ),
+        Err(e) => respond(e.status(), e.to_string()),
     }
 }
 
@@ -287,12 +287,12 @@ async fn handle_proxy(
     session: &mut Session,
     server: &Server,
 ) -> Result<Response<Full<Bytes>>> {
-    let host = req
-        .headers()
-        .get(HOST)
-        .and_then(|v| v.to_str().ok())
-        .context("Missing Host header")?
-        .to_string();
+    let mut hosts = req.headers().get_all(HOST).iter();
+    // With two, the API could read another one than the attestation names.
+    let (Some(host), None) = (hosts.next(), hosts.next()) else {
+        bail!("a request needs one Host header");
+    };
+    let host = host.to_str().context("Host is not ASCII")?.to_owned();
     let path = req
         .uri()
         .path_and_query()
@@ -305,12 +305,14 @@ async fn handle_proxy(
         TranscriptEntry::request(method, path, recorded(&head.headers), body)
     };
     let body = match receive(&mut body, session, entry).await {
-        Err(e) if e.is::<TooLarge>() => {
+        Ok(body) => body,
+        Err(e) => {
+            let status = e.downcast_ref::<TooLarge>().map(TooLarge::status);
+            let Some(status) = status else { return Err(e) };
             // Read the rest, or the connection closes and with it the session.
             while let Some(Ok(_)) = body.frame().await {}
-            return Ok(respond(StatusCode::PAYLOAD_TOO_LARGE, format!("{e:#}")));
+            return Ok(respond(status, format!("{e:#}")));
         }
-        body => body?,
     };
     session.target_host = host.clone();
 
