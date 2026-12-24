@@ -11,7 +11,7 @@ use super::required;
 use super::DEFAULT_HOST_KEY_ENV;
 use crate::settings::Settings;
 use ai_passport::commit::events::EventLog;
-use ai_passport::commit::random::{connect_drand, BeaconNode, Random, Source};
+use ai_passport::commit::random::{connect_drand, Random, Source};
 use ai_passport::commit::session::{
     read_duty, read_operator, CommitSession, Committer, Duty, SlotClock,
 };
@@ -123,10 +123,7 @@ impl Committed {
         };
         let g = &s.guard;
         let source = match o.rules.random {
-            Random::Beacon => {
-                let node = g.beacon_url.as_deref().map(BeaconNode::new);
-                Source::Beacon(node.transpose().context("[guard] beacon_url")?)
-            }
+            Random::Beacon => Source::Beacon,
             Random::Blockhash => Source::Blockhash,
             Random::Drand => {
                 let url = required(&g.drand_url, "drand_url")?;
