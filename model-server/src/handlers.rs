@@ -30,10 +30,9 @@ pub async fn list_models(State(state): State<AppState>) -> Json<ModelList> {
     })
 }
 
-fn json_headers() -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert("Content-Type", "application/json".parse().unwrap());
-    headers
+/// The start of a user message, for the log.
+fn excerpt(text: &str) -> String {
+    text.chars().take(70).collect()
 }
 
 /// 400 in the route's error shape.
@@ -44,7 +43,7 @@ fn bad_request(shape: Shape, message: String) -> Response {
         }
         Shape::OpenAi => json!({"error": {"type": "invalid_request_error", "message": message}}),
     };
-    (StatusCode::BAD_REQUEST, json_headers(), Json(body)).into_response()
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
 /// POST /v1/chat/completions - Generate a chat completion.
@@ -89,7 +88,7 @@ pub async fn chat_completions(State(state): State<AppState>, Json(raw): Json<Val
         history_len = req.messages.len(),
         max_tokens = ?req.max_tokens,
         "request: {}",
-        &last_user_msg[..last_user_msg.len().min(70)]
+        excerpt(last_user_msg)
     );
 
     // Simulate processing time based on model
@@ -144,7 +143,7 @@ pub async fn chat_completions(State(state): State<AppState>, Json(raw): Json<Val
         },
     };
 
-    let mut headers = json_headers();
+    let mut headers = HeaderMap::new();
     if let Ok(v) = req.model.parse() {
         headers.insert("OpenAI-Model", v);
     }
@@ -209,7 +208,7 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> 
         history_len = msgs.len(),
         system = req.get("system").is_some(),
         "anthropic request: {}",
-        last_user.chars().take(70).collect::<String>()
+        excerpt(&last_user)
     );
 
     tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(&model))).await;
@@ -222,32 +221,43 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> 
         fixed_reply(&model, &last_user)
     };
 
-    let mut content = vec![json!({"type": "text", "text": text})];
+    let content = vec![json!({"type": "text", "text": text})];
+    let input_tokens: usize = user_texts.iter().map(|t| t.len() / 4).sum();
+    let usage = json!({"input_tokens": input_tokens, "output_tokens": text.len() / 4});
+    anthropic_reply(&state, &model, content, "end_turn", usage)
+}
+
+/// A reply in the shape of the Anthropic Messages API.
+fn anthropic_reply(
+    state: &AppState,
+    model: &str,
+    mut content: Vec<Value>,
+    stop_reason: &str,
+    usage: Value,
+) -> Response {
     if state.thinking {
         content.insert(
             0,
             json!({"type": "thinking", "thinking": "", "signature": "c3RhbmQtaW4="}),
         );
     }
-    let input_tokens: usize = user_texts.iter().map(|t| t.len() / 4).sum();
     let resp = json!({
         "id": format!("msg_{}", Uuid::new_v4().simple()),
         "type": "message",
         "role": "assistant",
         "model": model,
         "content": content,
-        "stop_reason": "end_turn",
+        "stop_reason": stop_reason,
         "stop_sequence": null,
-        "usage": {"input_tokens": input_tokens, "output_tokens": text.len() / 4},
+        "usage": usage,
     });
-
-    (StatusCode::OK, json_headers(), Json(resp)).into_response()
+    Json(resp).into_response()
 }
 
 /// POST /v1/messages with `tools`: the stand-in's reply with one `tool_use` block
 /// (see [`crate::native`]).
 async fn native_messages(state: &AppState, req: &Value) -> Response {
-    let mut content = match crate::native::reply(req) {
+    let content = match crate::native::reply(req) {
         Ok(c) => c,
         Err(e) => return bad_request(Shape::Anthropic, e),
     };
@@ -255,23 +265,7 @@ async fn native_messages(state: &AppState, req: &Value) -> Response {
     tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(&model))).await;
     let tokens = |v: &Value| v.to_string().len() / 4;
     let usage = json!({"input_tokens": tokens(req), "output_tokens": tokens(&json!(content))});
-    if state.thinking {
-        content.insert(
-            0,
-            json!({"type": "thinking", "thinking": "", "signature": "c3RhbmQtaW4="}),
-        );
-    }
-    let resp = json!({
-        "id": format!("msg_{}", Uuid::new_v4().simple()),
-        "type": "message",
-        "role": "assistant",
-        "model": model,
-        "content": content,
-        "stop_reason": "tool_use",
-        "stop_sequence": null,
-        "usage": usage,
-    });
-    (StatusCode::OK, json_headers(), Json(resp)).into_response()
+    anthropic_reply(state, &model, content, "tool_use", usage)
 }
 
 /// POST /v1/messages/count_tokens - as the real API answers it, but only the
@@ -288,6 +282,13 @@ pub async fn count_tokens(Json(req): Json<Value>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excerpts_whole_characters() {
+        // Byte 70 is inside a character.
+        let text = format!("e{}", "é".repeat(100));
+        assert_eq!(excerpt(&text), format!("e{}", "é".repeat(69)));
+    }
 
     #[tokio::test]
     async fn only_the_hold_request_is_counted() {
