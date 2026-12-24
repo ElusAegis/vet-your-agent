@@ -1,18 +1,19 @@
 //! The `tools` of an AID, each turned into what the run uses it for.
+//! [`super::end_tool`] has the one that ends the run.
 
 use super::document::{Call, Definition, FetchLimits, NoteLimits, Run, Tool};
-use crate::guard::eth::{hex0x, selector, Address, CallData};
-use crate::guard::fetch::{FetchPolicy, Links};
+use crate::guard::eth::{selector, Address, CallData};
+use crate::guard::fetch::FetchPolicy;
 use crate::guard::local::{LocalTool, ToolKind};
-use crate::guard::native::{Choice, EndTool, Readings, ToolTable};
+use crate::guard::native::{Readings, ToolTable};
 use crate::guard::numbers::uint_word;
 use crate::guard::trace::plan::{ContextWords, PlanSpec, ReadSpec};
-use crate::guard::Intent;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 
 const ACCOUNT: &str = "<account>";
-const MEMORY: &str = "memory";
+/// The name of the note tool, and what `saves` names.
+pub(super) const MEMORY: &str = "memory";
 
 /// What the tools become.
 pub(super) struct Parts {
@@ -28,9 +29,7 @@ impl Parts {
         let mut reader = Reader::default();
         for tool in tools {
             let name = tool.name.clone();
-            reader
-                .add(tool, run)
-                .with_context(|| format!("tool '{name}'"))?;
+            reader.add(tool).with_context(|| format!("tool '{name}'"))?;
         }
         ensure!(!reader.table.end.name.is_empty(), "no tool ends the run");
         ensure!(
@@ -39,6 +38,11 @@ impl Parts {
         );
         let context = reader.context(&run.start_from)?;
         let mut fetch = reader.fetch.unwrap_or_default();
+        let from = fetch.links_from.as_ref();
+        ensure!(
+            from.is_none_or(|from| reader.table.readings.iter().any(|r| r.step == *from)),
+            "limits.linksFrom {from:?} is neither any nor a chain.read tool"
+        );
         fetch.max_steps = run.max_steps;
         fetch.validate()?;
         Ok(Self {
@@ -60,7 +64,7 @@ struct Reader {
 }
 
 impl Reader {
-    fn add(&mut self, tool: Tool, run: &Run) -> Result<()> {
+    fn add(&mut self, tool: Tool) -> Result<()> {
         ensure!(
             self.names().all(|name| name != tool.name),
             "two tools have this name"
@@ -84,9 +88,17 @@ impl Reader {
                 self.max_memory = limits.bytes;
                 Ok(())
             }
-            "web.fetch" => self.fetch(tool, run),
+            "web.fetch" => self.fetch(tool),
             "compute" => self.compute(tool, &proof),
-            _ => self.end(tool),
+            _ => {
+                ensure!(
+                    self.table.end.name.is_empty(),
+                    "another tool ends the run already"
+                );
+                let args = self.define(&tool, true)?;
+                self.table.end = tool.ending(args)?;
+                Ok(())
+            }
         }
     }
 
@@ -122,9 +134,9 @@ impl Reader {
         Ok(())
     }
 
-    fn fetch(&mut self, tool: Tool, run: &Run) -> Result<()> {
+    fn fetch(&mut self, tool: Tool) -> Result<()> {
         ensure!(self.fetch.is_none(), "there is one page tool already");
-        let mut args = self.define(&tool)?;
+        let mut args = self.define(&tool, false)?;
         args.sort_unstable();
         ensure!(
             args == ["pointer", "url"],
@@ -132,27 +144,27 @@ impl Reader {
         );
         let limits: FetchLimits = serde_json::from_value(tool.limits.unwrap_or_default())?;
         ensure!(
-            !limits.sites.iter().any(|site| site == "*"),
-            "limits.sites must name the hosts"
+            limits.links_from != "any" || !limits.sites.iter().any(|site| site == "*"),
+            "limits.sites may be * only if limits.linksFrom names a start tool"
+        );
+        ensure!(
+            limits.pages_at_once == 1,
+            "limits.pagesAtOnce above 1 is not built"
         );
         ensure!(
             (1..=limits.all_results_bytes).contains(&limits.result_bytes),
             "limits.resultBytes is not 1 to limits.allResultsBytes"
         );
-        let links = match &*limits.links_from {
-            "any" => Links::Any,
-            from if from == run.start_from => Links::Trace,
-            other => bail!("limits.linksFrom '{other}' is neither any nor run.startFrom"),
-        };
         self.fetch = Some(FetchPolicy {
             sites: limits.sites,
-            links,
+            links_from: Some(limits.links_from).filter(|from| from != "any"),
+            formats: limits.formats,
             calls: limits.calls,
             request_bytes: limits.request_bytes,
             page_bytes: limits.page_bytes,
             result_bytes: limits.result_bytes,
             all_results_bytes: limits.all_results_bytes,
-            max_steps: run.max_steps,
+            ..FetchPolicy::default()
         });
         self.table.user_agent = tool.user_agent.context("userAgent")?;
         self.table.fetch = Some(tool.name);
@@ -160,7 +172,7 @@ impl Reader {
     }
 
     fn compute(&mut self, tool: Tool, proof: &Value) -> Result<()> {
-        let mut defined = self.define(&tool)?;
+        let mut defined = self.define(&tool, false)?;
         let call = tool.call.context("call")?;
         let mut args = call.args.clone();
         args.sort_unstable();
@@ -182,50 +194,11 @@ impl Reader {
         Ok(())
     }
 
-    fn end(&mut self, tool: Tool) -> Result<()> {
-        ensure!(
-            self.table.end.name.is_empty(),
-            "another tool ends the run already"
-        );
-        let args = self.define(&tool)?;
-        let schema = &tool.definition.as_ref().context("definition")?.input_schema;
-        let with_words: Vec<_> = args
-            .iter()
-            .filter_map(|arg| Some((arg, schema.properties.get(arg)?.words.as_ref()?)))
-            .collect();
-        let [(choice, words)] = with_words[..] else {
-            bail!("exactly one argument must have an enum, the words of choices");
-        };
-        let actions = tool.choices.context("choices")?;
-        ensure!(
-            actions.len() == words.len() && words.iter().all(|w| actions.contains_key(w)),
-            "choices must have the words of the enum of '{choice}'"
-        );
-        let choices = actions.into_iter().map(|(word, call)| {
-            let intent = call.as_ref().map(Call::intent).transpose();
-            let intent = intent.with_context(|| format!("choice '{word}'"))?;
-            Ok(Choice { word, intent })
-        });
-        let choices = choices.collect::<Result<_>>()?;
-        let note = match tool.saves.iter().collect::<Vec<_>>()[..] {
-            [] => None,
-            [(arg, to)] if to == MEMORY && args.contains(arg) && arg != choice => Some(arg.clone()),
-            _ => bail!("saves must be one free argument to '{MEMORY}'"),
-        };
-        self.table.end = EndTool {
-            name: tool.name,
-            choice: choice.clone(),
-            args,
-            note,
-            choices,
-        };
-        Ok(())
-    }
-
-    /// Adds what the model is told about `tool`; returns its arguments.
-    fn define(&mut self, tool: &Tool) -> Result<Vec<String>> {
+    /// Adds what the model is told about `tool`; returns its arguments. They are strings, or with
+    /// `integers` also whole numbers.
+    fn define(&mut self, tool: &Tool, integers: bool) -> Result<Vec<String>> {
         let definition = tool.definition.as_ref().context("definition")?;
-        definition.check()?;
+        definition.check(integers)?;
         let mut sent = json!(definition);
         sent["name"] = json!(tool.name);
         self.definitions.push(sent);
@@ -252,7 +225,7 @@ impl Reader {
 }
 
 impl Definition {
-    fn check(&self) -> Result<()> {
+    fn check(&self, integers: bool) -> Result<()> {
         let schema = &self.input_schema;
         let (args, properties) = (&schema.required, &schema.properties);
         ensure!(
@@ -262,8 +235,11 @@ impl Definition {
         ensure!(
             schema.kind == "object"
                 && !schema.additional
-                && properties.values().all(|a| a.kind == "string"),
-            "definition: only an object of strings, without additionalProperties"
+                && properties
+                    .values()
+                    .all(|a| a.kind == "string" || (integers && a.kind == "integer")),
+            "definition: only an object of strings (or integers in the tool that ends the run), without \
+             additionalProperties"
         );
         Ok(())
     }
@@ -277,7 +253,14 @@ impl Tool {
             "note" => &["limits"],
             "web.fetch" => &["definition", "limits", "userAgent"],
             "compute" => &["definition", "call"],
-            _ => &["definition", "limits", "choices", "saves"],
+            _ => &[
+                "definition",
+                "limits",
+                "choices",
+                "call",
+                "numbers",
+                "saves",
+            ],
         };
         for (member, there) in [
             ("definition", self.definition.is_some()),
@@ -286,6 +269,7 @@ impl Tool {
             ("limits", self.limits.is_some()),
             ("userAgent", self.user_agent.is_some()),
             ("choices", self.choices.is_some()),
+            ("numbers", !self.numbers.is_empty()),
             ("saves", !self.saves.is_empty()),
         ] {
             ensure!(
@@ -295,23 +279,17 @@ impl Tool {
             );
         }
         let gas = self.call.as_ref().and_then(|call| call.gas);
-        ensure!(gas.is_none(), "only a call of choices has gas");
+        ensure!(
+            gas.is_none() || self.does == "chain.call",
+            "only the call that ends the run has gas"
+        );
         Ok(())
     }
 }
 
 impl Call {
-    fn intent(&self) -> Result<Intent> {
-        Ok(Intent {
-            data: hex0x(&self.data(false)?.bytes),
-            target: Address::parse(&self.target)?.to_hex(),
-            value: "0".into(),
-            gas_limit: self.gas.context("gas")?,
-        })
-    }
-
     /// The call data. With `account`, `<account>` may stand for an address.
-    fn data(&self, account: bool) -> Result<CallData> {
+    pub(super) fn data(&self, account: bool) -> Result<CallData> {
         let function = self.function.as_deref().context("function")?;
         let types = function
             .split_once('(')

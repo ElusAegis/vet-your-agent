@@ -11,6 +11,7 @@ use crate::settings::Settings;
 use ai_passport::commit::events::EventLog;
 use ai_passport::commit::session::Duty;
 use ai_passport::encoding::hex0x;
+use ai_passport::fetch::Extractor;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -70,9 +71,9 @@ impl Run<'_> {
     }
 
     /// The request of `step` goes to a page.
-    pub(super) fn asks_page(&self, step: u32, url: &str, pointer: &str) {
+    pub(super) fn asks_page(&self, step: u32, url: &str, wanted: &Extractor) {
         let events = self.events();
-        let what = json!({"to": "page", "url": url, "pointer": pointer});
+        let what = json!({"to": "page", "url": url, "pointer": pointer(wanted)});
         events.know("request", step, what);
         events.know(
             "signed",
@@ -115,10 +116,10 @@ impl Run<'_> {
         );
     }
 
-    pub(super) fn refused(&self, url: &str, pointer: &str, error: &str) {
+    pub(super) fn refused(&self, url: &str, wanted: &Extractor, error: &str) {
         let events = self.events();
         let name = self.aid.tools.fetch.as_deref();
-        let input = json!({"url": url, "pointer": pointer});
+        let input = json!({"url": url, "pointer": pointer(wanted)});
         let name = name.unwrap_or("fetch");
         events.log(
             "refused",
@@ -173,6 +174,14 @@ fn stand_ins(s: &Settings, chain_id: u64) -> Vec<&'static str> {
     .into_iter()
     .filter_map(|(is, what)| is.then_some(what))
     .collect()
+}
+
+/// The JSON pointer that a page is read with; empty for a part of a text.
+fn pointer(wanted: &Extractor) -> &str {
+    match wanted {
+        Extractor::Json(pointer) => pointer,
+        Extractor::Text { .. } | Extractor::Part { .. } => "",
+    }
 }
 
 /// The words and the tool call of an Anthropic message.
@@ -302,7 +311,7 @@ fn page_value(ok: bool, text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guard::native::EndTool;
+    use crate::guard::end_tool::EndTool;
 
     fn message(blocks: Value) -> Value {
         json!({"content": blocks})

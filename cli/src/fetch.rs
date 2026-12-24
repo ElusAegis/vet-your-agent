@@ -150,6 +150,20 @@ pub enum Extractor {
     Json(String),
     /// Body bytes `[from, to)`.
     Text { from: usize, to: usize },
+    /// As `Text`, but a part that ends past the body ends with it, and a character that an end would
+    /// cut belongs to the next part (guard `zk/session/src/traced.rs`, `part`). Only with full
+    /// disclosure: the shown range is that of `Text`.
+    Part { from: usize, to: usize },
+}
+
+impl Extractor {
+    /// `"json"` or `"text"`, the names of an AID's `limits.formats`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Json(_) => "json",
+            Self::Text { .. } | Self::Part { .. } => "text",
+        }
+    }
 }
 
 /// The extractor's outcome on a notarised response.
@@ -306,6 +320,15 @@ pub fn dechunk(recv: &[u8], b0: usize) -> Option<Vec<u8>> {
     }
 }
 
+/// `at` within `body`, moved back to the start of the UTF-8 character that it cuts.
+fn whole_char(body: &[u8], at: usize) -> usize {
+    let mut at = at.min(body.len());
+    while at > 0 && body.get(at).is_some_and(|b| b & 0xc0 == 0x80) {
+        at -= 1;
+    }
+    at
+}
+
 /// Apply `ex` to the notarised response `recv` (see the module docs).
 pub fn extract(recv: &[u8], ex: &Extractor, max_result_bytes: usize) -> Extracted {
     let fail = |status, text: &str, recv_ranges| Extracted {
@@ -385,7 +408,13 @@ pub fn extract(recv: &[u8], ex: &Extractor, max_result_bytes: usize) -> Extracte
             };
             (r, vec![whole_body])
         }
-        Extractor::Text { from, to } => {
+        Extractor::Text { from, to } | Extractor::Part { from, to } => {
+            let (from, to) = &match ex {
+                Extractor::Part { .. } if *from < body.len() => {
+                    (whole_char(&body, *from), whole_char(&body, *to))
+                }
+                _ => (*from, *to),
+            };
             if from > to || *to > body.len() {
                 (Err(errors::OUT_OF_RANGE), vec![])
             } else {
@@ -590,6 +619,22 @@ pub async fn notarised_get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same cases as guard `zk/session/tests/native.rs`.
+    #[test]
+    fn parts_of_a_text_follow_each_other() {
+        let page = "HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\na\u{e9}b\u{20ac}";
+        let part = |from, to| {
+            let e = extract(page.as_bytes(), &Extractor::Part { from, to }, 100);
+            (e.ok, e.text)
+        };
+        assert_eq!(part(0, 2), (true, "a".into()));
+        assert_eq!(part(2, 4), (true, "\u{e9}b".into()));
+        assert_eq!(part(4, 900), (true, "\u{20ac}".into()));
+        for (from, to) in [(7, 9), (4, 3)] {
+            assert_eq!(part(from, to), (false, errors::OUT_OF_RANGE.into()));
+        }
+    }
 
     #[test]
     fn only_complete_final_answers_count() {

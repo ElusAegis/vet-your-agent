@@ -9,13 +9,15 @@
 //! In the first message GUARD labels become ordinary words and each value gets its name
 //! ([`neutral`]), which the program turns back one to one.
 
+use super::duplicate_keys::has_duplicate_keys;
+use super::end_tool::{Decision, EndTool};
 use super::local::LocalTool;
-use super::Intent;
+use super::numbers::decimal;
+use ai_passport::fetch::Extractor;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
-use std::collections::HashSet;
 
 /// The text block that ends every user message after the first.
 pub const NEXT_TEXT: &str = "continue";
@@ -39,26 +41,6 @@ pub struct ToolTable {
     pub end: EndTool,
     /// The names of the values that each step of the plan shows.
     pub readings: Vec<Readings>,
-}
-
-/// The tool that ends the slot.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct EndTool {
-    pub name: String,
-    pub args: Vec<String>,
-    /// The argument that holds the word of a [`Choice`].
-    pub choice: String,
-    /// The argument that becomes the new memory.
-    pub note: Option<String>,
-    pub choices: Vec<Choice>,
-}
-
-/// What one word does.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Choice {
-    pub word: String,
-    /// The call that it stands for; `None`: no action.
-    pub intent: Option<Intent>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,7 +128,7 @@ pub struct ToolUse {
 pub enum Call {
     Fetch {
         url: String,
-        /// JSON pointer to the value that the model asks for.
+        /// What the model asks for, see [`wanted`].
         pointer: String,
     },
     Local {
@@ -154,14 +136,6 @@ pub enum Call {
         /// In the order in which the tool takes them.
         args: Vec<String>,
     },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Decision {
-    /// `None`: no action.
-    pub intent: Option<Intent>,
-    /// `None`: the memory stays as it is.
-    pub memory: Option<String>,
 }
 
 impl Reply {
@@ -187,24 +161,17 @@ impl Call {
     /// The `request` of the call's entry in the trace bundle.
     pub fn record(&self) -> Value {
         match self {
-            Self::Fetch { url, pointer } => json!({"url": url, "extract": {"json": pointer}}),
+            Self::Fetch { url, pointer } => {
+                let extract = match wanted(pointer) {
+                    Extractor::Json(pointer) => json!({"json": pointer}),
+                    Extractor::Text { from, to } | Extractor::Part { from, to } => {
+                        json!({"text": [from, to]})
+                    }
+                };
+                json!({"url": url, "extract": extract})
+            }
             Self::Local { name, args } => json!({"name": name, "args": args}),
         }
-    }
-}
-
-impl Decision {
-    /// The decision as JSON. Backticks only occur inside its strings;
-    /// written as `\u0060` they cannot end a fenced block around it.
-    pub fn text(&self) -> String {
-        let mut text = match &self.intent {
-            Some(intent) => json!({"intent": intent}),
-            None => json!({"noAction": true}),
-        };
-        if let Some(memory) = &self.memory {
-            text["memory"] = json!(memory);
-        }
-        text.to_string().replace('`', "\\u0060")
     }
 }
 
@@ -248,11 +215,11 @@ fn read_message(body: &str, tools: &ToolTable) -> Result<Reply, &'static str> {
             Some("text" | "thinking" | "redacted_thinking") => {}
             Some("tool_use") => {
                 let input = serde_json::from_str::<RawBlock<'_>>(raw.get()).ok();
-                let input = input.and_then(|b| b.input);
-                if input.is_some_and(|i| i.get().len() > MAX_INPUT) {
+                let input = input.and_then(|b| b.input).map_or("", RawValue::get);
+                if input.len() > MAX_INPUT {
                     return Err("a tool input longer than MAX_INPUT");
                 }
-                uses.push(tool_use(block, content, tools)?);
+                uses.push(tool_use(block, input, content, tools)?);
             }
             _ => return Err("a content block of another type"),
         }
@@ -267,8 +234,13 @@ fn read_message(body: &str, tools: &ToolTable) -> Result<Reply, &'static str> {
     Ok(reply)
 }
 
-/// Reads one `tool_use` block of a reply with `content`.
-fn tool_use(block: &Value, content: &str, tools: &ToolTable) -> Result<Reply, &'static str> {
+/// Reads one `tool_use` block of a reply with `content`. `raw` is the text of the block's `input`.
+fn tool_use(
+    block: &Value,
+    raw: &str,
+    content: &str,
+    tools: &ToolTable,
+) -> Result<Reply, &'static str> {
     let id = block["id"].as_str().ok_or("tool_use without id")?;
     let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     if !(1..=MAX_ID).contains(&id.len()) || !id.bytes().all(allowed) {
@@ -291,7 +263,7 @@ fn tool_use(block: &Value, content: &str, tools: &ToolTable) -> Result<Reply, &'
             args: args.into_iter().map(str::to_owned).collect(),
         }
     } else if tools.end.name == name {
-        return tools.end.decision(input).map(Reply::End);
+        return tools.end.decision(input, raw).map(Reply::End);
     } else {
         return Err("an unknown tool");
     };
@@ -316,81 +288,17 @@ fn arguments<'a>(
     values.filter(|_| same).ok_or(WRONG_ARGUMENTS)
 }
 
-impl EndTool {
-    fn decision(&self, input: &Value) -> Result<Decision, &'static str> {
-        let mut decision = Decision {
-            intent: None,
-            memory: None,
-        };
-        for (name, value) in self.args.iter().zip(arguments(input, &self.args)?) {
-            if *name == self.choice {
-                let choice = self.choices.iter().find(|c| c.word == value);
-                let choice = choice.ok_or("a word that is none of the choices")?;
-                decision.intent.clone_from(&choice.intent);
-            } else if self.note.as_ref() == Some(name) {
-                decision.memory = Some(value.to_owned());
-            } else {
-                // As in the proof: it stays in the reply and out of the action.
-                tracing::info!("  {name}: {value}");
-            }
-        }
-        Ok(decision)
+/// What a reply's `pointer` asks for: `bytes=<first>-<last>`, the spelling of an HTTP range, is that
+/// part of a plain text page, and anything else a JSON pointer, which never starts like this.
+pub fn wanted(pointer: &str) -> Extractor {
+    let range = |range: &str| {
+        let (first, last) = range.split_once('-')?;
+        Some((decimal(first)?, decimal::<usize>(last)?.checked_add(1)?))
+    };
+    match pointer.strip_prefix("bytes=").and_then(range) {
+        Some((from, to)) => Extractor::Part { from, to },
+        None => Extractor::Json(pointer.to_owned()),
     }
-}
-
-/// Whether any JSON object in `s` repeats a key (`false` for invalid JSON).
-fn has_duplicate_keys(s: &str) -> bool {
-    use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
-    struct Seen;
-    struct V;
-    impl<'de> de::Deserialize<'de> for Seen {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-            d.deserialize_any(V)
-        }
-    }
-    impl<'de> Visitor<'de> for V {
-        type Value = Seen;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("JSON")
-        }
-        fn visit_bool<E>(self, _: bool) -> std::result::Result<Seen, E> {
-            Ok(Seen)
-        }
-        fn visit_i64<E>(self, _: i64) -> std::result::Result<Seen, E> {
-            Ok(Seen)
-        }
-        fn visit_u64<E>(self, _: u64) -> std::result::Result<Seen, E> {
-            Ok(Seen)
-        }
-        fn visit_f64<E>(self, _: f64) -> std::result::Result<Seen, E> {
-            Ok(Seen)
-        }
-        fn visit_str<E>(self, _: &str) -> std::result::Result<Seen, E> {
-            Ok(Seen)
-        }
-        fn visit_unit<E>(self) -> std::result::Result<Seen, E> {
-            Ok(Seen)
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> std::result::Result<Seen, A::Error> {
-            while a.next_element::<Seen>()?.is_some() {}
-            Ok(Seen)
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> std::result::Result<Seen, A::Error> {
-            let mut keys = HashSet::new();
-            while let Some(k) = a.next_key::<String>()? {
-                if !keys.insert(k) {
-                    return Err(de::Error::custom("duplicate key"));
-                }
-                a.next_value::<Seen>()?;
-            }
-            Ok(Seen)
-        }
-    }
-    let mut d = serde_json::Deserializer::from_str(s);
-    matches!(
-        <Seen as de::Deserialize>::deserialize(&mut d),
-        Err(e) if e.to_string().starts_with("duplicate key")
-    )
 }
 
 /// The error result for a result longer than the bound once escaped (as the proof).
@@ -427,8 +335,10 @@ pub fn finished(body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::end_tool::Choice;
     use crate::guard::eth::Address;
     use crate::guard::local::ToolKind;
+    use crate::guard::Intent;
 
     fn reply(stop: &str, content: Value) -> String {
         json!({"id": "msg_01", "type": "message", "role": "assistant", "content": content,
@@ -450,6 +360,7 @@ mod tests {
         let choice = |word: &str, intent| Choice {
             word: word.into(),
             intent,
+            holes: vec![],
         };
         ToolTable {
             fetch: Some("read_page".into()),
@@ -464,6 +375,7 @@ mod tests {
                 choice: "action".into(),
                 note: Some("note".into()),
                 choices: vec![choice("buy", Some(intent)), choice("hold", None)],
+                numbers: vec![],
             },
             ..ToolTable::default()
         }
@@ -474,6 +386,45 @@ mod tests {
             &reply("tool_use", json!([call("t", "decide", input)])),
             &table(),
         )
+    }
+
+    /// Only the full spelling of a range asks for a part of a text; anything else is a JSON pointer.
+    #[test]
+    fn a_range_asks_for_a_part_of_a_text() {
+        let fetch = |pointer: &str| {
+            let input = json!({"url": "https://a.org/x", "pointer": pointer});
+            let r = read(
+                &reply("tool_use", json!([call("t", "read_page", input)])),
+                &table(),
+            );
+            let Reply::Call(used) = r else { panic!() };
+            used.call.record()["extract"].clone()
+        };
+        assert_eq!(fetch("bytes=0-499"), json!({"text": [0, 500]}));
+        assert_eq!(fetch("bytes=5-2"), json!({"text": [5, 3]}));
+        for pointer in [
+            "",
+            "/a",
+            "bytes=0-",
+            "bytes=01-2",
+            "bytes=-5",
+            "bytes=0-18446744073709551615",
+        ] {
+            assert_eq!(fetch(pointer), json!({"json": pointer}));
+        }
+    }
+
+    /// Without a forced call: Claude may write before it calls, but a reply without a call is void.
+    #[test]
+    fn text_before_the_call_says_nothing() {
+        let text = json!({"type": "text", "text": "Both sources agree, so ```guard hold."});
+        let hold = json!({"reason": "r", "action": "hold", "note": ""});
+        let both = json!([text, call("t", "decide", hold.clone())]);
+        assert_eq!(read(&reply("tool_use", both), &table()), decide(hold));
+        for stop in ["end_turn", "tool_use"] {
+            let r = read(&reply(stop, json!([text])), &table());
+            assert!(matches!(r, Reply::Void(_)));
+        }
     }
 
     /// The word gives the pinned call, the note the memory, and the reason nothing.

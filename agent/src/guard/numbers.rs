@@ -8,6 +8,12 @@ pub fn digits(text: &str) -> Option<BigUint> {
     only.then(|| BigUint::parse_bytes(text.as_bytes(), 10))?
 }
 
+/// The number that `text` writes in decimal digits alone, without leading zeros.
+pub fn decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
+    let plain = text.bytes().all(|b| b.is_ascii_digit()) && (text == "0" || !text.starts_with('0'));
+    plain.then(|| text.parse().ok()).flatten()
+}
+
 /// `text` (digits only) as a `uint256` word.
 pub fn uint_word(text: &str) -> Option<[u8; 32]> {
     padded(&digits(text)?.to_bytes_be(), 0)

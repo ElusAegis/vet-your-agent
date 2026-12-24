@@ -1,7 +1,7 @@
 //! What the model may fetch (guard `docs/FETCH.md`).
 
-use super::native;
-use ai_passport::fetch::{parse_https_url, request_bytes, FetchUrl};
+use super::{native, sites};
+use ai_passport::fetch::{parse_https_url, request_bytes, Extractor, FetchUrl};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
@@ -17,23 +17,17 @@ const SHORT_RESULT: usize = 512;
 /// Room for a commit-first session's hold request, which shares the send capacity.
 pub const HOLD_ROOM: usize = 1024;
 
-/// Which addresses of the allowed sites.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Links {
-    #[default]
-    Any,
-    /// A URL must stand as a value in the first message, so nothing the model
-    /// reads later (a page that says "see also ...") can send it to another
-    /// address.
-    Trace,
-}
-
 /// The limits of the page tool, and of the run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchPolicy {
-    /// Exact lower-case hosts (`host` = port 443, or `host:port`).
+    /// Rules for websites, see [`sites`].
     pub sites: Vec<String>,
-    pub links: Links,
+    /// The start tool whose values may be the addresses: a URL must stand there in the first
+    /// message, so nothing the model reads later (a page that says "see also ...") can send it to
+    /// another address. `None`: every address of the sites.
+    pub links_from: Option<String>,
+    /// What a page may be read as, `json` or `text` ([`Extractor::kind`]).
+    pub formats: Vec<String>,
     /// Fetch calls per slot (refused ones count).
     pub calls: u32,
     pub request_bytes: u32,
@@ -53,7 +47,8 @@ impl Default for FetchPolicy {
     fn default() -> Self {
         Self {
             sites: Vec::new(),
-            links: Links::Any,
+            links_from: None,
+            formats: Vec::new(),
             calls: 0,
             request_bytes: 2048,
             page_bytes: 16384,
@@ -68,6 +63,7 @@ impl Default for FetchPolicy {
 pub mod refusals {
     pub const BAD_URL: &str = "bad url";
     pub const HOST: &str = "host not allowed";
+    pub const EXTRACTOR: &str = "extractor not allowed";
     pub const FETCH_LIMIT: &str = "fetch limit reached";
     pub const REQUEST_SIZE: &str = "request too large";
     pub const URL: &str = "url not in trace";
@@ -90,18 +86,6 @@ impl FetchPolicy {
             self.page_bytes >= 256 && self.request_bytes >= 64,
             "limits.requestBytes / pageBytes too small"
         );
-        for site in &self.sites {
-            let ok = match site.rsplit_once(':') {
-                Some((host, port)) => {
-                    valid_host(host) && port.parse::<u16>().is_ok_and(|p| p > 0 && p != 443)
-                }
-                None => valid_host(site),
-            };
-            ensure!(
-                ok,
-                "limits.sites entry {site:?} is not a lower-case host or host:port (port not 443)"
-            );
-        }
         Ok(())
     }
 
@@ -131,12 +115,19 @@ impl FetchPolicy {
             .unwrap_or(first)
     }
 
+    /// Whether the first message allows the address `url`.
+    fn links_to(&self, first_message: &str, url: &str) -> bool {
+        let step = self.links_from.as_ref();
+        step.is_none_or(|step| url_in_message(first_message, step, url))
+    }
+
     /// The decision on a fetch before any traffic. `ordinal` counts this fetch (1-based, refused
     /// ones included), `user_agent` is the AID's, and `first_message` has the addresses of
-    /// [`Links::Trace`].
+    /// `links_from`.
     pub fn preflight(
         &self,
         url: &str,
+        wanted: &Extractor,
         ordinal: u32,
         user_agent: &str,
         first_message: &str,
@@ -148,13 +139,15 @@ impl FetchPolicy {
             });
         };
         parsed.user_agent = user_agent.to_owned();
-        let error = if !self.sites.contains(&site(&parsed)) {
+        let error = if !sites::allows(&self.sites, url) {
             refusals::HOST
+        } else if !self.formats.iter().any(|f| f == wanted.kind()) {
+            refusals::EXTRACTOR
         } else if ordinal > self.calls {
             refusals::FETCH_LIMIT
         } else if request_bytes(&parsed).len() > self.request_bytes as usize {
             refusals::REQUEST_SIZE
-        } else if self.links == Links::Trace && !url_in_message(first_message, url) {
+        } else if !self.links_to(first_message, url) {
             refusals::URL
         } else {
             return Ok(parsed);
@@ -166,28 +159,10 @@ impl FetchPolicy {
     }
 }
 
-fn valid_host(h: &str) -> bool {
-    (1..=253).contains(&h.len())
-        && h.split('.').all(|l| {
-            (1..=63).contains(&l.len())
-                && l.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-}
-
-/// `host` or `host:port` as written in the URL (the proof compares it
-/// exactly with the AID's sites).
-pub fn site(u: &FetchUrl) -> String {
-    match u.port {
-        443 => u.host.clone(),
-        port => format!("{}:{port}", u.host),
-    }
-}
-
 /// Where `overrides` (`HOST[:PORT]=ADDR:PORT`, `--fetch-resolve`) send the
 /// connection for `u`, if anywhere.
 pub fn connect_to(overrides: &[String], u: &FetchUrl) -> Result<Option<(String, u16)>> {
-    let key = site(u);
+    let key = u.allow_key();
     for entry in overrides {
         let wrong = || format!("--fetch-resolve '{entry}': expected HOST[:PORT]=ADDR:PORT");
         let (from, to) = entry.split_once('=').with_context(wrong)?;
@@ -199,16 +174,16 @@ pub fn connect_to(overrides: &[String], u: &FetchUrl) -> Result<Option<(String, 
     Ok(None)
 }
 
-/// Whether `url` is a string value that the readings of the first message show, alone after its
+/// Whether `url` is a string value of the start tool `step` in the first message, alone after its
 /// name (`docket.source: "https://..."`, guard `docs/TOOL-CALLS.md`).
-fn url_in_message(first: &str, url: &str) -> bool {
+fn url_in_message(first: &str, step: &str, url: &str) -> bool {
     first
         .lines()
         .skip_while(|l| *l != native::BEGIN)
         // The line after the label is the memory.
         .skip(2)
         .take_while(|l| *l != native::END)
-        .filter_map(|l| l.split_once(": "))
+        .filter_map(|l| l.strip_prefix(step)?.strip_prefix('.')?.split_once(": "))
         .any(|(_, value)| serde_json::from_str::<Value>(value).is_ok_and(|v| v == url))
 }
 
@@ -218,9 +193,14 @@ mod tests {
     use crate::guard::native::{neutral, Readings};
     use ai_passport::fetch::traced_request;
 
+    fn json() -> Extractor {
+        Extractor::Json(String::new())
+    }
+
     fn policy() -> FetchPolicy {
         FetchPolicy {
             sites: vec!["api.coingecko.com".into(), "localhost:8443".into()],
+            formats: vec!["json".into()],
             calls: 2,
             max_steps: 8,
             ..Default::default()
@@ -280,11 +260,14 @@ mod tests {
         let first = neutral(trace, &[names]).unwrap();
         let linked = FetchPolicy {
             sites: ["a", "b", "h", "m", "t"].map(String::from).into(),
-            links: Links::Trace,
+            links_from: Some("docket".into()),
             ..policy()
         };
         for good in ["https://a/x,1", "https://b/y"] {
-            assert!(linked.preflight(good, 1, "x", &first).is_ok(), "{good}");
+            assert!(
+                linked.preflight(good, &json(), 1, "x", &first).is_ok(),
+                "{good}"
+            );
         }
         for bad in [
             "https://a/",
@@ -293,16 +276,23 @@ mod tests {
             "https://m/",
             "https://h/",
         ] {
-            let refusal = linked.preflight(bad, 1, "x", &first).unwrap_err();
+            let refusal = linked.preflight(bad, &json(), 1, "x", &first).unwrap_err();
             assert_eq!(refusal.error, refusals::URL, "{bad}");
         }
+        // Another start tool that shows it does not count.
+        let other = FetchPolicy {
+            links_from: Some("doc".into()),
+            ..linked.clone()
+        };
+        let refusal = other.preflight("https://b/y", &json(), 1, "x", &first);
+        assert_eq!(refusal.unwrap_err().error, refusals::URL);
     }
 
     #[test]
     fn preflight() {
         let p = policy();
         let agent = "Mozilla/5.0 (compatible)";
-        let check = |p: &FetchPolicy, url: &str, n| p.preflight(url, n, agent, "");
+        let check = |p: &FetchPolicy, url: &str, n| p.preflight(url, &json(), n, agent, "");
         // The AID's User-Agent is sent, and counts; the trace hashes the plain request.
         let url = "https://api.coingecko.com/v3?x=1";
         let u = check(&p, url, 1).unwrap();
@@ -321,27 +311,20 @@ mod tests {
         for (url, n, want) in [
             ("https://evil.com/", 1, refusals::HOST),
             ("https://localhost/m", 1, refusals::HOST),
-            ("https://LOCALHOST:8443/m", 1, refusals::HOST),
             ("http://api.coingecko.com/", 1, refusals::BAD_URL),
             ("https://api.coingecko.com/", 3, refusals::FETCH_LIMIT),
             (&long, 1, refusals::REQUEST_SIZE),
         ] {
             assert_eq!(check(&p, url, n).unwrap_err().error, want);
         }
-    }
-
-    #[test]
-    fn sites_are_lower_case_hosts() {
-        let with = |site: &str| FetchPolicy {
-            sites: vec![site.into()],
-            ..policy()
+        let part = Extractor::Part { from: 0, to: 9 };
+        let refusal = p.preflight(url, &part, 1, agent, "").unwrap_err();
+        assert_eq!(refusal.error, refusals::EXTRACTOR);
+        let text = FetchPolicy {
+            formats: vec!["text".into()],
+            ..p.clone()
         };
-        for good in ["a.example", "localhost:8443"] {
-            with(good).validate().unwrap();
-        }
-        for bad in ["Api.io", "a.example:443", "a..example", "", "*"] {
-            assert!(with(bad).validate().is_err(), "{bad}");
-        }
+        assert!(text.preflight(url, &part, 1, agent, "").is_ok());
     }
 
     #[test]

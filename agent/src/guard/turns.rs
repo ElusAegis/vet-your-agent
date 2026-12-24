@@ -6,7 +6,7 @@ use super::eth::keccak256;
 use super::fetch::{connect_to, MAX_LOOP_STEPS};
 use super::local::LocalTool;
 use super::model_call::{Conversation, ModelCall};
-use super::native::{self, Call, Reply, ToolUse};
+use super::native::{self, wanted, Call, Reply, ToolUse};
 use super::run_file::result_text;
 use super::slot::Slot;
 use super::step::{full_step_file, step_file, Kind, LoopStep, StepResult};
@@ -58,11 +58,11 @@ struct Progress {
 enum Allowed<'a> {
     Fetch {
         url: FetchUrl,
-        pointer: &'a str,
+        wanted: Extractor,
     },
     Refused {
         url: &'a str,
-        pointer: &'a str,
+        wanted: Extractor,
         refusal: super::fetch::Refusal,
     },
     Local(&'a LocalTool, &'a [String]),
@@ -141,14 +141,12 @@ impl Slot<'_> {
             Call::Fetch { url, pointer } => {
                 progress.fetches += 1;
                 let agent = &aid.tools.user_agent;
-                let checked = aid
-                    .fetch
-                    .preflight(url, progress.fetches, agent, &self.user);
-                match checked {
-                    Ok(url) => Allowed::Fetch { url, pointer },
+                let (wanted, n) = (wanted(pointer), progress.fetches);
+                match aid.fetch.preflight(url, &wanted, n, agent, &self.user) {
+                    Ok(url) => Allowed::Fetch { url, wanted },
                     Err(refusal) => Allowed::Refused {
                         url,
-                        pointer,
+                        wanted,
                         refusal,
                     },
                 }
@@ -181,14 +179,14 @@ impl Slot<'_> {
         let mut step = match allowed {
             Allowed::Refused {
                 url,
-                pointer,
+                wanted,
                 refusal,
             } => {
                 info!("  [{index}] fetch {url} refused: {}", refusal.error);
-                self.run.refused(url, pointer, refusal.error);
+                self.run.refused(url, &wanted, refusal.error);
                 LoopStep::refused_fetch(index, url, refusal.url.as_deref(), refusal.error)
             }
-            Allowed::Fetch { url, pointer } => self.read_page(progress, &url, pointer).await?,
+            Allowed::Fetch { url, wanted } => self.read_page(progress, &url, &wanted).await?,
             Allowed::Local(tool, args) => self.run_tool(index, tool, args).await?,
         };
         step.record["request"] = used.call.record();
@@ -213,7 +211,7 @@ impl Slot<'_> {
         &self,
         progress: &mut Progress,
         url: &FetchUrl,
-        pointer: &str,
+        wanted: &Extractor,
     ) -> Result<LoopStep> {
         let (index, n) = (progress.index(), progress.notarised());
         let (run, policy) = (self.run, &self.run.aid.fetch);
@@ -224,11 +222,11 @@ impl Slot<'_> {
         let connect = connect_to(overrides, url)?;
         let out = self.dir.join(step_file(n));
         info!("  [{index}] notarised fetch {} (step {n})", url.url);
-        run.asks_page(n, &url.url, pointer);
+        run.asks_page(n, &url.url, wanted);
         let page = notarised_get(
             &notary,
             url,
-            &Extractor::Json(pointer.to_owned()),
+            wanted,
             policy.result_bytes as usize,
             true,
             &out,

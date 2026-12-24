@@ -11,16 +11,18 @@
 //! otherwise than it says.
 
 mod document;
+mod end_tool;
 mod jcs;
 mod tools;
 
+use super::duplicate_keys::has_duplicate_keys;
 use super::eth::{hex0x, keccak256};
 use super::fetch::FetchPolicy;
 use super::native::ToolTable;
 use super::trace::plan::PlanSpec;
 use ai_passport::commit::random::Random;
 use ai_passport::NativeRequest;
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use document::{Document, Run};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -108,7 +110,12 @@ impl Aid {
             "unsupported AID version {} (expected \"{VERSION}\")",
             raw["version"]
         );
-        let document: Document = serde_json::from_value(raw.clone())?;
+        ensure!(
+            !has_duplicate_keys(text),
+            "the AID has a key twice in one object"
+        );
+        let document: Document = serde_path_to_error::deserialize(&raw)
+            .map_err(|e| anyhow!("{}: {}", e.path(), e.inner()))?;
         let hash = keccak256(jcs::jcs(&raw)?.as_bytes());
         Self::read(document, raw, hash)
     }
@@ -233,6 +240,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::guard::end_tool::Hole;
     use crate::guard::eth::Address;
 
     pub const TRADING: &str = include_str!("../../../guard/aid2.trading.json");
@@ -245,12 +253,12 @@ pub(crate) mod tests {
         for (text, hash, plan) in [
             (
                 TRADING,
-                "0x797544d02bcd958fc649321415ffecd60b6d85d075f71ebc7c12c25fd9abf658",
+                "0x6c50cd9fd288e40388eab769f806421d1683f5259ff5298950a8b18f6cde3b08",
                 "0x506cae882c71a4a77100afcb412c3b89d43b3aecbb13e4c48177fb481daccbe8",
             ),
             (
                 DAO,
-                "0x6ddc536e3fc37f72e00b0e19e10197af85d8bdc61cfa96d1104a878ac9cc6a7e",
+                "0x30080f7cf8ccb43a330ab7a75907f47086f3ad9968843985f72cce8739bce56c",
                 "0x87077bae52bf8d08dfe8da8b4849b9938bce8e36e0dedeca3442b9eb012943b7",
             ),
         ] {
@@ -277,6 +285,73 @@ pub(crate) mod tests {
         let dao = Aid::parse(DAO).unwrap();
         assert_eq!(dao.fetch.max_steps, 7);
         assert_eq!(dao.commitment.step_secs, 90);
+    }
+
+    fn changed(text: &str, changes: &[(&str, Value)]) -> Result<Aid> {
+        let mut aid: Value = serde_json::from_str(text).unwrap();
+        for (path, new) in changes {
+            let (parent, member) = path.rsplit_once('/').unwrap();
+            aid.pointer_mut(parent).unwrap()[member] = new.clone();
+        }
+        Aid::parse(&aid.to_string())
+    }
+
+    #[test]
+    fn an_aid_may_allow_any_site_and_plain_text() {
+        let any = ("/tools/1/limits/sites", json!(["*"]));
+        let text = ("/tools/1/limits/formats", json!(["json", "text"]));
+        let fetch = changed(DAO, &[any.clone(), text]).unwrap().fetch;
+        assert_eq!(fetch.formats, ["json", "text"]);
+        assert_eq!(fetch.links_from.as_deref(), Some("docket"));
+        // Then the addresses must come from a start tool.
+        let free = ("/tools/1/limits/linksFrom", json!("any"));
+        assert!(changed(DAO, &[any, free]).is_err());
+        let two = ("/tools/1/limits/pagesAtOnce", json!(2));
+        assert!(changed(DAO, &[two]).is_err());
+    }
+
+    /// One call for every answer, with a number of the model in it.
+    #[test]
+    fn a_number_of_the_model_gets_a_word_of_the_call() {
+        let share = json!({"type": "integer", "description": "The share in per cent."});
+        let mut aid: Value = serde_json::from_str(DAO).unwrap();
+        let tool = aid.pointer_mut("/tools/2").unwrap();
+        let mut call = tool["choices"]["yes"].clone();
+        call["args"] = json!(["<share>"]);
+        tool.as_object_mut().unwrap().remove("choices");
+        tool["call"] = call;
+        tool["numbers"] = json!({"share": {"from": 1, "to": 100}});
+        tool["definition"]["input_schema"]["properties"] = json!({"share": share});
+        tool["definition"]["input_schema"]["required"] = json!(["share"]);
+        let text = aid.to_string();
+        let end = Aid::parse(&text).unwrap().tools.end;
+        assert_eq!(end.choices[0].holes, [Hole { at: 4, number: 0 }]);
+        assert_eq!(end.numbers[0].unit, 1);
+        let data = &end.choices[0].intent.as_ref().unwrap().data;
+        assert!(data.len() == 2 + 8 + 64 && data.ends_with(&"0".repeat(64)));
+        for change in [
+            ("/tools/2/numbers", json!({})),
+            ("/tools/2/numbers/share", json!({"from": 2, "to": 1})),
+            (
+                "/tools/2/numbers/share",
+                json!({"from": 1, "to": 2, "unit": "0"}),
+            ),
+            ("/tools/2/call/args", json!(["1"])),
+        ] {
+            assert!(
+                changed(&text, std::slice::from_ref(&change)).is_err(),
+                "{change:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_given_twice_is_refused_and_errors_name_the_place() {
+        let twice = DAO.replacen("\"calls\": 3,", "\"calls\": 3, \"calls\": 9,", 1);
+        let e = Aid::parse(&twice).unwrap_err();
+        assert!(e.to_string().contains("twice"), "{e:#}");
+        let e = changed(DAO, &[("/run/maxSteps", json!("7"))]).unwrap_err();
+        assert!(e.to_string().contains("run.maxSteps"), "{e:#}");
     }
 
     /// The model is told what the AID says, word for word. guard's importer has
@@ -329,8 +404,7 @@ pub(crate) mod tests {
             ("/tools/0/shows/1/as", json!("units(x)"), "decimals"),
             ("/tools/1/name", json!("clock"), "two tools"),
             ("/tools/1/limits/bytes", json!(8193), "8192"),
-            ("/tools/2/limits/sites", json!(["*"]), "name the hosts"),
-            ("/tools/2/limits/sites", json!(["Api.io"]), "lower-case"),
+            ("/tools/2/limits/sites", json!(["*"]), "names a start tool"),
             ("/tools/2/limits/linksFrom", json!("memory"), "neither"),
             (
                 "/tools/3/call/args",

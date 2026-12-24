@@ -2,9 +2,10 @@
 
 use super::committed;
 use super::context::{check_proving_room, check_window, fetch_block, Block, GuardContext};
+use super::end_tool::Decision;
 use super::eth::hex0x;
 use super::manifest;
-use super::native::{self, Decision, Reply};
+use super::native::{self, Reply};
 use super::step::{trace_root, LOOP_VERSION};
 use super::trace::chain::AccountView;
 use super::trace::plan::MAX_MEMORY_BYTES;

@@ -86,6 +86,8 @@ pub struct Tool {
     pub user_agent: Option<String>,
     pub choices: Option<BTreeMap<String, Option<Call>>>,
     #[serde(default)]
+    pub numbers: BTreeMap<String, NumberRule>,
+    #[serde(default)]
     pub saves: BTreeMap<String, String>,
     /// For people.
     #[serde(rename = "ownerConfirms")]
@@ -100,7 +102,8 @@ pub struct Definition {
     pub input_schema: Schema,
 }
 
-/// A flat object of required strings, the only form that guard's proof reads.
+/// A flat object of required strings, and whole numbers in the tool that ends the run: the only
+/// form that guard's proof reads.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schema {
@@ -147,6 +150,15 @@ pub struct Call {
     pub gas: Option<u64>,
 }
 
+/// A whole number that the model picks, from `from` to `to`. The call gets it times `unit`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NumberRule {
+    pub from: u64,
+    pub to: u64,
+    pub unit: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shown {
@@ -166,6 +178,18 @@ pub struct FetchLimits {
     pub page_bytes: u32,
     pub result_bytes: u32,
     pub all_results_bytes: u32,
+    #[serde(default = "one")]
+    pub pages_at_once: u32,
+    #[serde(default = "only_json")]
+    pub formats: Vec<String>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn only_json() -> Vec<String> {
+    vec!["json".into()]
 }
 
 #[derive(Debug, Deserialize)]

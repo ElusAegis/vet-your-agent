@@ -301,7 +301,7 @@ mod tests {
         }
     }
 
-    /// Expected values: scripts/commitment-vector.py (hashlib only).
+    /// The expected values were worked out from the text of guard's docs/SESSIONS.md with Python's hashlib alone.
     #[test]
     fn hashes_match_an_independent_implementation() {
         let o = opening();
