@@ -37,8 +37,15 @@ contract PoolStub {
         return operator;
     }
 
-    function clock(address) external view returns (uint64, uint64, uint64) {
-        return (duty.slot, duty.blockNumber, duty.time);
+    // SessionRecorder
+
+    /// The slot, the balances of two tokens, two spending limits, and the block and time of the slot.
+    function openedState(address, address, address)
+        external
+        view
+        returns (uint64, uint256, uint256, uint256, uint256, uint64, uint64)
+    {
+        return (duty.slot, 1000e6, 1e18, 250e6, 500e6, duty.blockNumber, duty.time);
     }
 
     // GuardAccount

@@ -28,6 +28,9 @@ impl Run<'_> {
 
     /// Starts the file of `duty` in `dir`, with what the agent read before its
     /// first request. `keeps_note`: whether the agent has a note at all.
+    ///
+    /// A private AID gets a file only with `run_file_private`, since its tools,
+    /// notebook and pages are as private as its prompt.
     pub(super) fn start_run_file(
         &self,
         duty: &Duty,
@@ -39,6 +42,9 @@ impl Run<'_> {
         let (Some(events), Some(c)) = (self.events(), &self.committed) else {
             return;
         };
+        if !writes_file(&self.aid.raw, self.private()) {
+            return;
+        }
         let mut header = json!({
             "format": "guard-run/2",
             "aidHash": self.aid.hash_hex(),
@@ -259,6 +265,11 @@ fn without_note(input: &str, note: &str) -> String {
     }
 }
 
+/// Whether a run of `aid` may have a run file; `private`: `run_file_private`.
+fn writes_file(aid: &Value, private: bool) -> bool {
+    private || aid.get("private").is_none()
+}
+
 fn hide_note(reply: &mut Value, tools: &ToolTable) {
     let Some(note) = &tools.end.note else { return };
     if let Some(v) = reply
@@ -439,6 +450,14 @@ mod tests {
         let mut words = json!({"words": "w"});
         hide_note(&mut words, &tools);
         assert_eq!(words, json!({"words": "w"}));
+    }
+
+    #[test]
+    fn a_private_aid_needs_the_switch() {
+        let (open, secret) = (json!({}), json!({"private": {"salt": "0x5a"}}));
+        assert!(writes_file(&open, false));
+        assert!(!writes_file(&secret, false));
+        assert!(writes_file(&secret, true));
     }
 
     #[test]

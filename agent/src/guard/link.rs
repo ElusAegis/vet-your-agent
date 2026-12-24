@@ -5,8 +5,7 @@
 //! for the random value (guard `docs/SESSIONS.md`, section 4). A step that is
 //! late costs the stake, so a provider measures this before it joins.
 
-use super::aid::Aid;
-use super::{committed, fetchloop, required, sizes};
+use super::{committed, fetchloop, load_aid, sizes};
 use crate::settings::Settings;
 use ai_passport::commit::hold;
 use ai_passport::commit::random::Random;
@@ -46,17 +45,13 @@ fn left(room: u64, set_up: f64, clock: &SlotClock) -> (f64, f64) {
 /// Sets up connections with the notary and the model's server for the largest
 /// request that the AID allows, and compares the time with the AID's limit.
 pub async fn check(s: &Settings) -> Result<()> {
-    let aid = Aid::load(required(&s.guard.aid, "aid")?)?;
+    let (aid, _) = load_aid(s).await?;
     let session = aid
         .doc
         .session
         .as_ref()
         .context("only an AID with committed sessions has a time limit for each step")?;
-    let prompt = required(&s.guard.system_prompt, "system_prompt")?;
-    let prompt = std::fs::read_to_string(prompt)
-        .with_context(|| format!("reading system prompt {}", prompt.display()))?;
-    aid.check_system_prompt(&prompt)?;
-    let largest = sizes(&aid.doc, &prompt, s)?.context("the AID has no steps")?;
+    let largest = sizes(&aid.doc, &session.system_prompt, s)?.context("the AID has no steps")?;
 
     let rules = &session.commitment;
     let step_secs = u64::from(rules.step_secs);

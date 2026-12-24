@@ -70,12 +70,14 @@ name = "agent"
 version = "0.1.0"
 dependencies = [
  "ai-passport",
+ "alloy-primitives",
  "anyhow",
  "async-trait",
  "axum",
  "chrono",
  "clap",
  "dotenvy",
+ "guard-aid",
  "hex",
  "rand 0.9.4",
  "regex",
@@ -2218,6 +2220,17 @@ dependencies = [
  "ff",
  "rand_core 0.6.4",
  "subtle",
+]
+
+[[package]]
+name = "guard-aid"
+version = "0.1.0"
+dependencies = [
+ "k256",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tiny-keccak",
 ]
 
 [[package]]

@@ -52,11 +52,12 @@ use crate::portfolio::PortfolioState;
 use crate::settings::Settings;
 use crate::tools::{Tool, ToolOutput};
 use ai_passport::commit::hold;
+use ai_passport::commit::session::read_asker;
 use ai_passport::session_label::client_acks::ClientAckBundle;
 use ai_passport::session_label::drand::QUICKNET_PERIOD;
 use ai_passport::session_label::{
-    self, ChainInfo, SessionBudget, SessionExtension, SessionLabel, SessionSigner, SessionStart,
-    REPLY_TIMEOUT,
+    self, ChainInfo, ChainView, RpcChainView, SessionBudget, SessionExtension, SessionLabel,
+    SessionSigner, SessionStart, REPLY_TIMEOUT,
 };
 use ai_passport::{
     inspect_presentation, with_input_source, AgentProver, ChannelBudget, ChatMessage, Disclosure,
@@ -251,11 +252,50 @@ fn trace_setup(
     }))
 }
 
+/// The AID and its system prompt, ready for the account of `s`. An AID of 1.1 holds only the hash of its prompt, and
+/// printing its plan needs no prompt.
+async fn load_aid(s: &Settings) -> Result<(Aid, Option<String>)> {
+    let g = &s.guard;
+    let mut aid = Aid::load(required(&g.aid, "aid")?, s.model_id.as_deref())?;
+    let prompt = match (&aid.doc.session, &g.system_prompt) {
+        (Some(session), None) => Some(session.system_prompt.clone()),
+        (Some(_), Some(_)) => bail!("the AID has the system prompt: remove [guard] system_prompt"),
+        (None, Some(path)) => Some(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("reading system prompt {}", path.display()))?,
+        ),
+        (None, None) => None,
+    };
+    if let Some(prompt) = &prompt {
+        aid.check_system_prompt(prompt)?;
+    }
+    if let Some(trace) = aid.doc.trace.as_mut().filter(|trace| trace.needs_asker()) {
+        trace.set_asker(&asker(s).await?);
+    }
+    Ok((aid, prompt))
+}
+
+/// The contract that the account answers to, as the provider pool has it.
+async fn asker(s: &Settings) -> Result<Address> {
+    let g = &s.guard;
+    let pool = Address::parse(required(&g.pool, "pool")?).context("[guard] pool")?;
+    let account = Address::parse(required(&g.account, "account")?)?;
+    let chain = RpcChainView::new(required(&g.rpc_url, "rpc_url")?)?;
+    let block = chain.block_number().await?;
+    let asker = read_asker(&chain, &pool.0, &account.0, block).await?;
+    ensure!(
+        asker != [0; 20],
+        "the AID reads the contract that asks, and {} answers to none in the pool",
+        account.to_hex()
+    );
+    Ok(Address(asker))
+}
+
 /// `--print-plan`: the AID trace plan for `[guard] account` as JSON (plan
 /// hash for `TraceVerifier.configure`, toolIds, step inputs). With
 /// `MODEL_API_KEY` set it also checks that the AID allows a key of its length.
-pub fn print_plan(s: &Settings) -> Result<()> {
-    let aid = Aid::load(required(&s.guard.aid, "aid")?)?;
+pub async fn print_plan(s: &Settings) -> Result<()> {
+    let (aid, prompt) = load_aid(s).await?;
     let t = aid
         .doc
         .trace
@@ -264,12 +304,8 @@ pub fn print_plan(s: &Settings) -> Result<()> {
     if let Ok(key) = std::env::var("MODEL_API_KEY") {
         aid.doc.model.check_key(&key)?;
     }
-    if aid.doc.session.is_some() {
-        let prompt = required(&s.guard.system_prompt, "system_prompt")?;
-        let prompt = std::fs::read_to_string(prompt)
-            .with_context(|| format!("reading system prompt {}", prompt.display()))?;
-        aid.check_system_prompt(&prompt)?;
-        sizes(&aid.doc, &prompt, s)?;
+    if let (Some(_), Some(prompt)) = (&aid.doc.session, &prompt) {
+        sizes(&aid.doc, prompt, s)?;
     }
     let account = Address::parse(required(&s.guard.account, "account")?)?;
     let mut d = t.plan(&account).context("aid.trace")?.describe(&account);
@@ -318,7 +354,7 @@ fn sizes(doc: &aid::AidDoc, system_prompt: &str, s: &Settings) -> Result<Option<
     ensure!(
         worst <= room,
         "this AID allows a request to the model of up to {worst} bytes, and the notary takes {room}: \
-         the AID needs a lower allResultsBytes, resultBytes, calls or maxSteps, or the notary a higher max_sent_kib"
+         the AID needs a lower allResultsBytes, resultBytes, maxCalls or maxSteps, or the notary a higher max_sent_kib"
     );
     let (request, page) = doc.fetch.as_ref().map_or((0, 0), |f| {
         (f.max_request_bytes as usize, f.max_response_bytes as usize)
@@ -473,11 +509,8 @@ async fn check_notary_round_age(s: &Settings) -> Result<()> {
 pub async fn run(s: &Settings, tools: &[Arc<dyn Tool>]) -> Result<Vec<PathBuf>> {
     let g = &s.guard;
     let aid_path = required(&g.aid, "aid")?.clone();
-    let aid = Aid::load(&aid_path)?;
-    let sp_path = required(&g.system_prompt, "system_prompt")?;
-    let system_prompt = std::fs::read_to_string(sp_path)
-        .with_context(|| format!("reading system prompt {}", sp_path.display()))?;
-    aid.check_system_prompt(&system_prompt)?;
+    let (aid, system_prompt) = load_aid(s).await?;
+    let system_prompt = system_prompt.context("[guard] system_prompt is required for this AID")?;
     if let Some(session) = &aid.doc.session {
         let ours = *required(&g.chain_id, "chain_id")?;
         ensure!(
@@ -2287,15 +2320,14 @@ mod tests {
     #[test]
     fn a_provider_learns_before_it_joins_that_a_request_can_be_too_large() {
         let s = settings(AgentArgs::default(), "[notary]\nmode = \"remote\"\n");
-        for (text, prompt) in [
-            (
-                include_str!("../../guard/aid2.trading.json"),
-                include_str!("../../guard/aid2.trading.prompt.txt"),
-            ),
-            (
-                include_str!("../../guard/aid2.dao.json"),
-                include_str!("../../guard/aid2.dao.prompt.txt"),
-            ),
+        let check_sizes = |raw: &serde_json::Value| {
+            let mut doc = Aid::parse(&raw.to_string()).unwrap().doc;
+            doc.trace.as_mut().unwrap().set_asker(&Address([1; 20]));
+            sizes(&doc, &doc.session.as_ref().unwrap().system_prompt, &s)
+        };
+        for (text, page) in [
+            (guard_aid::examples::TRADING, "/tools/2/limits"),
+            (guard_aid::examples::DAO, "/tools/1/limits"),
         ] {
             let check = |path: &str, new: serde_json::Value| {
                 let mut raw: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -2304,16 +2336,11 @@ mod tests {
                     *raw.pointer_mut(&path.replace("/resultBytes", "/allResultsBytes"))
                         .unwrap() = json!(60_000);
                 }
-                let aid = Aid::parse(&raw.to_string()).unwrap();
-                sizes(&aid.doc, prompt, &s).map_err(|e| e.to_string())
-            };
-            let page = match text.contains("pct_change") {
-                true => "/tools/2/limits",
-                false => "/tools/1/limits",
+                check_sizes(&raw).map_err(|e| e.to_string())
             };
             check("/run/maxSteps", json!(7)).unwrap();
             for (path, new, why) in [
-                ("/agent/request/max_tokens", json!(7400), "reply or page"),
+                ("/agent/models/0/max_tokens", json!(7400), "reply or page"),
                 (
                     &*format!("{page}/pageBytes"),
                     json!(65_536),
@@ -2336,19 +2363,18 @@ mod tests {
         }
         // A long member of the request counts too, and a reply at 16 bytes per token.
         let check = |path: &str, new: serde_json::Value| {
-            let text = include_str!("../../guard/aid2.dao.json");
+            let text = guard_aid::examples::DAO;
             let mut raw: serde_json::Value = serde_json::from_str(text).unwrap();
             *raw.pointer_mut(path).unwrap() = new;
-            let prompt = include_str!("../../guard/aid2.dao.prompt.txt");
-            sizes(&Aid::parse(&raw.to_string()).unwrap().doc, prompt, &s)
+            check_sizes(&raw)
         };
-        check("/agent/request/model", json!("m".repeat(1000))).unwrap();
-        assert!(check("/agent/request/model", json!("m".repeat(5000))).is_err());
+        check("/agent/models/0/model", json!("m".repeat(100))).unwrap();
+        assert!(check("/agent/models/0/model", json!("m".repeat(5000))).is_err());
         let fits = (s.notary.max_total_recv - hold::MAX_REPLY - 2048) / MAX_BYTES_PER_TOKEN;
-        check("/agent/request/max_tokens", json!(fits)).unwrap();
-        assert!(check("/agent/request/max_tokens", json!(fits + 1)).is_err());
+        check("/agent/models/0/max_tokens", json!(fits)).unwrap();
+        assert!(check("/agent/models/0/max_tokens", json!(fits + 1)).is_err());
         // The trader's compute tool returns a value in one step, so its results count in full.
-        let aid = Aid::parse(include_str!("../../guard/aid2.trading.json")).unwrap();
+        let aid = Aid::parse(guard_aid::examples::TRADING).unwrap();
         assert!(!aid.doc.session.unwrap().tools.local.is_empty());
     }
 
