@@ -469,7 +469,10 @@ pub struct FetchOutcome {
     pub session_ms: u64,
 }
 
-/// With full disclosure only a complete answer counts: 404 and 410, or a 200 whose body length is proven by
+/// The error statuses that guard's proof takes as the server's answer to an address (`FINAL_ERRORS` there).
+const FINAL_ERRORS: [&str; 6] = ["301", "308", "400", "404", "410", "414"];
+
+/// With full disclosure only a complete answer counts: one of [`FINAL_ERRORS`], or a 200 whose body length is proven by
 /// `Content-Length` or chunking. Anything else (a cut connection, a rate limit, a server error) voids the fetch.
 pub fn check_complete(recv: &[u8]) -> Result<()> {
     let head_end = find(recv, b"\r\n\r\n", 0).context("the response has no complete head")?;
@@ -479,7 +482,7 @@ pub fn check_complete(recv: &[u8]) -> Result<()> {
         .next()
         .and_then(|l| l.split(' ').nth(1))
         .unwrap_or_default();
-    if matches!(code, "404" | "410") {
+    if FINAL_ERRORS.contains(&code) {
         return Ok(());
     }
     anyhow::ensure!(
@@ -659,6 +662,8 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
             "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
             "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\n{}",
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://a.b/\r\n\r\n",
+            "HTTP/1.1 400 Bad Request\r\n\r\n",
         ] {
             assert!(ok(good), "{good}");
         }
@@ -668,6 +673,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\n\r\n{}",
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n",
             "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}",
             "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\n\r\n{}",
             "HTTP/1.1 503 Unavailable\r\nContent-Length: 2\r\n\r\n{}",
