@@ -282,7 +282,7 @@ cast send --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$POOL" 'close()' > /de
 if timeout 60 "$BIN_DIR/agent" --config good.toml --allow-test-beacon --slot 203 > none.log 2>&1; then die "a slot ran without a duty"; fi
 grep -q "owes no answer" none.log || { tail none.log; die "expected: no duty"; }
 [ "$(grep -c "attestation issued" notary.log)" = "$issued" ] || die "a session was opened without a duty"
-jq -s -e 'map(.kind) | unique == ["commit", "connect", "decide", "random", "reply", "request", "signed"]' events.jsonl \
+jq -s -e 'map(.kind) | unique == ["commit", "connect", "decide", "random", "reply", "request", "signed", "value"]' events.jsonl \
   > /dev/null || die "the event log"
 report
 echo "=== all committed-session cases passed"

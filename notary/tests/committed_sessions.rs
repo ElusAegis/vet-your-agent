@@ -145,7 +145,11 @@ async fn tls_server(seen: Arc<Mutex<Vec<Seen>>>) -> u16 {
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
-            let mut tls = acceptor.accept(tcp).await.unwrap();
+            // On a slow machine the agent gives up a handshake that would miss
+            // its slot, and connects again.
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
             let mut s = Seen {
                 handshake: Instant::now(),
                 hold: Vec::new(),
