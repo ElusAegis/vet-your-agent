@@ -12,6 +12,8 @@ use crate::Problems;
 
 /// The name that the prompt gives to the note of the last run.
 const MEMORY: &str = "memory";
+/// The name of the start tool in `DaoAgentSetup` of GUARD: every agent of a DAO has it.
+const DAO_START: &str = "proposal";
 /// The arguments of the tool that reads a page, sorted.
 const FETCH_ARGS: [&str; 2] = ["pointer", "url"];
 /// The longest run (`MAX_LOOP_STEPS` in the contracts).
@@ -274,11 +276,19 @@ impl Checker {
                     &format!("tools[{i}].proof"),
                     "is not \"inside\": with any other, the arguments of a private AID go on chain",
                 ),
-                Tool::Read(tool) => self.need(
-                    tool.call.target != ReadTarget::Asker,
-                    &format!("tools[{i}].call.target"),
-                    "is \"<asker>\": whoever asks a private AID could not read it",
-                ),
+                Tool::Read(tool) => {
+                    self.need(
+                        tool.call.target != ReadTarget::Asker,
+                        &format!("tools[{i}].call.target"),
+                        "is \"<asker>\": whoever asks a private AID could not read it",
+                    );
+                    // The same agent with the address of the DAO's contract written out.
+                    self.need(
+                        tool.name != DAO_START,
+                        &format!("tools[{i}].name"),
+                        "is the start tool of a DAO's agent, whose members could not read a private AID",
+                    );
+                }
                 _ => {}
             }
         }
@@ -552,13 +562,18 @@ impl Checker {
         }
     }
 
-    /// Only the tool that ends the run takes numbers.
+    /// Only the tool that ends the run takes numbers, or a word of a list: nothing checks a list of another tool.
     fn only_strings(&mut self, definition: &Definition, path: &str) {
         for (name, argument) in &definition.input_schema.properties {
             self.need(
                 argument.kind == ArgumentType::String,
                 &format!("{path}.definition.input_schema.properties.{name}.type"),
                 "only the tool that ends the run takes integers",
+            );
+            self.need(
+                argument.words.is_none(),
+                &format!("{path}.definition.input_schema.properties.{name}.enum"),
+                "only the tool that ends the run has a list of words",
             );
         }
     }

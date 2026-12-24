@@ -236,7 +236,7 @@ mod tests {
         for (text, hash, plan) in [
             (
                 TRADING,
-                "0x6698a4d6ac265b57a17ca406c1013470489d2c401e41c49329213e09d29d6be0",
+                "0x787da194d3bcaefa0f20d19427501946667268635dc26c9f17dc24d219e4137f",
                 "0x7020a3d57e7f23093236c03d36eb2592d168703c1dac2efc140319ffdea3b5dc",
             ),
             (

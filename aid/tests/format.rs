@@ -261,6 +261,7 @@ fn a_private_aid_tells_the_chain_nothing() {
         ),
         ("/private", Value::Null, "private"),
         ("/tools/0/call/target", asker, "tools[0].call.target"),
+        ("/tools/0/name", json!("proposal"), "tools[0].name"),
         ("/tools/1", note, "tools"),
         (
             "/tools/1/limits/bytes",
@@ -285,6 +286,11 @@ fn a_private_aid_tells_the_chain_nothing() {
             "tools[4].definition.input_schema.required",
         ),
         (
+            "/tools/4/definition/input_schema/properties/text/enum",
+            json!(["sold", "held"]),
+            "tools[4].definition.input_schema.properties.text.enum",
+        ),
+        (
             "/tools/5/definition/input_schema/required",
             json!(["new", "old"]),
             "tools[5].definition.input_schema.required",
@@ -301,6 +307,13 @@ fn a_private_aid_tells_the_chain_nothing() {
             !problems.to_string().contains("5a5a"),
             "the message shows the salt"
         );
+    }
+    // The notebook, or a tool that edits it, without the others.
+    for at in [1, 4, 5] {
+        let mut aid = good.clone();
+        aid["tools"].as_array_mut().unwrap().remove(at);
+        let problems = parse(&aid).unwrap_err();
+        assert!(problems.0.iter().any(|p| p.path == "tools"), "{problems}");
     }
     // A note beside the notebook, both complete.
     let mut both = good.clone();
