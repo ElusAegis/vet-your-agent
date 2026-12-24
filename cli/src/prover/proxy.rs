@@ -15,7 +15,9 @@ use crate::config::prove::DEFAULT_PROOFS_DIR;
 use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::interaction::single_interaction_round;
+use crate::providers::message::ChatMessage;
 use crate::providers::Provider;
+use crate::utils::with_optional_timeout;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use http_body_util::BodyExt;
@@ -26,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// Configuration for the proxy server connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,38 +161,58 @@ impl Prover for ProxyProver {
         info!(target: "plain", "ProxyProver: Connecting to proxy at {}:{}", self.proxy.host, self.proxy.port);
         info!(target: "plain", "Target API: {}:{}", config.provider.domain, config.provider.port);
 
-        let mut sender = self.connect().await?;
-        let mut budget = ChannelBudget::unlimited();
-        let mut messages = vec![];
-
-        loop {
-            let stopped = single_interaction_round(
-                &mut sender,
-                config,
-                &mut messages,
-                false,
-                &mut budget,
-                None,
-            )
-            .await?;
-            if stopped {
-                break;
-            }
-        }
-
-        info!(target: "plain", "Requesting attestation from proxy...");
-        let censor = [
-            config.provider.request_censor_headers(),
-            config.provider.response_censor_headers(),
-        ]
-        .concat();
-        let json = fetch_attestation(&mut sender, &config.provider.domain, &censor).await?;
-        let domain = &config.provider.domain;
-        let path = write_attestation(config.proofs_dir(), &json, domain, "proxy")?;
-        info!(target: "plain", "Attestation saved to: {}", path.display());
-
-        Ok(vec![path])
+        let sender = self.connect().await?;
+        attested_chat(sender, config).await
     }
+}
+
+/// Chat over `sender` and save the attestation. If a round fails, that of the
+/// rounds before it is saved, and the error is returned.
+async fn attested_chat(
+    mut sender: SendRequest<String>,
+    config: &ProveConfig,
+) -> Result<Vec<PathBuf>> {
+    let mut messages = vec![];
+    let chat = chat(&mut sender, config, &mut messages).await;
+
+    let Err(error) = chat else {
+        return Ok(vec![save_attestation(&mut sender, config).await?]);
+    };
+    // More than the message of the failed round.
+    if messages.len() > 1 {
+        let saved = save_attestation(&mut sender, config);
+        if let Err(e) = with_optional_timeout(saved, config.request_timeout).await {
+            warn!("The completed rounds could not be attested: {e:#}");
+        }
+    }
+    Err(error)
+}
+
+async fn chat(
+    sender: &mut SendRequest<String>,
+    config: &ProveConfig,
+    messages: &mut Vec<ChatMessage>,
+) -> Result<()> {
+    let mut budget = ChannelBudget::unlimited();
+    while !single_interaction_round(sender, config, messages, false, &mut budget, None).await? {}
+    Ok(())
+}
+
+async fn save_attestation(
+    sender: &mut SendRequest<String>,
+    config: &ProveConfig,
+) -> Result<PathBuf> {
+    info!(target: "plain", "Requesting attestation from proxy...");
+    let censor = [
+        config.provider.request_censor_headers(),
+        config.provider.response_censor_headers(),
+    ]
+    .concat();
+    let domain = &config.provider.domain;
+    let json = fetch_attestation(sender, domain, &censor).await?;
+    let path = write_attestation(config.proofs_dir(), &json, domain, "proxy")?;
+    info!(target: "plain", "Attestation saved to: {}", path.display());
+    Ok(path)
 }
 
 /// Request the attestation of all that was sent over `sender`, with the values
@@ -265,8 +287,9 @@ fn write_attestation(dir: &Path, json: &str, domain: &str, prefix: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{with_input_source, ApiProvider, VecInputSource};
     use hyper_util::rt::TokioIo;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     #[tokio::test]
     async fn names_the_headers_to_censor() {
@@ -297,6 +320,78 @@ mod tests {
             assert!(request.starts_with("GET /__attest HTTP/1.1\r\nhost: api.example\r\n"));
             assert!(request.contains(line), "{request}");
             assert_eq!(request.contains("x-censor-headers"), !line.is_empty());
+        }
+    }
+
+    /// Answers requests of any size with `replies`, one after the other.
+    async fn scripted_proxy(mut stream: DuplexStream, replies: Vec<(&str, String)>) {
+        for (status, body) in replies {
+            let mut request = Vec::new();
+            loop {
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+                let text = std::str::from_utf8(&request).unwrap();
+                let Some((head, received)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "));
+                if received.len() == length.map_or(0, |l| l.parse().unwrap()) {
+                    break;
+                }
+            }
+            let length = body.len();
+            let reply = format!("HTTP/1.1 {status}\r\ncontent-length: {length}\r\n\r\n{body}");
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_rounds_are_attested_when_a_later_one_fails() {
+        let answer = r#"{"content": [{"type": "text", "text": "hi"}]}"#;
+        let too_large = ("413 Payload Too Large", "32 MiB in all".to_owned());
+        for completed in [0, 2] {
+            let dir = std::env::temp_dir().join(format!(
+                "proxy-failed-round-{completed}-{}",
+                std::process::id()
+            ));
+            let provider = ApiProvider::builder()
+                .domain("api.anthropic.com")
+                .api_key("k")
+                .build()
+                .unwrap();
+            let config = ProveConfig::builder()
+                .provider(provider)
+                .model_id("m")
+                .max_tokens(10u32)
+                .proofs_dir(dir.clone())
+                .build()
+                .unwrap();
+
+            let mut replies = vec![("200 OK", answer.to_owned()); completed];
+            replies.push(too_large.clone());
+            replies.push(("200 OK", "the attestation".to_owned()));
+            let (client, server) = tokio::io::duplex(1 << 16);
+            tokio::spawn(scripted_proxy(server, replies));
+            let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+
+            let input = VecInputSource::new(vec!["hello".to_owned(); 5]);
+            let error = with_input_source(input, attested_chat(sender, &config))
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("32 MiB in all"), "{error:#}");
+
+            let saved: Vec<_> = fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+                .collect();
+            let expected = ["the attestation"];
+            assert_eq!(saved, expected[..completed.min(1)]);
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 
