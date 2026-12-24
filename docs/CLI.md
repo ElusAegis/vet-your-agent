@@ -80,7 +80,7 @@ The proxy server (`proxy-server`) provides a lightweight alternative to TLS nota
 proxy-server --cert cert.pem --key key.pem --signing-key signing.pem --listen 0.0.0.0:8443
 ```
 
-To get an attestation, clients send a request to `/__attest` after their conversation.
+To get an attestation, clients send a request to `/__attest` after their conversation. The proxy refuses APIs on private addresses, `localhost` included, and serves any client that can reach it, so put a firewall in front if it isn't meant for everybody.
 
 ### Notary Server
 

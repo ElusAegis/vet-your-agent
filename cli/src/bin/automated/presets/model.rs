@@ -1,6 +1,10 @@
 //! Model presets for automated benchmarking.
 
+use ai_passport::ApiProvider;
+use anyhow::{Context, Result};
 use dotenvy::var;
+
+use super::select;
 
 /// Model preset configuration for API endpoints.
 #[derive(Debug, Clone)]
@@ -20,24 +24,19 @@ pub struct ModelPreset {
 }
 
 impl ModelPreset {
-    /// Load the API key from the environment variable.
-    pub fn load_api_key(&self) -> Result<String, std::env::VarError> {
-        std::env::var(&self.api_key_env)
-    }
-
-    /// Build an ApiProvider from this preset.
-    pub fn build_api_provider(&self) -> ai_passport::ApiProvider {
-        let api_key = self
-            .load_api_key()
-            .expect("Failed to load API key from environment");
-        ai_passport::ApiProvider::builder()
-            .kind(&self.provider)
-            .expect("invalid model provider kind")
+    /// Build an ApiProvider from this preset, with the key from the environment.
+    pub fn build_api_provider(&self) -> Result<ApiProvider> {
+        // The error of `var` would show a key that is not UTF-8.
+        let api_key = var(&self.api_key_env)
+            .ok()
+            .with_context(|| format!("{} is not set, or not UTF-8", self.api_key_env))?;
+        ApiProvider::builder()
+            .kind(&self.provider)?
             .domain(self.domain.clone())
             .port(self.port)
             .api_key(api_key)
             .build()
-            .expect("Failed to build ApiProvider")
+            .context("Failed to build ApiProvider")
     }
 }
 
@@ -193,19 +192,6 @@ const STATIC_MODEL_PRESETS: &[StaticModelPreset] = &[
 // Preset Loading Functions
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Get all available model presets as owned values.
-pub fn all_model_presets() -> Vec<ModelPreset> {
-    STATIC_MODEL_PRESETS.iter().map(|p| p.to_owned()).collect()
-}
-
-/// Find a model preset by name.
-pub fn find_model_preset(name: &str) -> Option<ModelPreset> {
-    STATIC_MODEL_PRESETS
-        .iter()
-        .find(|p| p.name == name)
-        .map(|p| p.to_owned())
-}
-
 /// Try to load a custom model preset from environment variables.
 /// Returns None if the required env vars are not set.
 fn try_load_custom_preset_from_env() -> Option<ModelPreset> {
@@ -235,39 +221,34 @@ fn try_load_custom_preset_from_env() -> Option<ModelPreset> {
 /// 2. If `MODEL_API_DOMAIN` and `MODEL_ID` are set, use a custom preset
 /// 3. Otherwise, return all available presets
 pub fn load_model_presets() -> Vec<ModelPreset> {
-    // Check for explicit preset selection (comma-separated list)
-    if let Ok(preset_names) = var("MODEL_PRESETS") {
-        let names: Vec<&str> = preset_names.split(',').map(|s| s.trim()).collect();
-        let mut presets = Vec::new();
-
-        for name in &names {
-            if let Some(preset) = find_model_preset(name) {
-                presets.push(preset);
-            } else {
-                tracing::warn!("Unknown model preset '{}', skipping", name);
-            }
-        }
-
-        if presets.is_empty() {
-            let available: Vec<_> = STATIC_MODEL_PRESETS.iter().map(|p| p.name).collect();
-            tracing::warn!(
-                "No valid model presets found in MODEL_PRESETS. Available: {}",
-                available.join(", ")
-            );
-        } else {
-            tracing::info!("Using {} model preset(s) from MODEL_PRESETS", presets.len());
-        }
-
-        return presets;
+    if let Ok(names) = var("MODEL_PRESETS") {
+        return select("MODEL_PRESETS", &names, STATIC_MODEL_PRESETS, |p| p.name)
+            .into_iter()
+            .map(StaticModelPreset::to_owned)
+            .collect();
     }
 
-    // Try to load custom preset from env vars
     if let Some(custom) = try_load_custom_preset_from_env() {
         tracing::info!("Using custom model preset from env vars: {}", custom.name);
         return vec![custom];
     }
 
-    // Fall back to all presets
     tracing::info!("No MODEL_PRESETS or MODEL_API_DOMAIN set, using all model presets");
-    all_model_presets()
+    STATIC_MODEL_PRESETS
+        .iter()
+        .map(StaticModelPreset::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_api_key_is_an_error() {
+        let mut preset = STATIC_MODEL_PRESETS[0].to_owned();
+        preset.api_key_env = "BENCHMARK_TEST_KEY_THAT_IS_NOT_SET".into();
+        let e = preset.build_api_provider().unwrap_err();
+        assert!(e.to_string().contains(&preset.api_key_env));
+    }
 }

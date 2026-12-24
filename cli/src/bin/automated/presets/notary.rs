@@ -3,6 +3,8 @@
 use ai_passport::{NetworkSetting, NotaryConfig, NotaryMode};
 use dotenvy::var;
 
+use super::select;
+
 const KIB: usize = 1024;
 
 /// Notary preset configuration.
@@ -61,7 +63,7 @@ pub fn parse_network_setting(s: &str) -> Option<NetworkSetting> {
 }
 
 /// Local notary preset (localhost:7047, no TLS).
-pub const NOTARY_LOCAL: NotaryPreset = NotaryPreset {
+const NOTARY_LOCAL: NotaryPreset = NotaryPreset {
     name: "notary-local",
     domain: "localhost",
     domain_env: None,
@@ -73,7 +75,7 @@ pub const NOTARY_LOCAL: NotaryPreset = NotaryPreset {
 };
 
 /// In-process notary (TLSNotary public test key): no notary server needed.
-pub const NOTARY_EPHEMERAL: NotaryPreset = NotaryPreset {
+const NOTARY_EPHEMERAL: NotaryPreset = NotaryPreset {
     name: "notary-ephemeral",
     domain: "localhost",
     domain_env: None,
@@ -85,7 +87,7 @@ pub const NOTARY_EPHEMERAL: NotaryPreset = NotaryPreset {
 };
 
 /// Remote notary preset (TLS on :7047; host from `BENCH_NOTARY_REMOTE_DOMAIN`).
-pub const NOTARY_REMOTE: NotaryPreset = NotaryPreset {
+const NOTARY_REMOTE: NotaryPreset = NotaryPreset {
     name: "notary-remote",
     domain: "localhost",
     domain_env: Some("BENCH_NOTARY_REMOTE_DOMAIN"),
@@ -97,7 +99,7 @@ pub const NOTARY_REMOTE: NotaryPreset = NotaryPreset {
 };
 
 /// Remote notary in a TEE (TLS on :7047; host from `BENCH_NOTARY_TEE_DOMAIN`).
-pub const NOTARY_REMOTE_TEE: NotaryPreset = NotaryPreset {
+const NOTARY_REMOTE_TEE: NotaryPreset = NotaryPreset {
     name: "notary-remote-tee",
     domain: "localhost",
     domain_env: Some("BENCH_NOTARY_TEE_DOMAIN"),
@@ -108,61 +110,19 @@ pub const NOTARY_REMOTE_TEE: NotaryPreset = NotaryPreset {
     network_optimization: NetworkSetting::Bandwidth,
 };
 
-/// All static notary presets.
-const STATIC_NOTARY_PRESETS: &[&NotaryPreset] = &[
-    &NOTARY_LOCAL,
-    &NOTARY_EPHEMERAL,
-    &NOTARY_REMOTE,
-    &NOTARY_REMOTE_TEE,
+/// All notary presets.
+const NOTARY_PRESETS: &[NotaryPreset] = &[
+    NOTARY_LOCAL,
+    NOTARY_EPHEMERAL,
+    NOTARY_REMOTE,
+    NOTARY_REMOTE_TEE,
 ];
 
-/// Get all available notary presets.
-pub fn all_notary_presets() -> Vec<&'static NotaryPreset> {
-    STATIC_NOTARY_PRESETS.to_vec()
-}
-
-/// Find a notary preset by name.
-pub fn find_notary_preset(name: &str) -> Option<&'static NotaryPreset> {
-    STATIC_NOTARY_PRESETS
-        .iter()
-        .find(|p| p.name == name)
-        .copied()
-}
-
-/// Load notary presets based on environment configuration.
-///
-/// If `NOTARY_PRESETS` is set (comma-separated), use those presets only.
-/// If none of the specified presets are valid, return empty list.
-/// Otherwise, return all available presets.
+/// The presets named in `NOTARY_PRESETS` (comma-separated; maybe none is
+/// valid), or all if it is not set.
 pub fn load_notary_presets() -> Vec<&'static NotaryPreset> {
-    if let Ok(preset_names) = var("NOTARY_PRESETS") {
-        let names: Vec<&str> = preset_names.split(',').map(|s| s.trim()).collect();
-        let mut presets = Vec::new();
-
-        for name in &names {
-            if let Some(preset) = find_notary_preset(name) {
-                presets.push(preset);
-            } else {
-                tracing::warn!("Unknown notary preset '{}', skipping", name);
-            }
-        }
-
-        if presets.is_empty() {
-            let available: Vec<_> = STATIC_NOTARY_PRESETS.iter().map(|p| p.name).collect();
-            tracing::warn!(
-                "No valid notary presets found in NOTARY_PRESETS. Available: {}",
-                available.join(", ")
-            );
-        } else {
-            tracing::info!(
-                "Using {} notary preset(s) from NOTARY_PRESETS",
-                presets.len()
-            );
-        }
-
-        return presets;
+    match var("NOTARY_PRESETS") {
+        Ok(names) => select("NOTARY_PRESETS", &names, NOTARY_PRESETS, |p| p.name),
+        Err(_) => NOTARY_PRESETS.iter().collect(),
     }
-
-    // Fall back to all presets
-    all_notary_presets()
 }

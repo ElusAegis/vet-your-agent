@@ -74,8 +74,6 @@ pub struct NativeRequest {
     pub thinking: serde_json::Value,
 }
 
-impl ProveConfigBuilder {}
-
 /// Default directory for proofs and attestations.
 pub const DEFAULT_PROOFS_DIR: &str = "proofs";
 
@@ -101,9 +99,9 @@ impl ProveConfig {
 
         let api_provider = ApiProvider::builder()
             .kind(&args.model_provider)?
-            .domain(api_domain.clone())
+            .domain(api_domain)
             .port(api_port)
-            .api_key(api_key.clone())
+            .api_key(api_key)
             .build()
             .context("Failed to build ApiProvider")?;
 
@@ -128,12 +126,12 @@ impl ProveConfig {
             .build()
             .context("Failed to build ProveConfig")?;
 
-        Self::print_config_summary(&config)?;
+        Self::print_config_summary(&config);
 
         Ok(config)
     }
 
-    fn print_config_summary(config: &ProveConfig) -> anyhow::Result<()> {
+    fn print_config_summary(config: &ProveConfig) {
         let check = || style("✔").green().bold();
 
         let kv = |k: &str, v: &str| {
@@ -166,7 +164,5 @@ impl ProveConfig {
             style("Configuration complete").bold(),
             style("✔").blue()
         );
-
-        Ok(())
     }
 }

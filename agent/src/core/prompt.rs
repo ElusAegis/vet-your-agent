@@ -1,7 +1,7 @@
 //! System prompt generation for the trading agent.
 
 /// Build the system prompt for VeriTrade.
-pub fn build_system_prompt() -> String {
+pub fn build_system_prompt() -> &'static str {
     r#"You are VeriTrade, an autonomous AI portfolio manager specializing in cryptocurrency trading.
 
 ## Your Role
@@ -62,7 +62,7 @@ You MUST respond with ONLY valid JSON in this exact format:
 }
 ```
 
-Remember: Respond ONLY with the JSON object. No markdown code blocks, no explanations outside the JSON."#.to_string()
+Remember: Respond ONLY with the JSON object. No markdown code blocks, no explanations outside the JSON."#
 }
 
 #[cfg(test)]

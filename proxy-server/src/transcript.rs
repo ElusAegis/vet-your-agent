@@ -48,6 +48,23 @@ impl TranscriptEntry {
         }
     }
 
+    /// Memory that the entry takes, about: also many tiny headers must count.
+    pub(crate) fn size(&self) -> usize {
+        let (headers, rest) = match self {
+            Self::Request {
+                method,
+                path,
+                headers,
+                body,
+            } => (headers, method.len() + path.len() + body.len()),
+            Self::Response { headers, body, .. } => (headers, body.len()),
+        };
+        // An allocation takes up to 32 bytes, however short the string.
+        const HEADER: usize = size_of::<(String, String)>() + 2 * 32;
+        let headers = headers.iter().map(|(n, v)| HEADER + n.len() + v.len());
+        size_of::<Self>() + rest + headers.sum::<usize>()
+    }
+
     /// Censor specified headers by replacing their values with X's.
     pub fn censor_headers(&mut self, headers_to_censor: &[String]) {
         let headers = match self {
@@ -66,15 +83,12 @@ impl TranscriptEntry {
     }
 }
 
-/// The unsigned attestation data that gets signed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct UnsignedAttestation {
-    /// The target host that was proxied to.
-    pub target_host: String,
-    /// Timestamp when attestation was generated.
-    pub timestamp: String,
-    /// The recorded transcript (censored).
-    pub transcript: Vec<TranscriptEntry>,
+/// What the signature covers.
+#[derive(Serialize)]
+struct Unsigned<'a> {
+    target_host: &'a str,
+    timestamp: &'a str,
+    transcript: &'a [TranscriptEntry],
 }
 
 /// The attestation returned to the client, including a signature.
@@ -102,40 +116,33 @@ impl Attestation {
             entry.censor_headers(censor_headers);
         }
 
-        let timestamp = chrono::Utc::now().to_rfc3339();
-
-        // Create unsigned attestation for signing
-        let unsigned = UnsignedAttestation {
-            target_host: target_host.clone(),
-            timestamp: timestamp.clone(),
-            transcript: transcript.clone(),
-        };
-
-        // Serialize to canonical JSON and sign
-        let message = serde_json::to_string(&unsigned).expect("Failed to serialize attestation");
-        let signature: Signature = signing_key.sign(message.as_bytes());
-        let signature_hex = hex::encode(signature.to_bytes());
-
-        Self {
+        let mut attestation = Self {
             target_host,
-            timestamp,
+            timestamp: chrono::Utc::now().to_rfc3339(),
             transcript,
-            signature: signature_hex,
-        }
+            signature: String::new(),
+        };
+        let signature: Signature = signing_key.sign(&attestation.signed_bytes());
+        attestation.signature = hex::encode(signature.to_bytes());
+        attestation
+    }
+
+    /// The JSON of [`Unsigned`].
+    fn signed_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&Unsigned {
+            target_host: &self.target_host,
+            timestamp: &self.timestamp,
+            transcript: &self.transcript,
+        })
+        .expect("strings and numbers serialize")
     }
 
     /// Check the signature against `key` (ECDSA secp256k1 over SHA-256 of the
     /// JSON of `{target_host, timestamp, transcript}`).
     pub fn verify(&self, key: &VerifyingKey) -> Result<(), String> {
-        let unsigned = UnsignedAttestation {
-            target_host: self.target_host.clone(),
-            timestamp: self.timestamp.clone(),
-            transcript: self.transcript.clone(),
-        };
-        let message = serde_json::to_string(&unsigned).map_err(|e| e.to_string())?;
         let bytes = hex::decode(&self.signature).map_err(|e| e.to_string())?;
         let sig = Signature::from_slice(&bytes).map_err(|e| e.to_string())?;
-        key.verify(message.as_bytes(), &sig)
+        key.verify(&self.signed_bytes(), &sig)
             .map_err(|_| "attestation signature does not verify".to_string())
     }
 }
@@ -206,6 +213,24 @@ mod tests {
         let json = serde_json::to_string(&att).unwrap();
         let back: Attestation = serde_json::from_str(&json).unwrap();
         back.verify(sk.verifying_key()).unwrap();
+    }
+
+    #[test]
+    fn signed_bytes_are_compact_json_in_this_order() {
+        let att = Attestation::build_and_sign(transcript(), "h".into(), &[], &key());
+        let expected = format!(
+            concat!(
+                r#"{{"target_host":"h","timestamp":"{}","transcript":["#,
+                r#"{{"direction":"request","method":"GET","#,
+                r#""path":"/api/v3/simple/price?ids=bitcoin","#,
+                r#""headers":[["x-api-key","secret"]],"body":""}},"#,
+                r#"{{"direction":"response","status":200,"#,
+                r#""headers":[["content-type","application/json"]],"#,
+                r#""body":"{{\"bitcoin\":{{\"usd\":1}}}}"}}]}}"#
+            ),
+            att.timestamp
+        );
+        assert_eq!(String::from_utf8(att.signed_bytes()).unwrap(), expected);
     }
 
     #[test]

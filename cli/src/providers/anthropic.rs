@@ -75,13 +75,6 @@ impl Provider for Anthropic {
         Ok(ChatMessage::assistant(texts.join("\n")))
     }
 
-    fn models_headers_with_key(&self, api_key: &str) -> Vec<(&'static str, String)> {
-        vec![
-            ("x-api-key", api_key.to_string()),
-            ("anthropic-version", Self::API_VERSION.to_string()),
-        ]
-    }
-
     fn request_censor_headers(&self) -> &'static [&'static str] {
         &["x-api-key"]
     }
