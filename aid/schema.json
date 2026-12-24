@@ -846,7 +846,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "The arguments whose text goes into the call as its hash (keccak256), for a contract that knows the texts, such as the options of a proposal. The function takes it as bytes32.",
+                "description": "The arguments whose text goes into the call as its hash (keccak256), for a contract that knows the texts, such as the options of a proposal. The function takes it as bytes32. An argument here may have an \"enum\": Claude is told the words, but only the contract refuses another text.",
                 "x-enforcedBy": "proof"
               },
               "saves": {

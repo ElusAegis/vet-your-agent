@@ -86,10 +86,11 @@ fn every_member_is_needed() {
         for path in all {
             let mut aid = value(example);
             take(&mut aid, &path);
-            // A hint to the model may be missing. Without a unit a number goes into the call as it is, and without
+            // A hint to the model may be missing, and the words of a text that the contract compares. Without a unit a number goes into the call as it is, and without
             // formats only JSON pages are read.
             let hint = path.contains("/properties/") && path.ends_with("/description");
-            let optional = hint || path.ends_with("/unit") || path.ends_with("/formats");
+            let words = path.ends_with("/verdict/enum");
+            let optional = hint || words || path.ends_with("/unit") || path.ends_with("/formats");
             assert_eq!(parse(&aid).is_ok(), optional, "{path}");
         }
     }
@@ -400,59 +401,78 @@ fn a_number_of_the_model_goes_into_the_call() {
     }
 }
 
-/// The DAO agent: one call for every answer, with the hash of a text and a number in it.
+/// The DAO agent: one call for every answer, with the hash of a text in it.
 #[test]
 fn an_answer_may_be_a_text_that_the_contract_knows() {
-    let aid = Aid::parse(examples::DAO).unwrap().document;
-    let finish = aid.finish();
-    assert_eq!(finish.choice(), None);
-    let [("", Some(answer))] = finish.actions()[..] else {
-        panic!("{:?}", finish.actions())
+    let call = |aid: &Value| {
+        let aid = parse(aid).unwrap().document;
+        let finish = aid.finish();
+        assert_eq!(finish.choice(), None);
+        let [("", Some(answer))] = finish.actions()[..] else {
+            panic!("{:?}", finish.actions())
+        };
+        let (data, holes) = answer.data(finish).unwrap();
+        let holes = holes.iter().map(|h| (h.offset, h.arg.to_string()));
+        (data, holes.collect::<Vec<_>>())
     };
-    let (data, holes) = answer.data(finish).unwrap();
-    assert_eq!(data[..4], guard_aid::selector("answer(bytes32,uint8)"));
-    assert_eq!(data[4..], [0; 64]);
-    let holes: Vec<_> = holes.iter().map(|h| (h.offset, &*h.arg)).collect();
-    assert_eq!(holes, [(4, "option"), (4 + 32, "confidence")]);
+    let mut aid = value(examples::DAO);
+    let (data, holes) = call(&aid);
+    assert_eq!(data[..4], guard_aid::selector("answer(bytes32)"));
+    assert_eq!(data[4..], [0; 32]);
+    assert_eq!(holes, [(4, "verdict".to_owned())]);
 
+    // Any text, and a number beside it.
+    let end = &mut aid["tools"][2];
+    let schema = &mut end["definition"]["input_schema"];
+    schema["properties"] = json!({"verdict": {"type": "string", "description": "An option."},
+        "score": {"type": "integer", "description": "From 0 to 100."}});
+    schema["required"] = json!(["verdict", "score"]);
+    end["numbers"] = json!({"score": {"from": 0, "to": 100}});
+    end["call"]["function"] = json!("answer(bytes32,uint8)");
+    end["call"]["args"] = json!(["<verdict>", "<score>"]);
+    let (_, holes) = call(&aid);
+    assert_eq!(
+        holes,
+        [(4, "verdict".to_owned()), (4 + 32, "score".to_owned())]
+    );
+
+    let zero = json!(format!("0x{}", "00".repeat(32)));
     for (path, new, place) in [
-        ("/tools/2/hashes", json!([]), "tools[2].call"),
-        (
-            "/tools/2/hashes",
-            json!(["option", "option"]),
-            "tools[2].hashes[1]",
-        ),
-        ("/tools/2/hashes", json!(["other"]), "tools[2].hashes[0]"),
-        (
-            "/tools/2/hashes",
-            json!(["confidence"]),
-            "tools[2].hashes[0]",
-        ),
-        ("/tools/2/saves", json!("option"), "tools[2].hashes[0]"),
-        (
-            "/tools/2/call/args/0",
-            json!(format!("0x{}", "00".repeat(32))),
-            "tools[2].hashes[0]",
-        ),
-        (
-            "/tools/2/call/function",
-            json!("answer(uint256,uint8)"),
-            "tools[2].call",
-        ),
-        (
-            "/tools/2/definition/input_schema/properties/option/enum",
-            json!(["yes"]),
-            "tools[2].hashes[0]",
-        ),
+        ("hashes", json!([]), "call"),
+        ("hashes", json!(["verdict", "verdict"]), "hashes[1]"),
+        ("hashes", json!(["other"]), "hashes[0]"),
+        ("hashes", json!(["score"]), "hashes[0]"),
+        ("saves", json!("verdict"), "hashes[0]"),
+        ("call/args/0", zero, "hashes[0]"),
+        ("call/function", json!("answer(uint256,uint8)"), "call"),
     ] {
-        let mut aid = value(examples::DAO);
-        set(&mut aid, path, new);
+        let mut aid = aid.clone();
+        set(&mut aid, &format!("/tools/2/{path}"), new);
         let problems = parse(&aid).expect_err(path);
+        let place = format!("tools[2].{place}");
         assert!(
             problems.0.iter().any(|p| p.path == place),
             "{path}: {problems}"
         );
     }
+
+    // Only the hashed text may have a list of words beside `call`, and it is never the word of `choices`.
+    let mut aid = value(examples::DAO);
+    set(&mut aid, "/tools/2/hashes", json!([]));
+    let problems = parse(&aid).unwrap_err().to_string();
+    assert!(
+        problems.contains("other words need `choices`"),
+        "{problems}"
+    );
+    let mut aid = value(examples::DAO);
+    let end = aid["tools"][2].as_object_mut().unwrap();
+    let call = end.remove("call").unwrap();
+    end.insert(
+        "choices".into(),
+        json!({"yes": call, "no": null, "unclear": null}),
+    );
+    let problems = parse(&aid).unwrap_err().to_string();
+    assert!(problems.contains("not a text of its own"), "{problems}");
 }
 
 #[test]

@@ -198,7 +198,7 @@ fn review(talk: &Talk) -> Result<Call, String> {
         talk.text("proposal.second_source")?,
     ];
     let answer = |verdict: &str, why: &str| {
-        let input = json!({"option": verdict, "confidence": 90});
+        let input = json!({"verdict": verdict});
         (format!("Stand-in: {why}."), "answer", input)
     };
     if talk.value("proposal.number") == Some("0") {
@@ -282,7 +282,7 @@ mod tests {
             json!(["read_page", {"url": "https://x/1", "pointer": "/version/created_at"}])
         );
         let version = Ok("\"2.1.0\"");
-        let verdict = |a| run(&[a, version])[1]["option"].clone();
+        let verdict = |a| run(&[a, version])[1]["verdict"].clone();
         assert_eq!(verdict(Ok("\"2027-01-10T14:00:00Z\"")), "yes");
         assert_eq!(verdict(Ok("\"2027-01-11T14:00:00Z\"")), "no");
         assert_eq!(verdict(Err(())), "unclear");
@@ -292,7 +292,7 @@ mod tests {
             &proposal.replace("number: 4", "number: 0"),
             &[],
         );
-        assert_eq!(none[1]["option"], "unclear");
+        assert_eq!(none[1]["verdict"], "unclear");
 
         // A third pointer: one more read of the first source, then the answer.
         let proposal = proposal.replace("(/version)?", "(/version), and what is (/version/num)?");
@@ -302,6 +302,6 @@ mod tests {
             run(&[late, version]),
             json!(["read_page", {"url": "https://x/1", "pointer": "/version/num"}])
         );
-        assert_eq!(run(&[late, version, version])[1]["option"], "no");
+        assert_eq!(run(&[late, version, version])[1]["verdict"], "no");
     }
 }

@@ -242,7 +242,7 @@ mod tests {
             ),
             (
                 DAO,
-                "0x986e44f29cfa30dc74b84313f5a7ff44e10c79e7da2f13154e93d2a8739273e5",
+                "0x770bc53b02d86dde6a6d7b1aca21c8700863449c2bc2c084e224f80ff8188dbe",
                 "0xefad00800e39e636715d142395fbfb8a17618b201bf3d3698a258f80c341de4a",
             ),
         ] {
@@ -327,15 +327,36 @@ mod tests {
         assert!(e.to_string().contains("not built"), "{e}");
     }
 
-    /// One call for every answer, with the numbers of the model in it.
+    /// What the model gives, as words of the call.
     #[test]
     fn a_number_of_the_model_gets_a_word_of_the_call() {
         let end = |text| Aid::parse(text).unwrap().doc.session.unwrap().tools.end;
         let dao = end(DAO);
-        // First come its numbers, then its hashes.
-        assert_eq!(dao.choices[0].holes, [(4, 1), (4 + 32, 0)]);
-        assert_eq!((dao.numbers[0].max, dao.numbers[0].unit), (100, 1));
-        assert_eq!(dao.hashes, ["option"]);
+        assert_eq!(
+            (&*dao.choice, &dao.choices[0].holes[..]),
+            ("", &[(4, 0)][..])
+        );
+        assert_eq!(dao.hashes, ["verdict"]);
+
+        // First come the numbers, then the hashes.
+        let schema = "/tools/2/definition/input_schema";
+        let scored = changed(
+            DAO,
+            &[
+                (
+                    &*format!("{schema}/properties"),
+                    json!({"verdict": {"type": "string", "description": "d"}, "score": {"type": "integer", "description": "d"}}),
+                ),
+                (&*format!("{schema}/required"), json!(["verdict", "score"])),
+                ("/tools/2/numbers", json!({"score": {"from": 0, "to": 100}})),
+                ("/tools/2/call/function", json!("answer(bytes32,uint8)")),
+                ("/tools/2/call/args", json!(["<verdict>", "<score>"])),
+            ],
+        );
+        let scored = scored.to_string();
+        let scored = end(&scored);
+        assert_eq!(scored.choices[0].holes, [(4, 1), (4 + 32, 0)]);
+        assert_eq!((scored.numbers[0].max, scored.numbers[0].unit), (100, 1));
         let trading = end(TRADING);
         assert_eq!(trading.choices[0].holes, [(4 + 64, 0)]);
         assert_eq!(trading.numbers[0].unit, 1_000_000);
