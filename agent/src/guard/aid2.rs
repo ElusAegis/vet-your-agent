@@ -9,10 +9,11 @@
 
 use super::aid::{AidCommitment, AidDoc, Session};
 use super::eth::{hex0x, selector, Address};
-use super::native::{Choice, EndTool, LocalTool, Readings, ToolTable};
+use super::fetchloop::PageRules;
+use super::native::{Choice, EndTool, LocalTool, Number, Readings, ToolTable};
 use ai_passport::commit::random::Random;
 use ai_passport::session_label::observe::dec_to_u256;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -99,6 +100,8 @@ struct Tool {
     user_agent: Option<String>,
     choices: Option<BTreeMap<String, Option<Call>>>,
     #[serde(default)]
+    numbers: BTreeMap<String, NumberRule>,
+    #[serde(default)]
     saves: BTreeMap<String, String>,
     /// For people.
     #[serde(rename = "ownerConfirms")]
@@ -113,7 +116,8 @@ struct Definition {
     input_schema: Schema,
 }
 
-/// A flat object of required strings, the only form that guard's proof reads.
+/// A flat object of required strings, and whole numbers in the tool that ends the run: the only form
+/// that guard's proof reads.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Schema {
@@ -160,6 +164,15 @@ struct Call {
     gas: Option<u64>,
 }
 
+/// A whole number that the model picks, from `from` to `to`. The call gets it times `unit`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NumberRule {
+    from: u64,
+    to: u64,
+    unit: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Shown {
@@ -179,6 +192,18 @@ struct FetchLimits {
     page_bytes: u32,
     result_bytes: u32,
     all_results_bytes: u32,
+    #[serde(default = "one")]
+    pages_at_once: u32,
+    #[serde(default = "only_json")]
+    formats: Vec<String>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn only_json() -> Vec<String> {
+    vec!["json".into()]
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,6 +218,7 @@ struct Parts {
     steps: Vec<Value>,
     loop_tools: Vec<Value>,
     fetch: Option<Value>,
+    links_from: Option<String>,
     max_memory: u32,
     calls: Vec<Value>,
     definitions: Vec<Value>,
@@ -208,7 +234,8 @@ pub fn lower(raw: &Value) -> Result<AidDoc> {
         agent,
         tools,
         run,
-    } = serde_json::from_value(raw.clone())?;
+    } = serde_path_to_error::deserialize(raw)
+        .map_err(|e| anyhow!("{}: {}", e.path(), e.inner()))?;
     ensure!(version == VERSION, "AID version '{version}'");
     ensure!(agent.api == API, "agent.api '{}' is not built", agent.api);
     ensure!(agent.proof == "notary", "agent.proof must be \"notary\"");
@@ -223,9 +250,7 @@ pub fn lower(raw: &Value) -> Result<AidDoc> {
     let mut parts = Parts::default();
     for tool in tools {
         let name = tool.name.clone();
-        parts
-            .add(tool, &run)
-            .with_context(|| format!("tool '{name}'"))?;
+        parts.add(tool).with_context(|| format!("tool '{name}'"))?;
     }
     ensure!(!parts.table.end.name.is_empty(), "no tool ends the run");
     ensure!(
@@ -233,6 +258,11 @@ pub fn lower(raw: &Value) -> Result<AidDoc> {
         "a note tool and the end tool's saves need each other"
     );
     let context = parts.context(&run.start_from)?;
+    let from = parts.links_from.as_ref();
+    ensure!(
+        from.is_none_or(|from| parts.table.readings.iter().any(|r| r.step == *from)),
+        "limits.linksFrom {from:?} is neither any nor a chain.read tool"
+    );
     let mut fetch = parts
         .fetch
         .unwrap_or_else(|| json!({"allow": [], "maxFetchesPerSlot": 0}));
@@ -258,6 +288,11 @@ pub fn lower(raw: &Value) -> Result<AidDoc> {
         },
         "fetch": fetch,
     }))?;
+    if let Some(fetch) = &mut doc.fetch {
+        fetch.pages = Some(PageRules {
+            links_from: parts.links_from,
+        });
+    }
     doc.session = Some(Session {
         chain_id,
         commitment: AidCommitment {
@@ -296,7 +331,7 @@ impl Run {
 }
 
 impl Parts {
-    fn add(&mut self, tool: Tool, run: &Run) -> Result<()> {
+    fn add(&mut self, tool: Tool) -> Result<()> {
         ensure!(
             self.names().all(|name| name != tool.name),
             "two tools have this name"
@@ -320,7 +355,7 @@ impl Parts {
                 self.max_memory = limits.bytes;
                 Ok(())
             }
-            "web.fetch" => self.fetch(tool, run),
+            "web.fetch" => self.fetch(tool),
             "compute" => self.compute(tool, &proof),
             _ => self.end(tool),
         }
@@ -355,9 +390,9 @@ impl Parts {
         Ok(())
     }
 
-    fn fetch(&mut self, tool: Tool, run: &Run) -> Result<()> {
+    fn fetch(&mut self, tool: Tool) -> Result<()> {
         ensure!(self.fetch.is_none(), "there is one page tool already");
-        let mut args = self.define(&tool)?;
+        let mut args = self.define(&tool, false)?;
         args.sort_unstable();
         ensure!(
             args == ["pointer", "url"],
@@ -365,20 +400,21 @@ impl Parts {
         );
         let limits: FetchLimits = serde_json::from_value(tool.limits.unwrap_or_default())?;
         ensure!(
-            !limits.sites.iter().any(|site| site == "*"),
-            "limits.sites must name the hosts"
+            limits.links_from != "any" || !limits.sites.iter().any(|site| site == "*"),
+            "limits.sites may be * only if limits.linksFrom names a start tool"
+        );
+        ensure!(
+            limits.pages_at_once == 1,
+            "limits.pagesAtOnce above 1 is not built"
         );
         ensure!(
             (1..=limits.all_results_bytes).contains(&limits.result_bytes),
             "limits.resultBytes is not 1 to limits.allResultsBytes"
         );
-        let urls = match &*limits.links_from {
-            "any" => "any",
-            from if from == run.start_from => "trace",
-            other => bail!("limits.linksFrom '{other}' is neither any nor run.startFrom"),
-        };
+        self.links_from = Some(limits.links_from).filter(|from| from != "any");
+        let urls = self.links_from.as_ref().map_or("any", |_| "trace");
         self.fetch = Some(json!({
-            "allow": limits.sites, "urls": urls, "disclose": "full", "extract": ["json"],
+            "allow": limits.sites, "urls": urls, "disclose": "full", "extract": limits.formats,
             "maxFetchesPerSlot": limits.calls, "maxRequestBytes": limits.request_bytes,
             "maxResponseBytes": limits.page_bytes, "maxResultBytes": limits.result_bytes,
             "allResultsBytes": limits.all_results_bytes,
@@ -389,7 +425,7 @@ impl Parts {
     }
 
     fn compute(&mut self, tool: Tool, proof: &Value) -> Result<()> {
-        let mut defined = self.define(&tool)?;
+        let mut defined = self.define(&tool, false)?;
         let call = tool.call.context("call")?;
         let mut args = call.args.clone();
         args.sort_unstable();
@@ -418,58 +454,114 @@ impl Parts {
             self.table.end.name.is_empty(),
             "another tool ends the run already"
         );
-        let args = self.define(&tool)?;
+        let args = self.define(&tool, true)?;
         let properties = &tool.definition.as_ref().context("definition")?.input_schema;
+        let argument = |arg: &String| &properties.properties[arg];
+        let numbers = numbers(&tool.numbers)?;
+        let integers = args.iter().filter(|arg| argument(arg).kind == "integer");
+        ensure!(
+            integers.eq(args.iter().filter(|arg| tool.numbers.contains_key(*arg)))
+                && numbers.iter().all(|n| args.contains(&n.arg)),
+            "numbers must have the integers of the definition"
+        );
         let with_words: Vec<_> = args
             .iter()
-            .filter_map(|arg| Some((arg, properties.properties[arg].words.as_ref()?)))
+            .filter_map(|arg| Some((arg, argument(arg).words.as_ref()?)))
             .collect();
-        let [(choice, words)] = with_words[..] else {
-            bail!("exactly one argument must have an enum, the words of choices");
+        let (choice, actions) = match (tool.choices, tool.call, &with_words[..]) {
+            (Some(actions), None, [(choice, words)]) => {
+                ensure!(
+                    actions.len() == words.len() && words.iter().all(|w| actions.contains_key(w)),
+                    "choices must have the words of the enum of '{choice}'"
+                );
+                ((*choice).clone(), actions)
+            }
+            (None, Some(call), []) => {
+                (String::new(), BTreeMap::from([(String::new(), Some(call))]))
+            }
+            (None, Some(_), _) => bail!("an enum goes with choices, not with call"),
+            (Some(_), None, _) => {
+                bail!("exactly one argument must have an enum, the words of choices")
+            }
+            _ => bail!("it needs either choices or call"),
         };
-        let actions = tool.choices.context("choices")?;
-        ensure!(
-            actions.len() == words.len() && words.iter().all(|w| actions.contains_key(w)),
-            "choices must have the words of the enum of '{choice}'"
-        );
         let mut choices = Vec::new();
         for (word, call) in actions {
-            let intent = call
-                .as_ref()
-                .map(|call| self.intent(call))
+            let lowered = call.as_ref().map(|call| self.intent(call, &numbers));
+            let (intent, holes) = lowered
                 .transpose()
-                .with_context(|| format!("choice '{word}'"))?;
-            choices.push(Choice { word, intent });
+                .with_context(|| format!("choice '{word}'"))?
+                .unzip();
+            choices.push(Choice {
+                word,
+                intent,
+                holes: holes.unwrap_or_default(),
+            });
         }
+        ensure!(
+            (0..numbers.len()).all(|at| choices.iter().any(|c| c.holes.iter().any(|h| h.1 == at))),
+            "a number that no call uses"
+        );
         let note = match tool.saves.iter().collect::<Vec<_>>()[..] {
             [] => None,
-            [(arg, to)] if to == MEMORY && args.contains(arg) && arg != choice => Some(arg.clone()),
+            [(arg, to)]
+                if to == MEMORY
+                    && args.contains(arg)
+                    && *arg != choice
+                    && !tool.numbers.contains_key(arg) =>
+            {
+                Some(arg.clone())
+            }
             _ => bail!("saves must be one free argument to '{MEMORY}'"),
         };
         self.table.end = EndTool {
             name: tool.name,
-            choice: choice.clone(),
+            choice,
             args,
             note,
             choices,
+            numbers,
         };
         Ok(())
     }
 
-    fn intent(&mut self, call: &Call) -> Result<Value> {
-        let (data, function) = (call.data(false)?, call.function.as_ref());
+    /// The intent of `call`, and its words that get a number.
+    fn intent(&mut self, call: &Call, numbers: &[Number]) -> Result<(Value, Vec<(usize, usize)>)> {
+        let function = call.function.as_ref().context("function")?;
+        let mut largest = call.args.clone();
+        let mut holes = Vec::new();
+        for (at, arg) in largest.iter_mut().enumerate() {
+            let named = arg.strip_prefix('<').and_then(|arg| arg.strip_suffix('>'));
+            let number = named.and_then(|name| numbers.iter().position(|n| n.arg == name));
+            if let Some(number) = number {
+                holes.push((4 + 32 * at, number));
+                *arg = (numbers[number].max * numbers[number].unit).to_string();
+            }
+        }
+        let mut data = Call {
+            target: call.target.clone(),
+            function: Some(function.clone()),
+            args: largest,
+            gas: call.gas,
+        }
+        .data(false)?;
+        for (offset, _) in &holes {
+            let from = 2 + 2 * offset;
+            data.replace_range(from..from + 64, &"0".repeat(64));
+        }
         self.calls.push(json!({
-            "target": call.target, "selector": hex0x(&selector(function.context("function")?)),
+            "target": call.target, "selector": hex0x(&selector(function)),
         }));
-        Ok(json!({
+        let intent = json!({
             "target": Address::parse(&call.target)?.to_hex(), "data": data,
             "value": "0",
             "gasLimit": call.gas.context("gas")?,
-        }))
+        });
+        Ok((intent, holes))
     }
 
     /// Adds what the model is told about `tool`; returns its arguments.
-    fn define(&mut self, tool: &Tool) -> Result<Vec<String>> {
+    fn define(&mut self, tool: &Tool, integers: bool) -> Result<Vec<String>> {
         let definition = tool.definition.as_ref().context("definition")?;
         let schema = &definition.input_schema;
         let (args, properties) = (schema.required.clone(), &schema.properties);
@@ -480,8 +572,11 @@ impl Parts {
         ensure!(
             schema.kind == "object"
                 && !schema.additional
-                && properties.values().all(|a| a.kind == "string"),
-            "definition: only an object of strings, without additionalProperties"
+                && properties
+                    .values()
+                    .all(|a| a.kind == "string" || (integers && a.kind == "integer")),
+            "definition: only an object of strings (or integers in the tool that ends the run), without \
+             additionalProperties"
         );
         let mut definition = json!(definition);
         definition["name"] = json!(tool.name);
@@ -504,6 +599,25 @@ impl Parts {
     }
 }
 
+fn numbers(rules: &BTreeMap<String, NumberRule>) -> Result<Vec<Number>> {
+    let number = |(arg, rule): (&String, &NumberRule)| {
+        ensure!(
+            rule.from <= rule.to && rule.to < 1 << 53,
+            "numbers: '{arg}' needs from <= to < 2^53"
+        );
+        let unit = rule.unit.as_deref().unwrap_or("1").parse::<u128>().ok();
+        let (min, max) = (rule.from.into(), rule.to.into());
+        let unit = unit.filter(|unit| *unit > 0 && unit.checked_mul(max).is_some());
+        Ok(Number {
+            arg: arg.clone(),
+            min,
+            max,
+            unit: unit.with_context(|| format!("numbers: '{arg}' has no valid unit"))?,
+        })
+    };
+    rules.iter().map(number).collect()
+}
+
 impl Tool {
     /// Refuses a member that this kind of tool would ignore.
     fn check_members(&self) -> Result<()> {
@@ -512,7 +626,14 @@ impl Tool {
             "note" => &["limits"],
             "web.fetch" => &["definition", "limits", "userAgent"],
             "compute" => &["definition", "call"],
-            _ => &["definition", "limits", "choices", "saves"],
+            _ => &[
+                "definition",
+                "limits",
+                "choices",
+                "call",
+                "numbers",
+                "saves",
+            ],
         };
         for (member, there) in [
             ("definition", self.definition.is_some()),
@@ -521,6 +642,7 @@ impl Tool {
             ("limits", self.limits.is_some()),
             ("userAgent", self.user_agent.is_some()),
             ("choices", self.choices.is_some()),
+            ("numbers", !self.numbers.is_empty()),
             ("saves", !self.saves.is_empty()),
         ] {
             ensure!(
@@ -530,7 +652,10 @@ impl Tool {
             );
         }
         let gas = self.call.as_ref().and_then(|call| call.gas);
-        ensure!(gas.is_none(), "only a call of choices has gas");
+        ensure!(
+            gas.is_none() || self.does == "chain.call",
+            "only the call that ends the run has gas"
+        );
         Ok(())
     }
 }
@@ -587,12 +712,12 @@ mod tests {
         for (text, hash, plan) in [
             (
                 TRADING,
-                "0x797544d02bcd958fc649321415ffecd60b6d85d075f71ebc7c12c25fd9abf658",
+                "0x6c50cd9fd288e40388eab769f806421d1683f5259ff5298950a8b18f6cde3b08",
                 "0x506cae882c71a4a77100afcb412c3b89d43b3aecbb13e4c48177fb481daccbe8",
             ),
             (
                 DAO,
-                "0x6ddc536e3fc37f72e00b0e19e10197af85d8bdc61cfa96d1104a878ac9cc6a7e",
+                "0x30080f7cf8ccb43a330ab7a75907f47086f3ad9968843985f72cce8739bce56c",
                 "0x87077bae52bf8d08dfe8da8b4849b9938bce8e36e0dedeca3442b9eb012943b7",
             ),
         ] {
@@ -623,6 +748,78 @@ mod tests {
         let dao = Aid::parse(DAO).unwrap();
         assert_eq!(dao.doc.fetch.unwrap().max_steps, 7);
         assert_eq!(dao.doc.session.unwrap().commitment.step_secs, 90);
+    }
+
+    fn changed(text: &str, changes: &[(&str, Value)]) -> Result<Aid> {
+        let mut aid: Value = serde_json::from_str(text).unwrap();
+        for (path, new) in changes {
+            let (parent, member) = path.rsplit_once('/').unwrap();
+            aid.pointer_mut(parent).unwrap()[member] = new.clone();
+        }
+        Aid::parse(&aid.to_string())
+    }
+
+    #[test]
+    fn an_aid_may_allow_any_site_and_plain_text() {
+        let limits = "/tools/1/limits";
+        let any = (&*format!("{limits}/sites"), json!(["*"]));
+        let text = (&*format!("{limits}/formats"), json!(["json", "text"]));
+        let fetch = changed(DAO, &[any.clone(), text])
+            .unwrap()
+            .doc
+            .fetch
+            .unwrap();
+        assert_eq!(fetch.extract, ["json", "text"]);
+        let from = fetch.pages.unwrap().links_from;
+        assert_eq!(from.as_deref(), Some("docket"));
+        // Then the addresses must come from a start tool.
+        let free = (&*format!("{limits}/linksFrom"), json!("any"));
+        assert!(changed(DAO, &[any, free]).is_err());
+        let two = (&*format!("{limits}/pagesAtOnce"), json!(2));
+        assert!(changed(DAO, &[two]).is_err());
+    }
+
+    /// One call for every answer, with a number of the model in it.
+    #[test]
+    fn a_number_of_the_model_gets_a_word_of_the_call() {
+        let end = "/tools/2";
+        let share = json!({"type": "integer", "description": "The share in per cent."});
+        let mut aid: Value = serde_json::from_str(DAO).unwrap();
+        let tool = aid.pointer_mut(end).unwrap();
+        let mut call = tool["choices"]["yes"].clone();
+        call["args"] = json!(["<share>"]);
+        tool.as_object_mut().unwrap().remove("choices");
+        tool["call"] = call;
+        tool["numbers"] = json!({"share": {"from": 1, "to": 100}});
+        tool["definition"]["input_schema"]["properties"] = json!({"share": share});
+        tool["definition"]["input_schema"]["required"] = json!(["share"]);
+        let text = aid.to_string();
+        let table = Aid::parse(&text).unwrap().doc.session.unwrap().tools;
+        assert_eq!(table.end.choices[0].holes, [(4, 0)]);
+        assert_eq!(table.end.numbers[0].unit, 1);
+        for change in [
+            ("/tools/2/numbers", json!({})),
+            ("/tools/2/numbers/share", json!({"from": 2, "to": 1})),
+            (
+                "/tools/2/numbers/share",
+                json!({"from": 1, "to": 2, "unit": "0"}),
+            ),
+            ("/tools/2/call/args", json!(["1"])),
+        ] {
+            assert!(
+                changed(&text, std::slice::from_ref(&change)).is_err(),
+                "{change:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_given_twice_is_refused_and_errors_name_the_place() {
+        let twice = DAO.replacen("\"calls\": 3,", "\"calls\": 3, \"calls\": 9,", 1);
+        let e = Aid::parse(&twice).unwrap_err();
+        assert!(e.to_string().contains("twice"), "{e:#}");
+        let e = changed(DAO, &[("/run/maxSteps", json!("7"))]).unwrap_err();
+        assert!(e.to_string().contains("run.maxSteps"), "{e:#}");
     }
 
     /// The model is told what the AID says, word for word. guard's importer has
@@ -661,7 +858,7 @@ mod tests {
             ("/tools/0/proof", json!("notary"), "does not go with"),
             ("/tools/0/call/function", json!("clock(bytes)"), "not built"),
             ("/tools/1/name", json!("clock"), "two tools"),
-            ("/tools/2/limits/sites", json!(["*"]), "name the hosts"),
+            ("/tools/2/limits/sites", json!(["*"]), "names a start tool"),
             ("/tools/2/limits/linksFrom", json!("memory"), "neither"),
             (
                 "/tools/3/call/args",
