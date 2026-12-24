@@ -117,7 +117,8 @@ out_dir = "guard-out"
 # slot_genesis = 1606824023                    # slot 0 of the beacon chain; mainnet (Sepolia: 1655733600)
 # slot_secs = 12
 # connect_lead_secs = 3                        # connect to the server this long before the slot
-# settle_secs = 4                              # not with drand: send this long into the slot of the block that gives the value
+# settle_secs = 4                              # not with drand: send this long into the slot of the block that gives
+                                             # the value; 10 after the Glamsterdam upgrade
 # min_priority_fee_gwei = 2                    # the commitment must be in the very next block
 # event_log = "events.jsonl"                   # append one JSON line per event, for a live view
 

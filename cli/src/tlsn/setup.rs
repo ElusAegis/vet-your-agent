@@ -24,7 +24,7 @@ use k256::{pkcs8::DecodePrivateKey, SecretKey};
 use serde_json::json;
 use std::future::IntoFuture;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tlsn::config::prover::ProverConfig;
 use tlsn::config::tls::TlsClientConfig;
 use tlsn::config::tls_commit::mpc::MpcTlsConfig;
@@ -231,6 +231,15 @@ async fn setup_mpc(
         handle,
         connection,
     })
+}
+
+/// Sets up a session with the notary for connections of the size in `nc`,
+/// drops it, and returns how long that took. No server is contacted.
+pub async fn measure_setup(nc: &NotaryConfig) -> Result<Duration> {
+    let started = Instant::now();
+    let io = connect_notary_io(nc).await?;
+    setup_mpc(nc, io, None).await?;
+    Ok(started.elapsed())
 }
 
 async fn connect_server(address: (&str, u16)) -> Result<Compat<TcpStream>> {
