@@ -40,13 +40,15 @@ impl Run<'_> {
         let mut header = json!({
             "format": "guard-run/2",
             "aidHash": self.aid.hash_hex(),
-            "aid": self.aid.raw,
             "chain": format!("eip155:{}", committer.chain_id),
             "host": hex0x(&committer.operator.address),
             "account": hex0x(&committer.account),
             "question": duty.question.to_string(),
             "standIns": stand_ins(self.s, committer.chain_id),
         });
+        if let Some(aid) = &self.aid.public {
+            header["aid"] = aid.clone();
+        }
         let mut input = input.to_owned();
         if self.private() {
             header["prompt"] = json!(self.system_prompt);

@@ -23,7 +23,7 @@ use super::trace::plan::PlanSpec;
 use ai_passport::commit::random::Random;
 use ai_passport::NativeRequest;
 use anyhow::{anyhow, ensure, Context, Result};
-use document::{Document, Run};
+use document::{Document, Private, Run, Tool};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -38,8 +38,8 @@ pub const MODEL_PATH: &str = "/v1/messages";
 #[derive(Debug, Clone)]
 pub struct Aid {
     pub name: String,
-    /// The document as it was read.
-    pub raw: Value,
+    /// The document as it was read, unless it is private.
+    pub public: Option<Value>,
     pub hash: [u8; 32],
     /// The chain of the account.
     pub chain_id: u64,
@@ -114,13 +114,18 @@ impl Aid {
             !has_duplicate_keys(text),
             "the AID has a key twice in one object"
         );
-        let document: Document = serde_path_to_error::deserialize(&raw)
-            .map_err(|e| anyhow!("{}: {}", e.path(), e.inner()))?;
+        let document: Document =
+            serde_path_to_error::deserialize(&raw).map_err(|e| match e.path().to_string() {
+                // The error itself may quote the salt.
+                path if path.starts_with("private") => anyhow!("{path} is not a salt"),
+                path => anyhow!("{path}: {}", e.inner()),
+            })?;
         let hash = keccak256(jcs::jcs(&raw)?.as_bytes());
-        Self::read(document, raw, hash)
+        let public = document.private.is_none().then_some(raw);
+        Self::read(document, public, hash)
     }
 
-    fn read(document: Document, raw: Value, hash: [u8; 32]) -> Result<Self> {
+    fn read(document: Document, public: Option<Value>, hash: [u8; 32]) -> Result<Self> {
         let Document {
             _version: _,
             name,
@@ -128,6 +133,7 @@ impl Aid {
             agent,
             tools,
             run,
+            private,
         } = document;
         ensure!(agent.api == API, "agent.api '{}' is not built", agent.api);
         ensure!(agent.proof == "notary", "agent.proof must be \"notary\"");
@@ -149,10 +155,13 @@ impl Aid {
         let chain_id =
             chain_id.with_context(|| format!("chain '{chain}' is not eip155:<number>"))?;
         check_run(&run).context("run")?;
+        if let Some(private) = private {
+            check_private(&private, &tools)?;
+        }
         let parts = Parts::read(tools, &run)?;
         Ok(Self {
             name,
-            raw,
+            public,
             hash,
             chain_id,
             model: Model {
@@ -226,6 +235,23 @@ fn check_run(run: &Run) -> Result<()> {
     Ok(())
 }
 
+/// Nothing of a private AID may go on chain, or be guessed from what does.
+fn check_private(private: &Private, tools: &[Tool]) -> Result<()> {
+    let salt = private.salt.strip_prefix("0x");
+    let salt = salt.and_then(|s| hex::decode(s).ok());
+    ensure!(
+        salt.is_some_and(|b| b.len() == 32 && b != [0; 32]),
+        "private.salt must be 32 random bytes in hex"
+    );
+    ensure!(
+        tools
+            .iter()
+            .all(|t| t.does != "compute" || t.proof == Some(json!("inside"))),
+        "a compute tool of a private AID needs the proof \"inside\""
+    );
+    Ok(())
+}
+
 /// Whether two hex keys are the same, with or without `0x`.
 pub fn same_key(a: &str, b: &str) -> bool {
     a.trim()
@@ -242,6 +268,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::guard::end_tool::Hole;
     use crate::guard::eth::Address;
+    use crate::guard::local::ToolKind;
 
     pub const TRADING: &str = include_str!("../../../guard/aid2.trading.json");
     pub const DAO: &str = include_str!("../../../guard/aid2.dao.json");
@@ -465,6 +492,37 @@ pub(crate) mod tests {
             let mut aid = good.clone();
             aid.pointer_mut(path).unwrap()[member] = value;
             assert!(Aid::parse(&aid.to_string()).is_err(), "{path}/{member}");
+        }
+    }
+
+    #[test]
+    fn a_private_aid_computes_inside() {
+        let mut aid: Value = serde_json::from_str(TRADING).unwrap();
+        let salt = "5a".repeat(32);
+        aid["private"] = json!({"salt": format!("0x{salt}")});
+        let error = |aid: &Value| format!("{:#}", Aid::parse(&aid.to_string()).unwrap_err());
+        assert!(error(&aid).contains("needs the proof \"inside\""));
+        aid["tools"][3]["proof"] = json!("inside");
+        assert!(error(&aid).contains("call.target"));
+        let call = aid["tools"][3]["call"].as_object_mut().unwrap();
+        call.remove("target");
+        let read = Aid::parse(&aid.to_string()).unwrap();
+        let tool = &read.tools.local[0];
+        assert_eq!((&*tool.name, &tool.kind), ("pct_change", &ToolKind::Inside));
+        // The hash covers the salt, and nothing else keeps it.
+        assert_eq!(read.hash, keccak256(jcs::jcs(&aid).unwrap().as_bytes()));
+        assert!(read.public.is_none() && !format!("{read:?}").contains(&salt));
+        let mut other = aid.clone();
+        other["tools"][3]["call"]["function"] = json!("sma(int256[])");
+        assert!(error(&other).contains("only pctChange"));
+        for bad in ["", "0x00", &format!("0x{}", "00".repeat(32))] {
+            aid["private"]["salt"] = json!(bad);
+            assert!(error(&aid).contains("32 random bytes"), "{bad}");
+        }
+        for bad in [json!(salt), json!({"salt": [salt]}), Value::Null] {
+            aid["private"] = bad;
+            let e = error(&aid);
+            assert!(e.contains("not a salt") && !e.contains(&salt), "{e}");
         }
     }
 

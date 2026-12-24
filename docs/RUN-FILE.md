@@ -26,7 +26,7 @@ One JSON file says what an agent did. The AID says what it **may** do, the run s
 | `request` | What was asked. The notary signed a sealed record of it. | the notary's signature |
 | `reply` | What came back, under the same signature. | the notary's signature |
 | `signed` | The notary signed the record of this step. | the notary's signature |
-| `compute` | An exact calculation. The contract runs it again. | the contract runs it again |
+| `compute` | An exact calculation. The contract runs it again, or the proof if the AID says `inside`. | whoever runs it again |
 | `refused` | A call that the agent turned down, with no connection opened. | only the host; the same words come back in the next signed request |
 | `end` | How the run ended. It repeats the last reply in short. | Claude's last signed reply |
 | `proof` | The proof over all steps. | the proof itself; a stand-in proves nothing |

@@ -4,7 +4,7 @@
 use super::committed::take_value;
 use super::eth::keccak256;
 use super::fetch::{connect_to, MAX_LOOP_STEPS};
-use super::local::LocalTool;
+use super::local::{LocalTool, ToolKind};
 use super::model_call::{Conversation, ModelCall};
 use super::native::{self, wanted, Call, Reply, ToolUse};
 use super::run_file::{NO_DECISION, NO_ROOM};
@@ -309,7 +309,9 @@ impl Slot<'_> {
             run.computed(name, args, &done.text);
         }
         let mut record = done.record;
-        record["ms"] = json!(ms);
+        if tool.kind != ToolKind::Inside {
+            record["ms"] = json!(ms);
+        }
         Ok(LoopStep {
             index,
             kind,

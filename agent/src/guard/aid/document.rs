@@ -18,6 +18,22 @@ pub struct Document {
     pub agent: Agent,
     pub tools: Vec<Tool>,
     pub run: Run,
+    #[serde(default, deserialize_with = "present")]
+    pub private: Option<Private>,
+}
+
+/// The AID is its owner's secret, and the chain has only hashes of it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Private {
+    /// Without it, who guesses the AID could check the guess with the hash.
+    pub salt: String,
+}
+
+impl std::fmt::Debug for Private {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Private")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,6 +160,8 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Op
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Call {
+    /// Absent only for a tool with the proof `inside`.
+    #[serde(default)]
     pub target: String,
     pub function: Option<String>,
     pub args: Vec<String>,

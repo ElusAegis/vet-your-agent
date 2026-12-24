@@ -1,6 +1,7 @@
 //! The local tools of an AID: `compute`, an `eth_call` that the slot's proof
-//! runs again, and `zk`, a proof of a circuit that the account's contract
-//! checks (guard `docs/FETCH.md`).
+//! runs again; `zk`, a proof of a circuit that the account's contract checks
+//! (guard `docs/FETCH.md`); and `inside`, a function that the slot's proof
+//! computes itself, so its arguments are in no contract call.
 //!
 //! Arguments are decimal strings at fixed point 1e8.
 
@@ -20,6 +21,8 @@ const MAX_ARGS: usize = 16;
 /// The one supported zk circuit (guard `zk/sma`).
 const SMA_V1: &str = "sma_v1";
 const SMA_V1_INPUTS: usize = 16;
+/// The one function that guard's program computes itself.
+const PCT_CHANGE: &str = "pctChange(int256,int256)";
 const ZK_PROVER_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +44,8 @@ pub enum ToolKind {
     },
     /// A Noir proof made by the `--zk-prover` command, verified on chain.
     Zk { verifier: Address },
+    /// [`PCT_CHANGE`], computed by guard's program.
+    Inside,
 }
 
 /// How a compute tool's arguments are ABI-encoded after the selector.
@@ -68,6 +73,14 @@ impl ToolKind {
             selector: selector(signature),
             layout: parse_signature(signature)?,
         })
+    }
+
+    pub fn inside(signature: &str) -> Result<Self> {
+        ensure!(
+            signature == PCT_CHANGE,
+            "guard's program computes only {PCT_CHANGE}"
+        );
+        Ok(Self::Inside)
     }
 
     pub fn zk(verifier: Address, circuit: &str) -> Result<Self> {
@@ -103,6 +116,10 @@ impl LocalTool {
             }
             ToolKind::Zk { .. } => {
                 sma_v1_inputs(args)?;
+            }
+            ToolKind::Inside => {
+                let n = words(args)?.len();
+                ensure!(n == 2, "tool {} takes 2 arguments", self.name);
             }
         }
         Ok(())
@@ -169,13 +186,27 @@ impl LocalTool {
                     }),
                 })
             }
+            ToolKind::Inside => {
+                let words = words(args)?;
+                let output = pct_change(&int(&words[0]), &int(&words[1]))
+                    .with_context(|| format!("tool {name}: the change is out of range"))?;
+                let layout = ArgLayout::Static(words.len());
+                let data = compute_calldata(selector(PCT_CHANGE), layout, &words);
+                Ok(ToolRun {
+                    text: int(&output).to_string(),
+                    input_hash: compute_input_hash(&Address::ZERO, &data),
+                    output_hash: keccak256(&output),
+                    // Another kind than `compute`: guard's importer takes no output for it.
+                    record: json!({"kind": "inside"}),
+                })
+            }
         }
     }
 
     /// The step kind of the trace and its label.
     pub fn step_kind(&self) -> super::step::Kind {
         match self.kind {
-            ToolKind::Compute { .. } => super::step::Kind::Compute,
+            ToolKind::Compute { .. } | ToolKind::Inside => super::step::Kind::Compute,
             ToolKind::Zk { .. } => super::step::Kind::Zk,
         }
     }
@@ -243,6 +274,15 @@ fn compute_calldata(selector: [u8; 4], layout: ArgLayout, words: &[[u8; 32]]) ->
     }
     d.extend(words.iter().flatten());
     d
+}
+
+/// guard's `GuardMath.pctChange`: basis points, rounded towards zero, and 0 if
+/// `from` is zero.
+fn pct_change(from: &BigInt, to: &BigInt) -> Option<[u8; 32]> {
+    if from.sign() == Sign::NoSign {
+        return Some([0; 32]);
+    }
+    int_word(&((to - from) * 10_000 / BigInt::from(from.magnitude().clone())))
 }
 
 /// `sma_v1`'s public inputs: the prices (non-negative, below 2^64 at 1e8)
@@ -479,6 +519,29 @@ mod tests {
             data
         );
         assert_eq!(render_words(&seen, |w| int(w).to_string()), "40");
+    }
+
+    /// The values of guard's `zk/session/src/inside.rs`.
+    #[tokio::test]
+    async fn pct_change_is_guards() {
+        let inside = tool("c", ToolKind::inside(PCT_CHANGE).unwrap());
+        let largest = "9".repeat(60);
+        for (from, to, want) in [
+            ("2390.5", "2610", "918"),
+            ("3", "2", "-3333"),
+            ("-3", "-2", "3333"),
+            ("-100", "100", "20000"),
+            ("7", "7", "0"),
+            ("0", "5", "0"),
+            (&largest, &format!("-{largest}"), "-20000"),
+        ] {
+            let done = inside.run(&args(&[from, to]), "", 1, None).await.unwrap();
+            assert_eq!(done.text, want, "{from} to {to}");
+            assert_eq!(done.record, json!({"kind": "inside"}));
+        }
+        assert!(inside.check_args(&args(&["1"])).is_err());
+        assert!(inside.run(&args(&["1"]), "", 1, None).await.is_err());
+        assert!(ToolKind::inside("sma(int256[])").is_err());
     }
 
     #[tokio::test]

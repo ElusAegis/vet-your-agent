@@ -73,7 +73,9 @@ impl Reader {
         let known = match (&*tool.does, &*tool.when) {
             ("chain.read" | "note", "start") => proof == "reread",
             ("web.fetch", "asked") => proof == "notary",
-            ("compute", "asked") => proof == "rerun" || proof["zk"].is_string(),
+            ("compute", "asked") => {
+                proof == "rerun" || proof == "inside" || proof["zk"].is_string()
+            }
             ("chain.call", "end") => proof.is_null(),
             (does, when) => bail!("a tool that does '{does}' at '{when}' is not built"),
         };
@@ -178,11 +180,17 @@ impl Reader {
         args.sort_unstable();
         defined.sort_unstable();
         ensure!(args == defined, "call.args must name each argument once");
-        let target = Address::parse(&call.target)?;
+        let inside = proof == "inside";
+        ensure!(
+            inside == call.target.is_empty(),
+            "call.target goes with every proof but \"inside\""
+        );
+        let target = || Address::parse(&call.target);
         let kind = match (proof["zk"].as_str(), &call.function) {
-            (None, Some(function)) => ToolKind::compute(target, function)?,
-            (Some(circuit), None) => ToolKind::zk(target, circuit)?,
-            _ => bail!("call.function goes with the proof \"rerun\", and only with it"),
+            (None, Some(function)) if inside => ToolKind::inside(function)?,
+            (None, Some(function)) => ToolKind::compute(target()?, function)?,
+            (Some(circuit), None) => ToolKind::zk(target()?, circuit)?,
+            _ => bail!("call.function goes with every proof but a circuit's"),
         };
         let tool = LocalTool {
             name: tool.name,
