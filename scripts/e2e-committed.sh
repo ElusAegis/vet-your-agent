@@ -144,23 +144,6 @@ mode = "remote_non_tls"
 domain = "127.0.0.1"
 port = $NOTARY_PORT
 signature = "secp256k1eth"
-[tools]
-enabled = ["portfolio"]
-[portfolio]
-source = "simulated"
-state_file = "out/portfolio.json"
-[[portfolio.assets]]
-symbol = "USDC"
-address = "0x00000000000000000000000000000000000000c1"
-decimals = 6
-amount = 10000.0
-price_usd = 1.0
-[[portfolio.assets]]
-symbol = "WETH"
-address = "0x00000000000000000000000000000000000000e1"
-decimals = 18
-amount = 1.0
-price_usd = 2000.0
 [guard]
 aid = "$1.aid.json"
 chain_id = 31337
