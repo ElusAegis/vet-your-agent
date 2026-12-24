@@ -22,6 +22,8 @@ use std::path::Path;
 #[derive(Debug, Clone)]
 pub struct Aid {
     pub doc: AidDoc,
+    /// The document as it was read.
+    pub raw: Value,
     pub hash: [u8; 32],
     /// Checked `actions.swapPolicy`, if present.
     pub swap_policy: Option<SwapPolicy>,
@@ -239,6 +241,7 @@ impl Aid {
             .transpose()?;
         Ok(Self {
             doc,
+            raw,
             hash,
             swap_policy,
         })
