@@ -170,16 +170,16 @@ fn trade(system: &str, talk: &Talk) -> Result<Call, String> {
 
 /// The DAO's reviewer: both sources, then the answer.
 fn review(talk: &Talk) -> Result<Call, String> {
-    let question = talk.text("docket.question")?;
+    let question = talk.text("proposal.question")?;
     let sources = [
-        talk.text("docket.first_source")?,
-        talk.text("docket.second_source")?,
+        talk.text("proposal.first_source")?,
+        talk.text("proposal.second_source")?,
     ];
     let answer = |verdict: &str, why: &str| {
         let input = json!({"verdict": verdict});
         (format!("Stand-in: {why}."), "answer", input)
     };
-    if talk.value("docket.question_number") == Some("0") {
+    if talk.value("proposal.question_number") == Some("0") {
         return Ok(answer("unclear", "there is no question"));
     }
     let sources = [&sources[0][..], &sources[1][..]];
@@ -249,8 +249,8 @@ mod tests {
 
     #[test]
     fn the_reviewer_answers_yes_no_or_unclear() {
-        let docket = "docket.question_number: 4\ndocket.question: \"Was x 2.1.0 published on or before 2027-01-10 (/version/created_at), and does y serve 2.1.0 (/version)?\"\ndocket.first_source: \"https://x/1\"\ndocket.second_source: \"https://y/1\"";
-        let run = |r: &[Result<&str, ()>]| ask("answer", "S", docket, r);
+        let proposal = "proposal.question_number: 4\nproposal.question: \"Was x 2.1.0 published on or before 2027-01-10 (/version/created_at), and does y serve 2.1.0 (/version)?\"\nproposal.first_source: \"https://x/1\"\nproposal.second_source: \"https://y/1\"";
+        let run = |r: &[Result<&str, ()>]| ask("answer", "S", proposal, r);
         assert_eq!(
             run(&[]),
             json!(["read_page", {"url": "https://x/1", "pointer": "/version/created_at"}])
@@ -263,14 +263,14 @@ mod tests {
         let none = ask(
             "answer",
             "S",
-            &docket.replace("number: 4", "number: 0"),
+            &proposal.replace("number: 4", "number: 0"),
             &[],
         );
         assert_eq!(none[1]["verdict"], "unclear");
 
         // A third pointer: one more read of the first source, then the answer.
-        let docket = docket.replace("(/version)?", "(/version), and what is (/version/num)?");
-        let run = |r: &[Result<&str, ()>]| ask("answer", "S", &docket, r);
+        let proposal = proposal.replace("(/version)?", "(/version), and what is (/version/num)?");
+        let run = |r: &[Result<&str, ()>]| ask("answer", "S", &proposal, r);
         let late = Ok("\"2027-01-11T14:00:00Z\"");
         assert_eq!(
             run(&[late, version]),
