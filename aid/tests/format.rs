@@ -210,6 +210,110 @@ fn a_compute_tool_needs_the_page_tools_cap() {
     parse(&aid).unwrap();
 }
 
+/// The trading agent as a secret of its owner, with a notebook in place of the note.
+fn private_with_notebook() -> Value {
+    let edit = |does: &str, arguments: &[&str]| {
+        let text = |name: &&str| ((*name).to_owned(), json!({"type": "string"}));
+        let properties: serde_json::Map<_, _> = arguments.iter().map(text).collect();
+        json!({"name": does.replace('.', "_"), "does": does, "definition": {
+            "description": "Changes your notebook.",
+            "input_schema": {"type": "object", "properties": properties, "required": arguments, "additionalProperties": false},
+        }})
+    };
+    let mut aid = value(examples::TRADING);
+    aid["private"] = json!({"salt": format!("0x{}", "5a".repeat(32))});
+    let tools = aid["tools"].as_array_mut().unwrap();
+    tools[1] =
+        json!({"name": "notebook", "does": "notebook", "limits": {"bytes": 4096}, "proof": "root"});
+    tools[3]["proof"] = json!("inside");
+    tools[3]["call"].as_object_mut().unwrap().remove("target");
+    let finish = tools[4].as_object_mut().unwrap();
+    finish.remove("saves");
+    let schema = &mut finish["definition"]["input_schema"];
+    schema["properties"].as_object_mut().unwrap().remove("note");
+    schema["required"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|name| name != "note");
+    tools.insert(4, edit("notebook.append", &["text"]));
+    tools.insert(5, edit("notebook.replace", &["old", "new"]));
+    aid
+}
+
+#[test]
+fn a_private_aid_tells_the_chain_nothing() {
+    let good = private_with_notebook();
+    let aid = parse(&good).unwrap().document;
+    assert_eq!(aid.private.unwrap().salt.0, [0x5a; 32]);
+    assert_eq!(aid.notebook().unwrap().limits.bytes, 4096);
+    assert_eq!(aid.definitions().as_array().unwrap().len(), 5);
+    let salt = |text: &str| json!(text);
+    let note = value(examples::TRADING)["tools"][1].clone();
+    let asker = value(examples::DAO)["tools"][0]["call"]["target"].clone();
+    for (path, new, place) in [
+        ("/private/salt", salt(""), "private.salt"),
+        (
+            "/private/salt",
+            salt(&format!("0x{}", "00".repeat(32))),
+            "private.salt",
+        ),
+        ("/private", Value::Null, "private"),
+        ("/tools/0/call/target", asker, "tools[0].call.target"),
+        ("/tools/1", note, "tools"),
+        (
+            "/tools/1/limits/bytes",
+            json!(8193),
+            "tools[1].limits.bytes",
+        ),
+        ("/tools/1/proof", json!("reread"), "tools[1].proof"),
+        ("/tools/3/proof", json!("rerun"), "tools[3].call.target"),
+        (
+            "/tools/3/call/target",
+            json!(format!("0x{}", "11".repeat(20))),
+            "tools[3].call.target",
+        ),
+        (
+            "/tools/3/call/function",
+            json!("sma(int256,int256)"),
+            "tools[3].call.function",
+        ),
+        (
+            "/tools/4/does",
+            json!("notebook.replace"),
+            "tools[4].definition.input_schema.required",
+        ),
+        (
+            "/tools/5/definition/input_schema/required",
+            json!(["new", "old"]),
+            "tools[5].definition.input_schema.required",
+        ),
+    ] {
+        let mut aid = good.clone();
+        set(&mut aid, path, new);
+        let problems = parse(&aid).expect_err(path);
+        assert!(
+            problems.0.iter().any(|p| p.path == place),
+            "{path}: {problems}"
+        );
+        assert!(
+            !problems.to_string().contains("5a5a"),
+            "the message shows the salt"
+        );
+    }
+    // A note beside the notebook, both complete.
+    let mut both = good.clone();
+    let with_note = value(examples::TRADING);
+    both["tools"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, with_note["tools"][1].clone());
+    both["tools"][7] = with_note["tools"][4].clone();
+    let error = parse(&both).unwrap_err().to_string();
+    assert!(error.contains("could carry the notebook"), "{error}");
+    both.as_object_mut().unwrap().remove("private");
+    parse(&both).unwrap();
+}
+
 /// The trading agent with an amount that the model picks.
 fn with_amount() -> Value {
     let mut aid = value(examples::TRADING);

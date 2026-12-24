@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use crate::call::{encode, types};
 use crate::document::{
     ArgumentType, Compute, ComputeProof, Definition, Document, Fetch, Finish, LinksFrom, Model,
-    Note, NumberRule, Read, Shown, ThinkingType, Tool, ToolChoiceType,
+    Note, NotebookEdit, NumberRule, Read, ReadTarget, Shown, ThinkingType, Tool, ToolChoiceType,
 };
 use crate::json::MAX_WHOLE;
 use crate::Problems;
@@ -21,17 +21,22 @@ const MAX_TRACE_STEPS: usize = 32;
 const MAX_PAGES_AT_ONCE: u8 = 3;
 /// The proof voids a reply whose call is longer than 1,536 bytes, so a note must fit well within it.
 const MAX_NOTE: u32 = 1024;
+const MAX_NOTEBOOK: u32 = 8192;
 const MAX_GAS: u64 = 10_000_000;
 const MAX_MODELS: usize = 8;
 const MAX_COMPUTE_ARGS: usize = 16;
 /// The one circuit that the proof knows.
 const CIRCUIT: &str = "sma_v1";
+/// The one function that the proof program computes itself.
+const INSIDE: &str = "pctChange(int256,int256)";
 
 pub fn check(document: &Document) -> Result<(), Problems> {
     let mut checker = Checker::default();
     checker.agent(document);
     checker.tools(document);
     checker.run(document);
+    checker.notebook(document);
+    checker.private(document);
     match checker.found.0.is_empty() {
         true => Ok(()),
         false => Err(checker.found),
@@ -131,6 +136,13 @@ impl Checker {
             match tool {
                 Tool::Read(tool) => self.read(tool, &path),
                 Tool::Note(tool) => self.note(tool, &path),
+                Tool::Notebook(tool) => self.need(
+                    (1..=MAX_NOTEBOOK).contains(&tool.limits.bytes),
+                    &format!("{path}.limits.bytes"),
+                    format!("is not 1 to {MAX_NOTEBOOK}"),
+                ),
+                Tool::NotebookAppend(tool) => self.edit(tool, &["text"], &path),
+                Tool::NotebookReplace(tool) => self.edit(tool, &["old", "new"], &path),
                 Tool::Fetch(tool) => self.fetch(tool, document, &path),
                 Tool::Compute(tool) => self.compute(tool, &path),
                 Tool::Finish(tool) => self.finish(tool, &path),
@@ -138,8 +150,9 @@ impl Checker {
         }
         // The order in which they run.
         let place = |tool: &Tool| match tool {
-            Tool::Read(_) | Tool::Note(_) => 0,
+            Tool::Read(_) | Tool::Note(_) | Tool::Notebook(_) => 0,
             Tool::Fetch(_) | Tool::Compute(_) => 1,
+            Tool::NotebookAppend(_) | Tool::NotebookReplace(_) => 1,
             Tool::Finish(_) => 2,
         };
         self.need(
@@ -221,6 +234,58 @@ impl Checker {
             (1..=MAX_NOTE).contains(&tool.limits.bytes),
             &format!("{path}.limits.bytes"),
             format!("is not 1 to {MAX_NOTE}"),
+        );
+    }
+
+    /// A tool that changes the notebook, with these arguments in this order.
+    fn edit(&mut self, tool: &NotebookEdit, arguments: &[&str], path: &str) {
+        self.definition(&tool.definition, path);
+        self.only_strings(&tool.definition, path);
+        self.need(
+            tool.definition.input_schema.required == arguments,
+            &format!("{path}.definition.input_schema.required"),
+            format!("is not {arguments:?}"),
+        );
+    }
+
+    fn notebook(&mut self, document: &Document) {
+        let count = |kind: fn(&Tool) -> bool| document.tools.iter().filter(|t| kind(t)).count();
+        let parts = [
+            count(|tool| matches!(tool, Tool::Notebook(_))),
+            count(|tool| matches!(tool, Tool::NotebookAppend(_))),
+            count(|tool| matches!(tool, Tool::NotebookReplace(_))),
+        ];
+        self.need(
+            parts == [0; 3] || parts == [1; 3],
+            "tools",
+            "notebook, notebook.append and notebook.replace go together, one of each",
+        );
+    }
+
+    /// Nothing of a private AID may be in what the contracts get.
+    fn private(&mut self, document: &Document) {
+        if document.private.is_none() {
+            return;
+        }
+        for (i, tool) in document.tools.iter().enumerate() {
+            match tool {
+                Tool::Compute(tool) => self.need(
+                    tool.proof == ComputeProof::Inside,
+                    &format!("tools[{i}].proof"),
+                    "is not \"inside\": with any other, the arguments of a private AID go on chain",
+                ),
+                Tool::Read(tool) => self.need(
+                    tool.call.target != ReadTarget::Asker,
+                    &format!("tools[{i}].call.target"),
+                    "is \"<asker>\": whoever asks a private AID could not read it",
+                ),
+                _ => {}
+            }
+        }
+        self.need(
+            document.notebook().is_none() || document.note().is_none(),
+            "tools",
+            "a private AID with a notebook has no note: the note goes on chain, and could carry the notebook",
         );
     }
 
@@ -324,6 +389,16 @@ impl Checker {
             &format!("{path}.call.args"),
             format!("has not 1 to {MAX_COMPUTE_ARGS} arguments"),
         );
+        // The proof takes the zero address for a function of its own.
+        let inside = tool.proof == ComputeProof::Inside;
+        self.need(
+            match tool.call.target {
+                None => inside,
+                Some(target) => !inside && target.0 != [0; 20],
+            },
+            &format!("{path}.call.target"),
+            "is a contract, and only a tool with the proof \"inside\" has none",
+        );
         let function = format!("{path}.call.function");
         match (&tool.proof, &tool.call.function) {
             (ComputeProof::Rerun, Some(signature)) => {
@@ -338,7 +413,15 @@ impl Checker {
                 &format!("{path}.proof.zk"),
                 format!("{circuit:?} is not a circuit that the proof knows ({CIRCUIT})"),
             ),
-            _ => self.add(function, "goes with the proof \"rerun\", and only with it"),
+            (ComputeProof::Inside, Some(signature)) => self.need(
+                signature == INSIDE && count == 2,
+                &function,
+                format!("{signature:?} is not {INSIDE}, the one function of the proof program"),
+            ),
+            _ => self.add(
+                function,
+                "goes with the proofs \"rerun\" and \"inside\", and only with them",
+            ),
         }
     }
 

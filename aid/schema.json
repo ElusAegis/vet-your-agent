@@ -292,6 +292,54 @@
           },
           {
             "type": "object",
+            "description": "Gives Claude its notebook: a private text that the provider keeps between runs. It needs a notebook.append and a notebook.replace tool.",
+            "x-enforcedBy": "proof",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "description": "Name of the tool, for people.",
+                "x-enforcedBy": "nobody"
+              },
+              "does": {
+                "const": "notebook",
+                "description": "Show the notebook.",
+                "x-enforcedBy": "proof"
+              },
+              "limits": {
+                "type": "object",
+                "description": "Size of the notebook.",
+                "x-enforcedBy": "proof",
+                "properties": {
+                  "bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 8192,
+                    "description": "Longest notebook. An edit past it is refused, and Claude is told so.",
+                    "x-enforcedBy": "proof"
+                  }
+                },
+                "required": [
+                  "bytes"
+                ],
+                "additionalProperties": false
+              },
+              "proof": {
+                "const": "root",
+                "description": "\"root\": the contract holds a salted hash of the notebook, and the proof shows how this run changed it.",
+                "x-enforcedBy": "contract"
+              }
+            },
+            "required": [
+              "name",
+              "does",
+              "limits",
+              "proof"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
             "description": "Lets Claude read one value from a web page.",
             "x-enforcedBy": "proof",
             "properties": {
@@ -447,7 +495,7 @@
               },
               "does": {
                 "const": "compute",
-                "description": "Calculate with a contract function or a proven circuit.",
+                "description": "Calculate with a contract function, a proven circuit or the proof program.",
                 "x-enforcedBy": "proof"
               },
               "definition": {
@@ -480,12 +528,12 @@
                   "target": {
                     "type": "string",
                     "pattern": "^0x[0-9a-f]{40}$",
-                    "description": "Address of the contract.",
+                    "description": "Address of the contract. Not with the proof \"inside\", which calls none.",
                     "x-enforcedBy": "proof"
                   },
                   "function": {
                     "type": "string",
-                    "description": "Name and argument types.",
+                    "description": "Name and argument types. Not with a circuit. With \"inside\" it is pctChange(int256,int256).",
                     "x-enforcedBy": "proof"
                   },
                   "args": {
@@ -498,7 +546,6 @@
                   }
                 },
                 "required": [
-                  "target",
                   "args"
                 ],
                 "additionalProperties": false
@@ -519,9 +566,12 @@
                       "zk"
                     ],
                     "additionalProperties": false
+                  },
+                  {
+                    "const": "inside"
                   }
                 ],
-                "description": "\"rerun\": the contract calculates it again. Or a named circuit with its own proof.",
+                "description": "\"rerun\": the contract calculates it again. A named circuit has its own proof. \"inside\": the proof program calculates it, and the numbers stay off chain; a private AID needs this one.",
                 "x-enforcedBy": "contract"
               }
             },
@@ -531,6 +581,98 @@
               "definition",
               "call",
               "proof"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "Lets Claude change its notebook during the run.",
+            "x-enforcedBy": "proof",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "description": "Name of the tool, as Claude sees it.",
+                "x-enforcedBy": "proof"
+              },
+              "does": {
+                "const": "notebook.append",
+                "description": "Add a line to the notebook.",
+                "x-enforcedBy": "proof"
+              },
+              "definition": {
+                "type": "object",
+                "description": "What Claude is told about the tool, word for word as the API gets it.",
+                "x-enforcedBy": "proof",
+                "properties": {
+                  "description": {
+                    "type": "string",
+                    "description": "One sentence for Claude: what the tool does.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "The arguments, required texts: text.",
+                    "x-enforcedBy": "proof"
+                  }
+                },
+                "required": [
+                  "description",
+                  "input_schema"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "name",
+              "does",
+              "definition"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "Lets Claude change its notebook during the run.",
+            "x-enforcedBy": "proof",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "description": "Name of the tool, as Claude sees it.",
+                "x-enforcedBy": "proof"
+              },
+              "does": {
+                "const": "notebook.replace",
+                "description": "Change one place of the notebook. The old text must stand there exactly once.",
+                "x-enforcedBy": "proof"
+              },
+              "definition": {
+                "type": "object",
+                "description": "What Claude is told about the tool, word for word as the API gets it.",
+                "x-enforcedBy": "proof",
+                "properties": {
+                  "description": {
+                    "type": "string",
+                    "description": "One sentence for Claude: what the tool does.",
+                    "x-enforcedBy": "proof"
+                  },
+                  "input_schema": {
+                    "type": "object",
+                    "description": "The arguments, required texts: old, then new.",
+                    "x-enforcedBy": "proof"
+                  }
+                },
+                "required": [
+                  "description",
+                  "input_schema"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "name",
+              "does",
+              "definition"
             ],
             "additionalProperties": false
           },
@@ -808,6 +950,26 @@
       },
       "description": "Public keys (secp256k1, compressed) of the notaries whose signature counts, wherever \"proof\" says \"notary\".",
       "x-enforcedBy": "proof"
+    },
+    "private": {
+      "type": "object",
+      "description": "Only in an AID that its owner keeps to itself. The chain then has hashes that nobody can guess the AID from.",
+      "x-enforcedBy": "proof",
+      "properties": {
+        "salt": {
+          "type": "string",
+          "pattern": "^0x[0-9a-f]{64}$",
+          "not": {
+            "const": "0x0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "description": "32 random bytes, for example from openssl rand -hex 32. As secret as the prompt, and new for each AID.",
+          "x-enforcedBy": "proof"
+        }
+      },
+      "required": [
+        "salt"
+      ],
+      "additionalProperties": false
     }
   },
   "required": [

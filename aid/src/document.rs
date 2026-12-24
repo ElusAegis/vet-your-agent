@@ -23,6 +23,8 @@ pub struct Document {
     pub time: Time,
     /// Public keys in their compressed form.
     pub notaries: Vec<Key>,
+    /// Only in an AID that its owner keeps.
+    pub private: Option<Private>,
 }
 
 /// The document with its tools not read yet: what a tool does decides its members.
@@ -39,6 +41,15 @@ struct Form {
     commit: Commit,
     time: Time,
     notaries: Vec<Key>,
+    #[serde(default, deserialize_with = "present")]
+    private: Option<Private>,
+}
+
+/// The document is a secret of its owner, and the chain has only hashes of it.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Private {
+    pub salt: Salt,
 }
 
 /// Who thinks: the server, the model and its instructions.
@@ -117,6 +128,13 @@ pub enum Reread {
     Reread,
 }
 
+/// The contract holds a salted hash, and the proof shows how the old one leads to the new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Root {
+    Root,
+}
+
 /// One tool, by what it does.
 #[derive(Debug, Clone)]
 pub enum Tool {
@@ -124,6 +142,12 @@ pub enum Tool {
     Read(Read),
     /// `note`: the note of the last run, shown at the start.
     Note(Note),
+    /// `notebook`: a private text that the provider keeps, shown at the start.
+    Notebook(Notebook),
+    /// `notebook.append`: adds a line to it, when the model asks.
+    NotebookAppend(NotebookEdit),
+    /// `notebook.replace`: changes one place of it, when the model asks.
+    NotebookReplace(NotebookEdit),
     /// `web.fetch`: a page, when the model asks.
     Fetch(Fetch),
     /// `compute`: a calculation, when the model asks.
@@ -186,6 +210,21 @@ pub struct Note {
 #[serde(deny_unknown_fields)]
 pub struct NoteLimits {
     pub bytes: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notebook {
+    pub name: String,
+    pub limits: NoteLimits,
+    pub proof: Root,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotebookEdit {
+    pub name: String,
+    pub definition: Definition,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -256,8 +295,10 @@ pub struct Compute {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComputeCall {
-    pub target: Address,
-    /// Only with [`ComputeProof::Rerun`]: a circuit has no signature.
+    /// Not with [`ComputeProof::Inside`], which calls no contract.
+    #[serde(default, deserialize_with = "present")]
+    pub target: Option<Address>,
+    /// Not with [`ComputeProof::Zk`]: a circuit has no signature.
     #[serde(default, deserialize_with = "present")]
     pub function: Option<String>,
     /// The names of the definition's arguments, in the order of the function's.
@@ -271,6 +312,8 @@ pub enum ComputeProof {
     Rerun,
     /// The contract checks a proof for this circuit with the verifier at the call's target.
     Zk(String),
+    /// The proof program computes it itself, so the arguments stay off chain.
+    Inside,
 }
 
 /// Ends the run. Either `choices` or `call` is there.
@@ -423,6 +466,11 @@ pub struct Address(pub [u8; 20]);
 #[serde(try_from = "String")]
 pub struct Key(pub [u8; 33]);
 
+/// 32 random bytes, as secret as the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Salt(pub [u8; 32]);
+
 /// The number in `eip155:<number>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
@@ -448,6 +496,19 @@ impl TryFrom<String> for Key {
             .filter(|key| k256::PublicKey::from_sec1_bytes(key).is_ok())
             .map(Self)
             .ok_or_else(|| format!("{text:?} is not a secp256k1 public key in its compressed form (0x02 or 0x03 and 64 hex digits in lower case)"))
+    }
+}
+
+impl TryFrom<String> for Salt {
+    type Error = &'static str;
+
+    /// The message does not repeat the text, which is a secret.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let bytes = hex(&text, 32).and_then(|bytes| bytes.try_into().ok());
+        bytes
+            .filter(|bytes| *bytes != [0; 32])
+            .map(Self)
+            .ok_or("is not 32 random bytes (0x and 64 hex digits in lower case)")
     }
 }
 
@@ -517,6 +578,7 @@ impl Document {
             commit: form.commit,
             time: form.time,
             notaries: form.notaries,
+            private: form.private,
         })
     }
 
@@ -542,6 +604,13 @@ impl Document {
     pub fn note(&self) -> Option<&Note> {
         self.tools.iter().find_map(|tool| match tool {
             Tool::Note(tool) => Some(tool),
+            _ => None,
+        })
+    }
+
+    pub fn notebook(&self) -> Option<&Notebook> {
+        self.tools.iter().find_map(|tool| match tool {
+            Tool::Notebook(tool) => Some(tool),
             _ => None,
         })
     }
@@ -618,11 +687,14 @@ impl Tool {
         Ok(match &*does {
             "chain.read" => Self::Read(typed(value, path)?),
             "note" => Self::Note(typed(value, path)?),
+            "notebook" => Self::Notebook(typed(value, path)?),
+            "notebook.append" => Self::NotebookAppend(typed(value, path)?),
+            "notebook.replace" => Self::NotebookReplace(typed(value, path)?),
             "web.fetch" => Self::Fetch(typed(value, path)?),
             "compute" => Self::Compute(typed(value, path)?),
             "finish" => Self::Finish(typed(value, path)?),
             _ => {
-                let known = "chain.read, note, web.fetch, compute or finish";
+                let known = "chain.read, note, web.fetch, compute, finish, notebook, notebook.append or notebook.replace";
                 return Err(Problems::one(
                     format!("{path}.does"),
                     format!("{does:?} is not {known}"),
@@ -635,6 +707,8 @@ impl Tool {
         match self {
             Self::Read(tool) => &tool.name,
             Self::Note(tool) => &tool.name,
+            Self::Notebook(tool) => &tool.name,
+            Self::NotebookAppend(tool) | Self::NotebookReplace(tool) => &tool.name,
             Self::Fetch(tool) => &tool.name,
             Self::Compute(tool) => &tool.name,
             Self::Finish(tool) => &tool.name,
@@ -644,7 +718,8 @@ impl Tool {
     /// What the model is told. Nothing about a tool of the start.
     pub fn definition(&self) -> Option<&Definition> {
         match self {
-            Self::Read(_) | Self::Note(_) => None,
+            Self::Read(_) | Self::Note(_) | Self::Notebook(_) => None,
+            Self::NotebookAppend(tool) | Self::NotebookReplace(tool) => Some(&tool.definition),
             Self::Fetch(tool) => Some(&tool.definition),
             Self::Compute(tool) => Some(&tool.definition),
             Self::Finish(tool) => Some(&tool.definition),

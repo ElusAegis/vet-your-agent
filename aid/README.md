@@ -5,7 +5,7 @@ which contract calls it may end with. An account pins the hash of one AID, and a
 
 This library is the one reader of the format `guard-aid/2`. The agent in this repository uses it, so do guard's importer
 and any website, so all of them understand a document in the same way. A program may support less than the format: the
-agent does not run `pagesAtOnce` above 1 yet.
+agent does not run `pagesAtOnce` above 1 or a notebook yet.
 
 | File | What it is |
 |---|---|

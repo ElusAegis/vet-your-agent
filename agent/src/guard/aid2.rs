@@ -23,6 +23,10 @@ pub use guard_aid::ASKER as ASKER_PLACEHOLDER;
 fn check_built(aid: &Document) -> Result<()> {
     let pages = aid.fetch().map_or(1, |fetch| fetch.limits.pages_at_once);
     ensure!(pages == 1, "limits.pagesAtOnce above 1 is not built");
+    ensure!(
+        aid.notebook().is_none(),
+        "the agent's side of the notebook is not built"
+    );
     Ok(())
 }
 
@@ -148,10 +152,13 @@ fn local_tool(tool: &Compute) -> LocalTool {
 }
 
 fn loop_tool(tool: &Compute) -> Value {
-    let target = hex0x(&tool.call.target.0);
+    let target = tool.call.target.map(|target| hex0x(&target.0));
     match (&tool.proof, &tool.call.function) {
         (ComputeProof::Zk(circuit), _) => {
             json!({"name": tool.name, "kind": "zk", "verifier": target, "circuit": circuit})
+        }
+        (ComputeProof::Inside, function) => {
+            json!({"name": tool.name, "kind": "inside", "signature": function})
         }
         (ComputeProof::Rerun, function) => json!({
             "name": tool.name, "kind": "compute", "target": target, "signature": function,
@@ -325,6 +332,23 @@ mod tests {
         let end = table.unwrap().tools.end;
         assert_eq!(end.choices[0].holes, [(4, 0)]);
         assert_eq!((end.numbers[0].max, end.numbers[0].unit), (100, 1));
+    }
+
+    #[test]
+    fn a_private_aid_computes_inside() {
+        let salt = json!({"salt": format!("0x{}", "5a".repeat(32))});
+        let mut aid = changed(TRADING, &[("/private", salt)]);
+        let error = Aid::parse(&aid.to_string()).unwrap_err().to_string();
+        assert!(error.contains("tools[3].proof"), "{error}");
+        aid["tools"][3]["proof"] = json!("inside");
+        aid["tools"][3]["call"]
+            .as_object_mut()
+            .unwrap()
+            .remove("target");
+        let tools = Aid::parse(&aid.to_string()).unwrap().doc.tools;
+        let tools = super::super::fetchloop::loop_tools(&tools).unwrap();
+        assert_eq!(tools[0].name(), "pct_change");
+        assert!(tools[0].describe().contains("kind=inside"));
     }
 
     #[test]

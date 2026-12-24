@@ -37,6 +37,7 @@ webpki-roots = { workspace = true }
 # --- Config & GUARD mode ---
 toml = "0.8"
 hex = { workspace = true }
+alloy-primitives = "1"
 sha2 = "0.10"
 tiny-keccak = { version = "2", features = ["keccak"] }
 
