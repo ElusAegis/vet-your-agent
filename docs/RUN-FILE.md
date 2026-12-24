@@ -50,7 +50,7 @@ Ethereum stands behind all of these, and anybody can add them later from the con
 
 1. **The file proves nothing by itself.** The contract checks the proof, the notary's key and the commitments. A viewer has to say so.
 2. **`standIns` is honest.** The agent names what it can tell by itself, and whoever publishes the run adds the rest. A mock proof, a test page, a local chain or a jumped clock is named there, and a mock proof has `type: "stand-in"`.
-3. **No secrets.** No API key, no authorization header, no cookie, no account id of the model's API. A writer leaves headers out completely.
+3. **No secrets.** No API key, even if a page or a reply repeats it (the agent writes `[key]` instead), no authorization header, no cookie, no account id of the model's API. A writer leaves headers out completely.
 4. **Private agents.** `aid` and `prompt` may be left out; `aidHash` stays.
 5. **One AID, several DAOs.** If the AID says `<asker>` in place of the question contract, each run names that contract in `asker`. So runs can be grouped by DAO.
 6. A page's value may be cut. Then `length` gives its full length.

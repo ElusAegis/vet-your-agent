@@ -175,7 +175,7 @@ session_log = "$SESSION_LOG"
 drand_url = "http://127.0.0.1:$DRAND_PORT"
 drand_chain_hash = "$(jq -r .hash drand.json)"
 slot_genesis = $SLOT_GENESIS
-run_file_private = true
+run_file_private = $([ "$1" = good ] && echo true || echo false)
 connect_lead_secs = $LEAD
 TOML
 }
@@ -293,6 +293,8 @@ jq -s -e '.[0].format == "guard-run/2" and (.[0].prompt | length > 0) and .[-1] 
 for f in out/slot-*/run.jsonl; do
   tail -1 "$f" | jq -e '.kind == "end"' > /dev/null || die "$f has no end"
   ! grep -qF "$MODEL_API_KEY" "$f" || die "$f holds the API key"
+  # Without run_file_private: no prompt and no note.
+  head -1 "$f" | jq -e 'has("prompt")' > /dev/null || ! grep -qF "BASE=" "$f" || die "$f holds the note"
 done
 report
 echo "=== all committed-session cases passed"

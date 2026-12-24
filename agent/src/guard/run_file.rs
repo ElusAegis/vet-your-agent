@@ -47,7 +47,8 @@ impl Run<'_> {
         } else if let Some(note) = note {
             input = without_note(&input, note);
         }
-        events.start(&dir.join(RUN_FILE), header);
+        let key = std::env::var("MODEL_API_KEY").unwrap_or_default();
+        events.start(&dir.join(RUN_FILE), &key, header);
         let note = note.map(|note| if self.private() { note } else { PRIVATE });
         let read = json!({"text": input, "note": note, "block": duty.block_number});
         events.log("start", read);

@@ -540,7 +540,7 @@ impl Harness {
             min_priority_fee: 2_000_000_000,
             events: {
                 let events = EventLog::default();
-                events.start(&dir.join("run.jsonl"), json!({"format": "guard-run/2"}));
+                events.start(&dir.join("run.jsonl"), "", json!({"format": "guard-run/2"}));
                 events
             },
         });

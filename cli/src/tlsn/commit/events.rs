@@ -1,7 +1,7 @@
 //! The run file, `run.jsonl` in the slot directory (format `guard-run/2`,
 //! `docs/RUN-FILE.md`): a header, then one line for each thing that happens, as
-//! it happens. It holds no key and no HTTP header, and an error here never
-//! stops a run.
+//! it happens. It holds no key, even if a page or a reply repeats it, and no HTTP
+//! header. An error here never stops a run.
 
 use super::session::now;
 use serde_json::{json, Map, Value};
@@ -15,6 +15,8 @@ use tracing::warn;
 #[derive(Debug, Default)]
 struct State {
     path: Option<PathBuf>,
+    /// The API key, which no line may hold.
+    secret: String,
     /// Fields for events that are still to come, by kind and step.
     known: BTreeMap<(String, u32), Map<String, Value>>,
 }
@@ -28,11 +30,13 @@ impl EventLog {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Writes to `path` from now on. A run that is started again goes on in
-    /// its file, which has its header already.
-    pub fn start(&self, path: &Path, header: Value) {
+    /// Writes to `path` from now on, without `secret`. A run that is started
+    /// again goes on in its file, which has its header already.
+    pub fn start(&self, path: &Path, secret: &str, header: Value) {
+        drop_half_line(path);
         *self.state() = State {
             path: Some(path.to_path_buf()),
+            secret: secret.into(),
             known: BTreeMap::new(),
         };
         if !path.exists() {
@@ -75,8 +79,26 @@ impl EventLog {
     fn write(&self, line: &Value) {
         let state = self.state();
         let Some(path) = &state.path else { return };
+        let mut text = format!("{line}\n");
+        if !state.secret.is_empty() {
+            text = text.replace(&state.secret, "[key]");
+        }
         let opened = OpenOptions::new().create(true).append(true).open(path);
-        if let Err(e) = opened.and_then(|mut f| f.write_all(format!("{line}\n").as_bytes())) {
+        if let Err(e) = opened.and_then(|mut f| f.write_all(text.as_bytes())) {
+            warn!("run file {}: {e}", path.display());
+        }
+    }
+}
+
+/// Cuts a last line that an agent did not finish writing when it died.
+fn drop_half_line(path: &Path) {
+    let Ok(text) = std::fs::read(path) else {
+        return;
+    };
+    let whole = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    if whole < text.len() {
+        let file = OpenOptions::new().write(true).open(path);
+        if let Err(e) = file.and_then(|f| f.set_len(whole as u64)) {
             warn!("run file {}: {e}", path.display());
         }
     }
@@ -107,11 +129,11 @@ mod tests {
         log.log("start", json!({}));
         assert!(!path.exists());
 
-        log.start(&path, json!({"format": "guard-run/2"}));
+        log.start(&path, "", json!({"format": "guard-run/2"}));
         log.know("reply", 0, json!({"t": 5, "bytes": 7}));
         log.log_step("connect", 0, json!({"server": "a", "setupMs": null}));
         log.log_step("reply", 0, json!({"value": "b"}));
-        log.start(&path, json!({"format": "guard-run/2"}));
+        log.start(&path, "", json!({"format": "guard-run/2"}));
         log.log_step("reply", 0, json!({"t": 6}));
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<Value> = text
@@ -135,7 +157,26 @@ mod tests {
         assert!(text.lines().last().unwrap().contains("yes"));
         std::fs::remove_file(&path).unwrap();
         // A file that cannot be written changes nothing.
-        log.start(Path::new("/nowhere/run"), json!({}));
+        log.start(Path::new("/nowhere/run"), "", json!({}));
         log.log("end", json!({}));
+    }
+
+    #[test]
+    fn no_line_holds_the_key_and_a_half_line_goes() {
+        let path = std::env::temp_dir().join(format!("guard-key-{}", std::process::id()));
+        std::fs::write(&path, "{\"format\":\"guard-run/2\"}\n{\"t\":1,\"ki").unwrap();
+        let log = EventLog::default();
+        log.start(&path, "sk-test-1", json!({}));
+        log.know("reply", 0, json!({"value": "key=sk-test-1;"}));
+        log.log_step("reply", 0, json!({"call": {"input": {"sk-test-1": 1}}}));
+        log.finish("end", json!({"reason": "the key is sk-test-1"}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("sk-test-1"), "{text}");
+        assert!(text.contains("key=[key];"));
+        assert_eq!(text.lines().count(), 3);
+        for line in text.lines() {
+            serde_json::from_str::<Value>(line).unwrap();
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }
