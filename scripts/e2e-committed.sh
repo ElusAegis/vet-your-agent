@@ -124,7 +124,7 @@ configure() { # NAME BUY-WORD MAX-STEPS -> NAME.aid.json, NAME.toml
       | .agent.server = "localhost"
       | .agent.models[0] += {model: "demo-claude-guard", max_tokens: 1024}
       | .agent.systemPrompt |= gsub("(?<url>https://[^ `]+)"; .url | urls)
-      | tool("clock").call.target = $pool
+      | tool("wallet").call.target = $pool
       | tool("pct_change").call.target = $math
       | tool("read_page").limits += {sites: [$site], pageBytes: 4096}
       | tool("decide").definition.input_schema.properties.action.enum = [$word, "hold"]

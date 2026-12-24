@@ -941,7 +941,7 @@ request; api.anthropic.com gives up after 15 s.
 
 The slot is the account's duty in the provider pool (`dutyOf`); without one the
 agent opens nothing. The tool that `run.startFrom` names must show the
-duty's `block` and `time` (`clock(address)` of the pool), and the pool's
+duty's `block` and `time` (`OracleMinSwap.openedState` or `DaoQuestions.proposalOf`), and the pool's
 deadline must be that time plus `time.deadlineSecs`. The files are those of trace v1
 or v2, in `slot-<slot>-block-<block>/`, plus `"void"` in `trace-bundle.json`
 and `manifest.json`: a whole reply without a valid decision ends the slot with
