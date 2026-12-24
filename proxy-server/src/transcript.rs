@@ -48,7 +48,7 @@ impl TranscriptEntry {
         }
     }
 
-    /// Bytes of the strings of the entry.
+    /// Memory that the entry takes, about: also many tiny headers must count.
     pub(crate) fn size(&self) -> usize {
         let (headers, rest) = match self {
             Self::Request {
@@ -59,10 +59,10 @@ impl TranscriptEntry {
             } => (headers, method.len() + path.len() + body.len()),
             Self::Response { headers, body, .. } => (headers, body.len()),
         };
-        rest + headers
-            .iter()
-            .map(|(n, v)| n.len() + v.len())
-            .sum::<usize>()
+        // An allocation takes up to 32 bytes, however short the string.
+        const HEADER: usize = size_of::<(String, String)>() + 2 * 32;
+        let headers = headers.iter().map(|(n, v)| HEADER + n.len() + v.len());
+        size_of::<Self>() + rest + headers.sum::<usize>()
     }
 
     /// Censor specified headers by replacing their values with X's.

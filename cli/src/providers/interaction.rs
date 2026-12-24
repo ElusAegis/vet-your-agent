@@ -92,8 +92,13 @@ async fn get_response_with_sizes(
 
     trace!("Received response from Model: {:?}", response.status());
 
-    if response.status() != StatusCode::OK {
-        anyhow::bail!("Request failed with status: {}", response.status());
+    let status = response.status();
+    if status != StatusCode::OK {
+        // It says why. Reading it also leaves the connection usable.
+        let body = response.into_body().collect().await;
+        let body = body.map(|b| b.to_bytes()).unwrap_or_default();
+        let reason: String = String::from_utf8_lossy(&body).chars().take(500).collect();
+        anyhow::bail!("Request failed with status: {status}: {reason}");
     }
 
     let headers = response.headers().clone();
