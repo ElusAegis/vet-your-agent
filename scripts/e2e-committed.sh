@@ -165,11 +165,9 @@ chain_id = 31337
 account = "$ACCOUNT"
 identity_registry = "0x00000000000000000000000000000000000000b1"
 agent_id = "1"
-target = "$DEX"
 rpc_url = "$RPC"
 trace_verifier = "$VERIFIER"
 out_dir = "out"
-sessions = "committed"
 pool = "$POOL"
 session_log = "$SESSION_LOG"
 drand_url = "http://127.0.0.1:$DRAND_PORT"
@@ -278,8 +276,8 @@ check_slot true model,fetch,model
 grep -q "no room left" agent-202.log || die "slot 202 is void for another reason"
 
 echo "=== refused: that slot again; a slot without a duty"
-if timeout 60 "$BIN_DIR/agent" --config short.toml --allow-test-beacon --slot 202 --force > again.log 2>&1; then die "slot 202 ran twice"; fi
-grep -q "cannot run again" again.log || { tail again.log; die "expected the refusal of --force"; }
+if timeout 60 "$BIN_DIR/agent" --config short.toml --allow-test-beacon --slot 202 > again.log 2>&1; then die "slot 202 ran twice"; fi
+grep -q "cannot run again" again.log || { tail again.log; die "expected a refusal"; }
 issued=$(grep -c "attestation issued" notary.log)
 cast send --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$POOL" 'close()' > /dev/null
 if timeout 60 "$BIN_DIR/agent" --config good.toml --allow-test-beacon --slot 203 > none.log 2>&1; then die "a slot ran without a duty"; fi

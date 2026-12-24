@@ -28,7 +28,7 @@ async-trait = "0.1.88"
 toml = "0.8"
 hex = { workspace = true }
 sha2 = "0.10"
-tiny-keccak = { version = "2", features = ["keccak"] }
+num-bigint = "0.4"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }

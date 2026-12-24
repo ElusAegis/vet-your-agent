@@ -1,30 +1,18 @@
-//! Minimal Ethereum helpers: keccak256, hex, addresses, uint256 words, ABI.
+//! Addresses, function selectors and call data.
 
-use anyhow::{bail, Context, Result};
-use tiny_keccak::{Hasher, Keccak};
+use super::numbers::digits;
+use anyhow::{anyhow, bail, ensure, Context, Result};
 
-pub fn keccak256(data: &[u8]) -> [u8; 32] {
-    let mut k = Keccak::v256();
-    k.update(data);
-    let mut out = [0u8; 32];
-    k.finalize(&mut out);
-    out
-}
-
-pub fn hex0x(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(bytes))
-}
-
-fn strip0x(s: &str) -> Result<&str> {
-    s.trim()
-        .strip_prefix("0x")
-        .or_else(|| s.trim().strip_prefix("0X"))
-        .with_context(|| format!("expected 0x-prefixed hex, got '{s}'"))
-}
+pub use ai_passport::session_label::{hex0x, keccak256};
 
 /// Decode `0x`-prefixed hex.
 pub fn from_hex0x(s: &str) -> Result<Vec<u8>> {
-    hex::decode(strip0x(s)?).with_context(|| format!("invalid hex '{s}'"))
+    let s = s.trim();
+    let digits = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .with_context(|| format!("expected 0x-prefixed hex, got '{s}'"))?;
+    hex::decode(digits).with_context(|| format!("invalid hex '{s}'"))
 }
 
 /// A 20-byte address.
@@ -32,14 +20,13 @@ pub fn from_hex0x(s: &str) -> Result<Vec<u8>> {
 pub struct Address(pub [u8; 20]);
 
 impl Address {
+    pub const ZERO: Self = Self([0; 20]);
+
     pub fn parse(s: &str) -> Result<Self> {
-        let b = from_hex0x(s)?;
-        if b.len() != 20 {
-            bail!("address must be 20 bytes, got {} in '{s}'", b.len());
-        }
-        let mut a = [0u8; 20];
-        a.copy_from_slice(&b);
-        Ok(Self(a))
+        from_hex0x(s)?
+            .try_into()
+            .map(Self)
+            .map_err(|b: Vec<u8>| anyhow!("address must be 20 bytes, got {} in '{s}'", b.len()))
     }
 
     /// Lowercase `0x` hex (the form used in GUARD-CONTEXT and envelopes).
@@ -56,9 +43,9 @@ impl Address {
 
 /// Parse a 32-byte hex value.
 pub fn parse_b32(s: &str) -> Result<[u8; 32]> {
-    let b = from_hex0x(s)?;
-    b.try_into()
-        .map_err(|b: Vec<u8>| anyhow::anyhow!("expected 32 bytes, got {} in '{s}'", b.len()))
+    from_hex0x(s)?
+        .try_into()
+        .map_err(|b: Vec<u8>| anyhow!("expected 32 bytes, got {} in '{s}'", b.len()))
 }
 
 /// Big-endian uint256 word from a u128.
@@ -68,32 +55,12 @@ pub fn u128_word(v: u128) -> [u8; 32] {
     w
 }
 
-/// Parse a decimal uint256 string into a big-endian word.
-pub fn parse_u256_dec(s: &str) -> Result<[u8; 32]> {
-    let s = s.trim();
-    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
-        bail!("expected a decimal integer, got '{s}'");
-    }
-    let mut w = [0u8; 32];
-    for d in s.bytes().map(|c| (c - b'0') as u32) {
-        let mut carry = d;
-        for byte in w.iter_mut().rev() {
-            let v = (*byte as u32) * 10 + carry;
-            *byte = (v & 0xff) as u8;
-            carry = v >> 8;
-        }
-        if carry != 0 {
-            bail!("'{s}' does not fit in uint256");
-        }
-    }
-    Ok(w)
-}
-
-/// Canonical decimal form of a uint256 string (strips leading zeros).
+/// A decimal uint256 without leading zeros.
 pub fn canonical_u256_dec(s: &str) -> Result<String> {
-    parse_u256_dec(s)?;
-    let t = s.trim().trim_start_matches('0');
-    Ok(if t.is_empty() { "0".into() } else { t.into() })
+    let s = s.trim();
+    let n = digits(s).with_context(|| format!("expected a decimal integer, got '{s}'"))?;
+    ensure!(n.bits() <= 256, "'{s}' does not fit in uint256");
+    Ok(n.to_string())
 }
 
 /// 4-byte function selector.
@@ -104,38 +71,70 @@ pub fn selector(signature: &str) -> [u8; 4] {
 
 /// `selector || words` (static ABI arguments only).
 pub fn encode_call(signature: &str, words: &[[u8; 32]]) -> Vec<u8> {
-    let mut out = selector(signature).to_vec();
-    for w in words {
-        out.extend_from_slice(w);
-    }
-    out
+    [&selector(signature)[..], &words.concat()].concat()
 }
 
-/// Interpret a big-endian byte string (<= 16 significant bytes) as u128.
-pub fn be_to_u128(b: &[u8]) -> Result<u128> {
-    let sig = b
-        .iter()
-        .position(|&x| x != 0)
-        .map_or(&b[b.len()..], |i| &b[i..]);
-    if sig.len() > 16 {
-        bail!("value does not fit in u128");
+/// Call data with one word per argument, some of which stand for the account
+/// that makes the call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallData {
+    pub bytes: Vec<u8>,
+    account_at: Vec<usize>,
+}
+
+impl CallData {
+    pub fn new(selector: [u8; 4]) -> Self {
+        Self {
+            bytes: selector.to_vec(),
+            account_at: Vec::new(),
+        }
     }
-    let mut buf = [0u8; 16];
-    buf[16 - sig.len()..].copy_from_slice(sig);
-    Ok(u128::from_be_bytes(buf))
+
+    pub fn push(&mut self, word: &[u8; 32]) {
+        self.bytes.extend_from_slice(word);
+    }
+
+    pub fn push_account(&mut self) {
+        self.account_at.push(self.bytes.len());
+        self.push(&[0; 32]);
+    }
+
+    pub fn for_account(&self, account: &Address) -> Vec<u8> {
+        let mut bytes = self.bytes.clone();
+        for at in &self.account_at {
+            bytes[*at..at + 32].copy_from_slice(&account.word());
+        }
+        bytes
+    }
+}
+
+/// Word `i` of return data.
+pub fn word_at(b: &[u8], i: usize) -> Result<[u8; 32]> {
+    b.get(i * 32..(i + 1) * 32)
+        .and_then(|w| w.try_into().ok())
+        .with_context(|| format!("return data too short for word {i}"))
+}
+
+/// The `uint<bits>` (at most 64) that `word` holds.
+pub fn uint_of(word: &[u8; 32], bits: u32) -> Result<u64> {
+    let (high, low) = word.split_at(24);
+    let v = low.iter().fold(0, |v, b| (v << 8) | u64::from(*b));
+    if high.iter().any(|&x| x != 0) || (bits < 64 && v >> bits != 0) {
+        bail!("value exceeds uint{bits}");
+    }
+    Ok(v)
+}
+
+/// The address that `word` holds.
+pub fn address_of(word: &[u8; 32]) -> Result<Address> {
+    let (high, low) = word.split_at(12);
+    ensure!(high.iter().all(|&x| x == 0), "not an address word");
+    Ok(Address(low.try_into()?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn keccak_empty() {
-        assert_eq!(
-            hex0x(&keccak256(b"")),
-            "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
-        );
-    }
 
     #[test]
     fn known_selectors() {
@@ -147,18 +146,11 @@ mod tests {
     }
 
     #[test]
-    fn u256_decimal() {
-        assert_eq!(parse_u256_dec("0").unwrap(), [0u8; 32]);
-        assert_eq!(parse_u256_dec("258").unwrap()[30..], [1, 2]);
-        let max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
-        assert_eq!(parse_u256_dec(max).unwrap(), [0xff; 32]);
-        assert!(parse_u256_dec(
-            "115792089237316195423570985008687907853269984665640564039457584007913129639936"
-        )
-        .is_err());
-        assert!(parse_u256_dec("-1").is_err());
+    fn agent_ids_are_canonical() {
         assert_eq!(canonical_u256_dec("007").unwrap(), "7");
-        assert_eq!(be_to_u128(&u128_word(12345)).unwrap(), 12345);
+        assert_eq!(canonical_u256_dec("0").unwrap(), "0");
+        assert!(canonical_u256_dec("-1").is_err());
+        assert!(canonical_u256_dec(&"9".repeat(78)).is_err());
     }
 
     #[test]
@@ -166,5 +158,26 @@ mod tests {
         let a = Address::parse("0x00000000000000000000000000000000000000AA").unwrap();
         assert_eq!(a.to_hex(), "0x00000000000000000000000000000000000000aa");
         assert!(Address::parse("0x1234").is_err());
+        assert_eq!(address_of(&a.word()).unwrap(), a);
+        assert!(address_of(&[1; 32]).is_err());
+    }
+
+    #[test]
+    fn words_of_return_data() {
+        let b = [u128_word(42), [0xff; 32]].concat();
+        assert_eq!(uint_of(&word_at(&b, 0).unwrap(), 64).unwrap(), 42);
+        assert!(uint_of(&u128_word(256), 8).is_err());
+        assert!(uint_of(&word_at(&b, 1).unwrap(), 64).is_err());
+        assert!(word_at(&b, 2).is_err());
+    }
+
+    #[test]
+    fn call_data_names_the_account() {
+        let mut data = CallData::new([1, 2, 3, 4]);
+        data.push(&u128_word(5));
+        data.push_account();
+        let a = Address([0xaa; 20]);
+        let want = [&[1, 2, 3, 4][..], &u128_word(5), &a.word()].concat();
+        assert_eq!(data.for_account(&a), want);
     }
 }

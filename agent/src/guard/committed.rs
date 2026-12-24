@@ -1,12 +1,11 @@
-//! `[guard] sessions = "committed"`: commit-first sessions (guard
+//! Commit-first sessions (guard
 //! `docs/SESSIONS.md`). The host commits to each connection on L1 before it
 //! sends the request; the notary is any TLSNotary notary, and no session is
 //! labelled. The slot is the account's duty in the provider pool.
 
 use super::aid::AidCommitment;
 use super::context::GuardContext;
-use super::fetchloop::http_body;
-use super::native::ToolTable;
+use super::native::{Reply, ToolTable};
 use super::required;
 use super::DEFAULT_HOST_KEY_ENV;
 use crate::settings::Settings;
@@ -20,7 +19,6 @@ use ai_passport::fetch::check_complete;
 use ai_passport::session_label::{hex0x, parse_address, ChainView, RpcChainView, SessionSigner};
 use ai_passport::PresentationSummary;
 use anyhow::{ensure, Context, Result};
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -37,36 +35,14 @@ const STEP_SECS: u64 = 60;
 struct Options {
     pool: [u8; 20],
     session_log: [u8; 20],
-    rules: AidCommitment,
     clock: SlotClock,
     min_priority_fee: u64,
 }
 
 impl Options {
     /// `rules`: of the AID.
-    fn read(s: &Settings, rules: Option<AidCommitment>) -> Result<Option<Self>> {
+    fn read(s: &Settings, rules: AidCommitment) -> Result<Self> {
         let g = &s.guard;
-        if g.sessions.is_none() {
-            ensure!(
-                rules.is_none(),
-                "an AID of committed sessions needs [guard] sessions = \"committed\""
-            );
-            ensure!(
-                g.pool.is_none() && g.session_log.is_none(),
-                "[guard] pool and session_log need sessions = \"committed\""
-            );
-            return Ok(None);
-        }
-        ensure!(
-            !s.notary_session_label && s.client_acks.is_none(),
-            "committed sessions run without a session label: remove [notary] session_label"
-        );
-        let rules = rules.with_context(|| {
-            format!(
-                "committed sessions need an AID of version {}",
-                super::aid2::VERSION
-            )
-        })?;
         let address = |v: &Option<String>, key: &'static str| {
             parse_address(required(v, key)?).with_context(|| format!("[guard] {key}"))
         };
@@ -95,15 +71,14 @@ impl Options {
         let gwei = g
             .min_priority_fee_gwei
             .unwrap_or(DEFAULT_MIN_PRIORITY_FEE_GWEI);
-        Ok(Some(Self {
+        Ok(Self {
             pool: address(&g.pool, "pool")?,
             session_log: address(&g.session_log, "session_log")?,
-            rules,
             clock,
             min_priority_fee: gwei
                 .checked_mul(1_000_000_000)
                 .context("[guard] min_priority_fee_gwei")?,
-        }))
+        })
     }
 }
 
@@ -116,12 +91,10 @@ pub(super) struct Committed {
 }
 
 impl Committed {
-    pub async fn from_settings(s: &Settings, rules: Option<AidCommitment>) -> Result<Option<Self>> {
-        let Some(o) = Options::read(s, rules)? else {
-            return Ok(None);
-        };
+    pub async fn from_settings(s: &Settings, rules: AidCommitment) -> Result<Self> {
+        let o = Options::read(s, rules)?;
         let g = &s.guard;
-        let source = match o.rules.random {
+        let source = match rules.random {
             Random::Beacon => {
                 let node = g.beacon_url.as_deref().map(BeaconNode::new);
                 Source::Beacon(node.transpose().context("[guard] beacon_url")?)
@@ -138,9 +111,9 @@ impl Committed {
         let operator = SessionSigner::from_env(var)
             .context("committed sessions need the key of the account's operator")?;
         let account = required(&g.account, "account")?;
-        Ok(Some(Self {
+        Ok(Self {
             pool: o.pool,
-            rules: o.rules,
+            rules,
             proving_secs: g.zk_proving_secs.unwrap_or(0),
             committer: Arc::new(Committer {
                 chain_id: *required(&g.chain_id, "chain_id")?,
@@ -153,7 +126,7 @@ impl Committed {
                 min_priority_fee: o.min_priority_fee,
                 events: EventLog::default(),
             }),
-        }))
+        })
     }
 
     /// The account's duty, which must be for `slot`; an error if there is
@@ -211,7 +184,7 @@ pub(super) fn slot_dir(out_dir: &Path, duty: &Duty) -> PathBuf {
 pub(super) fn check_context(duty: &Duty, block: u64, not_before: u64, deadline: u64) -> Result<()> {
     ensure!(
         (duty.block_number, duty.time, duty.deadline) == (block, not_before, deadline),
-        "aid.trace.context gives block {block}, time {not_before} and deadline {deadline}, but the duty has \
+        "the AID's run.startFrom gives block {block}, time {not_before} and deadline {deadline}, but the duty has \
          {}, {} and {}: no session opened",
         duty.block_number,
         duty.time,
@@ -224,38 +197,19 @@ pub(super) fn check_context(duty: &Duty, block: u64, not_before: u64, deadline: 
 /// request and its reply in `sum`, for everything after. Returns what an
 /// importer would refuse.
 pub(super) fn take_value(dir: &Path, n: u32, sum: &mut PresentationSummary) -> Vec<String> {
-    let mut p = Vec::new();
     let evidence = Evidence::read(&dir.join(evidence_file(n)));
-    if let Err(e) = evidence.and_then(|e| e.take_out(sum)) {
-        p.push(format!("notary step {n}: {e:#}"));
-    }
-    if !sum.guard_sessions.is_empty() || !sum.guard_steps.is_empty() {
-        p.push(format!("notary step {n}: unexpected GUARD extension"));
-    }
-    p
+    let checked = evidence.and_then(|e| e.take_out(sum));
+    checked
+        .err()
+        .map(|e| format!("{e:#}"))
+        .into_iter()
+        .collect()
 }
 
-/// The model's reply as the proof reads it: empty (so void) unless the model
-/// ended it itself. An error if the reply may have been cut on the way: then
-/// it is no answer at all.
-pub(super) fn finished_reply(reply: String, recv: &[u8]) -> Result<String> {
-    let body = http_body(recv).unwrap_or_default();
-    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
-    let ended = v["stop_reason"] == "end_turn" || v["choices"][0]["finish_reason"] == "stop";
-    if ended && !reply.is_empty() {
-        return Ok(reply);
-    }
-    check_complete(recv).context("the model's reply is not whole")?;
-    Ok(String::new())
-}
-
-/// As [`finished_reply`] for native tool calls: `body` is the whole response body. A body that
-/// is not JSON is void only once the response is shown whole, as the proof reads it.
-pub(super) fn finished_native(
-    body: &str,
-    recv: &[u8],
-    tools: &ToolTable,
-) -> Result<super::native::Read> {
+/// The model's reply as the proof reads it. An error if the reply may have been cut on the way:
+/// then it is no answer at all. `body` is the whole response body; one that is not JSON is void
+/// only once the response is shown whole.
+pub(super) fn finished_native(body: &str, recv: &[u8], tools: &ToolTable) -> Result<Reply> {
     if !super::native::finished(body) {
         check_complete(recv).context("the model's reply is not whole")?;
     }
@@ -281,17 +235,15 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_replies_are_empty_and_cut_ones_errors() {
-        let read = |body: &str| finished_reply("text".into(), &response(body));
-        let anthropic = |why: &str| json!({ "stop_reason": why }).to_string();
-        let openai = json!({"choices": [{"finish_reason": "stop"}]}).to_string();
-        assert_eq!(read(&anthropic("end_turn")).unwrap(), "text");
-        assert_eq!(read(&openai).unwrap(), "text");
-        for body in [&anthropic("max_tokens"), "Service page", "{}"] {
-            assert_eq!(read(body).unwrap(), "");
+    fn unfinished_replies_are_void_and_cut_ones_errors() {
+        let read = |body: &str, recv: &[u8]| finished_native(body, recv, &ToolTable::default());
+        let page = "Service page";
+        let whole = response(page);
+        for body in [page, "{}"] {
+            let reply = read(body, &response(body)).unwrap();
+            assert!(matches!(reply, Reply::Void(_)), "{body}");
         }
-        let whole = response(&anthropic("max_tokens"));
-        assert!(finished_reply("text".into(), &whole[..whole.len() - 1]).is_err());
+        assert!(read(page, &whole[..whole.len() - 1]).is_err());
     }
 
     #[test]
@@ -301,20 +253,17 @@ mod tests {
             first_step_secs: 120,
             step_secs: 90,
         };
-        let read_with = |rules, notary: &str, guard: &str| {
-            let toml = format!("mode = \"guard\"\n[notary]\n{notary}\n[guard]\n{guard}");
+        let read_with = |random, guard: &str| {
+            let toml = format!("mode = \"guard\"\n[guard]\n{guard}");
             let file = crate::config::AgentConfig::parse(&toml).unwrap();
             let s = Settings::resolve(&Default::default(), &file, None).unwrap();
-            Options::read(&s, rules)
+            Options::read(&s, rules(random))
         };
-        let read = |notary: &str, guard: &str| read_with(Some(rules("drand")), notary, guard);
-        assert!(read_with(None, "", "").unwrap().is_none());
-        assert!(read("", "").is_err());
+        let read = |guard: &str| read_with("drand", guard);
+        assert!(read("").is_err());
         let pool = format!("pool = \"0x{}\"", "a2".repeat(20));
-        assert!(read_with(None, "", &pool).is_err());
         let log = format!("session_log = \"0x{}\"", "a5".repeat(20));
         let lines = [
-            "sessions = \"committed\"",
             &pool,
             &log,
             "slot_genesis = 1606824023",
@@ -322,25 +271,23 @@ mod tests {
             "drand_chain_hash = \"52db\"",
         ];
         let all = lines.join("\n");
-        let o = read("", &all).unwrap().unwrap();
+        let o = read(&all).unwrap();
         let c = o.clock;
         assert_eq!((c.slot_secs, c.lead_secs, c.settle_secs), (12, 3, 4));
-        assert!(read_with(None, "", &all).is_err());
         for random in ["beacon", "blockhash"] {
-            let without_drand = lines[..4].join("\n");
-            assert!(read_with(Some(rules(random)), "", &without_drand).is_ok());
+            let without_drand = lines[..3].join("\n");
+            assert!(read_with(random, &without_drand).is_ok());
         }
         assert_eq!(o.min_priority_fee, 2_000_000_000);
         for left_out in 0..lines.len() {
             let mut some = lines.to_vec();
             some.remove(left_out);
-            assert!(read("", &some.join("\n")).is_err(), "{}", lines[left_out]);
+            assert!(read(&some.join("\n")).is_err(), "{}", lines[left_out]);
         }
         for lead in [0, 13] {
-            assert!(read("", &format!("{all}\nconnect_lead_secs = {lead}")).is_err());
+            assert!(read(&format!("{all}\nconnect_lead_secs = {lead}")).is_err());
         }
-        assert!(read("", &format!("{all}\nsettle_secs = 12")).is_err());
-        assert!(read("session_label = true", &all).is_err());
+        assert!(read(&format!("{all}\nsettle_secs = 12")).is_err());
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! email addresses.
 
 use super::native::ToolTable;
-use super::request::response_usage;
+use super::request::{http_body, response_usage};
 use super::Run;
 use crate::settings::Settings;
 use ai_passport::commit::events::EventLog;
@@ -20,26 +20,23 @@ pub const RUN_FILE: &str = "run.jsonl";
 const MAX_TEXT: usize = 4000;
 
 impl Run<'_> {
-    /// The run file, if the AID has committed sessions.
-    pub(super) fn events(&self) -> Option<&EventLog> {
-        self.committed.as_ref().map(|c| &c.committer.events)
+    fn events(&self) -> &EventLog {
+        &self.committed.committer.events
     }
 
     /// Starts the file of `duty` in `dir`, with what the agent read before its
     /// first request.
     pub(super) fn start_run_file(&self, duty: &Duty, dir: &Path, input: &str, note: Option<&str>) {
-        let (Some(events), Some(c)) = (self.events(), &self.committed) else {
-            return;
-        };
+        let (events, committer) = (self.events(), &self.committed.committer);
         let mut header = json!({
             "format": "guard-run/2",
             "aidHash": self.aid.hash_hex(),
             "aid": self.aid.raw,
-            "chain": format!("eip155:{}", c.committer.chain_id),
-            "host": hex0x(&c.committer.operator.address),
-            "account": hex0x(&c.committer.account),
+            "chain": format!("eip155:{}", committer.chain_id),
+            "host": hex0x(&committer.operator.address),
+            "account": hex0x(&committer.account),
             "question": duty.question.to_string(),
-            "standIns": stand_ins(self.s, c.committer.chain_id),
+            "standIns": stand_ins(self.s, committer.chain_id),
         });
         let mut input = input.to_owned();
         if self.private() {
@@ -62,36 +59,36 @@ impl Run<'_> {
 
     /// The request of `step` goes to the model; `added` is new in it.
     pub(super) fn asks_model(&self, step: u32, added: &str) {
-        let Some(events) = self.events() else { return };
-        let what = json!({"to": "model", "model": self.aid.doc.model.model, "added": added});
+        let events = self.events();
+        let what = json!({"to": "model", "model": self.aid.model.model, "added": added});
         events.know("request", step, what);
         events.know(
             "signed",
             step,
-            json!({"file": super::fetchloop::step_file(step)}),
+            json!({"file": super::step::step_file(step)}),
         );
     }
 
     /// The request of `step` goes to a page.
-    pub(super) fn asks_page(&self, step: u32, url: &str, extract: &Value) {
-        let Some(events) = self.events() else { return };
-        let what = json!({"to": "page", "url": url, "pointer": pointer(extract)});
+    pub(super) fn asks_page(&self, step: u32, url: &str, pointer: &str) {
+        let events = self.events();
+        let what = json!({"to": "page", "url": url, "pointer": pointer});
         events.know("request", step, what);
         events.know(
             "signed",
             step,
-            json!({"file": super::fetchloop::step_file(step)}),
+            json!({"file": super::step::step_file(step)}),
         );
     }
 
     /// The model's response of `step`. If it calls the tool that ends the run,
     /// returns the `end` event.
     pub(super) fn model_replied(&self, step: u32, recv: &[u8]) -> Option<Value> {
-        let events = self.events()?;
-        let body = super::fetchloop::http_body(recv).unwrap_or_default();
+        let events = self.events();
+        let body = http_body(recv).unwrap_or_default();
         let message: Value = serde_json::from_slice(&body).unwrap_or_default();
         let mut reply = said(&message);
-        let tools = self.tool_table();
+        let tools = &self.aid.tools;
         if !self.private() {
             hide_note(&mut reply, tools);
         }
@@ -106,22 +103,22 @@ impl Run<'_> {
 
     /// What the agent took from the page of `step`.
     pub(super) fn page_replied(&self, step: u32, ok: bool, text: &str) {
-        let Some(events) = self.events() else { return };
+        let events = self.events();
         events.log_step("reply", step, page_value(ok, text));
     }
 
     pub(super) fn computed(&self, name: &str, args: &[String], result: &str) {
-        let Some(events) = self.events() else { return };
+        let events = self.events();
         events.log(
             "compute",
             json!({"name": name, "input": args, "result": result}),
         );
     }
 
-    pub(super) fn refused(&self, url: &str, extract: &Value, error: &str) {
-        let Some(events) = self.events() else { return };
-        let name = self.tool_table().fetch.as_deref();
-        let input = json!({"url": url, "pointer": pointer(extract)});
+    pub(super) fn refused(&self, url: &str, pointer: &str, error: &str) {
+        let events = self.events();
+        let name = self.aid.tools.fetch.as_deref();
+        let input = json!({"url": url, "pointer": pointer});
         let name = name.unwrap_or("fetch");
         events.log(
             "refused",
@@ -132,14 +129,14 @@ impl Run<'_> {
     /// The run ended: `end` of the last reply, unless that one is void or the
     /// agent's own checks refuse the run.
     pub(super) fn ended(&self, end: Option<Value>, void: bool, accepted: bool) {
-        let Some(events) = self.events() else { return };
+        let events = self.events();
         events.finish("end", ending(end, void, accepted));
     }
 
     /// The run stopped with an error, which is in the agent's log: it can hold
     /// private text. Does nothing for a run that has no file.
     pub(super) fn failed(&self) {
-        let Some(events) = self.events() else { return };
+        let events = self.events();
         events.finish(
             "end",
             json!({"word": "failed", "error": "the agent stopped"}),
@@ -172,18 +169,10 @@ fn stand_ins(s: &Settings, chain_id: u64) -> Vec<&'static str> {
             s.guard.fetch_resolve.is_some(),
             "the web pages (test servers)",
         ),
-        (
-            super::fetchloop::HostAttack::simulated(),
-            "a simulated attack of the host",
-        ),
     ]
     .into_iter()
     .filter_map(|(is, what)| is.then_some(what))
     .collect()
-}
-
-fn pointer(extract: &Value) -> &str {
-    extract["json"].as_str().unwrap_or_default()
 }
 
 /// The words and the tool call of an Anthropic message.

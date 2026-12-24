@@ -56,13 +56,10 @@ jobs:
           path: artefacts/*
           retention-days: 7
 
-  # Offline end-to-end prove + verify: mock model server with a throw-away CA,
-  # ephemeral and standalone notary, secp256k1 and secp256k1eth attestations,
-  # and the agent in GUARD mode (action envelope v1.1): a fresh notary key
-  # listed in the AID, one request per TLS session with everything but the
-  # API key disclosed, refusals (stale block, test notary, disallowed call,
-  # malformed request), and the ephemeral notary only with
-  # --insecure-test-notary. Needs no secrets or API keys.
+  # Offline end-to-end runs with stand-ins for the model, the pages and the
+  # chain, and a throw-away CA: prove + verify with the ephemeral and the
+  # standalone notary, secp256k1 and secp256k1eth attestations; then the agent
+  # in GUARD mode with commit-first sessions. Need no secrets or API keys.
   e2e:
     name: e2e prove/verify (offline)
     needs: check

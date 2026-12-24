@@ -1,0 +1,268 @@
+//! One slot, from the duty to the manifest.
+
+use super::committed;
+use super::context::{check_proving_room, check_window, fetch_block, Block, GuardContext};
+use super::eth::hex0x;
+use super::manifest;
+use super::native::{self, Decision, Reply};
+use super::step::{trace_root, LOOP_VERSION};
+use super::trace::chain::AccountView;
+use super::trace::plan::MAX_MEMORY_BYTES;
+use super::trace::{self, PreparedTrace, TraceInputs, TraceOutcome};
+use super::turns::Turns;
+use super::{now, Run};
+use crate::portfolio::PortfolioState;
+use ai_passport::commit::session::Duty;
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use tracing::info;
+
+/// Less of the window than this is too late to start.
+const MIN_PINNED_SECS_LEFT: u64 = 300;
+
+/// A slot that has read the chain and is ready to ask the model.
+pub(super) struct Slot<'a> {
+    pub run: &'a Run<'a>,
+    pub duty: Duty,
+    pub dir: PathBuf,
+    pub ctx: GuardContext,
+    pub trace: PreparedTrace,
+    /// The trace bundle of the reads.
+    bundle: Value,
+    /// The first message.
+    pub user: String,
+    pub portfolio: PortfolioState,
+}
+
+/// How a slot ended.
+pub(super) struct Outcome {
+    /// `None`: void.
+    pub decision: Option<Decision>,
+    pub trace: TraceOutcome,
+    pub root: [u8; 32],
+}
+
+/// The window that a slot answers in.
+struct Window {
+    block: Block,
+    not_before: u64,
+    deadline: u64,
+}
+
+impl Run<'_> {
+    /// Answers `slot` and returns its manifest.
+    pub async fn slot(&self, slot: u64) -> Result<PathBuf> {
+        let duty = self.committed.duty(slot).await?;
+        let slot = self.prepare_slot(duty).await?;
+        slot.start_run_file();
+        let turns = slot.run_loop().await?;
+        let outcome = slot.decide(&turns);
+        slot.write_bundle(&turns, &outcome)?;
+        slot.finish(turns, &outcome)
+    }
+
+    /// Everything before the first session: reads the chain at the duty's
+    /// block and refuses a slot that no proof could answer in time.
+    async fn prepare_slot(&self, duty: Duty) -> Result<Slot<'_>> {
+        let slot = duty.slot;
+        let dir = committed::slot_dir(&self.out_dir, &duty);
+        let manifest = dir.join(manifest::FILE);
+        ensure!(
+            !manifest.exists(),
+            "{} exists: slot {slot} was already decided, and its steps are committed to their connections; \
+             they cannot run again (submit it so that nextSlot() advances)",
+            manifest.display()
+        );
+        info!("═══ GUARD slot {slot} ═══");
+        let window = self.window(&duty).await?;
+        let view = AccountView {
+            rpc_url: &self.rpc_url,
+            account: self.identity.account,
+            aid_hash: self.aid.hash,
+            block: window.block.number,
+        };
+        // Audit A1 (recheck 2): whether the account proves its slots with SP1,
+        // from the account itself.
+        let zk_slot = view.uses_zk_slot().await;
+        let zk_slot = zk_slot.with_context(|| format!("slot {slot}: the account's verifier"))?;
+        self.check_time_to_prove(slot, zk_slot, &window)?;
+        let portfolio = self.portfolio().await?;
+
+        let inputs = TraceInputs {
+            view,
+            verifier: self.verifier,
+            chain_id: self.identity.chain_id,
+            slot,
+            store: &self.store,
+            logs_from_block: self.s.guard.trace_logs_from_block.unwrap_or(0),
+        };
+        let prepared = trace::prepare(&self.plan, &inputs)
+            .await
+            .with_context(|| format!("trace for slot {slot}"))?;
+        self.check_time_to_prove(slot, prepared.zk_slot, &window)?;
+        let bundle = prepared.bundle(&inputs);
+        let path = trace::write_bundle(&dir, &bundle)?;
+        info!(
+            "  trace head {} ({} reads), bundle {}",
+            hex0x(&prepared.trace_head),
+            prepared.plan.steps.len(),
+            path.display()
+        );
+        let ctx = GuardContext::new(
+            &self.identity,
+            slot,
+            (window.not_before, window.deadline),
+            window.block,
+            &prepared.trace_head,
+        );
+        let user = format!("{}\n\n{}", ctx.line(), prepared.rendered);
+        Ok(Slot {
+            run: self,
+            duty,
+            dir,
+            ctx,
+            trace: prepared,
+            user: native::neutral(&user, &self.aid.tools.readings)?,
+            bundle,
+            portfolio,
+        })
+    }
+
+    /// The block and the times that the chain names, which must be the duty's.
+    async fn window(&self, duty: &Duty) -> Result<Window> {
+        let (block, not_before) = self.plan.pinned_context(&self.rpc_url).await?;
+        let deadline = not_before.saturating_add(self.aid.deadline_secs);
+        ensure!(
+            now() + MIN_PINNED_SECS_LEFT <= deadline,
+            "slot {}: too late to decide (deadline {deadline}), no session opened",
+            duty.slot
+        );
+        committed::check_context(duty, block, not_before, deadline)?;
+        let block = fetch_block(&self.rpc_url, block).await?;
+        check_window(&block, not_before, deadline)?;
+        Ok(Window {
+            block,
+            not_before,
+            deadline,
+        })
+    }
+
+    /// The configured portfolio, for the reader of the manifest: the agent
+    /// decides from what the AID's reads show.
+    async fn portfolio(&self) -> Result<PortfolioState> {
+        let mut portfolio = self.s.portfolio.load(&self.s.assets).await?;
+        for asset in self.s.assets.iter().filter(|a| a.address.is_some()) {
+            if portfolio.get(&asset.symbol).is_none() {
+                portfolio.ensure_asset(&asset.symbol, 0.0);
+            }
+        }
+        Ok(portfolio)
+    }
+
+    fn check_time_to_prove(&self, slot: u64, zk_slot: bool, window: &Window) -> Result<()> {
+        let proving_secs = self.s.guard.zk_proving_secs;
+        check_proving_room(now(), window.deadline, zk_slot, proving_secs)
+            .with_context(|| format!("slot {slot}"))
+    }
+}
+
+impl Slot<'_> {
+    fn start_run_file(&self) {
+        let note = (self.trace.max_memory_bytes > 0).then_some(&*self.trace.memory);
+        self.run
+            .start_run_file(&self.duty, &self.dir, &self.user, note);
+    }
+
+    /// What the last reply decides. A whole reply without a valid decision is
+    /// an outcome too, the void slot: it takes no action and writes no memory.
+    fn decide(&self, turns: &Turns) -> Outcome {
+        let root = trace_root(&self.trace.trace_head, &turns.steps);
+        let outcome = |memory: Option<&str>| {
+            // The slot program knows only the fixed limit. The contract drops a note over the
+            // account's own limit, and the answer still counts.
+            TraceOutcome::new(&root, &self.trace.mem_root_prev, memory, MAX_MEMORY_BYTES)
+        };
+        let decided = match (&turns.void, &turns.reply) {
+            (Some(why), _) => Err(why.clone()),
+            (None, Reply::End(decision)) => {
+                let trace = outcome(decision.memory.as_deref());
+                match trace.problems.is_empty() {
+                    true => Ok((decision.clone(), trace)),
+                    false => Err(trace.problems.join("; ")),
+                }
+            }
+            (None, _) => Err("the last reply does not end the slot".into()),
+        };
+        let (decision, trace) = match decided {
+            Ok((decision, trace)) => (Some(decision), trace),
+            Err(why) => {
+                committed::log_void(&self.ctx, &why);
+                (None, outcome(None))
+            }
+        };
+        Outcome {
+            decision,
+            trace,
+            root,
+        }
+    }
+
+    /// The bundle of the reads, with the loop.
+    fn write_bundle(&self, turns: &Turns, outcome: &Outcome) -> Result<()> {
+        let mut bundle = self.bundle.clone();
+        let steps = turns.steps.iter().map(|step| step.bundle_entry());
+        bundle["version"] = json!(LOOP_VERSION);
+        bundle["void"] = json!(outcome.decision.is_none());
+        bundle["loop"] = steps.collect();
+        bundle["traceRoot"] = json!(hex0x(&outcome.root));
+        let path = trace::write_bundle(&self.dir, &bundle)?;
+        info!(
+            "  trace root {} ({} loop steps), bundle {}",
+            hex0x(&outcome.root),
+            turns.steps.len(),
+            path.display()
+        );
+        Ok(())
+    }
+
+    /// Writes the manifest, ends the run file and keeps the new memory.
+    fn finish(&self, turns: Turns, outcome: &Outcome) -> Result<PathBuf> {
+        let slot = self.ctx.slot;
+        let manifest = self.manifest(&turns, outcome);
+        let path = self.dir.join(manifest::FILE);
+        std::fs::write(&path, serde_json::to_string_pretty(&manifest)?)
+            .with_context(|| format!("writing {}", path.display()))?;
+        let accepted = turns.problems.is_empty();
+        self.run
+            .ended(turns.end, outcome.decision.is_none(), accepted);
+        ensure!(
+            accepted,
+            "slot {slot} rejected ({}): {}",
+            path.display(),
+            turns.problems.join("; ")
+        );
+        // Content-addressed: it is used only once the outcome lands and
+        // memoryRoot(account) points at it.
+        if let Some(memory) = &outcome.trace.new_memory {
+            let account = &self.run.identity.account;
+            if let Some(file) = self.run.store.save(account, memory)? {
+                info!(
+                    "  memory for the next slot: {} (root {})",
+                    file.display(),
+                    hex0x(&outcome.trace.mem_root_new)
+                );
+            }
+        }
+        let what = match &outcome.decision {
+            Some(Decision {
+                intent: Some(intent),
+                ..
+            }) => format!("call of {}", intent.target),
+            Some(_) => "no action".into(),
+            None => "void".into(),
+        };
+        info!("  slot {slot}: {what} -> {}", path.display());
+        Ok(path)
+    }
+}
