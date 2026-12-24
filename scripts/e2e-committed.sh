@@ -14,7 +14,7 @@
 #
 #   scripts/e2e-committed.sh [BIN_DIR]      # default: target/release
 #   REPEAT=1 LEAD=3 (connect_lead_secs) BENCH=1 (only the first slots)
-#   RANDOM_FROM=beacon (told by the session log), blockhash or drand: run.commit.random of the AID
+#   RANDOM_FROM=beacon (told by the session log), blockhash or drand: commit.with of the AID (ethereum, ethereum-blockhash or drand)
 #   STOCK_NOTARY_BIN: default stock-notary/target/release/stock-notary (cd stock-notary && cargo build --release)
 #   KEEP_E2E=1 keeps the work directory; needs jq, openssl, curl and Foundry (anvil, cast, forge)
 set -euo pipefail
@@ -31,7 +31,12 @@ RPC_PORT="${RPC_PORT:-8548}"
 LEAD="${LEAD:-3}"
 REPEAT="${REPEAT:-1}"
 RANDOM_FROM="${RANDOM_FROM:-beacon}"
-case "$RANDOM_FROM" in beacon) SOURCE=1 ;; blockhash) SOURCE=2 ;; drand) SOURCE=3 ;; *) echo "RANDOM_FROM?"; exit 1 ;; esac
+case "$RANDOM_FROM" in
+  beacon) SOURCE=1 COMMIT_WITH=ethereum ;;
+  blockhash) SOURCE=2 COMMIT_WITH=ethereum-blockhash ;;
+  drand) SOURCE=3 COMMIT_WITH=drand ;;
+  *) echo "RANDOM_FROM?"; exit 1 ;;
+esac
 for t in jq openssl curl anvil cast forge; do command -v "$t" > /dev/null || { echo "needs $t"; exit 1; }; done
 [ -x "$STOCK_NOTARY_BIN" ] || { echo "no $STOCK_NOTARY_BIN: cd stock-notary && cargo build --release"; exit 1; }
 PIDS=()
@@ -61,7 +66,8 @@ printf "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n" > ext.cnf
 openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
   -out server.pem -days 2 -extfile ext.cnf 2>/dev/null
 cat server.pem ca.pem > fullchain.pem
-export MODEL_API_DOMAIN=localhost MODEL_API_PORT="$MODEL_PORT" MODEL_API_KEY=e2e-secret
+export MODEL_API_DOMAIN=localhost MODEL_API_PORT="$MODEL_PORT"
+export MODEL_API_KEY=$(printf 'e2e-secret%098d' 0) # as long as every key that the AID format knows
 export TLSN_EXTRA_ROOT_CA="$WORK/ca.pem"
 export NO_PROXY="localhost,127.0.0.1${NO_PROXY:+,$NO_PROXY}" no_proxy="localhost,127.0.0.1"
 MODEL_SERVER_TLS_CERT=fullchain.pem MODEL_SERVER_TLS_KEY=server.key \
@@ -108,25 +114,25 @@ NOTARY_PUB="0x$(openssl ec -in notary.key -pubout -conv_form compressed -outform
 for p in "$MODEL_PORT" "$DATA_PORT" "$NOTARY_PORT"; do wait_port "$p"; done
 
 PRICE_PATH="/api/v3/simple/price?ids=ethereum&vs_currencies=usd" MARKET_PATH="/markets?limit=1&active=true&closed=false"
-configure() { # NAME BUY-WORD MAX-STEPS -> NAME.txt, NAME.aid.json, NAME.toml
-  local data="https://localhost:$DATA_PORT"
-  sed -e "s/@MAX_STEPS@/$3/; s/@MAX_PAGES@/3/; s/@NOTE_BYTES@/1024/; s|@PRICE_POINTER@|/ethereum/usd|" \
-    -e "s|@PRICE_URL@|$data${PRICE_PATH//&/\\&}|; s|@MARKET_URL@|$data${MARKET_PATH//&/\\&}|" \
-    "$REPO/agent/guard/aid2.trading.prompt.txt" > "$1.txt"
-  jq --arg name "committed-$1-e2e" --arg sha "0x$(sha256sum "$1.txt" | cut -d' ' -f1)" --arg notary "$NOTARY_PUB" \
-    --arg random "$RANDOM_FROM" --argjson window "$WINDOW" --argjson steps "$3" --arg word "$2" --arg pool "$POOL" \
-    --arg math "$MATH" --arg dex "$DEX" --arg site "localhost:$DATA_PORT" '
+configure() { # NAME BUY-WORD MAX-STEPS -> NAME.aid.json, NAME.toml
+  jq --arg name "committed-$1-e2e" --arg notary "$NOTARY_PUB" --arg with "$COMMIT_WITH" --argjson window "$WINDOW" \
+    --argjson steps "$3" --arg word "$2" --arg pool "$POOL" --arg math "$MATH" --arg dex "$DEX" \
+    --arg site "localhost:$DATA_PORT" --arg price "$PRICE_PATH" --arg market "$MARKET_PATH" '
       def tool(n): .tools[] | select(.name == n);
+      def urls: "https://" + $site + (if startswith("https://api.coingecko") then $price else $market end);
       .name = $name
-      | .agent += {server: "localhost", apiKeyBytes: 10, systemPromptSha256: $sha}
-      | .agent.request += {model: "demo-claude-guard", max_tokens: 1024, temperature: 0}
+      | .agent.server = "localhost"
+      | .agent.models[0] += {model: "demo-claude-guard", max_tokens: 1024}
+      | .agent.systemPrompt |= gsub("(?<url>https://[^ `]+)"; .url | urls)
       | tool("clock").call.target = $pool
       | tool("pct_change").call.target = $math
       | tool("read_page").limits += {sites: [$site], pageBytes: 4096}
       | tool("decide").definition.input_schema.properties.action.enum = [$word, "hold"]
       | tool("decide").choices |= {($word): (.buy | .target = $dex), hold: null}
-      | .run += {maxSteps: $steps, firstStepSecs: 180, stepSecs: 180, deadlineSecs: $window, notaries: [$notary]}
-      | .run.commit.random = $random' "$REPO/agent/guard/aid2.trading.json" > "$1.aid.json"
+      | .run.maxSteps = $steps
+      | .commit.with = $with
+      | .time = {firstCommitSecs: 180, nextCommitSecs: 180, deadlineSecs: $window}
+      | .notaries = [$notary]' "$REPO/aid/examples/trading.json" > "$1.aid.json"
   cat > "$1.toml" <<TOML
 mode = "guard"
 rounds = 1
@@ -160,7 +166,6 @@ amount = 1.0
 price_usd = 2000.0
 [guard]
 aid = "$1.aid.json"
-system_prompt = "$1.txt"
 chain_id = 31337
 account = "$ACCOUNT"
 identity_registry = "0x00000000000000000000000000000000000000b1"

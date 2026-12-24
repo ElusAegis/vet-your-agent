@@ -876,17 +876,22 @@ what attesters cannot derive. Flags: `--trace-verifier`, `--observe-witness`
 `[guard] sessions = "committed"` runs a slot with a notary that has no GUARD
 code: no client random, no extensions, no session log. The byte formats are
 section 3 of guard `docs/SESSIONS.md`. The AID must be a `guard-aid/2` (guard
-`docs/AID.md`): the agent, its tools, and the run that connects them. Two
-examples are in `agent/guard/`: `aid2.trading.json` and `aid2.dao.json`, each
-with its prompt. The rules of the commitments are in `run`:
+`docs/AID.md`), which the library in [`aid/`](../aid) reads. Its examples are
+`aid/examples/trading.json` and `aid/examples/dao.json`. The system prompt is in
+the AID, so `[guard] system_prompt` stays away. If the AID allows several models,
+`[model] model` says which one this account runs. If a read has the target
+`<asker>`, the agent asks the pool for it (`askerOf(account)`).
+
+The AID says how the commitments work:
 
 ```json
-"commit": { "type": "ethereum", "every": "step", "random": "beacon" }, "firstStepSecs": 120, "stepSecs": 90
+"commit": { "every": "step", "with": "ethereum" },
+"time": { "firstCommitSecs": 120, "nextCommitSecs": 90, "deadlineSecs": 1800 }
 ```
 
-`random` is the source of the random value: `beacon` or `blockhash` (the block
-after the commitment) or `drand`. If the `Committed` event names another one,
-the agent stops before it sends the request.
+`with` is the source of the random value: `ethereum` (the beacon root of the block
+after the commitment), `ethereum-blockhash` (its hash) or `drand`. If the `Committed`
+event names another one, the agent stops before it sends the request.
 
 For every notarised step (model call or fetch) the prover
 
@@ -896,7 +901,7 @@ For every notarised step (model call or fetch) the prover
    of an epoch are replaced more often;
 2. connects to the server at `T - connect_lead_secs`, and reads both randoms
    and the server's ephemeral key from the TLS handshake. No application byte
-   can leave before that. With `beacon` and `blockhash` it then sends the hold
+   can leave before that. Without `drand` it then sends the hold
    request, a token count or `HEAD /`, so that the server keeps the connection.
    Its reply is read, and checked, only when the connection is over;
 3. sends `commit(account, step, c, T)` to the `SessionLog` with the operator's
@@ -928,7 +933,7 @@ Each step leaves in the slot directory:
 | `drand-<k>.json` | with `drand` only: `round` and `sigG1`, the arguments of `DrandBeacon.submit(uint64,bytes)`. The agent does not send it: the round must be on chain before the proof is |
 
 The next commitment comes two or three slots after the last one (one or two
-with `drand`), and one more without `beacon_url`; `run.deadlineSecs`
+with `drand`), and one more without `beacon_url`; `time.deadlineSecs`
 must cover that for `run.maxSteps` steps. The notary's limit on
 received bytes must leave 4 KB for the reply to the hold request. With `drand`
 the server waits about 10 s for the request (with a lead of 3 s), without a hold
@@ -937,7 +942,7 @@ request; api.anthropic.com gives up after 15 s.
 The slot is the account's duty in the provider pool (`dutyOf`); without one the
 agent opens nothing. The tool that `run.startFrom` names must show the
 duty's `block` and `time` (`clock(address)` of the pool), and the pool's
-deadline must be that time plus `run.deadlineSecs`. The files are those of trace v1
+deadline must be that time plus `time.deadlineSecs`. The files are those of trace v1
 or v2, in `slot-<slot>-block-<block>/`, plus `"void"` in `trace-bundle.json`
 and `manifest.json`: a whole reply without a valid decision ends the slot with
 `"void": true`, no action and exit code 0. So does a valid call that the limits

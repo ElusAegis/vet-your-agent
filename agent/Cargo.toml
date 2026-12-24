@@ -16,6 +16,7 @@ dotenvy = { workspace = true }
 clap = { workspace = true }
 
 ai-passport = { path = "../cli" }
+guard-aid = { path = "../aid" }
 
 # --- Logging ---
 tracing = { workspace = true }
