@@ -3,6 +3,7 @@
 use super::eth::{from_hex0x, hex0x, selector, uint_of, word_at, Address};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
+use std::time::Duration;
 
 /// The JSON-RPC `error` object a node answered.
 #[derive(Debug)]
@@ -40,10 +41,14 @@ pub fn is_revert(e: &anyhow::Error) -> bool {
         .is_some_and(RpcError::is_revert)
 }
 
+/// How long the node may take for one answer.
+const RPC_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Minimal JSON-RPC call. Errors leave out the URL, which may hold an API key.
 pub async fn rpc(url: &str, method: &str, params: Value) -> Result<Value> {
     let resp: Value = reqwest::Client::new()
         .post(url)
+        .timeout(RPC_TIMEOUT)
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
         .send()
         .await

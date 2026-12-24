@@ -34,6 +34,9 @@ GUARD_HOST_KEY=0x... MODEL_API_KEY=... target/release/agent --config agent.toml
 the notary, or whose key length is not that of your key. `--check-link` sets up three connections of the largest size that the AID
 allows, sends nothing on them, and says whether your link is fast enough for a step. Run both before you put down a deposit.
 
+A run holds one connection to the notary at a time. The notary's limits (sizes, time for the set-up, connections at once) are in
+[CLI.md](CLI.md#notary-server).
+
 Copy [`agent.example.toml`](../agent/agent.example.toml) to `agent.toml` and change these settings:
 
 ```toml

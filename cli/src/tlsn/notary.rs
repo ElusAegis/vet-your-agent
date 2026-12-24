@@ -15,6 +15,7 @@ use super::NotaryIo;
 use anyhow::{anyhow, bail, Context, Result};
 use futures::{AsyncReadExt, AsyncWriteExt};
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::time::Duration;
 use tlsn::attestation::request::Request as AttestationRequest;
 use tlsn::attestation::signing::SignatureAlgId;
@@ -22,9 +23,9 @@ use tlsn::attestation::{Attestation, AttestationConfig, CryptoProvider};
 use tlsn::config::verifier::VerifierConfig;
 use tlsn::connection::{CertBinding, ConnectionInfo, TranscriptLength};
 use tlsn::transcript::{ContentType, Record, TlsTranscript, TranscriptCommitment};
-use tlsn::verifier::VerifierCommitStart;
+use tlsn::verifier::{state::CommitAccepted, Verifier, VerifierCommitStart};
 use tlsn::webpki::RootCertStore;
-use tlsn::{Session, SessionHandle};
+use tlsn::{Mpc, Session, SessionHandle};
 use tracing::debug;
 
 /// Default [`NotaryPolicy::max_streams`]: above the backlog a slow notary can
@@ -34,6 +35,10 @@ pub const DEFAULT_MAX_STREAMS: usize = 3072;
 /// Default [`NotaryPolicy::session_timeout`]. An interactive `tls-single` chat
 /// is one session.
 pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// Default [`NotaryPolicy::setup_timeout`]: the time that a step of a committed run
+/// has by default. A set-up that takes longer is of no use there.
+pub const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Signature scheme used for attestations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +74,9 @@ pub struct NotaryPolicy {
     /// [`MAX_STREAMS_LIMIT`](super::connection::MAX_STREAMS_LIMIT). One more
     /// ends the session.
     pub max_streams: usize,
+    /// How long the prover may take from its connection to the end of the MPC
+    /// set-up, so that an idle connection doesn't last for `session_timeout`.
+    pub setup_timeout: Duration,
     /// How long [`notarize`] may take. A session past it fails.
     pub session_timeout: Duration,
 }
@@ -90,17 +98,24 @@ pub fn attestation_config(policy: &NotaryPolicy) -> Result<AttestationConfig> {
 
 /// Serve one notarization over `socket`.
 ///
-/// Fails when the prover's connection is lost or `policy.session_timeout`
-/// passes. Dropping the future closes the connection.
+/// Fails when the prover's connection is lost, or past `policy.setup_timeout`
+/// or `policy.session_timeout`. Dropping the future closes the connection.
 pub async fn notarize<S: NotaryIo>(socket: S, policy: &NotaryPolicy) -> Result<()> {
-    tokio::time::timeout(policy.session_timeout, run_session(socket, policy))
-        .await
-        .map_err(|_| {
-            anyhow!(
-                "session exceeded its deadline of {} s (--session-timeout-secs)",
-                policy.session_timeout.as_secs_f32()
-            )
-        })?
+    let session = run_session(socket, policy);
+    within(policy.session_timeout, "session", session).await
+}
+
+/// Runs `part` of a session, which fails past `limit`.
+async fn within<T>(
+    limit: Duration,
+    part: &str,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let result = tokio::time::timeout(limit, work).await;
+    result.map_err(|_| {
+        let secs = limit.as_secs_f32();
+        anyhow!("{part} exceeded its deadline of {secs} s (--{part}-timeout-secs)")
+    })?
 }
 
 async fn run_session<S: NotaryIo>(socket: S, policy: &NotaryPolicy) -> Result<()> {
@@ -149,11 +164,24 @@ async fn verify(
     handle: &mut SessionHandle,
     policy: &NotaryPolicy,
 ) -> Result<(TlsTranscript, Vec<TranscriptCommitment>)> {
+    let verifier = within(policy.setup_timeout, "setup", set_up(handle, policy)).await?;
+    let verifier = verifier.run().await?;
+    let (output, verifier) = verifier.verify().await?.accept().await?;
+    let tls_transcript = verifier.tls_transcript().clone();
+    verifier.close().await?;
+    Ok((tls_transcript, output.transcript_commitments))
+}
+
+/// Agrees on the sizes with the prover and runs the MPC set-up.
+async fn set_up(
+    handle: &mut SessionHandle,
+    policy: &NotaryPolicy,
+) -> Result<Verifier<CommitAccepted<Mpc>>> {
     let verifier_config = VerifierConfig::builder()
         .root_store(policy.root_store.clone())
         .build()?;
 
-    let verifier = match handle.new_verifier(verifier_config)?.commit().await? {
+    match handle.new_verifier(verifier_config)?.commit().await? {
         VerifierCommitStart::Mpc(verifier) => {
             let cfg = verifier.config();
             if cfg.max_sent_data() > policy.max_sent_data
@@ -169,7 +197,7 @@ async fn verify(
                 verifier.reject(Some(&msg)).await?;
                 bail!(msg);
             }
-            verifier.accept().await?.run().await?
+            Ok(verifier.accept().await?)
         }
         VerifierCommitStart::Proxy(verifier) => {
             verifier
@@ -177,12 +205,7 @@ async fn verify(
                 .await?;
             bail!("prover requested proxy-TLS; rejected");
         }
-    };
-
-    let (output, verifier) = verifier.verify().await?.accept().await?;
-    let tls_transcript = verifier.tls_transcript().clone();
-    verifier.close().await?;
-    Ok((tls_transcript, output.transcript_commitments))
+    }
 }
 
 fn app_data_len(records: &[Record]) -> u32 {
@@ -220,6 +243,7 @@ mod tests {
             signatures: vec![NotarySignature::Secp256k1Eth],
             root_store: RootCertStore::empty(),
             max_streams: DEFAULT_MAX_STREAMS,
+            setup_timeout: DEFAULT_SETUP_TIMEOUT,
             session_timeout: DEFAULT_SESSION_TIMEOUT,
         };
         let config = attestation_config(&policy).unwrap();

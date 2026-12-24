@@ -15,6 +15,7 @@ mod common;
 
 use ai_passport::notary::{
     notarize, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
+    DEFAULT_SETUP_TIMEOUT,
 };
 use ai_passport::Disclosure;
 use anyhow::{Context, Result};
@@ -49,6 +50,7 @@ async fn present(server: ServerIdentity) -> Result<Presentation> {
         signatures: vec![NotarySignature::Secp256k1Eth],
         root_store: server.roots(),
         max_streams: DEFAULT_MAX_STREAMS,
+        setup_timeout: DEFAULT_SETUP_TIMEOUT,
         session_timeout: DEFAULT_SESSION_TIMEOUT,
     };
     let notary = tokio::spawn(async move { notarize(notary_io.compat(), &policy).await });
