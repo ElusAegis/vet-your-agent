@@ -1,11 +1,11 @@
 //! How many connections the notary serves at once.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// The places for connections: so many in all, and so many for one peer address.
+/// The places for connections: so many in all, and so many for one [`peer`].
 pub struct Places {
     all: Arc<Semaphore>,
     per_ip: usize,
@@ -36,8 +36,7 @@ impl Places {
     }
 
     pub fn take(self: &Arc<Self>, ip: IpAddr) -> Result<Place, Refused> {
-        // An IPv4 peer of a dual-stack socket is the same peer.
-        let ip = ip.to_canonical();
+        let ip = peer(ip);
         let mut taken = self.taken();
         let held = taken.get(&ip).copied().unwrap_or(0);
         if held >= self.per_ip {
@@ -55,6 +54,16 @@ impl Places {
 
     fn taken(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
         self.taken.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// What counts as one peer: an IPv4 address, or the /64 of an IPv6 address,
+/// because one machine usually has all addresses of a /64.
+fn peer(ip: IpAddr) -> IpAddr {
+    // An IPv4 peer of a dual-stack socket is the same peer.
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).into(),
+        ip => ip,
     }
 }
 
@@ -87,5 +96,15 @@ mod tests {
         let _fourth = places.take(ip("10.0.0.1")).unwrap();
         drop(third);
         assert!(!places.taken().contains_key(&ip("10.0.0.2")));
+    }
+
+    #[test]
+    fn an_ipv6_network_is_one_peer() {
+        let places = Places::new(3, 1);
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let _first = places.take(ip("2001:db8:0:1::1")).unwrap();
+        let again = places.take(ip("2001:db8:0:1:ffff::2"));
+        assert_eq!(again.err(), Some(Refused::PerIp));
+        assert!(places.take(ip("2001:db8:0:2::1")).is_ok());
     }
 }

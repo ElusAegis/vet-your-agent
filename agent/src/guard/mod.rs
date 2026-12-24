@@ -34,6 +34,8 @@ pub mod trace;
 mod turns;
 
 use crate::settings::Settings;
+use ai_passport::commit::session::read_asker;
+use ai_passport::eth::RpcChainView;
 use ai_passport::ProverKind;
 use aid::Aid;
 use anyhow::{ensure, Context, Result};
@@ -70,7 +72,6 @@ struct Run<'a> {
     committed: Committed,
     aid: Aid,
     aid_path: PathBuf,
-    system_prompt: String,
     identity: Identity,
     rpc_url: String,
     plan: TracePlan,
@@ -95,39 +96,48 @@ fn address(v: &Option<String>, name: &str) -> Result<Address> {
     Address::parse(required(v, name)?).with_context(|| format!("[guard] {name}"))
 }
 
-/// An AID with what a slot needs beside it.
-struct Agent {
-    aid: Aid,
-    system_prompt: String,
-    /// The largest connections that it allows.
-    sizes: Sizes,
+/// The agent that the settings name and the largest connections that it
+/// allows, if the notary takes them.
+fn load_agent(s: &Settings) -> Result<(Aid, Sizes)> {
+    let aid = Aid::load(required(&s.guard.aid, "aid")?, s.model_id.as_deref())?;
+    let sizes = checks::check_sizes(&aid, s)?;
+    Ok((aid, sizes))
 }
 
-/// The agent that the settings name, if the notary takes its connections.
-fn load_agent(s: &Settings) -> Result<Agent> {
-    let aid = Aid::load(required(&s.guard.aid, "aid")?)?;
-    let path = required(&s.guard.system_prompt, "system_prompt")?;
-    let system_prompt = std::fs::read_to_string(path)
-        .with_context(|| format!("reading system prompt {}", path.display()))?;
-    aid.check_system_prompt(&system_prompt)?;
-    let sizes = checks::check_sizes(&aid, &system_prompt, s)?;
-    Ok(Agent {
-        aid,
-        system_prompt,
-        sizes,
-    })
+/// The plan of the AID's reads for `[guard] account`.
+async fn load_plan(s: &Settings, aid: &Aid) -> Result<TracePlan> {
+    let account = address(&s.guard.account, "account")?;
+    let asker = match aid.plan.needs_asker() {
+        true => Some(asker(s, &account).await?),
+        false => None,
+    };
+    aid.plan.for_account(&account, asker.as_ref())
+}
+
+/// The contract that the account answers to, as the provider pool has it.
+async fn asker(s: &Settings, account: &Address) -> Result<Address> {
+    let pool = address(&s.guard.pool, "pool")?;
+    let chain = RpcChainView::new(required(&s.guard.rpc_url, "rpc_url")?)?;
+    let block = chain.block_number().await?;
+    let asker = Address(read_asker(&chain, &pool.0, &account.0, block).await?);
+    ensure!(
+        asker != Address::ZERO,
+        "the AID reads the contract that asks, and {} answers to none in the pool",
+        account.to_hex()
+    );
+    Ok(asker)
 }
 
 /// `--print-plan`: the plan of the AID's reads for `[guard] account` as JSON
 /// (plan hash for `TraceVerifier.configure`, toolIds, step inputs). With
-/// `MODEL_API_KEY` set it also checks that the AID allows a key of its length.
-pub fn print_plan(s: &Settings) -> Result<()> {
-    let aid = load_agent(s)?.aid;
+/// `MODEL_API_KEY` set it also checks the length of the key.
+pub async fn print_plan(s: &Settings) -> Result<()> {
+    let (aid, _) = load_agent(s)?;
     if let Ok(key) = std::env::var("MODEL_API_KEY") {
-        aid.model.check_key(&key)?;
+        aid::check_key(&key)?;
     }
     let account = address(&s.guard.account, "account")?;
-    let mut plan = aid.plan.for_account(&account).describe(&account);
+    let mut plan = load_plan(s, &aid).await?.describe(&account);
     plan["aidHash"] = json!(aid.hash_hex());
     println!("{}", serde_json::to_string_pretty(&plan)?);
     Ok(())
@@ -156,9 +166,7 @@ pub async fn run(s: &Settings) -> Result<Vec<PathBuf>> {
 impl<'a> Run<'a> {
     async fn new(s: &'a Settings) -> Result<Self> {
         let g = &s.guard;
-        let Agent {
-            aid, system_prompt, ..
-        } = load_agent(s)?;
+        let (aid, _) = load_agent(s)?;
         let chain_id = *required(&g.chain_id, "chain_id")?;
         ensure!(
             aid.chain_id == chain_id,
@@ -172,9 +180,9 @@ impl<'a> Run<'a> {
         );
         checks::check_notary_policy(s, &aid)?;
         if aid.notary_keys.is_empty() {
-            warn!("the AID's run.notaries is empty: no verifier will accept these presentations");
+            warn!("the AID's notaries are empty: no verifier will accept these presentations");
         }
-        checks::check_model(s, &aid)?;
+        checks::check_server(s, &aid)?;
         let identity = Identity {
             chain_id,
             account: address(&g.account, "account")?,
@@ -186,7 +194,7 @@ impl<'a> Run<'a> {
         let verifier = address(&g.trace_verifier, "trace_verifier")?;
         let rpc_url = required(&g.rpc_url, "rpc_url")?.clone();
         let committed = Committed::from_settings(s, aid.commitment).await?;
-        let plan = aid.plan.for_account(&identity.account);
+        let plan = load_plan(s, &aid).await?;
         let aid_path = required(&g.aid, "aid")?.clone();
         info!(
             "GUARD mode: aid {} (aidHash {})",
@@ -206,7 +214,6 @@ impl<'a> Run<'a> {
             committed,
             aid,
             aid_path,
-            system_prompt,
             identity,
             rpc_url,
             plan,
@@ -265,8 +272,8 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("agent.example.toml");
         let (file, path) = AgentConfig::load(Some(&path)).unwrap();
         let s = Settings::resolve(&AgentArgs::default(), &file, path.as_deref()).unwrap();
-        let aid = load_agent(&s).unwrap().aid;
-        checks::check_model(&s, &aid).unwrap();
+        let (aid, _) = load_agent(&s).unwrap();
+        checks::check_server(&s, &aid).unwrap();
         assert_eq!(s.guard.chain_id, Some(aid.chain_id));
     }
 }

@@ -112,10 +112,6 @@ pub struct AgentArgs {
     #[arg(long, env = "GUARD_AID", value_hint = ValueHint::FilePath)]
     pub aid: Option<PathBuf>,
 
-    /// GUARD: file with the exact system prompt (sha256 must match the AID)
-    #[arg(long = "system-prompt", env = "GUARD_SYSTEM_PROMPT", value_hint = ValueHint::FilePath)]
-    pub system_prompt: Option<PathBuf>,
-
     /// GUARD: first slot (default: the account's `nextSlot()`)
     #[arg(long, env = "GUARD_SLOT")]
     pub slot: Option<u64>,

@@ -100,6 +100,7 @@ impl Notary {
                 signatures: args.sig_alg.iter().map(|a| (*a).into()).collect(),
                 root_store: root_store()?,
                 max_streams: args.max_streams,
+                setup_timeout: Duration::from_secs(args.setup_timeout_secs),
                 session_timeout: Duration::from_secs(args.session_timeout_secs),
             },
             tls: match (&args.tls_cert, &args.tls_key) {

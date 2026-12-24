@@ -268,7 +268,7 @@ mod tests {
         let account = Address([0xaa; 20]);
         let (verifier, usdc) = (Address([0x7e; 20]), Address([0xc1; 20]));
         let plan = spec(vec![read("usdc_balance", usdc, &[(0, "units(6)")])]).unwrap();
-        let plan = plan.for_account(&account);
+        let plan = plan.for_account(&account, None).unwrap();
 
         let memory = "slot 3: saw price 2400.000000, did a1";
         let root = mem_root(memory.as_bytes());

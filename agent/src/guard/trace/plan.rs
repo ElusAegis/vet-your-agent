@@ -25,7 +25,8 @@ pub struct PlanSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadSpec {
     pub name: String,
-    pub target: Address,
+    /// `None`: the contract that the account answers to, its asker.
+    pub target: Option<Address>,
     pub data: CallData,
     /// The words shown, in the AID's order.
     pub words: Vec<(u8, Format)>,
@@ -114,20 +115,30 @@ impl PlanSpec {
         })
     }
 
-    pub fn for_account(&self, account: &Address) -> TracePlan {
-        let steps: Vec<_> = (1..)
-            .zip(&self.reads)
-            .map(|(index, read)| read.step(index, account))
-            .collect();
+    /// Whether a read is of the contract that the account answers to.
+    pub fn needs_asker(&self) -> bool {
+        self.reads.iter().any(|read| read.target.is_none())
+    }
+
+    /// `asker`: the contract that the account answers to. The plan must have the right one, or
+    /// the run is worth nothing.
+    pub fn for_account(&self, account: &Address, asker: Option<&Address>) -> Result<TracePlan> {
+        let steps = (1..).zip(&self.reads).map(|(index, read)| {
+            let target = read.target.as_ref().or(asker);
+            let target = target
+                .with_context(|| format!("tool '{}' reads the contract that asks", read.name))?;
+            Ok(read.step(index, account, *target))
+        });
+        let steps = steps.collect::<Result<Vec<_>>>()?;
         let hash = steps.iter().fold(tag_plan(), |hash, step| {
             plan_step(&hash, KIND_CHAIN_READ, &step.tool_id, &step.input_hash)
         });
-        TracePlan {
+        Ok(TracePlan {
             steps,
             hash,
             max_memory_bytes: self.max_memory_bytes,
             context: self.context.clone(),
-        }
+        })
     }
 
     /// The block ([`render_block`]) with the longest note and values that the plan allows.
@@ -161,7 +172,7 @@ impl ReadSpec {
         Ok(())
     }
 
-    fn step(&self, index: u32, account: &Address) -> PlanStep {
+    fn step(&self, index: u32, account: &Address, target: Address) -> PlanStep {
         let (mut check_mask, mut signed_mask) = (Mask::default(), Mask::default());
         for (first, format) in &self.words {
             (*first..=u8::MAX)
@@ -177,8 +188,8 @@ impl ReadSpec {
             name: self.name.clone(),
             tool_id: tool_id(&self.name),
             // The words shown are compared exactly: no tolerance.
-            input_hash: chain_read_input(&self.target, &data, &check_mask.0, &signed_mask.0, 0),
-            target: self.target,
+            input_hash: chain_read_input(&target, &data, &check_mask.0, &signed_mask.0, 0),
+            target,
             data,
             check_mask,
             signed_mask,
@@ -261,7 +272,7 @@ pub(super) mod tests {
         let words = words.iter().map(|(i, f)| (*i, f.parse().unwrap()));
         ReadSpec {
             name: name.into(),
-            target,
+            target: Some(target),
             data,
             words: words.collect(),
         }
@@ -286,7 +297,7 @@ pub(super) mod tests {
         )])
         .unwrap();
         let account = Address([0xaa; 20]);
-        let plan = spec.for_account(&account);
+        let plan = spec.for_account(&account, None).unwrap();
         let step = &plan.steps[0];
         assert_eq!(
             hex0x(&step.data),
@@ -296,9 +307,22 @@ pub(super) mod tests {
         assert_eq!(step.signed_mask.to_hex(), "0x4");
         assert_eq!(Mask::default().to_hex(), "0x0");
         // Another account, another plan.
-        assert_ne!(spec.for_account(&target).hash, plan.hash);
+        assert_ne!(spec.for_account(&target, None).unwrap().hash, plan.hash);
         let d = plan.describe(&account);
         assert_eq!(d["steps"][0]["toolId"], hex0x(&keccak256(b"bal")));
+    }
+
+    /// Without the contract that asks there is no plan: a wrong one would lose the stake.
+    #[test]
+    fn the_asker_must_be_known() {
+        let mut proposal = read("proposal", Address::ZERO, &[(0, "uint"), (1, "uint")]);
+        proposal.target = None;
+        let spec = spec(vec![proposal]).unwrap();
+        let account = Address([1; 20]);
+        assert!(spec.needs_asker() && spec.for_account(&account, None).is_err());
+        let plan = |asker| spec.for_account(&account, Some(&Address(asker))).unwrap();
+        assert_eq!(plan([2; 20]).steps[0].target, Address([2; 20]));
+        assert_ne!(plan([2; 20]).hash, plan([3; 20]).hash);
     }
 
     #[test]
@@ -322,7 +346,7 @@ pub(super) mod tests {
     async fn the_run_starts_from_a_block_that_the_chain_names() {
         let (account, clock) = (Address([0xaa; 20]), Address([0xc1; 20]));
         let plan = spec(vec![read("clock", clock, &[(0, "uint"), (1, "uint")])]).unwrap();
-        let plan = plan.for_account(&account);
+        let plan = plan.for_account(&account, None).unwrap();
         let calls = Calls::default();
         let node = fake_node(calls.clone(), json!([]), Arc::default()).await;
         let set = |words: [u128; 2]| {

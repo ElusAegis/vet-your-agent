@@ -1,7 +1,7 @@
 //! The command line.
 
 use ai_passport::notary::{
-    NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT, MAX_STREAMS_LIMIT,
+    NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SETUP_TIMEOUT, MAX_STREAMS_LIMIT,
 };
 use clap::{value_parser, Parser, ValueEnum};
 use std::path::PathBuf;
@@ -29,8 +29,8 @@ impl From<SigAlg> for NotarySignature {
     about = "TLSNotary notary (verifier + attestation signer)"
 )]
 pub struct Args {
-    /// Address to listen on
-    #[arg(long, env = "NOTARY_LISTEN", default_value = "0.0.0.0")]
+    /// Address to listen on; 0.0.0.0 for provers on other machines
+    #[arg(long, env = "NOTARY_LISTEN", default_value = "127.0.0.1")]
     pub listen: String,
 
     /// TCP port to listen on
@@ -68,9 +68,14 @@ pub struct Args {
     #[arg(long, env = "NOTARY_MAX_STREAMS", default_value_t = DEFAULT_MAX_STREAMS, value_parser = parse_max_streams)]
     pub max_streams: usize,
 
-    /// How long a session may take, in seconds, including the server's
-    /// replies; a session past it fails
-    #[arg(long, env = "NOTARY_SESSION_TIMEOUT_SECS", default_value_t = DEFAULT_SESSION_TIMEOUT.as_secs(), value_parser = value_parser!(u64).range(1..))]
+    /// How long a prover may take from its connection to the end of the MPC
+    /// set-up, in seconds; a run's step limit (stepSecs in its AID) is enough
+    #[arg(long, env = "NOTARY_SETUP_TIMEOUT_SECS", default_value_t = DEFAULT_SETUP_TIMEOUT.as_secs(), value_parser = value_parser!(u64).range(1..))]
+    pub setup_timeout_secs: u64,
+
+    /// How long a session may take, in seconds, including the set-up and the
+    /// server's replies; a session past it fails
+    #[arg(long, env = "NOTARY_SESSION_TIMEOUT_SECS", default_value_t = 300, value_parser = value_parser!(u64).range(1..))]
     pub session_timeout_secs: u64,
 
     /// TLS certificate chain (PEM). Enables TLS together with --tls-key.
@@ -81,12 +86,14 @@ pub struct Args {
     #[arg(long, env = "NOTARY_TLS_KEY", requires = "tls_cert")]
     pub tls_key: Option<PathBuf>,
 
-    /// Connections served at once; one more is closed at once
-    #[arg(long, env = "NOTARY_MAX_CONNECTIONS", default_value_t = 256, value_parser = value_parser!(u32).range(1..))]
+    /// Connections served at once; one more is closed at once. The memory of
+    /// one session at --max-sent and --max-recv, times this number, must fit
+    /// in RAM
+    #[arg(long, env = "NOTARY_MAX_CONNECTIONS", default_value_t = 8, value_parser = value_parser!(u32).range(1..))]
     pub max_connections: u32,
 
-    /// Connections one peer IP may hold at once
-    #[arg(long, env = "NOTARY_MAX_CONNECTIONS_PER_IP", default_value_t = 32, value_parser = value_parser!(u32).range(1..))]
+    /// Connections one peer may hold at once: an IPv4 address, or an IPv6 /64
+    #[arg(long, env = "NOTARY_MAX_CONNECTIONS_PER_IP", default_value_t = 4, value_parser = value_parser!(u32).range(1..))]
     pub max_connections_per_ip: u32,
 
     /// How long a new connection may take to finish the TLS handshake, in ms

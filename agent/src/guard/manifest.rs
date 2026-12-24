@@ -49,7 +49,7 @@ impl Slot<'_> {
                 "model": aid.model.model, "temperature": aid.model.temperature,
                 "maxTokens": aid.model.max_tokens,
             },
-            "systemPromptSha256": sha256_hex(self.run.system_prompt.as_bytes()),
+            "systemPromptSha256": sha256_hex(aid.system_prompt.as_bytes()),
             "prover": format!("{:?}", s.prover),
             "notary": {
                 "key": hex0x(&first.notary_key),

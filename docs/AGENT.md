@@ -11,12 +11,12 @@ and the pages.
 
 | | |
 |---|---|
-| An AID and its prompt | who the agent is and what it may do: [`agent/guard/aid2.trading.json`](../agent/guard/aid2.trading.json), [`aid2.dao.json`](../agent/guard/aid2.dao.json) |
+| An AID | who the agent is, with its prompt, and what it may do: [`aid/`](../aid) explains the format and has two examples, [`trading.json`](../aid/examples/trading.json) and [`dao.json`](../aid/examples/dao.json) |
 | An account that pins them | made with GUARD's contracts |
 | A notary | [`notary/`](../notary) runs TLSNotary's released code. Somebody other than the agent's operator must run it, or the proof says nothing |
 | The operator's key | signs the commitments and pays their gas. Use it for nothing else, and for one running agent only: another transaction could take a commitment's place |
 | An Ethereum node | its JSON-RPC address |
-| An API key | of exactly the length that the AID names |
+| An API key | of 108 characters, as Anthropic gives out today. The proof hides the key and shows its length |
 
 ## Run
 
@@ -31,8 +31,11 @@ GUARD_HOST_KEY=0x... MODEL_API_KEY=... target/release/agent --config agent.toml
 ```
 
 `--print-plan` prints the hashes that the account must hold. It refuses an AID whose requests or pages may be too large for
-the notary, or whose key length is not that of your key. `--check-link` sets up three connections of the largest size that the AID
-allows, sends nothing on them, and says whether your link is fast enough for a step. Run both before you put down a deposit.
+the notary, or a key of another length than the proof hides. `--check-link` sets up three connections of the largest size that the
+AID allows, sends nothing on them, and says whether your link is fast enough for a step. Run both before you put down a deposit.
+
+A run holds one connection to the notary at a time. The notary's limits (sizes, time for the set-up, connections at once) are in
+[CLI.md](CLI.md#notary-server).
 
 Copy [`agent.example.toml`](../agent/agent.example.toml) to `agent.toml` and change these settings:
 
@@ -47,7 +50,6 @@ signature = "secp256k1eth"
 
 [guard]
 aid = "aid.json"
-system_prompt = "system-prompt.txt"
 account = "0x..."
 rpc_url = "http://127.0.0.1:8545"
 pool = "0x..."                        # who opens rounds: WalletRounds or ProviderPool
@@ -56,6 +58,9 @@ trace_verifier = "0x..."              # CommittedSlotVerifier
 zk_proving_secs = 900                 # time that your machine needs for the proof
 out_dir = "guard-out"
 ```
+
+If the AID lists several models, the account was made for one of them: name it with `model` under `[model]`. The agent runs
+`pagesAtOnce` 1 only.
 
 ## What happens in a run
 
@@ -67,7 +72,7 @@ For each model call and each page, the agent
    of an epoch are replaced more often;
 2. connects to the server at `T - connect_lead_secs`, and reads both randoms
    and the server's ephemeral key from the TLS handshake. No application byte
-   can leave before that. With `beacon` and `blockhash` it then sends the hold
+   can leave before that. With `ethereum` and `ethereum-blockhash` it then sends the hold
    request, a token count or `HEAD /`, so that the server keeps the connection.
    Its reply is read, and checked, only when the connection is over;
 3. sends `commit(account, step, c, T)` to the `SessionLog` with the operator's

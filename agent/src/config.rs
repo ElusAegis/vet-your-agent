@@ -131,8 +131,6 @@ fn default_decimals() -> u8 {
 pub struct GuardSection {
     /// Agent Identity Document (JSON, `guard-aid/2`)
     pub aid: Option<PathBuf>,
-    /// File with the exact system prompt bytes (sha256 must match the AID)
-    pub system_prompt: Option<PathBuf>,
     pub chain_id: Option<u64>,
     pub account: Option<String>,
     pub identity_registry: Option<String>,

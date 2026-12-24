@@ -38,6 +38,7 @@ pub mod notary {
     pub use crate::tlsn::connection::{session_config, MAX_STREAMS_LIMIT};
     pub use crate::tlsn::notary::{
         notarize, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
+        DEFAULT_SETUP_TIMEOUT,
     };
     pub use crate::tlsn::roots::{root_store, EXTRA_ROOT_CA_ENV};
     pub use crate::tlsn::NotaryIo;

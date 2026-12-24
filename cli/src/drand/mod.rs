@@ -18,7 +18,7 @@ pub use local::{LocalBeacon, LOCAL_TEST_SECRET};
 use anyhow::{anyhow, bail, Context, Result};
 use drand_verify::{G2PubkeyRfc, Pubkey};
 use local::local_test_public_key;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -239,29 +239,19 @@ impl DrandClient {
             .build()
             .context("building the drand HTTP client")?;
         let base = base.trim_end_matches('/').to_string();
-        let url = format!("{base}/info");
-        let served: ChainInfo = client
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("GET {url}"))?
-            .error_for_status()
-            .with_context(|| format!("GET {url}"))?
-            .json()
-            .await
-            .with_context(|| format!("decoding {url}"))?;
+        let served: ChainInfo = get(&client, &base, "/info").await?;
         let info = match pinned {
             Some(p) => {
                 if !p.same_chain(&served) {
                     bail!(
-                        "{url} serves chain {} (key {}.., period {}, genesis {}), not the pinned {} \
+                        "the drand relay serves chain {} (key {}.., period {}, genesis {}), not the pinned {} \
                          (key {}.., period {}, genesis {})",
                         served.hash,
-                        &served.public_key[..16.min(served.public_key.len())],
+                        served.public_key.get(..16).unwrap_or_default(),
                         served.period,
                         served.genesis_time,
                         p.hash,
-                        &p.public_key[..16.min(p.public_key.len())],
+                        p.public_key.get(..16).unwrap_or_default(),
                         p.period,
                         p.genesis_time
                     );
@@ -280,29 +270,29 @@ impl DrandClient {
 
     /// `GET <base>/public/<round>` (or `latest`), verified.
     pub async fn fetch(&self, round: Option<u64>) -> Result<VerifiedBeacon> {
-        let url = match round {
-            Some(r) => format!("{}/public/{r}", self.base),
-            None => format!("{}/public/latest", self.base),
+        let path = match round {
+            Some(r) => format!("/public/{r}"),
+            None => "/public/latest".to_owned(),
         };
-        let b: Beacon = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("GET {url}"))?
-            .error_for_status()
-            .with_context(|| format!("GET {url}"))?
-            .json()
-            .await
-            .with_context(|| format!("decoding {url}"))?;
+        let b: Beacon = get(&self.client, &self.base, &path).await?;
         if let Some(r) = round {
             if b.round != r {
-                bail!("{url} answered round {}", b.round);
+                bail!("drand {path} answered round {}", b.round);
             }
         }
         b.verify(&self.chain)
-            .with_context(|| format!("drand beacon from {url}"))
+            .with_context(|| format!("drand beacon of {path}"))
     }
+}
+
+/// `GET <base><path>` as JSON. Errors leave out the base, which may hold a key.
+async fn get<T: DeserializeOwned>(client: &reqwest::Client, base: &str, path: &str) -> Result<T> {
+    let answer = async {
+        let response = client.get(format!("{base}{path}")).send().await?;
+        response.error_for_status()?.json().await
+    };
+    let answer = answer.await.map_err(reqwest::Error::without_url);
+    answer.with_context(|| format!("drand: GET {path}"))
 }
 
 #[cfg(test)]

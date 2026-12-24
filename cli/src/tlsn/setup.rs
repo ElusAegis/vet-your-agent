@@ -5,6 +5,7 @@ pub use super::connection::PeerConnection;
 use super::handshake::{Gate, Tap};
 use super::notary::{
     notarize, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
+    DEFAULT_SETUP_TIMEOUT,
 };
 use super::roots::{extra_root_certs, root_store};
 use super::BoxedNotaryIo;
@@ -349,6 +350,7 @@ fn setup_ephemeral_notary(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
         signatures: vec![NotarySignature::Secp256k1, NotarySignature::Secp256k1Eth],
         root_store: root_store()?,
         max_streams: DEFAULT_MAX_STREAMS,
+        setup_timeout: DEFAULT_SETUP_TIMEOUT,
         session_timeout: DEFAULT_SESSION_TIMEOUT,
     };
 

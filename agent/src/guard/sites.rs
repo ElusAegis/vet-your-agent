@@ -9,8 +9,9 @@
 //! | `example.org/a/b/` | the addresses under this path |
 //! | `example.org/a/b` | this path alone |
 //!
-//! The query is free. A path with `%`, `\`, `;`, an empty segment, `.` or `..` fits no rule with a path: a server
-//! may read it as another path (`..;` is `..` to some).
+//! The query is free. The host and the port must be written in their usual way ([`plain`]). A path with `%`, `\`, `;`,
+//! an empty segment, `.` or `..` fits no rule with a path: a server may read it as another path (`..;` is `..` to
+//! some).
 
 use ai_passport::fetch::parse_https_url;
 
@@ -19,12 +20,32 @@ pub(crate) fn allows(sites: &[String], url: &str) -> bool {
     let Ok(parsed) = parse_https_url(url) else {
         return false;
     };
+    if !plain(url) {
+        return false;
+    }
     let host = parsed.allow_key();
     let path = path(url);
     sites.iter().any(|site| match site.split_once('/') {
         None => names(site, &host),
         Some((name, under)) => names(name, &host) && leads_to(under, path),
     })
+}
+
+/// Whether the host and the port of `url` are written in their one usual way. TLS libraries and servers do not agree on
+/// the others: a dot at the end, an empty label, an address of numbers, `:+443` or `:0443`.
+fn plain(url: &str) -> bool {
+    let rest = url.strip_prefix("https://").unwrap_or(url);
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let label = |label: &str| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-');
+    let last = host.rsplit('.').next().unwrap_or_default();
+    host.split('.').all(label)
+        && !last.bytes().all(|b| b.is_ascii_digit())
+        && port
+            .is_none_or(|port| port.bytes().all(|b| b.is_ascii_digit()) && !port.starts_with('0'))
 }
 
 /// The path of `url` without its first `/`.
@@ -89,6 +110,39 @@ mod tests {
         assert!(allowed("*", "https://b.net:8443/x/../y"));
         assert!(!allowed("*", "http://b.net/"));
         assert!(!allows(&[], "https://a.org/"));
+    }
+
+    /// Not even `*` allows a second way to write a host or a port.
+    #[test]
+    fn an_address_has_one_spelling() {
+        for good in [
+            "a.org",
+            "a.org:8443",
+            "a.org:443",
+            "A.org",
+            "1a.x2",
+            "localhost:80",
+        ] {
+            assert!(allowed("*", &format!("https://{good}/x")), "{good}");
+        }
+        for bad in [
+            "a.org.",
+            "a..org",
+            ".a.org",
+            "-a.org",
+            "a-.org",
+            "10.0.0.1",
+            "a.1",
+            "a.org:0443",
+            "a.org:+443",
+            "a.org:",
+            "a.org:08443",
+            "2130706433",
+        ] {
+            assert!(!allowed("*", &format!("https://{bad}/x")), "{bad}");
+        }
+        assert!(!allowed("a.org", "https://a.org:0443/"));
+        assert!(!allowed("a.org:8443", "https://a.org:+8443/"));
     }
 
     #[test]

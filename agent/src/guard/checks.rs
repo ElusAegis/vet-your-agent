@@ -34,21 +34,14 @@ pub fn check_notary_policy(s: &Settings, aid: &Aid) -> Result<()> {
     }
     ensure!(
         !aid.trusts_notary(TEST_NOTARY_PUBKEY),
-        "the AID's run.notaries lists TLSNotary's public test key; refusing without --insecure-test-notary"
+        "the AID's notaries list TLSNotary's public test key; refusing without --insecure-test-notary"
     );
     Ok(())
 }
 
-/// The settings must name the server and the model of the AID.
-pub fn check_model(s: &Settings, aid: &Aid) -> Result<()> {
+/// The settings must name the server of the AID.
+pub fn check_server(s: &Settings, aid: &Aid) -> Result<()> {
     let model = &aid.model;
-    if let Some(id) = &s.model_id {
-        ensure!(
-            *id == model.model,
-            "model '{id}' differs from the AID's '{}'",
-            model.model
-        );
-    }
     ensure!(
         s.api_domain == model.server,
         "model API domain '{}' differs from the AID's agent.server '{}'",
@@ -71,13 +64,20 @@ pub struct Sizes {
 /// stake at risk, so `--print-plan` checks before it joins. The first request
 /// is built as in a slot, with the longest text that each reading, the note and
 /// the slot's own numbers can have.
-pub fn check_sizes(aid: &Aid, system_prompt: &str, s: &Settings) -> Result<Sizes> {
+pub fn check_sizes(aid: &Aid, s: &Settings) -> Result<Sizes> {
     let plan = &aid.plan;
     let user = format!("{}\n\n{}", GuardContext::longest().line(), plan.longest());
     let user = native::neutral(&user, &aid.tools.readings)?;
-    let key = "k".repeat(aid.model.api_key_bytes);
+    let key = "k".repeat(guard_aid::API_KEY_BYTES as usize);
     let messages = [ChatMessage::user(user)];
-    let (_, first) = model_config(s, &aid.model, system_prompt, key, Path::new(""), &messages)?;
+    let (_, first) = model_config(
+        s,
+        &aid.model,
+        &aid.system_prompt,
+        key,
+        Path::new(""),
+        &messages,
+    )?;
     let worst = check_requests(aid, first, s)?;
     let room = s.notary.max_total_sent.saturating_sub(HOLD_ROOM);
     let (page_request, page) = match &aid.fetch {
@@ -119,7 +119,7 @@ pub fn check_requests(aid: &Aid, first: usize, s: &Settings) -> Result<usize> {
         worst <= room,
         "this AID allows a request to the model of up to {worst} bytes, and the notary takes {room} \
          (max_sent_kib less {HOLD_ROOM} for the hold request): the AID needs a lower allResultsBytes, \
-         resultBytes, calls or maxSteps, or the notary a higher max_sent_kib"
+         resultBytes, maxCalls or maxSteps, or the notary a higher max_sent_kib"
     );
     Ok(worst)
 }
@@ -129,12 +129,9 @@ mod tests {
     use super::*;
     use crate::cli::AgentArgs;
     use crate::config::AgentConfig;
-    use crate::guard::aid::tests::{DAO, TRADING};
     use crate::guard::eth::hex0x;
+    use guard_aid::examples::{DAO, TRADING};
     use serde_json::{json, Value};
-
-    const TRADING_PROMPT: &str = include_str!("../../guard/aid2.trading.prompt.txt");
-    const DAO_PROMPT: &str = include_str!("../../guard/aid2.dao.prompt.txt");
 
     fn settings(args: AgentArgs, toml: &str) -> Settings {
         Settings::resolve(&args, &AgentConfig::parse(toml).unwrap(), None).unwrap()
@@ -146,13 +143,13 @@ mod tests {
         for (path, new) in changes {
             *raw.pointer_mut(path).unwrap() = new.clone();
         }
-        Aid::parse(&raw.to_string()).unwrap()
+        Aid::parse(&raw.to_string(), None).unwrap()
     }
 
     #[test]
     fn refuses_the_test_notary_unless_insecure() {
         let own = aid(TRADING, &[]);
-        let test = aid(TRADING, &[("/run/notaries", json!([TEST_NOTARY_PUBKEY]))]);
+        let test = aid(TRADING, &[("/notaries", json!([TEST_NOTARY_PUBKEY]))]);
         let remote = "[notary]\nmode = \"remote\"\n";
         let check = |insecure_test_notary, toml, aid| {
             let args = AgentArgs {
@@ -168,32 +165,28 @@ mod tests {
     }
 
     #[test]
-    fn the_model_is_the_aids() {
+    fn the_server_is_the_aids() {
         let aid = aid(TRADING, &[]);
-        let with = |domain: &str, model: &str| {
-            let toml = format!("[model]\ndomain = \"{domain}\"\nmodel = \"{model}\"\n");
-            check_model(&settings(AgentArgs::default(), &toml), &aid)
+        let with = |domain: &str| {
+            let toml = format!("[model]\ndomain = \"{domain}\"\n");
+            check_server(&settings(AgentArgs::default(), &toml), &aid)
         };
-        with(&aid.model.server, &aid.model.model).unwrap();
-        assert!(with("other.example", &aid.model.model).is_err());
-        assert!(with(&aid.model.server, "other").is_err());
+        with(&aid.model.server).unwrap();
+        assert!(with("other.example").is_err());
     }
 
     #[test]
     fn a_provider_learns_before_it_joins_that_a_request_can_be_too_large() {
         let s = settings(AgentArgs::default(), "[notary]\nmode = \"remote\"\n");
-        for (text, prompt, page) in [
-            (TRADING, TRADING_PROMPT, "/tools/2/limits"),
-            (DAO, DAO_PROMPT, "/tools/1/limits"),
-        ] {
+        for (text, page) in [(TRADING, "/tools/2/limits"), (DAO, "/tools/1/limits")] {
             let check = |changes: &[(&str, Value)]| {
-                check_sizes(&aid(text, changes), prompt, &s).map_err(|e| e.to_string())
+                check_sizes(&aid(text, changes), &s).map_err(|e| e.to_string())
             };
             check(&[("/run/maxSteps", json!(7))]).unwrap();
             let limit = |name: &str| format!("{page}/{name}");
             for (path, new, why) in [
                 (
-                    "/agent/request/max_tokens".into(),
+                    "/agent/models/0/max_tokens".into(),
                     json!(7400),
                     "reply or page",
                 ),
@@ -215,12 +208,12 @@ mod tests {
             }
         }
         // A long member of the request counts too, and a reply at 16 bytes per token.
-        let check = |path: &str, new: Value| check_sizes(&aid(DAO, &[(path, new)]), DAO_PROMPT, &s);
-        check("/agent/request/model", json!("m".repeat(1000))).unwrap();
-        assert!(check("/agent/request/model", json!("m".repeat(5000))).is_err());
+        let check = |path: &str, new: Value| check_sizes(&aid(DAO, &[(path, new)]), &s);
+        check("/agent/models/0/model", json!("m".repeat(100))).unwrap();
+        assert!(check("/agent/models/0/model", json!("m".repeat(5000))).is_err());
         let fits = (s.notary.max_total_recv - hold::MAX_REPLY - 2048) / MAX_BYTES_PER_TOKEN;
-        check("/agent/request/max_tokens", json!(fits)).unwrap();
-        assert!(check("/agent/request/max_tokens", json!(fits + 1)).is_err());
+        check("/agent/models/0/max_tokens", json!(fits)).unwrap();
+        assert!(check("/agent/models/0/max_tokens", json!(fits + 1)).is_err());
         // The trader's compute tool returns a value in one step, so its results count in full.
         assert!(!aid(TRADING, &[]).tools.local.is_empty());
     }
