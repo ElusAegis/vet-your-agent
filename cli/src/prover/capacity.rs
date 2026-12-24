@@ -21,6 +21,8 @@ use tracing::debug;
 
 /// Buffer factor for safety margin (20% extra).
 const BUFFER_FACTOR: f64 = 1.2;
+/// The most bytes a reply token is allowed to take when the receive room is sized for the reply alone.
+pub const MAX_BYTES_PER_TOKEN: usize = 16;
 
 /// Estimate the required notary configuration for a specific round in per-message mode.
 ///
@@ -217,8 +219,18 @@ pub fn estimate_single_shot_capacity(
     let recv_capacity = ((recv_capacity as f64) * BUFFER_FACTOR) as usize;
     // Ensure recv >= send for safety, unless the one request's size is exact: the response is
     // then bounded on its own, and room for more only adds MPC work.
+    // A reply that does not fit breaks the session (no proof at all), so the exact case keeps a
+    // floor of MAX_BYTES_PER_TOKEN for each of the pinned max_tokens: runs of spaces or punctuation
+    // take more than the usual BYTES_PER_TOKEN.
     let recv_capacity = match exact {
-        Some(_) => recv_capacity,
+        Some(_) => {
+            // At most what the notary takes, less the hold request's reply room.
+            let floor = prove_config.max_tokens.unwrap_or(0) as usize * MAX_BYTES_PER_TOKEN;
+            let cap = base_config
+                .max_total_recv
+                .saturating_sub(crate::tlsn::commit::hold::MAX_REPLY);
+            recv_capacity.max((response_overhead + floor).min(cap))
+        }
         None => recv_capacity.max(send_capacity),
     };
     if recv_capacity > base_config.max_total_recv {
@@ -441,6 +453,15 @@ mod tests {
         // The receive room is for the response alone, not raised to the send capacity.
         assert!(exact.max_total_recv < 9000);
         assert!(exact.max_total_recv <= estimated.max_total_recv);
+        // A pinned max_tokens keeps a floor of MAX_BYTES_PER_TOKEN a token.
+        prove.max_tokens = Some(512);
+        let floored = estimate_single_shot_capacity(&base, &prove).unwrap();
+        assert!(floored.max_total_recv >= 512 * MAX_BYTES_PER_TOKEN);
+        // A floor past the notary's room stops at that room.
+        prove.max_tokens = Some(4096);
+        let capped = estimate_single_shot_capacity(&base, &prove).unwrap();
+        assert!(capped.max_total_recv <= base.max_total_recv);
+        prove.max_tokens = None;
         // Over the notary's limit: refused before connecting.
         prove.send_bytes = Some(16385);
         assert!(estimate_single_shot_capacity(&base, &prove).is_err());
