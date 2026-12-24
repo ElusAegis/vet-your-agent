@@ -347,7 +347,7 @@ fn page_value(ok: bool, text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guard::end_tool::EndTool;
+    use crate::guard::end_tool::{EndTool, Number};
     use guard_aid::Hole;
 
     fn message(blocks: Value) -> Value {
@@ -415,6 +415,15 @@ mod tests {
         };
         tools.end.choices[0].holes.push(hole);
         let end = json!({"word": "answer", "values": {"verdict": "unclear", "share": 70}});
+        assert_eq!(end_of(&call, &tools), Some(end));
+        // A number in the call is no text.
+        tools.end.numbers.push(Number {
+            arg: "share".into(),
+            min: 0,
+            max: 100,
+            unit: 1,
+        });
+        let end = json!({"word": "unclear", "values": {"share": 70}});
         assert_eq!(end_of(&call, &tools), Some(end));
     }
 
