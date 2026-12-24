@@ -69,7 +69,8 @@ pub struct Args {
     pub max_streams: usize,
 
     /// How long a prover may take from its connection to the end of the MPC
-    /// set-up, in seconds; a run's step limit (stepSecs in its AID) is enough
+    /// set-up, in seconds; the larger step limit of an AID (time.firstCommitSecs,
+    /// time.nextCommitSecs) is always enough
     #[arg(long, env = "NOTARY_SETUP_TIMEOUT_SECS", default_value_t = DEFAULT_SETUP_TIMEOUT.as_secs(), value_parser = value_parser!(u64).range(1..))]
     pub setup_timeout_secs: u64,
 
@@ -87,8 +88,7 @@ pub struct Args {
     pub tls_key: Option<PathBuf>,
 
     /// Connections served at once; one more is closed at once. The memory of
-    /// one session at --max-sent and --max-recv, times this number, must fit
-    /// in RAM
+    /// one session, times this number, must fit in RAM: docs/CLI.md
     #[arg(long, env = "NOTARY_MAX_CONNECTIONS", default_value_t = 8, value_parser = value_parser!(u32).range(1..))]
     pub max_connections: u32,
 

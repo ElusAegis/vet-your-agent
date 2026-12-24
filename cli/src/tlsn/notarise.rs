@@ -1,5 +1,6 @@
 use super::attestation_hash::attestation_hash;
 use super::commit::{events::now_ms, hold::reply_end};
+use super::connection::read_message;
 use super::disclosure::{
     commit_selective, full_disclosure_ranges, parse_transcript, request_disclosure_ranges,
     Disclosure,
@@ -8,7 +9,7 @@ use super::server_key::server_signature;
 use super::setup::ProverSession;
 use crate::encoding::hex0x;
 use anyhow::{anyhow, Context, Result};
-use futures::{AsyncReadExt, AsyncWriteExt};
+use futures::AsyncWriteExt;
 use serde_json::json;
 use tlsn::attestation::request::{Request as AttestationRequest, RequestConfig};
 use tlsn::attestation::{Attestation, CryptoProvider, Secrets};
@@ -202,7 +203,7 @@ async fn notarise_with(
     socket.write_all(&bincode::serialize(&request)?).await?;
     socket.close().await?;
 
-    socket.read_to_end(&mut attestation).await?;
+    read_message(&mut socket, &mut attestation).await?;
     anyhow::ensure!(
         !attestation.is_empty(),
         "notary closed the connection without an attestation"

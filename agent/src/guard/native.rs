@@ -307,7 +307,7 @@ pub const TOO_LONG: &str = "result too large once escaped";
 pub const NO_ROOM: &str = "no room left for this result";
 
 /// The user message after a call: its result under the call's id, then [`NEXT_TEXT`]. A result
-/// longer than `max_result` (the AID's maxResultBytes) once escaped is answered with [`TOO_LONG`]
+/// longer than `max_result` (the AID's resultBytes) once escaped is answered with [`TOO_LONG`]
 /// as an error, and one longer than `room`, what the run has left for all results, with
 /// [`NO_ROOM`], as in the proof. Any other takes its length from `room`.
 pub fn results(id: &str, ok: bool, text: &str, max_result: usize, room: &mut usize) -> Value {
