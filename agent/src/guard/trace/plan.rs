@@ -45,6 +45,8 @@ pub struct ContextWords {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TracePlan {
     pub steps: Vec<PlanStep>,
+    /// The contract that the account answers to, if the AID reads it.
+    pub asker: Option<Address>,
     /// `planHash` (what `TraceVerifier.configure` pins).
     pub hash: [u8; 32],
     pub max_memory_bytes: u32,
@@ -135,6 +137,7 @@ impl PlanSpec {
         });
         Ok(TracePlan {
             steps,
+            asker: asker.copied().filter(|_| self.needs_asker()),
             hash,
             max_memory_bytes: self.max_memory_bytes,
             context: self.context.clone(),
@@ -322,6 +325,7 @@ pub(super) mod tests {
         assert!(spec.needs_asker() && spec.for_account(&account, None).is_err());
         let plan = |asker| spec.for_account(&account, Some(&Address(asker))).unwrap();
         assert_eq!(plan([2; 20]).steps[0].target, Address([2; 20]));
+        assert_eq!(plan([2; 20]).asker, Some(Address([2; 20])));
         assert_ne!(plan([2; 20]).hash, plan([3; 20]).hash);
     }
 

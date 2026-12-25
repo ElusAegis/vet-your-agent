@@ -58,6 +58,9 @@ impl Run<'_> {
         if let Some(aid) = &self.aid.public {
             header["aid"] = aid.clone();
         }
+        if let Some(asker) = &self.plan.asker {
+            header["asker"] = json!(asker.to_hex());
+        }
         let mut input = input.to_owned();
         if self.private() {
             header["prompt"] = json!(self.aid.system_prompt);
@@ -231,20 +234,24 @@ fn said(message: &Value) -> Value {
     reply
 }
 
-/// The `end` event of a call of the tool that ends the run.
+/// The `end` event of a call of the tool that ends the run. Its word is that of
+/// [`EndTool::word_arg`](super::end_tool::EndTool::word_arg), or else the name of the tool.
 fn end_of(call: &Value, tools: &ToolTable) -> Option<Value> {
     let input = call["input"].as_object()?;
     if call["name"] != tools.end.name.as_str() {
         return None;
     }
-    // An agent with one call for every answer has no words: the tool's name stands for it.
-    let word = match tools.end.choice.as_str() {
-        "" => &call["name"],
-        choice => input.get(choice)?,
+    let chosen = tools.end.word_arg();
+    let word = match chosen {
+        Some(arg) => input.get(arg)?,
+        None => &call["name"],
     };
     let mut end = json!({"word": word});
     let mut values = Map::new();
-    for (name, value) in input.iter().filter(|(name, _)| **name != tools.end.choice) {
+    for (name, value) in input
+        .iter()
+        .filter(|(name, _)| Some(name.as_str()) != chosen)
+    {
         if tools.end.note.as_ref() == Some(name) {
             end["note"] = value.clone();
         } else if name == "reason" {
@@ -360,8 +367,9 @@ fn page_value(ok: bool, text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guard::end_tool::EndTool;
+    use crate::guard::end_tool::{EndTool, Number};
     use crate::guard::notebook::NotebookTools;
+    use guard_aid::Hole;
 
     fn message(blocks: Value) -> Value {
         json!({"content": blocks})
@@ -409,6 +417,34 @@ mod tests {
         };
         let call = json!({"name": "vote", "input": {"share": 70}});
         let end = json!({"word": "vote", "values": {"share": 70}});
+        assert_eq!(end_of(&call, &tools), Some(end));
+    }
+
+    #[test]
+    fn a_text_that_goes_in_as_a_hash_is_the_word() {
+        let aid = super::super::aid::Aid::parse(guard_aid::examples::DAO, None).unwrap();
+        let mut tools = aid.tools;
+        let call = json!({"name": "answer", "input": {"verdict": "unclear", "share": 70}});
+        let end = json!({"word": "unclear", "values": {"share": 70}});
+        assert_eq!(end_of(&call, &tools), Some(end));
+        let empty = json!({"name": "answer", "input": {}});
+        assert_eq!(end_of(&empty, &tools), None);
+        // Two such texts: neither is the word.
+        let hole = Hole {
+            offset: 36,
+            arg: "share".into(),
+        };
+        tools.end.choices[0].holes.push(hole);
+        let end = json!({"word": "answer", "values": {"verdict": "unclear", "share": 70}});
+        assert_eq!(end_of(&call, &tools), Some(end));
+        // A number in the call is no text.
+        tools.end.numbers.push(Number {
+            arg: "share".into(),
+            min: 0,
+            max: 100,
+            unit: 1,
+        });
+        let end = json!({"word": "unclear", "values": {"share": 70}});
         assert_eq!(end_of(&call, &tools), Some(end));
     }
 
