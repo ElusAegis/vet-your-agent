@@ -7,7 +7,7 @@ One JSON file says what an agent did. The AID says what it **may** do, the run s
 ## Two shapes, the same content
 
 1. **One file** (`*.run.json`): a header, `runs` (one per host and question, with its `account`) and `chainEvents`.
-2. **JSON lines** (`*.run.jsonl`), for an agent that writes while it works: line 1 is the header with `host`, `account`, `asker` (if needed) and `question`, then one event per line. A run that breaks off leaves a readable file, and a live view can follow it. Lines may be out of order, because a reply is written once the agent has read it: sort by `t`. A run that is started again in its directory goes on in the same file, with another `start` line; an `end` before the last `start` does not count. A run without an `end` is still going, or its agent was killed.
+2. **JSON lines** (`*.run.jsonl`), for an agent that writes while it works: line 1 is the header with `host`, `account`, `asker` (if needed) and `question`, then one event per line. A run that breaks off leaves a readable file, and a live view can follow it. Lines may be out of order, because a reply is written once the agent has read it, and because the connection of a model call can open while the page before it is still open: sort by `t`. A run that is started again in its directory goes on in the same file, with another `start` line; an `end` before the last `start` does not count. A run without an `end` is still going, or its agent was killed.
 
 ```json
 {"format": "guard-run/2", "aidHash": "0xa2de...", "host": "operator-1", "question": "7"}

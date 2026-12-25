@@ -7,7 +7,7 @@
 
 use ai_passport::commit::events::EventLog;
 use ai_passport::commit::random::{connect_drand, Random, Source};
-use ai_passport::commit::session::{CommitSession, Committer, SlotClock};
+use ai_passport::commit::session::{CommitSession, Committer, LastCommitment, SlotClock};
 use ai_passport::commit::{hold, insert_parameter, metadata, remove_value, Evidence};
 use ai_passport::drand::{Beacon, ChainInfo, LocalBeacon, LOCAL_TEST_SECRET};
 use ai_passport::encoding::{hex0x, keccak256};
@@ -15,10 +15,11 @@ use ai_passport::eth::rpc::{selector, RpcChainView};
 use ai_passport::eth::SessionSigner;
 use ai_passport::fetch::{notarised_get, parse_https_url, request_bytes, Extractor};
 use ai_passport::notary::{NotarySignature, EXTRA_ROOT_CA_ENV};
+use ai_passport::setup::CommittedConnection;
 use ai_passport::utils::unix_now;
 use ai_passport::{
     inspect_presentation, with_input_source, ApiProvider, Disclosure, NotaryConfig, NotaryMode,
-    ProveConfig, Prover, TlsSingleShotProver, VecInputSource,
+    ProveConfig, TlsSingleShotProver, VecInputSource,
 };
 use axum::extract::Path as UrlPath;
 use axum::http::StatusCode;
@@ -146,29 +147,32 @@ async fn tls_server(seen: Arc<Mutex<Vec<Seen>>>) -> u16 {
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
-            // On a slow machine the agent gives up a handshake that would miss
-            // its slot, and connects again.
-            let Ok(mut tls) = acceptor.accept(tcp).await else {
-                continue;
-            };
-            let mut s = Seen {
-                handshake: Instant::now(),
-                hold: Vec::new(),
-                first_byte: None,
-                request: Vec::new(),
-            };
-            loop {
-                s.request = read_request(&mut tls, &mut s.first_byte).await;
-                let (reply, last) = reply_to(&s.request);
-                tls.write_all(reply.as_bytes()).await.ok();
-                if last {
-                    break;
+            let (acceptor, seen) = (acceptor.clone(), seen.clone());
+            tokio::spawn(async move {
+                // On a slow machine the agent gives up a handshake that would miss
+                // its slot, and connects again.
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut s = Seen {
+                    handshake: Instant::now(),
+                    hold: Vec::new(),
+                    first_byte: None,
+                    request: Vec::new(),
+                };
+                loop {
+                    s.request = read_request(&mut tls, &mut s.first_byte).await;
+                    let (reply, last) = reply_to(&s.request);
+                    tls.write_all(reply.as_bytes()).await.ok();
+                    if last {
+                        break;
+                    }
+                    s.hold = std::mem::take(&mut s.request);
+                    s.first_byte = None;
                 }
-                s.hold = std::mem::take(&mut s.request);
-                s.first_byte = None;
-            }
-            tls.shutdown().await.ok();
-            seen.lock().unwrap().push(s);
+                tls.shutdown().await.ok();
+                seen.lock().unwrap().push(s);
+            });
         }
     });
     port
@@ -272,6 +276,27 @@ struct Tx {
     fate: Fate,
 }
 
+impl Tx {
+    /// Argument `i` of its call of `commit`.
+    fn arg(&self, i: usize) -> &[u8] {
+        let call = selector("commit(address,uint32,bytes32,uint64)");
+        let at = self.raw.windows(4).position(|w| w == call).unwrap() + 4;
+        &self.raw[at + 32 * i..at + 32 * (i + 1)]
+    }
+
+    fn step(&self) -> u8 {
+        self.arg(1)[31]
+    }
+
+    fn is_mined(&self, head: u64) -> bool {
+        match self.fate {
+            Fate::Dropped => false,
+            Fate::Orphaned => self.block == head,
+            _ => self.block <= head,
+        }
+    }
+}
+
 /// L1 with a block at every slot, and the session log. Transactions go into
 /// the next block, in the order of `fates`, then `Mined`.
 struct Chain {
@@ -327,11 +352,7 @@ impl Chain {
     fn answer(&mut self, method: &str, params: &Value) -> Value {
         let hex = |n: u64| json!(format!("0x{n:x}"));
         let head = self.head();
-        let mined = |t: &&Tx, head: u64| match t.fate {
-            Fate::Dropped => false,
-            Fate::Orphaned => t.block == head,
-            _ => t.block <= head,
-        };
+        let mined = |t: &&Tx, head: u64| t.is_mined(head);
         match method {
             "eth_getBlockByNumber" => {
                 let tag = params[0].as_str().unwrap();
@@ -373,12 +394,21 @@ impl Chain {
         }
     }
 
+    /// The slot time at which `step` is committed, if it is now.
+    fn time_of(&self, step: u8) -> Option<u64> {
+        let head = self.head();
+        let is = |t: &&Tx| t.step() == step && t.fate != Fate::Reverted && t.is_mined(head);
+        let t = self.txs.iter().find(is)?;
+        Some(self.genesis + t.block * SLOT_SECS)
+    }
+
     fn receipt(&self, t: &Tx) -> Value {
-        let call = selector("commit(address,uint32,bytes32,uint64)");
-        let at = t.raw.windows(4).position(|w| w == call).unwrap() + 4;
-        let arg = |i: usize| &t.raw[at + 32 * i..at + 32 * (i + 1)];
+        let arg = |i: usize| t.arg(i);
         let slot_time = u64::from_be_bytes(arg(3)[24..].try_into().unwrap());
         assert_eq!(slot_time, self.genesis + t.block * SLOT_SECS, "sent late");
+        // As on chain, steps are committed in order.
+        let earlier = |step| self.time_of(step).is_some_and(|time| time < slot_time);
+        let in_order = t.step().checked_sub(1).is_none_or(earlier);
         let word = |v: u64| format!("{v:064x}");
         let at = match self.random {
             // One round per second from `genesis` on.
@@ -389,7 +419,7 @@ impl Chain {
         let event = "Committed(bytes32,address,uint256,uint32,bytes32,uint8,uint64)";
         let data = [arg(1), arg(2)].concat();
         json!({
-            "status": if t.fate == Fate::Reverted { "0x0" } else { "0x1" },
+            "status": if t.fate == Fate::Reverted || !in_order { "0x0" } else { "0x1" },
             "gasUsed": "0x15f90",
             "logs": [{
                 "address": hex0x(&SESSION_LOG),
@@ -410,12 +440,20 @@ async fn serve_chain(chain: Arc<Mutex<Chain>>) -> String {
         if method == "eth_call" {
             let revert = |why| json!({"id": 1, "error": {"code": 3, "message": why}});
             let data = q["params"][0]["data"].as_str().unwrap();
+            let step = || u8::from_str_radix(&data[data.len() - 2..], 16).unwrap();
+            if data.starts_with(&hex0x(&selector("commitments(address,uint256,uint32)"))) {
+                let time = chain.time_of(step()).unwrap_or_default();
+                let words = [u64::from(time != 0), time, 0, 0];
+                let words = words.map(|w| format!("{w:064x}")).concat();
+                return Json(json!({"id": 1, "result": format!("0x{words}")}));
+            }
             if !data.starts_with(&hex0x(&selector("randomness(address,uint256,uint32)"))) {
                 // Asked for after a reverted transaction.
                 return Json(revert("AlreadyCommitted"));
             }
             // As on chain: a block's root is there from the next block on.
-            let n = chain.txs.last().unwrap().block;
+            let of_step = |t: &&Tx| t.step() == step();
+            let n = chain.txs.iter().rfind(of_step).unwrap().block;
             return Json(match chain.head() > n + 1 {
                 true => json!({"id": 1, "result": hex0x(&chain.next_value(n))}),
                 false => revert("RandomUnavailable"),
@@ -446,7 +484,8 @@ async fn serve_drand(genesis: u64) -> (String, ChainInfo) {
 
 /// Two harnesses at a time: with more, a machine with few cores takes longer
 /// for the MPC than a slot has, and every step misses its slot.
-static TURNS: Semaphore = Semaphore::const_new(2);
+static TURNS: Semaphore = Semaphore::const_new(ALL_TURNS);
+const ALL_TURNS: usize = 2;
 
 struct Harness {
     dir: PathBuf,
@@ -466,7 +505,20 @@ impl Harness {
     }
 
     async fn with(name: &str, random: Random) -> Self {
-        let turn = TURNS.acquire().await.unwrap();
+        Self::on_turn(name, random, TURNS.acquire().await.unwrap()).await
+    }
+
+    /// With no other harness beside it, for two steps at once.
+    async fn alone(name: &str, random: Random) -> Self {
+        let turns = TURNS.acquire_many(ALL_TURNS as u32).await.unwrap();
+        Self::on_turn(name, random, turns).await
+    }
+
+    async fn on_turn(name: &str, random: Random, turn: SemaphorePermit<'static>) -> Self {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("ai_passport=info")
+            .with_test_writer()
+            .try_init();
         // Before the children start: they need the CA.
         tls_dir();
         let dir =
@@ -518,6 +570,7 @@ impl Harness {
                 events.start(&dir.join("run.jsonl"), "", json!({"format": "guard-run/2"}));
                 events
             },
+            last_commitment: LastCommitment::default(),
         });
         let seen = Arc::new(Mutex::new(Vec::new()));
         Harness {
@@ -569,7 +622,49 @@ impl Harness {
     }
 
     async fn model_call(&self, step: u32, model: &str) -> anyhow::Result<PathBuf> {
-        let config = ProveConfig::builder()
+        self.model_call_on(step, model, None).await
+    }
+
+    async fn model_call_on(
+        &self,
+        step: u32,
+        model: &str,
+        early: Option<CommittedConnection>,
+    ) -> anyhow::Result<PathBuf> {
+        let source = VecInputSource::new(vec!["What now?".to_string()]);
+        let prover = TlsSingleShotProver::new(self.notary(step));
+        let config = self.call(model)?;
+        let run = prover.run_from(&config, early);
+        Ok(with_input_source(source, run).await?[0].clone())
+    }
+
+    /// A page as step 0, and a model call whose connection opens as soon as the page's is committed.
+    /// Returns why there was no early connection.
+    async fn page_and_early_call(&self) -> Option<String> {
+        let early = async {
+            let last = &self.committer.last_commitment;
+            last.wait_for(QUESTION.to_string().parse().unwrap(), 0)
+                .await;
+            let prover = TlsSingleShotProver::new(self.notary(1));
+            prover
+                .connect_early(&self.call("local-model").unwrap())
+                .await
+        };
+        let (page, early) = tokio::join!(self.fetch(0), early);
+        self.check(0, &page.unwrap().presentation);
+        let (early, failed) = match early {
+            Ok(early) => (Some(early), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
+        let reply = self.model_call_on(1, "local-model", early).await.unwrap();
+        self.check(1, &reply);
+        let (page, call) = (self.evidence(0), self.evidence(1));
+        assert!(call.slot_time > page.slot_time);
+        failed
+    }
+
+    fn call(&self, model: &str) -> anyhow::Result<ProveConfig> {
+        Ok(ProveConfig::builder()
             .provider(
                 ApiProvider::builder()
                     .kind("anthropic")?
@@ -585,11 +680,7 @@ impl Harness {
             .disclosure(Disclosure::AllButAuthHeader)
             .max_request_bytes(512u32)
             .max_response_bytes(512u32)
-            .build()?;
-        let source = VecInputSource::new(vec!["What now?".to_string()]);
-        let prover = TlsSingleShotProver::new(self.notary(step));
-        let files = with_input_source(source, prover.run(&config)).await?;
-        Ok(files[0].clone())
+            .build()?)
     }
 
     fn evidence(&self, step: u32) -> Evidence {
@@ -669,10 +760,6 @@ impl Harness {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fetch_and_model_call_are_committed_first() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("ai_passport=info")
-        .with_test_writer()
-        .try_init();
     let h = Harness::new("both").await;
 
     let fetch = h.fetch(0).await.unwrap();
@@ -834,6 +921,40 @@ async fn orphaned_commitment_costs_only_the_connection() {
     let seen = h.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
     assert!(!seen[0].hold.is_empty() && seen[0].request.is_empty());
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_connection_opens_while_the_page_waits() {
+    let h = Harness::alone("early", Random::Beacon).await;
+    assert_eq!(h.page_and_early_call().await, None);
+    let (page, call) = (h.evidence(0), h.evidence(1));
+    assert_eq!((page.misses, call.misses), (0, 0));
+    // At the latest: it may have waited for its slot after the set-up.
+    let set_up_from = call.slot_time - LEAD_SECS - call.timings.mpc_setup / 1000;
+    assert!(set_up_from < sent_at(&h, 0), "not early");
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+/// The block of the page's commitment is replaced, so the contract refuses the early one. Both
+/// steps start again, one after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_connection_ends_if_the_page_starts_again() {
+    let h = Harness::alone("early-orphaned", Random::Blockhash).await;
+    h.chain.lock().unwrap().fates = vec![Fate::Orphaned];
+    let failed = h.page_and_early_call().await;
+    assert_eq!(failed.as_deref(), Some("it missed its slot"));
+    assert_eq!((h.evidence(0).misses, h.evidence(1).misses), (1, 1));
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+/// The block of the early commitment is replaced while the page is still open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_connection_whose_block_is_replaced_is_dropped() {
+    let h = Harness::alone("early-replaced", Random::Blockhash).await;
+    h.chain.lock().unwrap().fates = vec![Fate::Mined, Fate::Orphaned];
+    assert_eq!(h.page_and_early_call().await, None);
+    assert_eq!((h.evidence(0).misses, h.evidence(1).misses), (0, 1));
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
 
