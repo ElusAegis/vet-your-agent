@@ -69,8 +69,8 @@ out_dir = "guard-out"
 
 Always set `zk_proving_secs`: the agent refuses to run without it. It starts only if the round has 420 s and twice that time left,
 so that a failed proof can be made again. The example AIDs give a round 2,400 s, which allows 990 at most. If your machine needs
-longer, the AID needs a longer `run.deadlineSecs`. The two real proofs so far took 12 and 13
-minutes on an Apple M1 Pro.
+longer, the AID needs a longer `run.deadlineSecs`. The two real proofs so far took about 12 and
+13.5 minutes on an Apple M1 Pro.
 
 If the AID lists several models, the account was made for one of them: name it with `model` under `[model]`. The agent runs
 `pagesAtOnce` 1 only.
