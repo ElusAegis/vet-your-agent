@@ -115,6 +115,12 @@ impl FetchPolicy {
             .unwrap_or(first)
     }
 
+    /// The longest request after one of `bytes`, if the call between them reads no page: the next
+    /// connection opens only then.
+    pub fn after_request(bytes: usize) -> usize {
+        bytes + native::MAX_ECHO + CALL_FRAMING + SHORT_RESULT
+    }
+
     /// Whether the first message allows the address `url`.
     fn links_to(&self, first_message: &str, url: &str) -> bool {
         let step = self.links_from.as_ref();

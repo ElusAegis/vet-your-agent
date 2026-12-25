@@ -2,7 +2,7 @@
 
 use crate::response::{extract_word_count, fixed_reply, generate_response};
 use crate::types::{ChatChoice, ChatMessage, ChatRequest, ChatResponse, Model, ModelList, Usage};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -26,6 +26,11 @@ pub async fn list_models(State(state): State<AppState>) -> Json<ModelList> {
         object: "list",
         data: state.models.to_vec(),
     })
+}
+
+/// GET /v1/models/{model} - Any model: this server answers for all of them.
+pub async fn get_model(Path(model): Path<String>) -> Json<Value> {
+    Json(json!({"type": "model", "id": model}))
 }
 
 /// The start of a user message, for the log.
