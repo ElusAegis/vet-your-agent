@@ -23,8 +23,8 @@ const KEYS: &[&str] = &[
     "thinking",
 ];
 
-/// The change since BASE, in basis points, from which the trader buys.
-const BUY_FROM_BPS: i64 = 300;
+/// The trader's sizes: from this change since BASE, in basis points, it buys for so many USDC.
+const SIZES: [(i64, u64); 3] = [(1000, 5000), (600, 2500), (300, 1000)];
 /// The smallest swap, in whole USDC.
 const SMALLEST_USDC: u64 = 10;
 
@@ -152,17 +152,22 @@ fn trade(system: &str, notebook: bool, talk: &Talk) -> Result<Call, String> {
         true => talk.notebook().ok_or("native request: no notebook")?.into(),
         false => talk.text("memory")?,
     };
-    // The rule leaves the amount to the model; the stand-in takes 1,000 USDC, or what the wallet allows.
     let limits = ["wallet.usdc", "wallet.most_per_swap", "wallet.left_today"];
     let whole = |name: &str| talk.value(name)?.split('.').next()?.parse::<u64>().ok();
     let most = limits
         .iter()
         .map(|name| whole(name).ok_or_else(|| format!("native request: no amount {name}")))
         .collect::<Result<Vec<_>, _>>()?;
-    let amount = most.into_iter().fold(1000, u64::min);
-    // `asked`: the calls that the decision comes after.
-    let end = |asked: usize, why: &str, action: &str, note: &str| {
-        let amount = if action == "buy" { amount } else { 0 };
+    // The size for a change since BASE, and that or what the wallet allows; `None` if that is no buy.
+    let to_buy = |bps: i64| {
+        let (_, size) = SIZES.iter().find(|(from, _)| bps >= *from)?;
+        let amount = most.iter().copied().fold(*size, u64::min);
+        (amount >= SMALLEST_USDC).then_some((bps, *size, amount))
+    };
+    // `asked`: the calls that the decision comes after. `amount`: `None` to hold.
+    let end = |asked: usize, why: &str, amount: Option<u64>, note: &str| {
+        let action = if amount.is_some() { "buy" } else { "hold" };
+        let amount = amount.unwrap_or(0);
         let mut input = json!({"action": action, "amount": amount});
         if !notebook {
             input["note"] = note.into();
@@ -178,12 +183,12 @@ fn trade(system: &str, notebook: bool, talk: &Talk) -> Result<Call, String> {
     let price = match &talk.results[..] {
         [] => return Ok(read_page(price_page.0, price_page.1)),
         [_] => return Ok(read_page(market_page.0, market_page.1)),
-        [None, ..] => return end(2, "No price", "hold", &old),
+        [None, ..] => return end(2, "No price", None, &old),
         [Some(price), ..] => price,
     };
     let now = format!("BASE={price}");
     let Some(base) = old.strip_prefix("BASE=") else {
-        return end(2, "There is no BASE yet", "hold", &now);
+        return end(2, "There is no BASE yet", None, &now);
     };
     match talk.results.get(2) {
         None => Ok((
@@ -191,11 +196,16 @@ fn trade(system: &str, notebook: bool, talk: &Talk) -> Result<Call, String> {
             "pct_change",
             json!({"before": base, "after": price}),
         )),
-        Some(change) => match change.as_deref().and_then(|c| c.parse::<i64>().ok()) {
-            Some(bps) if bps >= BUY_FROM_BPS && amount >= SMALLEST_USDC => {
-                end(3, "Up by 3 % or more", "buy", &now)
+        Some(change) => match change
+            .as_deref()
+            .and_then(|c| c.parse().ok())
+            .and_then(to_buy)
+        {
+            Some((bps, size, amount)) => {
+                let why = format!("The result is {bps}, the size {size}, the amount {amount}");
+                end(3, &why, Some(amount), &now)
             }
-            _ => end(3, "No buy", "hold", &old),
+            None => end(3, "No buy", None, &old),
         },
     }
 }
@@ -281,6 +291,37 @@ mod tests {
         assert_eq!(after(Err(())), decided("hold", "BASE=2400"));
         let failed = run("BASE=2400", &[Err(()), read[1]]);
         assert_eq!(failed, decided("hold", "BASE=2400"));
+    }
+
+    #[test]
+    fn the_size_grows_with_the_change() {
+        let system =
+            "- ETH price: https://p/eth (pointer /usd)\n- prediction market: https://m/x (pointer /0)\n";
+        let amount = |bps: &str, left_today: &str| {
+            let readings = format!(
+                "memory: \"BASE=2400\"\nwallet.usdc: 9000.0\nwallet.most_per_swap: 5000.0\nwallet.left_today: {left_today}"
+            );
+            ask(
+                "decide",
+                system,
+                &readings,
+                &[Ok("2500"), Ok("[1]"), Ok(bps)],
+            )[1]["amount"]
+                .clone()
+        };
+        for (bps, size) in [
+            ("299", 0),
+            ("300", 1000),
+            ("599", 1000),
+            ("600", 2500),
+            ("999", 2500),
+            ("1000", 5000),
+        ] {
+            assert_eq!(amount(bps, "9000.0"), size, "{bps}");
+        }
+        assert_eq!(amount("600", "1800.75"), 1800);
+        assert_eq!(amount("1000", "10.0"), 10);
+        assert_eq!(amount("1000", "9.99"), 0);
     }
 
     #[test]
