@@ -209,7 +209,8 @@ impl Slot<'_> {
                 Allowed::Local(tool, args)
             }
         };
-        // The next model call, and the fetch if it goes out.
+        // The next model call, and the fetch if it goes out. A notebook edit needs the room of a step
+        // too, although it adds none: the proof counts so.
         let sessions = if matches!(allowed, Allowed::Fetch { .. }) {
             2
         } else {
@@ -462,6 +463,27 @@ mod tests {
         let void = progress(0, 1, 8).check_room(1, 8).unwrap_err();
         assert!(void.why.contains("no room left"), "{void:?}");
         assert_eq!(void.reason, NO_ROOM);
+    }
+
+    /// An edit adds no step, but `check_call` asks for the room of one. The proof counts alike
+    /// (`notebook_edit_without_a_step_left_is_void` in GUARD's `zk/session/tests/native.rs`).
+    #[test]
+    fn an_edit_needs_the_room_of_a_step() {
+        let tools = ToolTable {
+            notebook: Some(NotebookTools {
+                append: "add".into(),
+                replace: "change".into(),
+                bytes: 64,
+            }),
+            ..ToolTable::default()
+        };
+        // 3 reads; 7 refused pages and 8 model calls are 15 steps, 6 and 7 are 13.
+        for (steps, calls, room) in [(13, 7, true), (15, 8, false)] {
+            let mut p = progress(3, steps, calls);
+            p.notebook = Some(String::new());
+            assert!(p.edit(&tools, "add", &["x".into()]).unwrap().ok);
+            assert_eq!(p.check_room(1, 16).is_ok(), room, "{steps}");
+        }
     }
 
     /// The edits of a run add up. The run counts no step for them.
