@@ -1,7 +1,7 @@
-use super::{Anthropic, ChatMessage, Provider};
-use serde_json::{json, Value};
+use super::{Anthropic, ChatMessage, Provider, Unknown};
+use serde_json::Value;
 
-/// Fallback provider using OpenAI-compatible API format (the default)
+/// Red Pill (Phala) - OpenAI-compatible, but Claude models need a `max_tokens`
 #[derive(Debug, Clone, Default)]
 pub struct Redpill;
 
@@ -12,27 +12,16 @@ impl Provider for Redpill {
         messages: &[ChatMessage],
         max_tokens: Option<u32>,
     ) -> Value {
-        let mut body = json!({
-            "model": model_id,
-            "messages": messages
-        });
-
-        // Check if we need to enforce max_tokens (required for Claude models)
-        if model_id.to_lowercase().contains("claude") || max_tokens.is_some() {
-            let tokens = max_tokens.unwrap_or(Anthropic::MAX_TOKENS);
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert("max_tokens".to_string(), json!(tokens));
-            }
-        }
-
-        body
+        // Claude models need a max_tokens.
+        let claude = model_id.to_lowercase().contains("claude");
+        let max_tokens = max_tokens.or(claude.then_some(Anthropic::MAX_TOKENS));
+        Unknown.build_chat_body(model_id, messages, max_tokens)
     }
 
     fn models_headers_with_key(&self, _api_key: &str) -> Vec<(&'static str, String)> {
         vec![]
     }
 
-    /// Response headers to censor for privacy (default: common tracking headers)
     fn response_censor_headers(&self) -> &'static [&'static str] {
         &["date", "cf-ray", "x-request-id", "set-cookie"]
     }

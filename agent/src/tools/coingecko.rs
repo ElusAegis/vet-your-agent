@@ -6,8 +6,7 @@ use ai_passport::{ProxyConfig, ProxyProver};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
-use hyper::StatusCode;
-use reqwest::{Client, Url};
+use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -16,25 +15,14 @@ const COINGECKO_API_DOMAIN: &str = "api.coingecko.com";
 const COINGECKO_API_PORT: u16 = 443;
 
 /// CoinGecko price feed tool.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CoinGeckoTool {
     client: Client,
-    base_url: Url,
-}
-
-impl Default for CoinGeckoTool {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl CoinGeckoTool {
     pub fn new() -> Self {
-        Self {
-            client: Client::new(),
-            base_url: Url::parse("https://api.coingecko.com/api/v3/simple/price")
-                .expect("valid URL"),
-        }
+        Self::default()
     }
 
     /// Map a ticker symbol to CoinGecko's asset ID.
@@ -61,70 +49,46 @@ impl CoinGeckoTool {
 
     /// Fetch prices directly (with fallback to hardcoded prices on rate limit).
     async fn fetch_direct(&self, symbols: &[String]) -> Result<HashMap<String, f64>> {
-        if symbols.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        // Map symbols to CoinGecko IDs
-        let mut id_to_symbol: HashMap<&str, String> = HashMap::new();
-        let mut ids: Vec<&str> = Vec::new();
-
-        for sym in symbols {
-            if let Some(id) = Self::symbol_to_id(sym) {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-                id_to_symbol.insert(id, sym.clone());
-            }
-        }
-
+        let ids = Self::symbols_to_ids(symbols);
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
 
-        // Build URL
-        let mut url = self.base_url.clone();
-        url.query_pairs_mut()
-            .append_pair("ids", &ids.join(","))
-            .append_pair("vs_currencies", "usd");
-
-        // Fetch
+        let path = Self::build_query_path(&ids);
         let resp = self
             .client
-            .get(url)
+            .get(format!("https://{COINGECKO_API_DOMAIN}{path}"))
             .header("accept", "application/json")
             .send()
             .await
             .context("CoinGecko request failed")?;
 
         // Handle rate limiting by falling back to hardcoded prices
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
             tracing::warn!("CoinGecko rate limited, using fallback prices");
             return Ok(Self::fallback_prices(symbols));
         }
 
         let resp = resp.error_for_status().context("CoinGecko API error")?;
 
-        // Parse: {"bitcoin": {"usd": 12345.6}, ...}
-        let data: HashMap<String, HashMap<String, f64>> = resp
-            .json()
+        let body = resp
+            .text()
             .await
-            .context("Failed to parse CoinGecko response")?;
+            .context("Failed to read CoinGecko response")?;
+        Self::parse_prices(&body, symbols)
+    }
 
-        // Convert back to symbol -> price
-        let mut prices: HashMap<String, f64> = HashMap::new();
-        for (id, currencies) in data {
-            if let Some(price) = currencies.get("usd") {
-                // Find all symbols that map to this ID
-                for sym in symbols {
-                    if Self::symbol_to_id(sym) == Some(id.as_str()) {
-                        prices.insert(sym.clone(), *price);
-                    }
-                }
-            }
-        }
-
-        Ok(prices)
+    /// The price of each symbol, from `{"bitcoin": {"usd": 12345.6}, ...}`.
+    fn parse_prices(body: &str, symbols: &[String]) -> Result<HashMap<String, f64>> {
+        let data: HashMap<String, HashMap<String, f64>> =
+            serde_json::from_str(body).context("Failed to parse CoinGecko response")?;
+        Ok(symbols
+            .iter()
+            .filter_map(|sym| {
+                let price = data.get(Self::symbol_to_id(sym)?)?.get("usd")?;
+                Some((sym.clone(), *price))
+            })
+            .collect())
     }
 
     /// Build query path for CoinGecko API.
@@ -135,23 +99,15 @@ impl CoinGeckoTool {
         )
     }
 
-    /// Map symbols to CoinGecko IDs.
-    fn symbols_to_ids(
-        symbols: &[String],
-    ) -> (Vec<&'static str>, HashMap<&'static str, Vec<String>>) {
-        let mut ids: Vec<&'static str> = Vec::new();
-        let mut id_to_symbols: HashMap<&'static str, Vec<String>> = HashMap::new();
-
-        for sym in symbols {
-            if let Some(id) = Self::symbol_to_id(sym) {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-                id_to_symbols.entry(id).or_default().push(sym.clone());
+    /// The CoinGecko IDs of the symbols that have one, each once.
+    fn symbols_to_ids(symbols: &[String]) -> Vec<&'static str> {
+        let mut ids = Vec::new();
+        for id in symbols.iter().filter_map(|sym| Self::symbol_to_id(sym)) {
+            if !ids.contains(&id) {
+                ids.push(id);
             }
         }
-
-        (ids, id_to_symbols)
+        ids
     }
 
     /// Fetch prices via proxy-TEE (with attestation).
@@ -161,11 +117,7 @@ impl CoinGeckoTool {
         host: &str,
         port: u16,
     ) -> Result<HashMap<String, f64>> {
-        if symbols.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let (ids, id_to_symbols) = Self::symbols_to_ids(symbols);
+        let ids = Self::symbols_to_ids(symbols);
 
         if ids.is_empty() {
             return Ok(HashMap::new());
@@ -204,24 +156,7 @@ impl CoinGeckoTool {
             );
         }
 
-        // Parse: {"bitcoin": {"usd": 12345.6}, ...}
-        let data: HashMap<String, HashMap<String, f64>> =
-            serde_json::from_str(&response.body).context("Failed to parse CoinGecko response")?;
-
-        // Convert back to symbol -> price
-        let mut prices: HashMap<String, f64> = HashMap::new();
-        for (id, currencies) in data {
-            if let Some(price) = currencies.get("usd") {
-                // Find all symbols that map to this ID
-                if let Some(syms) = id_to_symbols.get(id.as_str()) {
-                    for sym in syms {
-                        prices.insert(sym.clone(), *price);
-                    }
-                }
-            }
-        }
-
-        Ok(prices)
+        Self::parse_prices(&response.body, symbols)
     }
 
     /// Fallback prices when API is rate limited (approximate Dec 2024 prices).
@@ -328,6 +263,20 @@ struct PriceFeedContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prices_of_all_symbols_of_an_id() {
+        let symbols = ["GOLD", "PAXG", "btc", "UNKNOWN"].map(String::from);
+        assert_eq!(
+            CoinGeckoTool::symbols_to_ids(&symbols),
+            ["pax-gold", "bitcoin"]
+        );
+        let body = r#"{"pax-gold": {"usd": 2600.5}, "bitcoin": {"usd": 1}}"#;
+        let prices = CoinGeckoTool::parse_prices(body, &symbols).unwrap();
+        let expected = [("GOLD", 2600.5), ("PAXG", 2600.5), ("btc", 1.0)];
+        assert_eq!(prices, expected.map(|(s, p)| (s.to_owned(), p)).into());
+        assert!(CoinGeckoTool::parse_prices("[]", &symbols).is_err());
+    }
 
     #[test]
     fn test_symbol_mapping() {

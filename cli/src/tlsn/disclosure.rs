@@ -5,8 +5,7 @@
 //! fields, ...) and the presentation reveals everything except the values of
 //! the provider's auth header and of a few tracking response headers.
 //!
-//! [`Disclosure::AllButAuthHeader`] is what the GUARD action envelope (v1.1,
-//! rule 3) requires: the session holds exactly one request and one response,
+//! [`Disclosure::AllButAuthHeader`] is what GUARD mode needs: the session holds exactly one request and one response,
 //! and every byte of both is disclosed except one contiguous range, the value
 //! of the single auth header (`x-api-key` or `authorization`). The prover
 //! commits to exactly the ranges it reveals: `sent = [0, a) ∪ [b, len)` with
@@ -15,7 +14,7 @@
 //! Both disclose the chunk framing of a chunked response.
 
 use crate::fetch::merge_ranges;
-use crate::http_response::response_bodies;
+use crate::http_response::{request_end, response_bodies};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -117,6 +116,59 @@ pub fn full_disclosure_ranges(
     })
 }
 
+type Ranges = Vec<Range<usize>>;
+
+/// What a committed session discloses of `sent` and of `received` bytes. As
+/// [`full_disclosure_ranges`], but any whole reply counts there, one that is
+/// no valid HTTP message or JSON included, so only the requests are read:
+/// the hold request, if any, and the real one. Each hides its auth header.
+pub fn request_disclosure_ranges(
+    transcript: &Transcript,
+    auth_headers: &[&str],
+) -> Result<(Ranges, Ranges)> {
+    let (sent, len_recv) = (transcript.sent(), transcript.received().len());
+    let (mut shown, mut from, mut at) = (Vec::new(), 0, 0);
+    while at < sent.len() {
+        let value = header_value(&sent[at..], auth_headers)?;
+        shown.push(from..at + value.start);
+        from = at + value.end;
+        at += request_end(&sent[at..])?;
+    }
+    ensure!(from > 0, "no request was sent");
+    shown.push(from..at);
+    Ok((shown, Vec::from_iter((len_recv > 0).then_some(0..len_recv))))
+}
+
+/// Where the value of the one header named in `names` is in `request`.
+fn header_value(request: &[u8], names: &[&str]) -> Result<Range<usize>> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    for line in request.split_inclusive(|b| *b == b'\n') {
+        let text = line.strip_suffix(b"\r\n").context("a bare line feed")?;
+        if text.is_empty() {
+            break;
+        }
+        if let Some(colon) = text.iter().position(|b| *b == b':') {
+            let (name, value) = (&text[..colon], &text[colon + 1..]);
+            if names
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n.as_bytes()))
+            {
+                let start = at + text.len() - value.trim_ascii_start().len();
+                found.push(start..start + value.trim_ascii().len());
+            }
+        }
+        at += line.len();
+    }
+    match found.as_slice() {
+        [r] if !r.is_empty() => Ok(r.clone()),
+        _ => bail!(
+            "the request needs exactly one {} header with a value",
+            names.join(" or ")
+        ),
+    }
+}
+
 /// Split `0..len` into disjoint ranges: the merged `disclosed` ranges and the
 /// gaps between them, in order. `disclosed` must lie inside `0..len`.
 pub fn partition(disclosed: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
@@ -138,6 +190,38 @@ pub fn partition(disclosed: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_header_value_is_found() {
+        let value = |r: &str| header_value(r.as_bytes(), &["x-api-key"]).map(|v| r[v].to_string());
+        let request =
+            "POST / HTTP/1.1\r\nhost: h\r\nX-Api-Key: sk 1\r\na: b\r\n\r\nx-api-key: body";
+        assert_eq!(value(request).unwrap(), "sk 1");
+        assert!(value("GET / HTTP/1.1\r\nhost: h\r\n\r\nx-api-key: body").is_err());
+        assert!(value("GET / HTTP/1.1\r\nx-api-key: \r\n\r\n").is_err());
+        assert!(value("GET / HTTP/1.1\r\nx-api-key: a\r\nx-api-key: b\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn hides_the_key_in_both_requests() {
+        let both = [REQ, REQ].concat();
+        let (sent, recv) =
+            request_disclosure_ranges(&transcript(&both, RESP), &["x-api-key"]).unwrap();
+        let key = REQ.find("secret").unwrap();
+        let shown = |r: &Range<usize>| both[r.clone()].to_string();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(shown(&sent[0]), REQ[..key]);
+        assert_eq!(shown(&sent[1]), [&REQ[key + 6..], &REQ[..key]].concat());
+        assert_eq!(shown(&sent[2]), REQ[key + 6..]);
+        assert_eq!(recv, std::slice::from_ref(&(0..RESP.len())));
+
+        let cut = &both[..both.len() - 1];
+        let bare = [REQ, "HEAD / HTTP/1.1\r\n\r\n"].concat();
+        for bad in ["", cut, &bare] {
+            let t = transcript(bad, RESP);
+            assert!(request_disclosure_ranges(&t, &["x-api-key"]).is_err());
+        }
+    }
 
     /// Checks that `parts` is disjoint, ordered, and covers `0..len`.
     fn assert_covers(parts: &[Range<usize>], len: usize) {

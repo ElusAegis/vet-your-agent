@@ -23,6 +23,9 @@ const FILLER_PHRASES: &[&str] = &[
     "Hardware advancements enable new computational possibilities and innovations. ",
 ];
 
+/// The longest text generated, whatever a prompt asks for.
+const MAX_WORDS: usize = 100_000;
+
 /// Regex to extract word count from prompts like "at least 100 words" or "100 words".
 static WORD_COUNT_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:at\s+least\s+)?(\d+)\s+words").expect("Invalid regex"));
@@ -43,17 +46,11 @@ pub fn extract_word_count(prompt: &str) -> Option<usize> {
 /// Generate a response of approximately the target word count.
 ///
 /// If `max_tokens` is set and would result in fewer words, that limit takes precedence.
+/// At most [`MAX_WORDS`] words.
 pub fn generate_response(target_words: usize, max_tokens: Option<u32>) -> String {
-    // Calculate effective word limit based on max_tokens if set
     // Rough estimate: 1 token ≈ 0.75 words for English
-    let max_words_from_tokens = max_tokens.map(|t| (t as f64 * 0.75) as usize);
-
-    let effective_words = match max_words_from_tokens {
-        Some(max_words) if max_words < target_words => max_words,
-        _ => target_words,
-    };
-
-    generate_text_with_words(effective_words)
+    let max_words = max_tokens.map_or(MAX_WORDS, |t| (f64::from(t) * 0.75) as usize);
+    generate_text_with_words(target_words.min(max_words).min(MAX_WORDS))
 }
 
 /// Generate text with approximately the specified number of words.
@@ -139,6 +136,14 @@ mod tests {
         let text = generate_response(1000, Some(50)); // 50 tokens ≈ 37 words
         let word_count = text.split_whitespace().count();
         assert!(word_count < 100, "Should be limited by max_tokens");
+    }
+
+    #[test]
+    fn a_prompt_cannot_ask_for_unbounded_text() {
+        for (words, max_tokens) in [(MAX_WORDS + 1, None), (MAX_WORDS * 2, Some(u32::MAX))] {
+            let text = generate_response(words, max_tokens);
+            assert_eq!(text.split_whitespace().count(), MAX_WORDS);
+        }
     }
 
     #[test]

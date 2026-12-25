@@ -15,11 +15,14 @@ use crate::providers::budget::ExpectedChannelOverhead;
 use crate::providers::message::ChatMessage;
 use crate::providers::message::ChatMessageRole::{Assistant, User};
 use crate::providers::Provider;
+use crate::tlsn::commit::VALUE_LEN;
 use anyhow::Result;
 use tracing::debug;
 
 /// Buffer factor for safety margin (20% extra).
 const BUFFER_FACTOR: f64 = 1.2;
+/// The most bytes a reply token is allowed to take when the receive room is sized for the reply alone.
+pub const MAX_BYTES_PER_TOKEN: usize = 16;
 
 /// Estimate the required notary configuration for a specific round in per-message mode.
 ///
@@ -176,7 +179,8 @@ pub fn estimate_single_shot_capacity(
 
     // Get overhead estimates for the provider based on expected sizes
     let expected_overhead = prove_config.provider.expected_overhead();
-    let request_overhead = expected_overhead.request_overhead();
+    let request_overhead =
+        expected_overhead.request_overhead() + base_config.commit.as_ref().map_or(0, |_| VALUE_LEN);
     let response_overhead = expected_overhead.response_overhead();
 
     let user_msg_with_overhead = max_request + ChatMessage::overhead(User);
@@ -193,7 +197,12 @@ pub fn estimate_single_shot_capacity(
         + (user_msgs_total * user_msg_with_overhead)
         + (assistant_msgs_total * assistant_msg_with_overhead);
 
-    let send_capacity = ((send_capacity as f64) * BUFFER_FACTOR) as usize;
+    // One request built in advance: its exact size, nothing more.
+    let exact = prove_config.send_bytes.filter(|_| n == 1);
+    let send_capacity = match exact {
+        Some(bytes) => bytes,
+        None => ((send_capacity as f64) * BUFFER_FACTOR) as usize,
+    };
     if send_capacity > base_config.max_total_sent {
         return Err(anyhow::anyhow!(
             "Notary capacity insufficient for {} exchanges. \
@@ -208,7 +217,22 @@ pub fn estimate_single_shot_capacity(
     // Calculate total receive capacity: N independent responses
     let recv_capacity = n * (response_overhead + max_response);
     let recv_capacity = ((recv_capacity as f64) * BUFFER_FACTOR) as usize;
-    let recv_capacity = recv_capacity.max(send_capacity); // Ensure recv >= send for safety
+    // Ensure recv >= send for safety, unless the one request's size is exact: the response is
+    // then bounded on its own, and room for more only adds MPC work.
+    // A reply that does not fit breaks the session (no proof at all), so the exact case keeps a
+    // floor of MAX_BYTES_PER_TOKEN for each of the pinned max_tokens: runs of spaces or punctuation
+    // take more than the usual BYTES_PER_TOKEN.
+    let recv_capacity = match exact {
+        Some(_) => {
+            // At most what the notary takes, less the hold request's reply room.
+            let floor = prove_config.max_tokens.unwrap_or(0) as usize * MAX_BYTES_PER_TOKEN;
+            let cap = base_config
+                .max_total_recv
+                .saturating_sub(crate::tlsn::commit::hold::MAX_REPLY);
+            recv_capacity.max((response_overhead + floor).min(cap))
+        }
+        None => recv_capacity.max(send_capacity),
+    };
     if recv_capacity > base_config.max_total_recv {
         return Err(anyhow::anyhow!(
             "Notary capacity insufficient for {} exchanges. \
@@ -415,5 +439,40 @@ mod tests {
         // And still respect base config limits
         assert!(config.max_total_sent <= base.max_total_sent);
         assert!(config.max_total_recv <= base.max_total_recv);
+    }
+
+    #[test]
+    fn exact_send_bytes_are_the_send_capacity() {
+        let base = make_base_config();
+        let mut prove = make_prove_config_with_sizes();
+        prove.expected_exchanges = Some(1);
+        let estimated = estimate_single_shot_capacity(&base, &prove).unwrap();
+        prove.send_bytes = Some(9000);
+        let exact = estimate_single_shot_capacity(&base, &prove).unwrap();
+        assert_eq!(exact.max_total_sent, 9000);
+        // The receive room is for the response alone, not raised to the send capacity.
+        assert!(exact.max_total_recv < 9000);
+        assert!(exact.max_total_recv <= estimated.max_total_recv);
+        // A pinned max_tokens keeps a floor of MAX_BYTES_PER_TOKEN a token.
+        prove.max_tokens = Some(512);
+        let floored = estimate_single_shot_capacity(&base, &prove).unwrap();
+        assert!(floored.max_total_recv >= 512 * MAX_BYTES_PER_TOKEN);
+        // A floor past the notary's room stops at that room.
+        prove.max_tokens = Some(4096);
+        let capped = estimate_single_shot_capacity(&base, &prove).unwrap();
+        assert!(capped.max_total_recv <= base.max_total_recv);
+        prove.max_tokens = None;
+        // Over the notary's limit: refused before connecting.
+        prove.send_bytes = Some(16385);
+        assert!(estimate_single_shot_capacity(&base, &prove).is_err());
+        // More than one exchange: the estimate as before.
+        prove.expected_exchanges = Some(2);
+        prove.send_bytes = Some(9000);
+        assert_ne!(
+            estimate_single_shot_capacity(&base, &prove)
+                .unwrap()
+                .max_total_sent,
+            9000
+        );
     }
 }

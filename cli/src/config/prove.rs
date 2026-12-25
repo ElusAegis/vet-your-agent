@@ -54,9 +54,25 @@ pub struct ProveConfig {
     /// the conversation so far). Single-shot prover only.
     #[builder(default)]
     pub history: Vec<crate::providers::message::ChatMessage>,
+    /// Native tool calls (Anthropic Messages): the members sent beside the
+    /// system prompt, and messages as content blocks. None sends plain text.
+    #[builder(setter(into, strip_option), default)]
+    pub native: Option<NativeRequest>,
+    /// The bytes the one request of the session takes, as sent (head and body), when the caller
+    /// built it in advance ([`crate::providers::interaction::request_len`]). With one exchange the
+    /// send capacity is then exactly this, with no estimate and no buffer, and the receive capacity
+    /// is sized for the response alone.
+    #[builder(setter(into, strip_option), default)]
+    pub send_bytes: Option<usize>,
 }
 
-impl ProveConfigBuilder {}
+/// The members of a native tool-call request, as sent (GUARD `docs/TOOL-CALLS.md`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct NativeRequest {
+    pub tools: serde_json::Value,
+    pub tool_choice: serde_json::Value,
+    pub thinking: serde_json::Value,
+}
 
 /// Default directory for proofs and attestations.
 pub const DEFAULT_PROOFS_DIR: &str = "proofs";
@@ -83,9 +99,9 @@ impl ProveConfig {
 
         let api_provider = ApiProvider::builder()
             .kind(&args.model_provider)?
-            .domain(api_domain.clone())
+            .domain(api_domain)
             .port(api_port)
-            .api_key(api_key.clone())
+            .api_key(api_key)
             .build()
             .context("Failed to build ApiProvider")?;
 
@@ -110,12 +126,12 @@ impl ProveConfig {
             .build()
             .context("Failed to build ProveConfig")?;
 
-        Self::print_config_summary(&config)?;
+        Self::print_config_summary(&config);
 
         Ok(config)
     }
 
-    fn print_config_summary(config: &ProveConfig) -> anyhow::Result<()> {
+    fn print_config_summary(config: &ProveConfig) {
         let check = || style("✔").green().bold();
 
         let kv = |k: &str, v: &str| {
@@ -148,7 +164,5 @@ impl ProveConfig {
             style("Configuration complete").bold(),
             style("✔").blue()
         );
-
-        Ok(())
     }
 }

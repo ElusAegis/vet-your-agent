@@ -4,7 +4,7 @@ pub mod source;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 
 /// A position in the portfolio.
@@ -26,28 +26,12 @@ impl Position {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortfolioState {
     positions: Vec<Position>,
-    /// Exact on-chain balances in raw token units, by symbol.
-    #[serde(skip)]
-    raw_balances: HashMap<String, u128>,
 }
 
 impl PortfolioState {
     /// Create a portfolio from a list of positions.
     pub fn from_positions(positions: Vec<Position>) -> Self {
-        Self {
-            positions,
-            ..Self::default()
-        }
-    }
-
-    /// Record the exact balance of `symbol`, which `amount` only approximates.
-    pub fn set_raw_balance(&mut self, symbol: &str, raw: u128) {
-        self.raw_balances.insert(symbol.to_string(), raw);
-    }
-
-    /// The exact balance of `symbol`; `None` for a simulated position.
-    pub fn raw_balance(&self, symbol: &str) -> Option<u128> {
-        self.raw_balances.get(symbol).copied()
+        Self { positions }
     }
 
     /// Add a position to the portfolio.
@@ -75,13 +59,6 @@ impl PortfolioState {
                 amount: 0.0,
                 price_usd,
             }),
-        }
-    }
-
-    /// Update the price of `symbol` if held.
-    pub fn set_price(&mut self, symbol: &str, price_usd: f64) {
-        if let Some(p) = self.get_mut(symbol) {
-            p.price_usd = price_usd;
         }
     }
 
@@ -130,8 +107,11 @@ impl PortfolioState {
         let from_price = from_pos.price_usd;
         let from_amount_to_sell = amount_usd / from_price;
 
-        // Get the 'to' position (or create it)
-        let to_price = self.get(to).map(|p| p.price_usd).unwrap_or(1.0);
+        let to_price = self
+            .get(to)
+            .map(|p| p.price_usd)
+            .filter(|price| *price > 0.0)
+            .with_context(|| format!("Asset '{to}' has no known price"))?;
 
         // Reduce 'from' position
         if let Some(pos) = self.get_mut(from) {
@@ -146,13 +126,6 @@ impl PortfolioState {
         let to_amount_to_buy = amount_usd / to_price;
         if let Some(pos) = self.get_mut(to) {
             pos.amount += to_amount_to_buy;
-        } else {
-            // Create new position
-            self.positions.push(Position {
-                symbol: to.to_string(),
-                amount: to_amount_to_buy,
-                price_usd: to_price,
-            });
         }
 
         // Remove positions with zero amount
@@ -291,17 +264,42 @@ mod tests {
     }
 
     #[test]
-    fn test_swap_creates_new_position() {
+    fn an_asset_without_a_price_is_not_bought() {
+        let position = |symbol: &str, amount, price_usd| Position {
+            symbol: symbol.to_string(),
+            amount,
+            price_usd,
+        };
+        let mut portfolio = PortfolioState::from_positions(vec![
+            position("USDT", 100.0, 1.0),
+            position("X", 0.0, 0.0),
+        ]);
+        assert!(portfolio.execute_swap("USDT", "X", 50.0).is_err());
+        assert_eq!(portfolio.get("USDT").unwrap().amount, 100.0);
+        assert_eq!(portfolio.get("X").unwrap().amount, 0.0);
+
+        // Nor is one that was sold out, and with it its price.
+        let mut portfolio = PortfolioState::from_positions(vec![
+            position("BTC", 1.0, 1000.0),
+            position("USDT", 1.0, 1.0),
+        ]);
+        portfolio.execute_swap("BTC", "USDT", 1000.0).unwrap();
+        assert!(portfolio.execute_swap("USDT", "BTC", 1000.0).is_err());
+        assert_eq!(portfolio.get("USDT").unwrap().amount, 1001.0);
+        assert!(portfolio.get("BTC").is_none());
+    }
+
+    #[test]
+    fn test_swap_into_empty_position() {
         let mut portfolio = PortfolioState::from_positions(vec![Position {
             symbol: "USDT".to_string(),
             amount: 10000.0,
             price_usd: 1.0,
         }]);
-
-        assert!(portfolio.get("BTC").is_none());
+        portfolio.ensure_asset("BTC", 50000.0);
 
         portfolio.execute_swap("USDT", "BTC", 1000.0).unwrap();
 
-        assert!(portfolio.get("BTC").is_some());
+        assert_eq!(portfolio.get("BTC").unwrap().amount, 0.02);
     }
 }

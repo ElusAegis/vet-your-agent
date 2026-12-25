@@ -1,10 +1,8 @@
 //! Server configuration.
 
-use crate::guard::GuardPolicy;
 use anyhow::Context;
 use std::env;
-use std::net::SocketAddr;
-use std::ops::Add;
+use std::net::{Ipv4Addr, SocketAddr};
 
 /// Server configuration loaded from environment variables.
 #[derive(Clone)]
@@ -13,7 +11,6 @@ pub struct Config {
     pub api_key: Option<String>,
     pub cert_path: String,
     pub key_path: String,
-    pub guard_policy: GuardPolicy,
     /// Answer the completion routes with chunked bodies.
     pub chunked: bool,
     /// Start each `/v1/messages` reply with an empty `thinking` block.
@@ -35,29 +32,22 @@ impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         dotenvy::dotenv().ok();
 
-        let bind_addr: SocketAddr = "0.0.0.0:"
-            .to_string()
-            .add(
-                env::var("MODEL_API_PORT")
-                    .unwrap_or_else(|_| "3000".into())
-                    .as_str(),
-            )
-            .parse()?;
+        let port: u16 = env::var("MODEL_API_PORT")
+            .unwrap_or_else(|_| "3000".into())
+            .parse()
+            .context("MODEL_API_PORT is not a port number")?;
+        let bind_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
         let api_key = env::var("MODEL_API_KEY").ok().filter(|s| !s.is_empty());
         let cert_path =
             env::var("MODEL_SERVER_TLS_CERT").context("MODEL_SERVER_TLS_CERT must be set")?;
         let key_path =
             env::var("MODEL_SERVER_TLS_KEY").context("MODEL_SERVER_TLS_KEY must be set")?;
 
-        let guard_policy =
-            GuardPolicy::parse(&env::var("MODEL_SERVER_GUARD_POLICY").unwrap_or_default())?;
-
         let chunked = env::var("MODEL_SERVER_CHUNKED").is_ok_and(|v| v == "1");
 
         Ok(Self {
             chunked,
             thinking: env::var("MODEL_SERVER_THINKING").is_ok_and(|v| v == "1"),
-            guard_policy,
             bind_addr,
             api_key,
             cert_path,

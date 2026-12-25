@@ -1,5 +1,5 @@
-//! Proven HTTPS GET for GUARD trace v2 `fetch` steps (guard `docs/FETCH.md`
-//! section 4; this repo's `docs/guard-fetch.md`).
+//! Proven HTTPS GET for the pages that a GUARD agent reads (guard
+//! `docs/PROOF.md`, section 6).
 //!
 //! The request is exactly
 //!
@@ -7,7 +7,7 @@
 //! GET <path?query as in the URL> HTTP/1.1\r\n
 //! Host: <authority as in the URL>\r\n
 //! Accept: application/json\r\n
-//! User-Agent: guard-fetch/1\r\n
+//! User-Agent: guard-fetch/1\r\n        (or the one of [`FetchUrl::user_agent`])
 //! Connection: close\r\n
 //! \r\n
 //! ```
@@ -31,20 +31,21 @@
 //! result too large) are results with `ok = false` and a fixed error text.
 
 use crate::config::notary::NotaryConfig;
+use crate::tlsn::attestation_hash::attestation_hash;
+use crate::tlsn::commit::{hold, insert_parameter, VALUE_LEN};
 use crate::tlsn::disclosure::partition;
 use crate::tlsn::notarise::notarise_session_ranges;
 use crate::tlsn::save_proof::{save_full, save_ranges};
-use crate::tlsn::session_label::attestation_hash;
 use crate::tlsn::setup::setup_tls_via;
 use anyhow::{bail, Context, Result};
 use futures::{AsyncReadExt, AsyncWriteExt};
 use serde_json::value::RawValue;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// The `User-Agent` unless the caller sets another one.
 pub const USER_AGENT: &str = "guard-fetch/1";
 /// How long the server may take to answer (after the request was sent).
 pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -60,6 +61,8 @@ pub struct FetchUrl {
     pub authority: String,
     /// Path and query exactly as in the URL (`/` if empty).
     pub target: String,
+    /// Not from the URL: [`USER_AGENT`] unless the caller sets another one.
+    pub user_agent: String,
 }
 
 impl FetchUrl {
@@ -118,13 +121,23 @@ pub fn parse_https_url(url: &str) -> Result<FetchUrl> {
         port,
         authority: authority.to_string(),
         target,
+        user_agent: USER_AGENT.to_string(),
     })
 }
 
 /// The exact request bytes of a fetch.
 pub fn request_bytes(u: &FetchUrl) -> Vec<u8> {
+    request_as(u, &u.user_agent)
+}
+
+/// The request as a slot's trace hashes it: with [`USER_AGENT`], whatever was sent.
+pub fn traced_request(u: &FetchUrl) -> Vec<u8> {
+    request_as(u, USER_AGENT)
+}
+
+fn request_as(u: &FetchUrl, user_agent: &str) -> Vec<u8> {
     format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nUser-Agent: {user_agent}\r\nConnection: close\r\n\r\n",
         u.target, u.authority
     )
     .into_bytes()
@@ -137,38 +150,18 @@ pub enum Extractor {
     Json(String),
     /// Body bytes `[from, to)`.
     Text { from: usize, to: usize },
+    /// As `Text`, but a part that ends past the body ends with it, and a character that an end would
+    /// cut belongs to the next part (guard `zk/session/src/traced.rs`, `part`). Only with full
+    /// disclosure: the shown range is that of `Text`.
+    Part { from: usize, to: usize },
 }
 
 impl Extractor {
-    /// `{"json": "/a/b"}` or `{"text": [from, to]}`.
-    pub fn from_value(v: &Value) -> Result<Self> {
-        let o = v.as_object().context("extract must be an object")?;
-        anyhow::ensure!(o.len() == 1, "extract must have exactly one key");
-        if let Some(p) = o.get("json") {
-            let p = p.as_str().context("extract.json must be a string")?;
-            anyhow::ensure!(
-                p.is_empty() || p.starts_with('/'),
-                "a JSON pointer starts with /"
-            );
-            return Ok(Self::Json(p.to_string()));
-        }
-        if let Some(r) = o.get("text") {
-            let r = r.as_array().filter(|a| a.len() == 2);
-            let n = |i: usize| -> Option<usize> { r?.get(i)?.as_u64().map(|x| x as usize) };
-            let (Some(from), Some(to)) = (n(0), n(1)) else {
-                bail!("extract.text must be [from, to]");
-            };
-            anyhow::ensure!(from <= to, "extract.text: from > to");
-            return Ok(Self::Text { from, to });
-        }
-        bail!("extract must be {{\"json\": ..}} or {{\"text\": [from, to]}}")
-    }
-
-    /// `"json"` or `"text"` (the AID's `fetch.extract` names).
+    /// `"json"` or `"text"`, the names of an AID's `limits.formats`.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Json(_) => "json",
-            Self::Text { .. } => "text",
+            Self::Text { .. } | Self::Part { .. } => "text",
         }
     }
 }
@@ -327,6 +320,15 @@ pub fn dechunk(recv: &[u8], b0: usize) -> Option<Vec<u8>> {
     }
 }
 
+/// `at` within `body`, moved back to the start of the UTF-8 character that it cuts.
+fn whole_char(body: &[u8], at: usize) -> usize {
+    let mut at = at.min(body.len());
+    while at > 0 && body.get(at).is_some_and(|b| b & 0xc0 == 0x80) {
+        at -= 1;
+    }
+    at
+}
+
 /// Apply `ex` to the notarised response `recv` (see the module docs).
 pub fn extract(recv: &[u8], ex: &Extractor, max_result_bytes: usize) -> Extracted {
     let fail = |status, text: &str, recv_ranges| Extracted {
@@ -406,7 +408,13 @@ pub fn extract(recv: &[u8], ex: &Extractor, max_result_bytes: usize) -> Extracte
             };
             (r, vec![whole_body])
         }
-        Extractor::Text { from, to } => {
+        Extractor::Text { from, to } | Extractor::Part { from, to } => {
+            let (from, to) = &match ex {
+                Extractor::Part { .. } if *from < body.len() => {
+                    (whole_char(&body, *from), whole_char(&body, *to))
+                }
+                _ => (*from, *to),
+            };
             if from > to || *to > body.len() {
                 (Err(errors::OUT_OF_RANGE), vec![])
             } else {
@@ -449,18 +457,22 @@ pub struct FetchOutcome {
     /// The private presentation file (JSON, mode 0600). It holds the full
     /// page: never publish it.
     pub full_presentation: PathBuf,
-    /// The exact request bytes.
+    /// The request bytes of [`request_bytes`]. A committed session sends them
+    /// with its value inserted (`crate::tlsn::commit::parameter`).
     pub request: Vec<u8>,
     /// The whole response (only `extracted.recv_ranges` are disclosed).
     pub response_len: usize,
     pub extracted: Extracted,
-    /// `keccak256(BCS(header))` of the attestation (next `prevAttestation`).
+    /// `keccak256(BCS(header))` of the attestation.
     pub attestation_hash: [u8; 32],
     /// MPC-TLS + notarisation wall time, ms.
     pub session_ms: u64,
 }
 
-/// With full disclosure only a complete answer counts: 404 and 410, or a 200 whose body length is proven by
+/// The error statuses that guard's proof takes as the server's answer to an address (`FINAL_ERRORS` there).
+const FINAL_ERRORS: [&str; 6] = ["301", "308", "400", "404", "410", "414"];
+
+/// With full disclosure only a complete answer counts: one of [`FINAL_ERRORS`], or a 200 whose body length is proven by
 /// `Content-Length` or chunking. Anything else (a cut connection, a rate limit, a server error) voids the fetch.
 pub fn check_complete(recv: &[u8]) -> Result<()> {
     let head_end = find(recv, b"\r\n\r\n", 0).context("the response has no complete head")?;
@@ -470,7 +482,7 @@ pub fn check_complete(recv: &[u8]) -> Result<()> {
         .next()
         .and_then(|l| l.split(' ').nth(1))
         .unwrap_or_default();
-    if matches!(code, "404" | "410") {
+    if FINAL_ERRORS.contains(&code) {
         return Ok(());
     }
     anyhow::ensure!(
@@ -499,12 +511,12 @@ pub fn check_complete(recv: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Run one notarised GET of `url` under `nc` (with a GUARD step label in
-/// `nc.guard_session`, if any): the request capacity is the request's size,
+/// Run one notarised GET of `url` under `nc`: the request capacity is the request's size,
 /// the response capacity `nc.max_total_recv` (a larger response fails the
-/// session). The commitments partition the request and the whole response.
-/// Writes the presentation to `out`, and the private one that opens every
-/// commitment to `full_out` whatever `full` says (see [`save_full`]).
+/// session), both without the hold exchange of a committed session. The
+/// commitments partition the request and the whole response. Writes the
+/// presentation to `out`, and the private one that opens every commitment to
+/// `full_out` whatever `full` says (see [`save_full`]).
 /// `connect` overrides the TCP address (tests, local stand-ins); TLS always
 /// checks `url.host`. `full`: disclose the whole response in `out` too, and
 /// refuse one that is not complete ([`check_complete`]).
@@ -522,17 +534,29 @@ pub async fn notarised_get(
     let t0 = std::time::Instant::now();
     let request = request_bytes(url);
     let mut nc = nc.clone();
-    nc.max_total_sent = request.len();
+    nc.max_total_sent = request.len() + nc.commit.as_ref().map_or(0, |_| VALUE_LEN);
     nc.max_decrypted_online = nc.max_decrypted_online.min(nc.max_total_recv);
+    let max_response = nc.max_total_recv;
+    if nc.commit.is_some() {
+        // Nothing is read before the server closes the connection.
+        (nc.defer_decryption, nc.max_decrypted_online) = (true, 0);
+        hold::add(&mut nc, &request)?;
+    }
     let (session, mut conn) = setup_tls_via(
         &nc,
         &url.host,
         connect.unwrap_or((url.host.as_str(), url.port)),
     )
     .await?;
+    let sent_bytes = match &session.committed {
+        Some(c) => insert_parameter(&request, &c.value)?,
+        None => request.clone(),
+    };
     let cap = nc.max_total_recv;
     let io = async {
-        conn.write_all(&request).await.context("sending request")?;
+        conn.write_all(&sent_bytes)
+            .await
+            .context("sending request")?;
         conn.flush().await?;
         let mut resp = Vec::new();
         let mut buf = vec![0u8; 4096];
@@ -550,27 +574,39 @@ pub async fn notarised_get(
         conn.close().await.ok();
         Ok::<_, anyhow::Error>(resp)
     };
-    let response = tokio::time::timeout(RESPONSE_TIMEOUT, io)
+    let mut received = tokio::time::timeout(RESPONSE_TIMEOUT, io)
         .await
         .context("the server did not answer in time")??;
+    let hold = nc.commit.as_ref().and_then(|c| c.hold.as_ref());
+    let after_hold = hold.map_or(Ok(0), |hold| hold::reply_end(hold, &received))?;
+    let response = received.split_off(after_hold);
+    anyhow::ensure!(
+        response.len() <= max_response,
+        "response exceeds {max_response} bytes (maxResponseBytes)"
+    );
     let mut extracted = extract(&response, ex, max_result_bytes);
     if full {
         check_complete(&response)
             .with_context(|| format!("GET https://{}{}", url.authority, url.target))?;
         extracted.recv_ranges = std::iter::once(0..response.len()).collect();
     }
-    let sent: Vec<Range<usize>> = std::iter::once(0..request.len()).collect();
-    let committed = partition(&extracted.recv_ranges, response.len());
+    // The hold exchange is disclosed too.
+    let sent_len = hold.map_or(0, Vec::len) + sent_bytes.len();
+    let sent: Vec<Range<usize>> = std::iter::once(0..sent_len).collect();
+    let shifted = extracted.recv_ranges.iter();
+    let shifted = shifted.map(|r| r.start + after_hold..r.end + after_hold);
+    let shown = merge_ranges(std::iter::once(0..after_hold).chain(shifted).collect());
+    let recv_len = after_hold + response.len();
+    let committed = partition(&shown, recv_len);
     let (attestation, secrets) = notarise_session_ranges(session, sent.clone(), committed)
         .await
         .context("notarising the fetch")?;
     let notarised_len = secrets.transcript().received().len();
     anyhow::ensure!(
-        notarised_len == response.len(),
-        "read {} response bytes, but the notarised transcript has {notarised_len}",
-        response.len()
+        notarised_len == recv_len,
+        "read {recv_len} response bytes, but the notarised transcript has {notarised_len}"
     );
-    save_ranges(out, &attestation, &secrets, &sent, &extracted.recv_ranges)?;
+    save_ranges(out, &attestation, &secrets, &sent, &shown)?;
     save_full(full_out, &attestation, &secrets)?;
     Ok(FetchOutcome {
         presentation: out.to_path_buf(),
@@ -587,6 +623,38 @@ pub async fn notarised_get(
 mod tests {
     use super::*;
 
+    /// The same cases as guard `zk/session/tests/native.rs`.
+    #[test]
+    fn parts_of_a_text_follow_each_other() {
+        let page = "HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\na\u{e9}b\u{20ac}";
+        let part = |from, to| {
+            let e = extract(page.as_bytes(), &Extractor::Part { from, to }, 100);
+            (e.ok, e.text)
+        };
+        assert_eq!(part(0, 2), (true, "a".into()));
+        assert_eq!(part(2, 4), (true, "\u{e9}b".into()));
+        assert_eq!(part(4, 900), (true, "\u{20ac}".into()));
+        for (from, to) in [(7, 9), (4, 3)] {
+            assert_eq!(part(from, to), (false, errors::OUT_OF_RANGE.into()));
+        }
+    }
+
+    /// Replies with odd framing, the same five as in guard `zk/rules/tests/fetch.rs`.
+    #[test]
+    fn a_part_ends_with_the_page_however_it_is_framed() {
+        for reply in [
+        "HTTP/1.0 200 OK\r\ncontent-length: 7\r\n\r\na\u{e9}b\u{20ac}",
+        "HTTP/1.1 200 OK\r\ncontent-length: 99\r\ncontent-length: 7\r\n\r\na\u{e9}b\u{20ac}",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: gzip\r\ntransfer-encoding: chunked\r\n\r\n7\r\na\u{e9}b\u{20ac}\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ncontent-length: 99\r\ntransfer-encoding: chunked\r\n\r\n7\r\na\u{e9}b\u{20ac}\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n7\r\na\u{e9}b\u{20ac}\r\n0\r\nx: y\r\n\r\n",
+        ] {
+            assert!(check_complete(reply.as_bytes()).is_ok(), "{reply}");
+            let e = extract(reply.as_bytes(), &Extractor::Part { from: 1, to: 900 }, 100);
+            assert_eq!((e.ok, &*e.text), (true, "\u{e9}b\u{20ac}"), "{reply}");
+        }
+    }
+
     #[test]
     fn only_complete_final_answers_count() {
         let ok = |s: &str| check_complete(s.as_bytes()).is_ok();
@@ -594,6 +662,8 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
             "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
             "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\n{}",
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://a.b/\r\n\r\n",
+            "HTTP/1.1 400 Bad Request\r\n\r\n",
         ] {
             assert!(ok(good), "{good}");
         }
@@ -603,6 +673,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\n\r\n{}",
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n",
             "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}",
             "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\n\r\n{}",
             "HTTP/1.1 503 Unavailable\r\nContent-Length: 2\r\n\r\n{}",
@@ -611,7 +682,7 @@ mod tests {
         }
     }
 
-    /// Audit B7: answers that a strict HTTP parser refuses are results here
+    /// Answers that a strict HTTP parser refuses are results here
     /// (`extract`), and with full disclosure only an incomplete one is refused.
     #[test]
     fn ordinary_answers_are_results() {
@@ -859,25 +930,5 @@ mod tests {
             compact_json(" { \"a b\" : [ 1 , \"x\\\" y\" ] } "),
             "{\"a b\":[1,\"x\\\" y\"]}"
         );
-    }
-
-    #[test]
-    fn extractor_parsing() {
-        assert_eq!(
-            Extractor::from_value(&serde_json::json!({"json": "/a/0"})).unwrap(),
-            Extractor::Json("/a/0".into())
-        );
-        assert_eq!(
-            Extractor::from_value(&serde_json::json!({"text": [1, 5]})).unwrap(),
-            Extractor::Text { from: 1, to: 5 }
-        );
-        for bad in [
-            serde_json::json!({"json": "a"}),
-            serde_json::json!({"text": [5, 1]}),
-            serde_json::json!({"json": "/a", "text": [0, 1]}),
-            serde_json::json!({"xpath": "//a"}),
-        ] {
-            assert!(Extractor::from_value(&bad).is_err(), "{bad}");
-        }
     }
 }

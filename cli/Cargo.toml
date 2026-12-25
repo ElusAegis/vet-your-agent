@@ -20,7 +20,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 
 # --- Async Runtime & Utilities ---
 tokio = { workspace = true, features = ["time", "sync"] }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["compat", "rt"] }
 futures = { workspace = true }
 
 # --- Time & Data ---
@@ -31,16 +31,13 @@ k256 = { workspace = true }
 tiny-keccak = { version = "2", features = ["keccak"] }
 sha2 = "0.10"
 rand = { workspace = true }
-# drand quicknet (session label v1.2): verification, and a local test beacon
+# drand quicknet: verification, and a local test beacon
 drand-verify = "0.6.2"
 bls12_381 = { version = "0.8", features = ["experimental"] }
 sha2_09 = { package = "sha2", version = "0.9" }
-# ABI encoding of the on-chain evidence (guard TlsnVerifier)
-alloy-sol-types = "1"
 alloy-primitives = "1"
 
 # --- Networking (HTTP) ---
-# JSON-RPC eth_call for the session-label notary (already in the lockfile via agent)
 reqwest = { version = "0.12.23", features = ["json"] }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
@@ -49,6 +46,7 @@ hyper-rustls = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 webpki-roots = { workspace = true }
+webpki = { package = "rustls-webpki", version = "0.103" }
 
 # --- TLSNotary stack ---
 tlsn = { workspace = true }
@@ -71,10 +69,9 @@ ambassador = "0.4.2"
 strum = { workspace = true }
 
 [dev-dependencies]
-# test-server.io certificate for the in-process MPC-TLS test (no dependencies)
+# test-server.io certificate for the in-process MPC-TLS tests (no dependencies)
 tlsn-server-fixture-certs = { git = "https://github.com/tlsnotary/tlsn", tag = "v0.1.0-beta.1" }
 tokio = { workspace = true, features = ["test-util", "time", "io-util", "net"] }
-axum = { workspace = true }
 
 [features]
 ephemeral-notary = []

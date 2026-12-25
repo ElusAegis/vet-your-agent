@@ -5,7 +5,6 @@ use super::Provider;
 pub struct Unknown;
 
 impl Provider for Unknown {
-    /// Response headers to censor for privacy (default: common tracking headers)
     fn response_censor_headers(&self) -> &'static [&'static str] {
         &["request-id", "cf-ray", "server-timing", "report-to"]
     }

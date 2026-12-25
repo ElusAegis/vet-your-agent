@@ -25,8 +25,9 @@
 //!
 //! # GUARD mode
 //!
-//! `agent --mode guard` produces one GUARD action envelope per slot plus a
-//! TLSNotary presentation and a manifest; see `docs/guard-trading.md`.
+//! `agent --mode guard` answers one question per slot, for an account and an
+//! agent described by an AID, with a TLSNotary presentation per step and a
+//! manifest; see [`guard`] and `docs/AGENT.md`.
 
 mod cli;
 mod config;
@@ -103,7 +104,10 @@ async fn main() -> anyhow::Result<()> {
     let (file, file_path) = AgentConfig::load(args.config.as_deref())?;
     let s = Settings::resolve(&args, &file, file_path.as_deref())?;
     if args.print_plan {
-        return guard::print_plan(&s);
+        return guard::print_plan(&s).await;
+    }
+    if args.check_link {
+        return guard::link::check(&s).await;
     }
 
     info!("═══════════════════════════════════════════════════════════════");
@@ -132,16 +136,14 @@ async fn main() -> anyhow::Result<()> {
     info!("  Rounds: {}", s.rounds);
     info!("  Tools: {:?} (attestation: {:?})", s.tools, s.tool_mode);
 
-    let tools = build_tools(&s);
-
     match s.mode {
         Mode::Guard => {
-            let manifests = guard::run(&s, &tools).await?;
+            let manifests = guard::run(&s).await?;
             for m in manifests {
                 println!("{}", m.display());
             }
         }
-        Mode::Trade => run_trade(&s, tools).await?,
+        Mode::Trade => run_trade(&s, build_tools(&s)).await?,
     }
 
     info!("Agent completed successfully.");
@@ -151,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
 /// The original free-form trading loop (JSON trade decisions, simulated execution).
 async fn run_trade(s: &Settings, tools: Vec<Arc<dyn Tool>>) -> anyhow::Result<()> {
     let api_key = env::var("MODEL_API_KEY")
+        .ok() // an error could show the key
         .context("MODEL_API_KEY not set. Please set it to your LLM provider API key.")?;
 
     // Build API provider (auto-detects provider type from domain unless set)

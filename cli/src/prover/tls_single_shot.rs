@@ -12,10 +12,12 @@ use super::Prover;
 use crate::config::notary::NotaryConfig;
 use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
-use crate::providers::interaction::single_interaction_round;
+use crate::providers::interaction::{pinned_head, single_interaction_round};
 use crate::providers::Provider;
+use crate::tlsn::commit::hold;
+use crate::tlsn::disclosure::{request_disclosure_ranges, Disclosure};
 use crate::tlsn::notarise::notarise_session;
-use crate::tlsn::save_proof::save_to_file;
+use crate::tlsn::save_proof::{proof_path, save_ranges, save_to_file};
 use crate::tlsn::setup::setup;
 use crate::ui::spinner::with_spinner_future;
 use crate::ui::user_messages::display_proofs;
@@ -45,11 +47,18 @@ impl Prover for TlsSingleShotProver {
         // 1) Estimate optimal capacity using provider's expected overhead
         let mut optimal_notary = estimate_single_shot_capacity(&self.notary, config)
             .context("Error estimating single-shot capacity")?;
-        // GUARD: the notary's SessionStart is saved as soon as it is admitted
-        // (in setup, before the MPC), next to the proofs unless set otherwise.
-        if let Some(g) = optimal_notary.guard_session.as_mut() {
-            g.start_dir
-                .get_or_insert_with(|| config.proofs_dir().to_path_buf());
+
+        anyhow::ensure!(
+            optimal_notary.commit.is_none()
+                || (config.expected_exchanges == Some(1)
+                    && config.disclosure == Disclosure::AllButAuthHeader),
+            "a committed session holds exactly one request and hides only the API key"
+        );
+
+        // Create budget for tracking actual usage during the session
+        let mut budget = ChannelBudget::from_config(&optimal_notary, config);
+        if optimal_notary.commit.is_some() {
+            hold::add(&mut optimal_notary, &pinned_head(config)?)?;
         }
 
         // 2) Setup TLS connection and prover with sized capacity
@@ -63,10 +72,9 @@ impl Prover for TlsSingleShotProver {
         )
         .await?;
 
-        // 3) Create budget for tracking actual usage during the session
-        let mut budget = ChannelBudget::from_config(&optimal_notary, config);
+        let commitment = prover_session.committed.as_ref().map(|c| c.value);
 
-        // 4) Interaction loop
+        // 3) Interaction loop
         let mut all_messages = config.history.clone();
         let mut exchange_count = 0u32;
 
@@ -85,6 +93,7 @@ impl Prover for TlsSingleShotProver {
                 &mut all_messages,
                 is_last_exchange,
                 &mut budget,
+                commitment.as_ref(),
             )
             .await?;
 
@@ -94,7 +103,7 @@ impl Prover for TlsSingleShotProver {
             }
         }
 
-        // 5) Notarize the session
+        // 4) Notarize the session
         debug!("Notarizing the session...");
         let (attestation, secrets) = with_spinner_future(
             "Generating a cryptographic proof of the conversation...",
@@ -107,19 +116,28 @@ impl Prover for TlsSingleShotProver {
         .await
         .context("Error notarizing the session")?;
 
-        // 6) Save the proof
-        let file_path = save_to_file(
-            config.proofs_dir(),
-            &format!("tls_{}_single_shot", config.model_id),
-            &attestation,
-            &config.provider,
-            &secrets,
-            config.disclosure,
-        )?;
+        // 5) Save the proof
+        let name = format!("tls_{}_single_shot", config.model_id);
+        let file_path = if commitment.is_some() {
+            let auth_headers = config.provider.request_censor_headers();
+            let (sent, recv) = request_disclosure_ranges(secrets.transcript(), auth_headers)?;
+            let path = proof_path(config.proofs_dir(), &name);
+            save_ranges(&path, &attestation, &secrets, &sent, &recv)?;
+            path
+        } else {
+            save_to_file(
+                config.proofs_dir(),
+                &name,
+                &attestation,
+                &config.provider,
+                &secrets,
+                config.disclosure,
+            )?
+        };
 
         let file_paths = vec![file_path];
 
-        // 7) Display success
+        // 6) Display success
         display_proofs(&file_paths);
 
         Ok(file_paths)

@@ -1,6 +1,10 @@
 mod app;
 mod cli;
 mod config;
+pub mod drand;
+mod eip2537;
+pub mod encoding;
+pub mod eth;
 pub mod fetch;
 pub mod http_response;
 mod prover;
@@ -11,26 +15,30 @@ pub mod utils;
 mod verify;
 
 pub use app::run;
-pub use config::notary::{ClientAcks, GuardSession, GuardStep, NotaryConfig, NotaryMode};
+pub use config::notary::{NotaryConfig, NotaryMode};
+pub use config::prove::NativeRequest;
 pub use config::ProveConfig;
 
+pub use prover::capacity::MAX_BYTES_PER_TOKEN;
 pub use prover::{
     AgentProver, AttestedResponse, DirectProver, Prover, ProverKind, ProxyConfig, ProxyProver,
     TlsPerMessageProver, TlsSingleShotProver,
 };
 pub use providers::{
-    budget::ChannelBudget, budget::BYTES_PER_TOKEN, message::ChatMessage, ApiProvider, Provider,
+    budget::ChannelBudget, budget::BYTES_PER_TOKEN, interaction::request_len, message::ChatMessage,
+    ApiProvider, Provider,
 };
 pub use tlsn::disclosure::Disclosure;
-pub use tlsn::{disclosure, notarise, replay, save_proof, session_label, setup};
-pub use verify::{inspect_presentation, presentation_client_random, PresentationSummary};
+pub use tlsn::{commit, disclosure, notarise, save_proof, setup};
+pub use verify::{inspect_presentation, PresentationSummary};
+
 /// Verifier-as-notary implementation shared by the ephemeral notary and the
 /// standalone `notary` binary.
 pub mod notary {
     pub use crate::tlsn::connection::{session_config, MAX_STREAMS_LIMIT};
     pub use crate::tlsn::notary::{
-        notarize, notarize_guard, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS,
-        DEFAULT_SESSION_TIMEOUT,
+        notarize, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
+        DEFAULT_SETUP_TIMEOUT,
     };
     pub use crate::tlsn::roots::{root_store, EXTRA_ROOT_CA_ENV};
     pub use crate::tlsn::NotaryIo;
