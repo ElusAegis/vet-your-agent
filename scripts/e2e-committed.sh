@@ -152,6 +152,7 @@ agent_id = "1"
 rpc_url = "$RPC"
 trace_verifier = "$VERIFIER"
 out_dir = "out"
+zk_proving_secs = 60
 pool = "$POOL"
 session_log = "$SESSION_LOG"
 drand_url = "http://127.0.0.1:$DRAND_PORT"

@@ -204,8 +204,8 @@
   {"errors":["notaries"],"example":"trading","path":"/notaries","value":["0x0302062f50d47efdbe69aa2e1c49d84b9810c130b4c6729ec58b39ca6b0f0e3c28"]},
   {"errors":["commit"],"example":"trading","path":"/commit","value":{"every":"step","with":"ethereum"}},
   {"errors":["run.deadlineSecs"],"example":"trading","path":"/run/deadlineSecs","value":86401},
-  {"errors":["run.firstCommitSecs"],"example":"trading","path":"/run/firstCommitSecs","value":1800},
-  {"errors":["agent.proof.commit.withinSecs","tools[2].proof.commit.withinSecs"],"example":"trading","path":"/agent/proof/commit/withinSecs","value":1800},
+  {"errors":["run.firstCommitSecs"],"example":"trading","path":"/run/firstCommitSecs","value":2400},
+  {"errors":["agent.proof.commit.withinSecs","tools[2].proof.commit.withinSecs"],"example":"trading","path":"/agent/proof/commit/withinSecs","value":2400},
   {"errors":["time"],"example":"trading","path":"/time","value":{"firstCommitSecs":120}},
   {"errors":["tools[3].call.target"],"example":"trading","path":"/tools/3/proof","value":{"type":"zk-program"}}
 ]

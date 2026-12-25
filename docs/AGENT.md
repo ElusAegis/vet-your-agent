@@ -13,9 +13,9 @@ and the pages.
 
 | | |
 |---|---|
-| An AID | who the agent is, with its prompt, and what it may do: [`aid/`](../aid) explains the format and has two examples, [`trading.json`](../aid/examples/trading.json) and [`dao.json`](../aid/examples/dao.json) |
+| An AID | who the agent is, with its prompt, and what it may do: [`aid/`](../aid) explains the format and has examples, such as [`trading.json`](../aid/examples/trading.json) and [`dao.json`](../aid/examples/dao.json) |
 | An account that pins them | made with GUARD's contracts |
-| A notary | [`notary/`](../notary) runs TLSNotary's released code. Somebody other than the agent's operator must run it, or the proof says nothing |
+| A notary | [`notary/`](../notary) is a small server around TLSNotary's unmodified library. Somebody other than the agent's operator must run it, or the proof says nothing |
 | The operator's key | signs the commitments and pays their gas. Use it for nothing else, and for one running agent only: another transaction could take a commitment's place |
 | An Ethereum node | its JSON-RPC address |
 | An API key | of at most 120 characters. The proof hides the key and shows its length |
@@ -32,14 +32,15 @@ MODEL_API_KEY=... target/release/agent --config agent.toml --check-link        #
 GUARD_HOST_KEY=0x... MODEL_API_KEY=... target/release/agent --config agent.toml
 ```
 
-`--print-plan` prints the hashes that the account must hold. It refuses an AID whose requests or pages may be too large for
-the notary, or a key of another length than the proof hides. `--check-link` sets up three connections of the largest size that the
+`--print-plan` prints two of the hashes that the account must hold, `aidHash` and `planHash`. It refuses an AID whose requests or pages may be too large for
+the notary, or a key that is longer than the proof can hide. `--check-link` sets up three connections of the largest size that the
 AID allows, sends nothing on them, and says whether your link is fast enough for a step. Run both before you put down a deposit.
 
 A run holds up to two connections to the notary at a time, so the notary needs room for two for each agent, in all and for
 its address, and one to spare for an agent that connects again. The notary's limits (sizes, time for the set-up, connections at once) are in [CLI.md](CLI.md#notary-server).
 
-Copy [`agent.example.toml`](../agent/agent.example.toml) to `agent.toml` and change these settings:
+Copy [`agent.example.toml`](../agent/agent.example.toml) to `agent.toml` and change these settings. Run the agent without the
+`.env` of the README: its values, such as `NOTARY_TYPE`, win over this file.
 
 ```toml
 mode = "guard"
@@ -53,20 +54,31 @@ signature = "secp256k1eth"
 [guard]
 aid = "aid.json"
 account = "0x..."
+chain_id = 31337                      # the same chain as in the AID
+identity_registry = "0x..."           # the ERC-8004 registry
+agent_id = "1"                        # the agent's number there
+slot_genesis = 1606824023             # mainnet's; Sepolia: 1655733600
 rpc_url = "http://127.0.0.1:8545"
 pool = "0x..."                        # who opens rounds: WalletRounds or ProviderPool
 session_log = "0x..."                 # takes the commitments
 trace_verifier = "0x..."              # CommittedSlotVerifier
-zk_proving_secs = 900                 # time that your machine needs for the proof
+zk_proving_secs = 900                  # time that your machine needs for the proof, see below
 out_dir = "guard-out"
 ```
+
+Always set `zk_proving_secs`: the agent refuses to run without it. It starts only if the round has 420 s and twice that time left,
+so that a failed proof can be made again. The example AIDs give a round 2,400 s, which allows 990 at most. If your machine needs
+longer, the AID needs a longer `run.deadlineSecs`. A proof of milestone 1's program took 12 to 14 minutes on an Apple M1 Pro.
 
 If the AID lists several models, the account was made for one of them: name it with `model` under `[model]`. The agent runs
 `pagesAtOnce` 1 only.
 
 ## What happens in a run
 
-For each model call and each page, the agent
+Each model call and each page is one step, on its own connection. The host commits to that connection with `c`, a hash of a
+secret salt, both TLS randoms and the server's key. The random value that comes out later is hashed with `c`, the salt, the
+question, the account and the step into `V`, which the request must carry. The *duty* is the round that the account has to
+answer. `connect_lead_secs` is 3 and `settle_secs` 4 by default. For each step, the agent
 
 1. sets up the MPC session with the notary, and picks the first L1 slot, with
    start time `T`, that is at least `connect_lead_secs` ahead. If the next block
@@ -74,14 +86,14 @@ For each model call and each page, the agent
    of an epoch are replaced more often;
 2. connects to the server at `T - connect_lead_secs`, and reads both randoms
    and the server's ephemeral key from the TLS handshake. No application byte
-   can leave before that. With `ethereum` and `ethereum-blockhash` it then sends the hold
+   can leave before that. If the AID's `commit.with` is `ethereum` or `ethereum-blockhash`, it then sends the hold
    request, a token count or `HEAD /`, so that the server keeps the connection.
    Its reply is read, and checked, only when the connection is over;
 3. sends `commit(account, step, c, T)` to the `SessionLog` with the operator's
    key. It counts only in the block with timestamp `T`;
 4. waits for the random value. `drand`: the round that the `Committed` event
-   names, with its signature checked. `blockhash`: the hash of the block after
-   the commitment's. `beacon`: the root that the `SessionLog` reads from the
+   names, with its signature checked. `ethereum-blockhash` (`blockhash` in the files): the hash of the block after
+   the commitment's. `ethereum` (`beacon` in the files): the root that the `SessionLog` reads from the
    second block after it. The request leaves `settle_secs` into the slot of that
    first or second block. If the block came later than that, one more block must
    build on it. All blocks are read again right before the request leaves;
@@ -111,15 +123,17 @@ Once a commitment is on chain, its step is never tried on another connection:
 a 429, a 5xx, a dropped connection or a failed fetch then ends the slot with an
 error, and without a proof.
 
-Each step leaves in the slot directory:
+Each step leaves these files in `<out_dir>/slot-<slot>-block-<block>`. GUARD's `guard-session-host`, the importer, turns them
+into a proof:
 
 | File | Holds |
 |---|---|
 | `commitment-<k>.try-<n>.json` | salt, randoms, key and transaction of try `n`, written before the transaction is sent. A later run reads from the chain whether one of them landed |
 | `commitment-<k>.json` | the evidence for the importer, written before the request is sent: the fields of the commitment, `random`, `randomness`, the transaction, `misses`, `timings` in ms |
+| `step-<k>.presentation.tlsn` | what the notary signed: the request and the reply, without the API key |
 | `drand-<k>.json` | with `drand` only: `round` and `sigG1`, the arguments of `DrandBeacon.submit(uint64,bytes)`. The agent does not send it: the round must be on chain before the proof is |
 
-Without an open round the agent does nothing. A whole reply without a valid decision ends the run as "void": no action, exit
+Without an open round the agent stops with an error and opens no connection. A whole reply without a valid decision ends the run as "void": no action, exit
 code 0, and still a provable outcome.
 
 ## Test it

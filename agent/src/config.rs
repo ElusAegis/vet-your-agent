@@ -141,9 +141,8 @@ pub struct GuardSection {
     /// Slot proof (SP1) mode: the time one proof takes on the proving machine.
     /// When set, the agent refuses a decision window shorter than
     /// [`crate::guard::context::SESSION_BUDGET_SECS`] + 2 x this, so the proof can
-    /// land before the deadline even after one retry. Required, and at
-    /// least [`crate::guard::context::MIN_ZK_PROVING_SECS`], when the account's
-    /// verifier is a `ZkSlotVerifier`; a smaller value is refused.
+    /// land before the deadline even after one retry. Required for every run, and at
+    /// least [`crate::guard::context::MIN_ZK_PROVING_SECS`]; a smaller value is refused.
     pub zk_proving_secs: Option<u64>,
     /// JSON-RPC endpoint of the chain
     pub rpc_url: Option<String>,
