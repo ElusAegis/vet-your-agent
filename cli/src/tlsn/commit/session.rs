@@ -586,7 +586,7 @@ impl CommitSession {
                     number: beacon.round,
                 }
             }
-            _ => match self.from_block(this).await? {
+            _ => match self.value_from_block(this).await? {
                 Some(revealed) => revealed,
                 None => return Ok(None),
             },
@@ -651,7 +651,7 @@ impl CommitSession {
     /// The value that comes from the blocks after the commitment's, once the
     /// request may be sent (guard `docs/SESSIONS.md` section 4, "When blocks
     /// change"). `None` if the commitment's block was replaced.
-    async fn from_block(&self, this: &Try) -> Result<Option<Revealed>> {
+    async fn value_from_block(&self, this: &Try) -> Result<Option<Revealed>> {
         let started = Instant::now();
         // The value, the hashes of the commitment's block and the one that gives
         // it, and when they were first read.
