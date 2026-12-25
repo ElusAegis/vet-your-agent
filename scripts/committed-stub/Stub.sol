@@ -128,8 +128,8 @@ contract SessionLogStub {
         uint256 question = pool.dutyOf(account).id;
         if (question == 0) revert NoDuty();
         if (commitments[account][question][step].c != 0) revert AlreadyCommitted();
-        // The first round published at or after slotTime + 6.
-        uint64 round = (slotTime + 6 - genesis + period - 1) / period + 1;
+        // The first round published at or after slotTime + 18.
+        uint64 round = (slotTime + 18 - genesis + period - 1) / period + 1;
         uint64 at = source == Random.Drand ? round : uint64(block.number);
         commitments[account][question][step] = Commitment(bytes22(c), uint40(slotTime), uint32(at), source);
         emit Committed(AID_HASH, account, question, step, c, source, at);
@@ -137,7 +137,7 @@ contract SessionLogStub {
 
     /// Not for drand. Anvil has no beacon chain: the root is a hash of the block hash.
     function randomness(address account, uint256 question, uint32 step) external view returns (bytes32) {
-        bytes32 r = blockhash(commitments[account][question][step].at + 1);
+        bytes32 r = blockhash(commitments[account][question][step].at + 2);
         if (r == 0 || source == Random.Drand) revert RandomUnavailable();
         return source == Random.Beacon ? keccak256(abi.encode(r)) : r;
     }

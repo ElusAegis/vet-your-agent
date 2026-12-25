@@ -187,8 +187,8 @@ impl Slot<'_> {
     }
 
     /// Opens and commits the connection of model call `n`, as soon as the step before it is
-    /// committed. `longest` is at least as long as the conversation to come. `None` if a
-    /// connection can't wait for its request, or if the run is too slow for two steps at once.
+    /// committed. `longest` is at least as long as the conversation to come. `None` if
+    /// the run is too slow for two steps at once.
     /// `last`: no step can follow, so none can be late.
     pub fn connect_early(
         &self,
@@ -198,9 +198,6 @@ impl Slot<'_> {
         last: bool,
     ) -> Result<Option<Early>> {
         let committed = Arc::clone(&self.run.committed);
-        if !committed.can_connect_early() {
-            return Ok(None);
-        }
         let (config, room) = self.call_config(n, longest)?;
         if !last && !pace.early(&committed.limits(), room, FetchPolicy::after_request(room)) {
             info!("  step {n} waits for the page: at once, the steps after it could be late");

@@ -50,16 +50,14 @@ pub fn request(next: &[u8]) -> Result<Vec<u8>> {
     Ok((request + "\r\n" + &body).into_bytes())
 }
 
-/// Gives the session its hold request and the room for it, if the source of
-/// its random value needs one. `next` is the request that follows.
+/// Gives a commit-first session its hold request and the room for it. `next`
+/// is the request that follows.
 pub fn add(nc: &mut NotaryConfig, next: &[u8]) -> Result<()> {
     if let Some(c) = &mut nc.commit {
-        if c.committer.source.random().from_next_block() {
-            let hold = request(next)?;
-            nc.max_total_sent += hold.len();
-            nc.max_total_recv += MAX_REPLY;
-            c.hold = Some(hold);
-        }
+        let hold = request(next)?;
+        nc.max_total_sent += hold.len();
+        nc.max_total_recv += MAX_REPLY;
+        c.hold = Some(hold);
     }
     Ok(())
 }

@@ -40,9 +40,9 @@ const QUESTION: u64 = 7;
 /// Short slots, and a lead that a debug build's handshake fits in.
 const SLOT_SECS: u64 = 5;
 const LEAD_SECS: u64 = 4;
-/// From a slot to its drand round.
-const ROUND_DELAY: u64 = 1;
-/// From the slot of the block after a commitment to the request.
+/// From a slot to its drand round: into the next slot.
+const ROUND_DELAY: u64 = SLOT_SECS + 1;
+/// From the slot of the block that gives the random value to the request.
 const SETTLE_SECS: u64 = 2;
 const API_KEY: &str = "sk-local-test";
 const REPLY: &str = "a reply without any decision";
@@ -305,7 +305,7 @@ struct Chain {
     txs: Vec<Tx>,
     /// Where its session log takes random values from.
     random: Random,
-    /// The block after a commitment appears so many seconds late, ...
+    /// The second block after a commitment appears so many seconds late, ...
     late: u64,
     /// ... and another one takes its place so many seconds into its slot.
     replaced: Option<u64>,
@@ -318,19 +318,19 @@ impl Chain {
         (secs / SLOT_SECS, secs % SLOT_SECS)
     }
 
-    fn after_commitment(&self, n: u64) -> bool {
-        self.txs.iter().any(|t| t.block + 1 == n)
+    fn second_after_commitment(&self, n: u64) -> bool {
+        self.txs.iter().any(|t| t.block + 2 == n)
     }
 
     fn head(&self) -> u64 {
         let (n, secs) = self.slot();
-        n - u64::from(self.after_commitment(n) && secs < self.late)
+        n - u64::from(self.second_after_commitment(n) && secs < self.late)
     }
 
     fn hash(&self, n: u64) -> [u8; 32] {
         let (slot, secs) = self.slot();
         let orphaned = |t: &Tx| t.fate == Fate::Orphaned && t.block == n && slot > n;
-        let replaced = |secs_in| self.after_commitment(n) && (slot, secs) >= (n, secs_in);
+        let replaced = |secs_in| self.second_after_commitment(n) && (slot, secs) >= (n, secs_in);
         let other = self.txs.iter().any(orphaned) || self.replaced.is_some_and(replaced);
         keccak256(format!("block {n} {other}").as_bytes())
     }
@@ -342,10 +342,10 @@ impl Chain {
     }
 
     /// The random value of the commitment in block `n`, drand aside.
-    fn next_value(&self, n: u64) -> [u8; 32] {
+    fn value_of(&self, n: u64) -> [u8; 32] {
         match self.random {
-            Random::Beacon => self.root(n + 1),
-            _ => self.hash(n + 1),
+            Random::Beacon => self.root(n + 2),
+            _ => self.hash(n + 2),
         }
     }
 
@@ -451,11 +451,11 @@ async fn serve_chain(chain: Arc<Mutex<Chain>>) -> String {
                 // Asked for after a reverted transaction.
                 return Json(revert("AlreadyCommitted"));
             }
-            // As on chain: a block's root is there from the next block on.
+            // As on chain: the root of the second block is there from the third on.
             let of_step = |t: &&Tx| t.step() == step();
             let n = chain.txs.iter().rfind(of_step).unwrap().block;
-            return Json(match chain.head() > n + 1 {
-                true => json!({"id": 1, "result": hex0x(&chain.next_value(n))}),
+            return Json(match chain.head() > n + 2 {
+                true => json!({"id": 1, "result": hex0x(&chain.value_of(n))}),
                 false => revert("RandomUnavailable"),
             });
         }
@@ -709,18 +709,14 @@ impl Harness {
         assert_eq!(p.sent.len(), all.len());
         let keys = String::from_utf8_lossy(&all).matches(API_KEY).count();
         let is_page = seen.request.starts_with(b"GET ");
-        let holds = usize::from(e.random != Random::Drand);
-        assert_eq!(keys, if is_page { 0 } else { 1 + holds });
+        assert_eq!(keys, if is_page { 0 } else { 2 });
         let hidden = API_KEY.len() * keys;
         let shown: usize = p.sent_disclosed.iter().map(|r| r.len()).sum();
         assert_eq!(shown, all.len() - hidden);
         let differ = p.sent.iter().zip(&all).filter(|(a, b)| a != b);
         assert_eq!(differ.count(), hidden);
         assert_eq!(p.recv_disclosed, std::slice::from_ref(&(0..p.recv.len())));
-        match holds {
-            0 => assert!(seen.hold.is_empty()),
-            _ => assert_eq!(seen.hold, hold::request(&seen.request).unwrap()),
-        }
+        assert_eq!(seen.hold, hold::request(&seen.request).unwrap());
 
         e.take_out(&mut p).unwrap();
         assert_eq!(
@@ -740,9 +736,9 @@ impl Harness {
             assert!(at >= published, "a request byte before the drand round");
             assert_eq!(drand["sigG1"].as_str().unwrap().len(), 2 + 256);
         } else {
-            let value = self.chain.lock().unwrap().next_value(e.block_number);
+            let value = self.chain.lock().unwrap().value_of(e.block_number);
             assert_eq!(e.randomness, value, "not the value of the contract");
-            let settled = e.slot_time + SLOT_SECS + SETTLE_SECS;
+            let settled = e.slot_time + e.random.blocks().unwrap() * SLOT_SECS + SETTLE_SECS;
             assert!(at >= settled, "a request byte before the block settled");
         }
         println!(
@@ -866,8 +862,8 @@ async fn refused_commitment_sends_nothing() {
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
 
-/// A fetch and a model call, held open until the next block gives the value.
-async fn both_wait_for_the_next_block(h: &Harness) {
+/// A fetch and a model call, held open until a block gives the value.
+async fn both_wait_for_the_block(h: &Harness) {
     let fetch = h.fetch(0).await.unwrap();
     assert_eq!(fetch.extracted.text, "2500.12");
     let sent = h.check(0, &fetch.presentation);
@@ -881,9 +877,9 @@ async fn both_wait_for_the_next_block(h: &Harness) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn value_is_the_next_block_hash() {
+async fn value_is_the_hash_of_the_second_block() {
     let h = Harness::with("blockhash", Random::Blockhash).await;
-    both_wait_for_the_next_block(&h).await;
+    both_wait_for_the_block(&h).await;
 
     // The hold request is refused: no evidence, and no second try.
     for why in [
@@ -899,9 +895,9 @@ async fn value_is_the_next_block_hash() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_log_tells_the_beacon_root_a_block_later() {
     let h = Harness::with("beacon", Random::Beacon).await;
-    both_wait_for_the_next_block(&h).await;
+    both_wait_for_the_block(&h).await;
     for step in [0, 1] {
-        assert!(sent_at(&h, step) >= h.evidence(step as u32).slot_time + 2 * SLOT_SECS);
+        assert!(sent_at(&h, step) >= h.evidence(step as u32).slot_time + 3 * SLOT_SECS);
     }
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
@@ -913,7 +909,15 @@ fn sent_at(h: &Harness, step: usize) -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn orphaned_commitment_costs_only_the_connection() {
-    let h = Harness::with("orphaned", Random::Blockhash).await;
+    for (name, random) in [
+        ("orphaned", Random::Blockhash),
+        ("orphaned-drand", Random::Drand),
+    ] {
+        orphaned_commitment(Harness::with(name, random).await).await;
+    }
+}
+
+async fn orphaned_commitment(h: Harness) {
     h.chain.lock().unwrap().fates = vec![Fate::Orphaned];
     let fetch = h.fetch(0).await.unwrap();
     h.check(0, &fetch.presentation);
@@ -959,7 +963,7 @@ async fn early_connection_whose_block_is_replaced_is_dropped() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn replaced_next_block_gives_the_new_value() {
+async fn replaced_block_gives_the_new_value() {
     let h = Harness::with("replaced", Random::Blockhash).await;
     h.chain.lock().unwrap().replaced = Some(1);
     let fetch = h.fetch(0).await.unwrap();
@@ -970,12 +974,12 @@ async fn replaced_next_block_gives_the_new_value() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn late_next_block_needs_one_on_top() {
+async fn late_block_needs_one_on_top() {
     let h = Harness::with("late", Random::Blockhash).await;
     h.chain.lock().unwrap().late = SETTLE_SECS + 1;
     let fetch = h.fetch(0).await.unwrap();
     h.check(0, &fetch.presentation);
-    assert!(sent_at(&h, 0) >= h.evidence(0).slot_time + 2 * SLOT_SECS);
+    assert!(sent_at(&h, 0) >= h.evidence(0).slot_time + 3 * SLOT_SECS);
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
 

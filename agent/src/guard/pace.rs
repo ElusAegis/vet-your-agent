@@ -96,7 +96,7 @@ mod tests {
 
     const LIMITS: Limits = Limits {
         random: Random::Beacon,
-        step_secs: 90,
+        step_secs: 102,
         clock: SlotClock {
             genesis: 0,
             slot_secs: 12,
