@@ -23,8 +23,9 @@ pub use document::*;
 
 pub const VERSION: &str = "guard-aid/2";
 
-/// How long every API key of the one [`Api`] is. The proof hides so many characters, and no document says it.
-pub const API_KEY_BYTES: u32 = 108;
+/// How long an API key of the one [`Api`] can be. The proof hides the key and nobody sees what is hidden,
+/// so this is also the most that a provider can hide. Keys of 106 and 108 characters are known. No document says it.
+pub const MAX_API_KEY_BYTES: u32 = 120;
 
 /// A document that passed every check.
 #[derive(Debug, Clone)]

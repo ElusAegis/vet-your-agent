@@ -1,7 +1,7 @@
 //! One notarised model call: the request, its session, and what its
 //! presentation must show.
 
-use super::aid::{check_key, Model, MODEL_PATH};
+use super::aid::{api_key, check_key, Model, MODEL_PATH};
 use super::checks::{check_requests, TEST_NOTARY_PUBKEY};
 use super::committed::{finished_native, take_value};
 use super::context::check_session_time;
@@ -165,7 +165,7 @@ impl Slot<'_> {
     /// As [`model_config`], for `conversation` as step `n`.
     fn call_config(&self, n: u32, conversation: &Conversation) -> Result<(ProveConfig, usize)> {
         let run = self.run;
-        let api_key = std::env::var("MODEL_API_KEY").context("MODEL_API_KEY not set")?;
+        let api_key = api_key()?;
         model_config(
             run.s,
             &run.aid.model,
