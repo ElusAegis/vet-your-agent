@@ -4,7 +4,8 @@
 page is about the agent's side: the program that asks the model, reads the pages and records everything for the proof.
 GUARD's `docs/USE.md` covers the contracts, and its `docs/SESSIONS.md` the exact bytes.
 
-> Not final: GUARD's proof program still changes, and no real proof of it has been made yet. Its demo checks a mock proof.
+> Not final: GUARD's proof program may still change. Two real proofs of it were made and accepted, on a local chain. Its demo checks a
+> mock proof.
 
 **The quickest way to see it** is GUARD's `scripts/demo-sessions.sh`. It starts every part on a local chain, with stand-ins for the model
 and the pages.
@@ -68,7 +69,8 @@ out_dir = "guard-out"
 
 Always set `zk_proving_secs`: the agent refuses to run without it. It starts only if the round has 420 s and twice that time left,
 so that a failed proof can be made again. The example AIDs give a round 2,400 s, which allows 990 at most. If your machine needs
-longer, the AID needs a longer `run.deadlineSecs`. A proof of milestone 1's program took 12 to 14 minutes on an Apple M1 Pro.
+longer, the AID needs a longer `run.deadlineSecs`. The two real proofs so far took 12 and 13
+minutes on an Apple M1 Pro.
 
 If the AID lists several models, the account was made for one of them: name it with `model` under `[model]`. The agent runs
 `pagesAtOnce` 1 only.
