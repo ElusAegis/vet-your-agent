@@ -116,9 +116,10 @@ After a model call the agent waits for the reply, because only the reply says wh
 - The early connection has one try. If it fails or misses its slot, the agent opens another one after the page.
 - The time for the step after the model call counts from the earlier commitment. A page that takes more than about 12 s to
   read and prove therefore shortens the time for the model's reply.
-- So the agent first compares both orders. It takes the slowest page, reply and set-up of the run so far, half as much again,
-  and 10 s for a page if it has read none. If the steps would be late at once but not one after the other, it
-  waits for the page. This is an estimate: nobody knows how slow the next page is.
+- So the agent first compares both orders. It takes the slowest page and reply of the run so far (10 s for a page if it has read
+  none) and the slowest set-up for its size, all half as much again. If the steps would be late at once but not one after the
+  other, it waits for the page, unless the model call is the last step anyway. This is an estimate: a page that is much
+  slower than the ones before can make either order late.
 - The times of the commitments are public. Two that are one or two slots apart show that the first was a page.
 
 If the block at `T` lacks the commitment, that is a miss: the connection is

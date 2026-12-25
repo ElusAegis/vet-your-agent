@@ -8,7 +8,7 @@
 use super::link::{room, REPLY_SECS, SLOWER};
 use ai_passport::commit::random::Random;
 use ai_passport::commit::session::SlotClock;
-use ai_passport::commit::Evidence;
+use ai_passport::commit::Timings;
 
 /// What a step took, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,19 +20,21 @@ pub(super) struct Took {
 }
 
 impl Took {
-    /// The times of a step whose answer was proven at `done`, in Unix seconds.
-    pub fn read(evidence: &Evidence, clock: &SlotClock, done: f64) -> Self {
-        let connected = evidence.slot_time.saturating_sub(clock.lead_secs) as f64;
-        let ms = |ms: u64| ms as f64 / 1000.0;
-        let asked = connected + ms(evidence.timings.connect_to_request);
+    /// The times of the step that was committed at `slot_time`. `done`: when its answer was proven,
+    /// in Unix seconds.
+    pub fn new(slot_time: u64, timings: &Timings, clock: &SlotClock, done: f64) -> Self {
+        let connected = slot_time.saturating_sub(clock.lead_secs) as f64;
+        let secs = |ms: u64| ms as f64 / 1000.0;
+        let asked = connected + secs(timings.connect_to_request);
         Self {
-            set_up: ms(evidence.timings.mpc_setup),
+            set_up: secs(timings.mpc_setup),
             answer: (done - asked).max(0.0),
         }
     }
 }
 
-/// The slowest steps of a run so far.
+/// The slowest steps of a run so far. Without the time of local tools, which are quick unless
+/// they run a prover.
 #[derive(Debug, Default)]
 pub(super) struct Pace {
     page: Option<f64>,
@@ -72,7 +74,8 @@ impl Pace {
 
         // One after the other: from the page's commitment to the model call's, and on to the next one.
         let one_by_one = left(page + set_up(bytes)).min(left(reply + set_up(after)));
-        // At once: the model call is committed at the first slot after its set-up.
+        // At once: the model call is committed at the first slot after its set-up. If that is a slot
+        // too late, the set-up after it, which is no smaller, is too long here by more.
         let slot = clock.slot_secs as f64;
         let committed = ((set_up(bytes) + clock.lead_secs as f64) / slot).ceil() * slot;
         let at_once = committed + left(page + reply + set_up(after));
@@ -133,6 +136,38 @@ mod tests {
         assert!(early(30.0, Some(5.0), 10.0));
         // The page and its set-up are late, but at once the page delays the reply still more.
         assert!(!early(2.0, Some(40.0), 25.0));
+    }
+
+    #[test]
+    fn the_limit_depends_on_the_random_value() {
+        let mut pace = Pace::default();
+        pace.reply(took(2.0, 20.0), 10_000);
+        pace.page(took(0.5, 20.0));
+        // 12 + 53 s and 12 + 65 s, for half as much again as 45 s.
+        assert!(!pace.early(&LIMITS, 20_000, 25_000));
+        let blockhash = Limits {
+            random: Random::Blockhash,
+            ..LIMITS
+        };
+        assert!(pace.early(&blockhash, 20_000, 25_000));
+    }
+
+    #[test]
+    fn an_answer_counts_from_its_request() {
+        let read = |connect_to_request, done| {
+            let timings = Timings {
+                mpc_setup: 4000,
+                connect_to_request,
+                ..Timings::default()
+            };
+            Took::new(1200, &timings, &LIMITS.clock, done)
+        };
+        // Connected at 1197 and asked at 1228.
+        assert_eq!(read(31_000, 1233.5), took(4.0, 5.5));
+        // Early: the request waited for the page until 1250.
+        assert_eq!(read(53_000, 1255.0), took(4.0, 5.0));
+        // A clock that was set back.
+        assert_eq!(read(53_000, 1249.0), took(4.0, 0.0));
     }
 
     #[test]

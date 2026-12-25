@@ -21,8 +21,8 @@ pub use config::ProveConfig;
 
 pub use prover::capacity::MAX_BYTES_PER_TOKEN;
 pub use prover::{
-    AgentProver, AttestedResponse, DirectProver, Prover, ProverKind, ProxyConfig, ProxyProver,
-    TlsPerMessageProver, TlsSingleShotProver,
+    ask_about_model, AgentProver, AttestedResponse, DirectProver, Prover, ProverKind, ProxyConfig,
+    ProxyProver, TlsPerMessageProver, TlsSingleShotProver,
 };
 pub use providers::{
     budget::ChannelBudget, budget::BYTES_PER_TOKEN, interaction::request_len, message::ChatMessage,

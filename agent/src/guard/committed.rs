@@ -186,9 +186,11 @@ impl Committed {
     pub fn took(&self, step: u32, dir: &Path) -> Result<Took> {
         let evidence = Evidence::read(&dir.join(evidence_file(step)))?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-        Ok(Took::read(
-            &evidence,
-            &self.committer.clock,
+        let clock = &self.committer.clock;
+        Ok(Took::new(
+            evidence.slot_time,
+            &evidence.timings,
+            clock,
             now.as_secs_f64(),
         ))
     }

@@ -178,7 +178,9 @@ impl Slot<'_> {
         let blocks = native::longest_results(&used.id, longest, progress.room);
         let mut longest = conversation.clone();
         longest.answer(&used.content, blocks)?;
-        self.connect_early(progress.notarised() + 1, &longest, &progress.pace)
+        let n = progress.notarised() + 1;
+        let last = n + 1 >= self.run.aid.fetch.max_steps;
+        self.connect_early(n, &longest, &progress.pace, last)
     }
 
     /// Whether the slot can follow `call`. If not, it ends there.
