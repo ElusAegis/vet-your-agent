@@ -134,12 +134,12 @@ async fn asker(s: &Settings, account: &Address) -> Result<Address> {
 
 /// `--print-plan`: the plan of the AID's reads for `[guard] account` as JSON
 /// (plan hash for `TraceVerifier.configure`, toolIds, step inputs). With
-/// `MODEL_API_KEY` set it also checks the length of the key, and with `rpc_url` and `trace_verifier`
+/// `MODEL_API_KEY` set it also checks the key, and with `rpc_url` and `trace_verifier`
 /// that the account's notebook is here: a lost one has to show before the host joins a pool.
 pub async fn print_plan(s: &Settings) -> Result<()> {
     let (aid, _) = load_agent(s)?;
-    if let Ok(key) = std::env::var("MODEL_API_KEY") {
-        aid::check_key(&key)?;
+    if std::env::var_os("MODEL_API_KEY").is_some() {
+        aid::api_key()?;
     }
     let account = address(&s.guard.account, "account")?;
     check_notebook(s, &aid, account).await?;
@@ -212,6 +212,7 @@ impl<'a> Run<'a> {
         );
         checks::check_notary_policy(s, &aid)?;
         checks::check_server(s, &aid)?;
+        aid::api_key()?;
         let identity = Identity {
             chain_id,
             account: address(&g.account, "account")?,

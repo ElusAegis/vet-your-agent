@@ -73,6 +73,16 @@ pub struct AidCommitment {
     pub step_secs: u32,
 }
 
+/// The API key from `MODEL_API_KEY`, checked. No error shows it: that of `std::env` would, if it is not UTF-8.
+pub fn api_key() -> Result<String> {
+    let key = std::env::var_os("MODEL_API_KEY").context("MODEL_API_KEY not set")?;
+    let key = key
+        .into_string()
+        .map_err(|_| anyhow!("MODEL_API_KEY is not text"))?;
+    check_key(&key)?;
+    Ok(key)
+}
+
 /// Refuses an API key that no slot proof can hide. A provider must know this
 /// before it joins: without a proof it loses its stake.
 pub fn check_key(key: &str) -> Result<()> {
