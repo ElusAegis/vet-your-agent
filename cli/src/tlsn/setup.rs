@@ -1,5 +1,5 @@
 use super::commit::hold::AfterHold;
-use super::commit::session::{CommitSession, Committed, Stages};
+use super::commit::session::{CommitSession, Committed, Landed, Stages, Try};
 use super::commit::Handshake;
 pub use super::connection::PeerConnection;
 use super::handshake::{Gate, Tap};
@@ -51,7 +51,22 @@ pub async fn setup(
     domain: &str,
     port: u16,
 ) -> Result<(ProverSession, SendRequest<String>)> {
-    let (session, tls_connection) = setup_tls(nc, domain, port).await?;
+    setup_from(nc, domain, port, None).await
+}
+
+/// As [`setup`], on the connection `early` if there is one.
+pub async fn setup_from(
+    nc: &NotaryConfig,
+    domain: &str,
+    port: u16,
+    early: Option<CommittedConnection>,
+) -> Result<(ProverSession, SendRequest<String>)> {
+    let (session, tls_connection) = match (&nc.commit, early) {
+        (Some(c), early @ Some(_)) => setup_committed(nc, c, domain, (domain, port), early)
+            .await
+            .with_context(|| format!("step {}", c.step))?,
+        _ => setup_tls(nc, domain, port).await?,
+    };
     let hold = nc.commit.as_ref().and_then(|c| c.hold.clone());
     let tls_connection = TokioIo::new(AfterHold::new(tls_connection, hold).compat());
     let (request_sender, connection) = hyper::client::conn::http1::handshake(tls_connection)
@@ -81,7 +96,7 @@ pub async fn setup_tls_via(
     connect: (&str, u16),
 ) -> Result<(ProverSession, tlsn::prover::TlsConnection)> {
     if let Some(c) = &nc.commit {
-        return setup_committed(nc, c, domain, connect)
+        return setup_committed(nc, c, domain, connect, None)
             .await
             .with_context(|| format!("committing step {}", c.step));
     }
@@ -209,88 +224,192 @@ async fn open_server(
     Ok((tls, prover, gate, handshake?))
 }
 
-/// Opens connections until one is committed to on L1 (see
-/// [`super::commit::session`]). At most the hold request was sent on it.
+/// A connection whose commitment is on the chain. Only the hold request was
+/// sent on it: its random value is still to come, or to be read.
+pub struct CommittedConnection {
+    session: CommitSession,
+    /// The most bytes it can send and receive.
+    room: (usize, usize),
+    prover: AbortOnDropHandle<tlsn::Result<Prover<state::Committed>>>,
+    handle: SessionHandle,
+    connection: PeerConnection<BoxedNotaryIo>,
+    tls: tlsn::prover::TlsConnection,
+    gate: Gate,
+    stages: Stages,
+    landed: Landed,
+    /// The last one is the commitment.
+    tries: Tries,
+}
+
+impl CommittedConnection {
+    /// Whether it can carry the request that `nc` and `c` are for.
+    fn check(&self, nc: &NotaryConfig, c: &CommitSession) -> Result<()> {
+        let of = |c: &CommitSession| (c.question, c.step, c.hold.clone());
+        anyhow::ensure!(
+            of(&self.session) == of(c),
+            "the early connection is for another request"
+        );
+        let (sent, received) = self.room;
+        anyhow::ensure!(
+            sent >= nc.max_total_sent && received >= nc.max_total_recv,
+            "the early connection has room for {sent} bytes sent and {received} received, but {} and {} are needed",
+            nc.max_total_sent,
+            nc.max_total_recv
+        );
+        Ok(())
+    }
+}
+
+/// Opens a connection and commits to it on L1 (see [`super::commit::session`]),
+/// before the request is known. Whoever knows it goes on with [`setup_from`].
+///
+/// It has one try. If the block of the step before is replaced, both steps can
+/// share a slot, and so a nonce. Then one of them misses it, but only once.
+pub async fn connect_early(
+    nc: &NotaryConfig,
+    domain: &str,
+    port: u16,
+) -> Result<CommittedConnection> {
+    let c = nc.commit.as_ref().context("not a committed session")?;
+    // Servers close a connection that says nothing for longer than a page takes.
+    anyhow::ensure!(c.hold.is_some(), "no hold request keeps it open");
+    let mut tries = Tries::earlier(c).await?;
+    try_connection(nc, c, domain, (domain, port), &mut tries)
+        .await?
+        .context("it missed its slot")
+}
+
+/// The tries of a step, and how many missed their slot.
+#[derive(Clone)]
+struct Tries {
+    sent: Vec<Try>,
+    misses: u32,
+}
+
+impl Tries {
+    async fn earlier(c: &CommitSession) -> Result<Self> {
+        let sent = c.earlier_tries().await?;
+        let misses = sent.len() as u32;
+        Ok(Self { sent, misses })
+    }
+
+    fn missed(&mut self, c: &CommitSession, why: &str) {
+        self.misses += 1;
+        warn!(
+            "step {}: {why} (miss {}); no request was sent on this connection",
+            c.step, self.misses
+        );
+    }
+}
+
+/// Opens a connection and commits to it. `None` if it missed its slot.
+async fn try_connection(
+    nc: &NotaryConfig,
+    c: &CommitSession,
+    domain: &str,
+    connect: (&str, u16),
+    tries: &mut Tries,
+) -> Result<Option<CommittedConnection>> {
+    let started = Instant::now();
+    let mut mpc = setup_mpc(nc, connect_notary(nc).await?).await?;
+    let mpc_setup = started.elapsed();
+    let target = mpc.connection.run(c.next_target(&tries.sent)).await?;
+
+    let connected = Instant::now();
+    let open = open_server(mpc.prover, domain, connect);
+    let opened = tokio::time::timeout(target.left(), mpc.connection.run(open)).await;
+    let Ok(opened) = opened else {
+        tries.missed(c, &format!("no TLS handshake before slot {}", target.time));
+        return Ok(None);
+    };
+    let (mut tls, prover, gate, handshake) = opened?;
+    let handshake_done = Instant::now();
+    let handshake_ms = (handshake_done - connected).as_millis() as u64;
+    c.event(
+        "connect",
+        json!({"server": domain, "setupMs": mpc_setup.as_millis() as u64, "handshakeMs": handshake_ms}),
+    );
+    if let Some(hold) = &c.hold {
+        gate.open();
+        tls.write_all(hold).await.context("the hold request")?;
+    }
+    let commit = c.commit(&target, handshake, &mut tries.sent);
+    let Some(landed) = mpc.connection.run(commit).await? else {
+        let why = format!("the block of slot {} lacks the commitment", target.time);
+        tries.missed(c, &why);
+        return Ok(None);
+    };
+    Ok(Some(CommittedConnection {
+        session: c.clone(),
+        room: (nc.max_total_sent, nc.max_total_recv),
+        prover,
+        handle: mpc.handle,
+        connection: mpc.connection,
+        tls,
+        gate,
+        stages: Stages {
+            mpc_setup,
+            connected,
+            handshake_done,
+            committed: Instant::now(),
+        },
+        landed,
+        tries: tries.clone(),
+    }))
+}
+
+/// A committed connection that may carry the request: `early`, or a new one.
+/// At most the hold request was sent on it.
 async fn setup_committed(
     nc: &NotaryConfig,
     c: &CommitSession,
     domain: &str,
     connect: (&str, u16),
+    mut early: Option<CommittedConnection>,
 ) -> Result<(ProverSession, tlsn::prover::TlsConnection)> {
     anyhow::ensure!(
         c.hold.is_some() == c.committer.source.random().from_next_block(),
         "a hold request goes with a random value from the next block, and only with that"
     );
-    let mut tries = c.earlier_tries().await?;
-    let mut misses = tries.len() as u32;
+    let mut tries = match &early {
+        Some(open) => open.tries.clone(),
+        None => Tries::earlier(c).await?,
+    };
     loop {
-        let started = Instant::now();
-        let mut mpc = setup_mpc(nc, connect_notary(nc).await?).await?;
-        let mpc_setup = started.elapsed();
-        let target = mpc.connection.run(c.next_target(&tries)).await?;
-
-        let connected = Instant::now();
-        let open = open_server(mpc.prover, domain, connect);
-        let opened = tokio::time::timeout(target.left(), mpc.connection.run(open)).await;
-        let Ok(opened) = opened else {
-            misses += 1;
-            warn!(
-                "step {}: no TLS handshake before slot {} (miss {misses}); trying the next one",
-                c.step, target.time
-            );
-            continue;
+        let mut open = match early.take() {
+            Some(open) => {
+                open.check(nc, c)?;
+                open
+            }
+            None => match try_connection(nc, c, domain, connect, &mut tries).await? {
+                Some(open) => open,
+                None => continue,
+            },
         };
-        let (mut tls, prover, gate, handshake) = opened?;
-        let stages = Stages {
-            mpc_setup,
-            connected,
-            handshake_done: Instant::now(),
-        };
-        let handshake_ms = (stages.handshake_done - stages.connected).as_millis() as u64;
-        c.event(
-            "connect",
-            json!({"server": domain, "setupMs": mpc_setup.as_millis() as u64, "handshakeMs": handshake_ms}),
-        );
-        if let Some(hold) = &c.hold {
-            gate.open();
-            tls.write_all(hold).await.context("the hold request")?;
-        }
-        let commit = c.commit(&target, handshake, &mut tries);
-        let Some(landed) = mpc.connection.run(commit).await? else {
-            misses += 1;
-            warn!(
-                "step {}: the block of slot {} lacks the commitment (miss {misses}); nothing was sent, trying again \
-                 on a new connection",
-                c.step, target.time
-            );
-            continue;
-        };
-        let this = tries.last().expect("the try that landed");
-        let revealed = mpc
+        let this = tries.sent.last().expect("the try that landed");
+        let revealed = open
             .connection
-            .run(c.reveal(this, landed, misses, &stages))
+            .run(c.reveal(this, open.landed, tries.misses, &open.stages))
             .await
             .context("the step is committed on chain and cannot be tried again")?;
         let Some(committed) = revealed else {
-            misses += 1;
-            warn!(
-                "step {}: the block of slot {} was replaced by one without the commitment (miss {misses}); no \
-                 request was sent, trying again on a new connection",
-                c.step, target.time
+            tries.missed(
+                c,
+                "the block of the commitment was replaced by one without it",
             );
             continue;
         };
-        gate.open();
+        open.gate.open();
         c.event("request", json!({}));
         let session = ProverSession {
-            prover_task: prover.detach(),
-            handle: mpc.handle,
-            connection: mpc.connection,
+            prover_task: open.prover.detach(),
+            handle: open.handle,
+            connection: open.connection,
             server_name: domain.to_string(),
             signature: nc.signature,
             committed: Some(committed),
         };
-        return Ok((session, tls));
+        return Ok((session, open.tls));
     }
 }
 

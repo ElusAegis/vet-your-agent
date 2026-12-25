@@ -7,6 +7,7 @@ edition.workspace = true
 chrono = "0.4.41"
 rand = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "process", "io-util"] }
+tokio-util = { workspace = true, features = ["rt"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 regex = { workspace = true }
