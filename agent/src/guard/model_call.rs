@@ -177,13 +177,9 @@ impl Slot<'_> {
     }
 
     /// Opens and commits the connection of model call `n`, as soon as the step before it is
-    /// committed. `longest` is at least as long as the conversation to come. `None` if a
-    /// connection can't wait for its request.
-    pub fn connect_early(&self, n: u32, longest: &Conversation) -> Result<Option<Early>> {
+    /// committed. `longest` is at least as long as the conversation to come.
+    pub fn connect_early(&self, n: u32, longest: &Conversation) -> Result<Early> {
         let committed = Arc::clone(&self.run.committed);
-        if !committed.can_connect_early() {
-            return Ok(None);
-        }
         let (config, _) = self.call_config(n, longest)?;
         let mut notary = self.run.s.notary.clone();
         let (duty, dir) = (self.duty, self.dir.clone());
@@ -193,7 +189,7 @@ impl Slot<'_> {
             prover.connect_early(&config).await
         };
         // On its own task: the proof of the page may not hold up the commitment.
-        Ok(Some(AbortOnDropHandle::new(tokio::spawn(open))))
+        Ok(AbortOnDropHandle::new(tokio::spawn(open)))
     }
 
     /// Asks the model with `conversation` as notarised step `n`.

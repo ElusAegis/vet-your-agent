@@ -29,7 +29,7 @@ const DEFAULT_SETTLE_SECS: u64 = 4;
 const DEFAULT_MIN_PRIORITY_FEE_GWEI: u64 = 2;
 /// From a commitment to the attestation: the random value, the reply and the
 /// notary's work.
-const STEP_SECS: u64 = 72;
+const STEP_SECS: u64 = 84;
 
 /// The `[guard]` settings of committed sessions.
 #[derive(Debug)]
@@ -163,12 +163,6 @@ impl Committed {
             hex0x(&c.operator.address)
         );
         Ok(duty)
-    }
-
-    /// Whether the next connection can wait for its request: only a hold
-    /// request keeps it open.
-    pub fn can_connect_early(&self) -> bool {
-        self.rules.random.from_next_block()
     }
 
     /// Notary step `step` of `duty`, run in `dir`.

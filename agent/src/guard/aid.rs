@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(native.tool_choice["disable_parallel_tool_use"], true);
         let dao = Aid::parse(DAO, None).unwrap();
         assert_eq!(dao.fetch.max_steps, 7);
-        assert_eq!(dao.commitment.step_secs, 90);
+        assert_eq!(dao.commitment.step_secs, 102);
     }
 
     fn changed(text: &str, changes: &[(&str, Value)]) -> Value {

@@ -114,7 +114,9 @@ impl Slot<'_> {
             };
             // The next step is a model call, and only a page is slow enough to open its connection now.
             let early = match &allowed {
-                Allowed::Fetch { .. } => self.next_connection(&progress, &conversation, used)?,
+                Allowed::Fetch { .. } => {
+                    Some(self.next_connection(&progress, &conversation, used)?)
+                }
                 _ => None,
             };
             let result = self.follow(&mut progress, allowed, used).await?;
@@ -170,7 +172,7 @@ impl Slot<'_> {
         progress: &Progress,
         conversation: &Conversation,
         used: &ToolUse,
-    ) -> Result<Option<Early>> {
+    ) -> Result<Early> {
         let longest = self.run.aid.fetch.result_bytes as usize;
         let blocks = native::longest_results(&used.id, longest, progress.room);
         let mut longest = conversation.clone();

@@ -244,16 +244,14 @@ impl Evidence {
     }
 
     /// Checks that `sum` is a session of this step, and leaves the pinned
-    /// request and its reply in it: without the hold exchange, if there is
-    /// one, and without the value.
+    /// request and its reply in it: without the hold exchange and
+    /// the value.
     pub fn take_out(&self, sum: &mut PresentationSummary) -> Result<()> {
         let attested = sum
             .handshake
             .context("no server identity in the presentation")?;
         self.check(&attested)?;
-        if self.random.from_next_block() {
-            hold::strip(sum)?;
-        }
+        hold::strip(sum)?;
         sum.sent = remove_value(&sum.sent, &self.value)?;
         // The API key, the only hidden range, comes before the value.
         if let Some(last) = sum.sent_disclosed.last_mut() {

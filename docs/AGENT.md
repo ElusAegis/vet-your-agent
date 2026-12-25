@@ -83,28 +83,27 @@ question, the account and the step into `V`, which the request must carry. The *
 answer. `connect_lead_secs` is 3 and `settle_secs` 4 by default. For each step, the agent
 
 1. sets up the MPC session with the notary, and picks the first L1 slot, with
-   start time `T`, that is at least `connect_lead_secs` ahead. If the next block
-   gives the random value, it skips the last slot of an epoch: the first blocks
-   of an epoch are replaced more often;
+   start time `T`, that is at least `connect_lead_secs` ahead. It skips a slot for which the
+   block that gives the random value would be the first of an epoch: those blocks are replaced more often;
 2. connects to the server at `T - connect_lead_secs`, and reads both randoms
    and the server's ephemeral key from the TLS handshake. No application byte
-   can leave before that. If the AID's `commit.with` is `ethereum` or `ethereum-blockhash`, it then sends the hold
+   can leave before that. It then sends the hold
    request, a token count or `HEAD /`, so that the server keeps the connection.
    Its reply is read, and checked, only when the connection is over;
 3. sends `commit(account, step, c, T)` to the `SessionLog` with the operator's
    key. It counts only in the block with timestamp `T`;
 4. waits for the random value. `drand`: the round that the `Committed` event
-   names, with its signature checked. `ethereum-blockhash` (`blockhash` in the files): the hash of the block after
+   names, with its signature checked. `ethereum-blockhash` (`blockhash` in the files): the hash of the second block after
    the commitment's. `ethereum` (`beacon` in the files): the root that the `SessionLog` reads from the
-   second block after it. The request leaves `settle_secs` into the slot of that
-   first or second block. If the block came later than that, one more block must
+   third block after it. The request leaves `settle_secs` into the slot of that
+   second or third block. If the block came later than that, one more block must
    build on it. All blocks are read again right before the request leaves;
 5. sends the request with V where such requests hold random text anyway: in
    `metadata.user_id` of a model call, or in a last query parameter `_=V` of a
    fetch.
 
-**Two steps at once.** After a page the next request always goes to the model. So with `ethereum` and `ethereum-blockhash`
-the agent does 1 to 3 for that model call as soon as the page's commitment is on chain, while the page still waits for its
+**Two steps at once.** After a page the next request always goes to the model. So the agent
+does 1 to 3 for that model call as soon as the page's commitment is on chain, while the page still waits for its
 random value. The request itself leaves only once the page has been read, and after the model call's own random value.
 After a model call the agent waits for the reply, because only the reply says which page comes next, or that none does.
 
@@ -118,7 +117,7 @@ After a model call the agent waits for the reply, because only the reply says wh
 
 If the block at `T` lacks the commitment, that is a miss: the connection is
 dropped and the step starts over with a new one, as long as the AID's windows
-allow it and the duty's deadline leaves 72 s and `zk_proving_secs`. The same
+allow it and the duty's deadline leaves 84 s and `zk_proving_secs`. The same
 goes for a commitment whose block is replaced before the request leaves. The
 request was not sent, so this is safe.
 Once a commitment is on chain, its step is never tried on another connection:
