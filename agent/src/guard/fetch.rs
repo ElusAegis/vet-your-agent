@@ -13,7 +13,7 @@ pub const MAX_LOOP_STEPS: u32 = 16;
 /// times that once escaped).
 const CALL_FRAMING: usize = 1024;
 /// The longest result that is not a value: refusals and fixed errors.
-const SHORT_RESULT: usize = 512;
+pub const SHORT_RESULT: usize = 512;
 /// Room for a commit-first session's hold request, which shares the send capacity.
 pub const HOLD_ROOM: usize = 1024;
 

@@ -49,6 +49,7 @@ use rpc::{check_chain_id, check_plain_sender, fetch_next_slot};
 use serde::Serialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use trace::chain::AccountView;
 use trace::memory::MemoryStore;
@@ -72,7 +73,7 @@ pub struct Intent {
 /// Everything fixed across slots.
 struct Run<'a> {
     s: &'a Settings,
-    committed: Committed,
+    committed: Arc<Committed>,
     aid: Aid,
     aid_path: PathBuf,
     identity: Identity,
@@ -223,7 +224,7 @@ impl<'a> Run<'a> {
         };
         let verifier = address(&g.trace_verifier, "trace_verifier")?;
         let rpc_url = required(&g.rpc_url, "rpc_url")?.clone();
-        let committed = Committed::from_settings(s, aid.commitment).await?;
+        let committed = Arc::new(Committed::from_settings(s, aid.commitment).await?);
         let plan = load_plan(s, &aid).await?;
         let aid_path = required(&g.aid, "aid")?.clone();
         info!(

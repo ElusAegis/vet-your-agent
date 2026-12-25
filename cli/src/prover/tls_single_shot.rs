@@ -18,7 +18,7 @@ use crate::tlsn::commit::hold;
 use crate::tlsn::disclosure::{request_disclosure_ranges, Disclosure};
 use crate::tlsn::notarise::notarise_session;
 use crate::tlsn::save_proof::{proof_path, save_ranges, save_to_file};
-use crate::tlsn::setup::setup;
+use crate::tlsn::setup::{connect_early, setup_from, CommittedConnection};
 use crate::ui::spinner::with_spinner_future;
 use crate::ui::user_messages::display_proofs;
 use anyhow::{Context, Result};
@@ -39,12 +39,10 @@ impl TlsSingleShotProver {
     pub fn new(notary: NotaryConfig) -> Self {
         Self { notary }
     }
-}
 
-#[async_trait]
-impl Prover for TlsSingleShotProver {
-    async fn run(&self, config: &ProveConfig) -> Result<Vec<PathBuf>> {
-        // 1) Estimate optimal capacity using provider's expected overhead
+    /// The notary configuration of a session with room for `config`, and the
+    /// budget of its channel.
+    fn session_config(&self, config: &ProveConfig) -> Result<(NotaryConfig, ChannelBudget)> {
         let mut optimal_notary = estimate_single_shot_capacity(&self.notary, config)
             .context("Error estimating single-shot capacity")?;
 
@@ -56,18 +54,38 @@ impl Prover for TlsSingleShotProver {
         );
 
         // Create budget for tracking actual usage during the session
-        let mut budget = ChannelBudget::from_config(&optimal_notary, config);
+        let budget = ChannelBudget::from_config(&optimal_notary, config);
         if optimal_notary.commit.is_some() {
             hold::add(&mut optimal_notary, &pinned_head(config)?)?;
         }
+        Ok((optimal_notary, budget))
+    }
+
+    /// Opens the connection of a committed session and commits to it, before
+    /// its request is known. `config` is as for [`Self::run_from`], with a
+    /// request at least as long as the one to come.
+    pub async fn connect_early(&self, config: &ProveConfig) -> Result<CommittedConnection> {
+        let (notary, _) = self.session_config(config)?;
+        connect_early(&notary, &config.provider.domain, config.provider.port).await
+    }
+
+    /// As [`Prover::run`], on the connection `early` if there is one.
+    pub async fn run_from(
+        &self,
+        config: &ProveConfig,
+        early: Option<CommittedConnection>,
+    ) -> Result<Vec<PathBuf>> {
+        // 1) Estimate optimal capacity using provider's expected overhead
+        let (optimal_notary, mut budget) = self.session_config(config)?;
 
         // 2) Setup TLS connection and prover with sized capacity
         let (prover_session, mut request_sender) = with_spinner_future(
             "Please wait while the system is setup...",
-            setup(
+            setup_from(
                 &optimal_notary,
                 &config.provider.domain,
                 config.provider.port,
+                early,
             ),
         )
         .await?;
@@ -141,5 +159,12 @@ impl Prover for TlsSingleShotProver {
         display_proofs(&file_paths);
 
         Ok(file_paths)
+    }
+}
+
+#[async_trait]
+impl Prover for TlsSingleShotProver {
+    async fn run(&self, config: &ProveConfig) -> Result<Vec<PathBuf>> {
+        self.run_from(config, None).await
     }
 }
