@@ -111,7 +111,7 @@ attestations with it, so use it only for local tests. The in-process
 | `--setup-timeout-secs` | `NOTARY_SETUP_TIMEOUT_SECS` | `90` | Longest time from the connection to the end of the MPC set-up. A set-up that takes longer than the AID's `commit.withinSecs` is of no use |
 | `--session-timeout-secs` | `NOTARY_SESSION_TIMEOUT_SECS` | `300` | Longest session: set-up, wait for the commitment, reply and proof. An agent that is cut off here may lose its stake. An interactive `tls-single` chat is one session, so give it more |
 | `--max-connections` | `NOTARY_MAX_CONNECTIONS` | `8` | Sessions at once; one more is closed |
-| `--max-connections-per-ip` | `NOTARY_MAX_CONNECTIONS_PER_IP` | `4` | Sessions at once from one IPv4 address or one IPv6 /64. A GUARD agent holds up to two, so this and `--max-connections` need two for each agent |
+| `--max-connections-per-ip` | `NOTARY_MAX_CONNECTIONS_PER_IP` | `4` | Sessions at once from one IPv4 address or one IPv6 /64. A GUARD agent holds up to two, so this and `--max-connections` need two for each agent, and one to spare |
 
 **Before you raise `--max-connections`**, measure the memory of the process during one session at the largest sizes you
 allow. A hostile peer can make a session hold another 256 KiB for each of `--max-streams`, 768 MiB by default. The sum of

@@ -263,8 +263,8 @@ impl CommittedConnection {
 /// Opens a connection and commits to it on L1 (see [`super::commit::session`]),
 /// before the request is known. Whoever knows it goes on with [`setup_from`].
 ///
-/// It has one try. Another one could share its slot, and so its nonce, with a
-/// new try of the step before, if that step's block is replaced.
+/// It has one try. If the block of the step before is replaced, both steps can
+/// share a slot, and so a nonce. Then one of them misses it, but only once.
 pub async fn connect_early(
     nc: &NotaryConfig,
     domain: &str,

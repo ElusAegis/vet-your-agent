@@ -37,7 +37,7 @@ the notary, or a key of another length than the proof hides. `--check-link` sets
 AID allows, sends nothing on them, and says whether your link is fast enough for a step. Run both before you put down a deposit.
 
 A run holds up to two connections to the notary at a time, so the notary needs room for two for each agent, in all and for
-its address. The notary's limits (sizes, time for the set-up, connections at once) are in [CLI.md](CLI.md#notary-server).
+its address, and one to spare for an agent that connects again. The notary's limits (sizes, time for the set-up, connections at once) are in [CLI.md](CLI.md#notary-server).
 
 Copy [`agent.example.toml`](../agent/agent.example.toml) to `agent.toml` and change these settings:
 
