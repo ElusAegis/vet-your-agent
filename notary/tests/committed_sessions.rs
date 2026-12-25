@@ -147,29 +147,32 @@ async fn tls_server(seen: Arc<Mutex<Vec<Seen>>>) -> u16 {
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
-            // On a slow machine the agent gives up a handshake that would miss
-            // its slot, and connects again.
-            let Ok(mut tls) = acceptor.accept(tcp).await else {
-                continue;
-            };
-            let mut s = Seen {
-                handshake: Instant::now(),
-                hold: Vec::new(),
-                first_byte: None,
-                request: Vec::new(),
-            };
-            loop {
-                s.request = read_request(&mut tls, &mut s.first_byte).await;
-                let (reply, last) = reply_to(&s.request);
-                tls.write_all(reply.as_bytes()).await.ok();
-                if last {
-                    break;
+            let (acceptor, seen) = (acceptor.clone(), seen.clone());
+            tokio::spawn(async move {
+                // On a slow machine the agent gives up a handshake that would miss
+                // its slot, and connects again.
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut s = Seen {
+                    handshake: Instant::now(),
+                    hold: Vec::new(),
+                    first_byte: None,
+                    request: Vec::new(),
+                };
+                loop {
+                    s.request = read_request(&mut tls, &mut s.first_byte).await;
+                    let (reply, last) = reply_to(&s.request);
+                    tls.write_all(reply.as_bytes()).await.ok();
+                    if last {
+                        break;
+                    }
+                    s.hold = std::mem::take(&mut s.request);
+                    s.first_byte = None;
                 }
-                s.hold = std::mem::take(&mut s.request);
-                s.first_byte = None;
-            }
-            tls.shutdown().await.ok();
-            seen.lock().unwrap().push(s);
+                tls.shutdown().await.ok();
+                seen.lock().unwrap().push(s);
+            });
         }
     });
     port
@@ -512,6 +515,10 @@ impl Harness {
     }
 
     async fn on_turn(name: &str, random: Random, turn: SemaphorePermit<'static>) -> Self {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("ai_passport=info")
+            .with_test_writer()
+            .try_init();
         // Before the children start: they need the CA.
         tls_dir();
         let dir =
@@ -753,10 +760,6 @@ impl Harness {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fetch_and_model_call_are_committed_first() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("ai_passport=info")
-        .with_test_writer()
-        .try_init();
     let h = Harness::new("both").await;
 
     let fetch = h.fetch(0).await.unwrap();
@@ -923,27 +926,14 @@ async fn orphaned_commitment_costs_only_the_connection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn early_connection_opens_while_the_page_waits() {
-    let h = kept_early_call("early", Random::Beacon, &[]).await;
+    let h = Harness::alone("early", Random::Beacon).await;
+    assert_eq!(h.page_and_early_call().await, None);
     let (page, call) = (h.evidence(0), h.evidence(1));
     assert_eq!((page.misses, call.misses), (0, 0));
     // At the latest: it may have waited for its slot after the set-up.
     let set_up_from = call.slot_time - LEAD_SECS - call.timings.mpc_setup / 1000;
     assert!(set_up_from < sent_at(&h, 0), "not early");
     std::fs::remove_dir_all(&h.dir).unwrap();
-}
-
-/// A page and an early call that kept its slot. A debug build on a busy machine can miss it, so
-/// there are three tries.
-async fn kept_early_call(name: &str, random: Random, fates: &[Fate]) -> Harness {
-    for _ in 0..3 {
-        let h = Harness::alone(name, random).await;
-        h.chain.lock().unwrap().fates = fates.to_vec();
-        match h.page_and_early_call().await {
-            None => return h,
-            Some(why) => assert_eq!(why, "it missed its slot"),
-        }
-    }
-    panic!("three early connections in a row missed their slot");
 }
 
 /// The block of the page's commitment is replaced, so the contract refuses the early one. Both
@@ -961,8 +951,9 @@ async fn early_connection_ends_if_the_page_starts_again() {
 /// The block of the early commitment is replaced while the page is still open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn early_connection_whose_block_is_replaced_is_dropped() {
-    let fates = [Fate::Mined, Fate::Orphaned];
-    let h = kept_early_call("early-replaced", Random::Blockhash, &fates).await;
+    let h = Harness::alone("early-replaced", Random::Blockhash).await;
+    h.chain.lock().unwrap().fates = vec![Fate::Mined, Fate::Orphaned];
+    assert_eq!(h.page_and_early_call().await, None);
     assert_eq!((h.evidence(0).misses, h.evidence(1).misses), (0, 1));
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
