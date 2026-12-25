@@ -1,6 +1,8 @@
 # The run file: guard-run/2
 
 One JSON file says what an agent did. The AID says what it **may** do, the run says what it **did**, and the run names the AID's hash.
+The host is whoever runs the agent, elsewhere also called operator or provider. The asker is the contract that the account
+answers to, such as a DAO's. In committed sessions, each connection is committed on Ethereum before its request ([AGENT.md](AGENT.md)).
 
 > Approved on 24 December 2026. The Rust agent writes it as `run.jsonl` in the directory of each run with committed sessions (`agent/src/guard/run_file.rs`).
 

@@ -11,6 +11,8 @@ Everything that `ai-passport` and the servers beside it can do. Start with the [
 | `tls-single` | Single TLS session, proof at end | Short conversations | ~16-77% |
 | `tls-per-message` | Fresh TLS per message | Long conversations, per-message proofs | ~16-77% (scales with rounds) |
 
+The paper puts the overhead of proving at typically less than 3 times a direct call.
+
 ### Model APIs
 
 The CLI auto-detects provider-specific configurations based on the API domain:
@@ -37,7 +39,7 @@ ai-passport verify proofs/your_proof_file.json
 ai-passport verify proofs/your_proof_file.json --expect-key 0x02...   # accept only this notary's key, ask nothing
 ```
 
-Settings come from flags or from a `.env` file; [`.env.example`](../.env.example) lists them all.
+Settings come from flags or from a `.env` file; [`.env.example`](../.env.example) lists the common ones, and `ai-passport prove --help` all flags.
 
 ## Options
 
@@ -61,6 +63,7 @@ ai-passport prove [OPTIONS]
 | - | `TLSN_EXTRA_ROOT_CA` | - | PEM file with extra root CAs for the model API (prove, verify and notary) |
 | `--notary-max-sent-bytes` | `NOTARY_MAX_SENT_BYTES` | `4096` | Max bytes to send |
 | `--notary-max-recv-bytes` | `NOTARY_MAX_RECV_BYTES` | `16384` | Max bytes to receive |
+| `--notary-sig-alg` | `NOTARY_SIG_ALG` | `secp256k1` | Signature: `secp256k1`, or `secp256k1eth`, which Solidity can check |
 | `--notary-network-optimization` | `NOTARY_NETWORK_OPTIMIZATION` | `latency` | Optimization: `latency` or `bandwidth` |
 
 ### Proxy Options (for proxy prover)
@@ -108,7 +111,7 @@ attestations with it, so use it only for local tests. The in-process
 |------|-----|---------|-------------|
 | `--max-streams` | `NOTARY_MAX_STREAMS` | `3072` | Live streams per session (512 to 4096); one more ends the session |
 | `--max-sent`, `--max-recv` | `NOTARY_MAX_SENT`, `NOTARY_MAX_RECV` | `65536` | Bytes per session. At least the `[notary] max_sent_kib` and `max_recv_kib` of the agents you serve |
-| `--setup-timeout-secs` | `NOTARY_SETUP_TIMEOUT_SECS` | `90` | Longest time from the connection to the end of the MPC set-up. A set-up that takes longer than the AID's `commit.withinSecs` is of no use |
+| `--setup-timeout-secs` | `NOTARY_SETUP_TIMEOUT_SECS` | `90` | Longest time from the connection to the end of the MPC set-up. The larger of the AID's `run.firstCommitSecs` and `commit.withinSecs` is always enough |
 | `--session-timeout-secs` | `NOTARY_SESSION_TIMEOUT_SECS` | `300` | Longest session: set-up, wait for the commitment, reply and proof. An agent that is cut off here may lose its stake. An interactive `tls-single` chat is one session, so give it more |
 | `--max-connections` | `NOTARY_MAX_CONNECTIONS` | `8` | Sessions at once; one more is closed |
 | `--max-connections-per-ip` | `NOTARY_MAX_CONNECTIONS_PER_IP` | `4` | Sessions at once from one IPv4 address or one IPv6 /64. A GUARD agent holds up to two, so this and `--max-connections` need two for each agent, and one to spare |
@@ -125,7 +128,7 @@ A public notary also needs a list of who may connect (a firewall or a VPN): a fe
 
 For testing without real API credentials. It serves `GET /v1/models`,
 `POST /v1/chat/completions` (OpenAI shape) and `POST /v1/messages`
-(Anthropic shape) over TLS:
+(Anthropic shape) over TLS, on `MODEL_API_PORT` (3000 by default). It also reads `.env`, so run it without the one of the README:
 
 ```bash
 MODEL_SERVER_TLS_CERT=cert.pem MODEL_SERVER_TLS_KEY=key.pem cargo run --release --bin model-server
@@ -142,13 +145,13 @@ trades, and applies them.
 
 ```bash
 # proves with a notary in the same process, whose test key is public
-MODEL_API_KEY=... cargo run --release --bin agent -- --api-domain api.anthropic.com
+MODEL_API_KEY=... cargo run --release --bin agent -- --api-domain api.anthropic.com --prover tls-single
 # reads prices through the attestation proxy
 cargo run --release --bin agent -- --tool-attestation proxy --proxy-host localhost
 ```
 
-Settings are in `agent.toml` ([example](../agent/agent.example.toml)). The API key is read only from `MODEL_API_KEY`. With the
-proxy, each fetch leaves an attestation under `proofs/` and `attestations/`.
+Settings are in `agent.toml` ([example](../agent/agent.example.toml), which is for `guard`: set `mode = "trade"`). The API key is read only from `MODEL_API_KEY`. With the
+proxy, each fetch leaves an attestation under `proofs/`.
 
 ## Benchmarks
 
