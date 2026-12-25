@@ -115,8 +115,8 @@ impl FetchPolicy {
             .unwrap_or(first)
     }
 
-    /// The longest request after one of `bytes`, if the call between them reads no page: the next
-    /// connection opens only then.
+    /// The longest request after one of `bytes` with a call between them that reads no page: it was
+    /// refused, or a local tool gave a few numbers.
     pub fn after_request(bytes: usize) -> usize {
         bytes + native::MAX_ECHO + CALL_FRAMING + SHORT_RESULT
     }

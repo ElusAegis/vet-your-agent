@@ -29,7 +29,6 @@ pub use providers::{
     ApiProvider, Provider,
 };
 pub use tlsn::disclosure::Disclosure;
-pub use tlsn::roots::extra_root_certs;
 pub use tlsn::{commit, disclosure, notarise, save_proof, setup};
 pub use verify::{inspect_presentation, PresentationSummary};
 

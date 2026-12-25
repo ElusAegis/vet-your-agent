@@ -178,9 +178,8 @@ impl Slot<'_> {
         let blocks = native::longest_results(&used.id, longest, progress.room);
         let mut longest = conversation.clone();
         longest.answer(&used.content, blocks)?;
-        let n = progress.notarised() + 1;
-        let last = n + 1 >= self.run.aid.fetch.max_steps;
-        self.connect_early(n, &longest, &progress.pace, last)
+        let last = progress.ends_after_page(self.run.aid.fetch.max_steps);
+        self.connect_early(progress.notarised() + 1, &longest, &progress.pace, last)
     }
 
     /// Whether the slot can follow `call`. If not, it ends there.
@@ -244,7 +243,12 @@ impl Slot<'_> {
                 LoopStep::refused_fetch(index, url, refusal.url.as_deref(), refusal.error)
             }
             Allowed::Fetch { url, wanted } => self.read_page(progress, &url, &wanted).await?,
-            Allowed::Local(tool, args) => self.run_tool(index, tool, args).await?,
+            Allowed::Local(tool, args) => {
+                let started = Instant::now();
+                let step = self.run_tool(index, tool, args).await?;
+                progress.pace.tool(started.elapsed());
+                step
+            }
             Allowed::Edit(result) => {
                 info!("  notebook: {}", result.text);
                 return Ok(result);
@@ -418,6 +422,12 @@ impl Progress {
             .extend(problems.map(|p| format!("notary step {n}: {p}")));
     }
 
+    /// Whether no call can follow the model call after the next page: [`Self::check_room`] refuses
+    /// each.
+    fn ends_after_page(&self, max_steps: u32) -> bool {
+        self.notarised() + 2 >= max_steps
+    }
+
     /// Refuses a call after which the loop could not end within the bounds:
     /// one more step and a model call, `sessions` of them notarised.
     fn check_room(&self, sessions: u32, max_steps: u32) -> Result<(), Void> {
@@ -471,6 +481,20 @@ mod tests {
         let void = progress(0, 1, 8).check_room(1, 8).unwrap_err();
         assert!(void.why.contains("no room left"), "{void:?}");
         assert_eq!(void.reason, NO_ROOM);
+    }
+
+    /// The page and the model call after it, and then any call.
+    #[test]
+    fn nothing_follows_the_last_model_call() {
+        for calls in 1..=6u32 {
+            let after = progress(0, calls + 2, calls as usize + 2);
+            let ends = after.check_room(1, 8).is_err();
+            assert_eq!(
+                progress(0, calls, calls as usize).ends_after_page(8),
+                ends,
+                "{calls}"
+            );
+        }
     }
 
     /// An edit adds no step, but `check_call` asks for the room of one. The proof counts alike

@@ -9,6 +9,7 @@ use super::link::{room, REPLY_SECS, SLOWER};
 use ai_passport::commit::random::Random;
 use ai_passport::commit::session::SlotClock;
 use ai_passport::commit::Timings;
+use std::time::Duration;
 
 /// What a step took, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,12 +34,13 @@ impl Took {
     }
 }
 
-/// The slowest steps of a run so far. Without the time of local tools, which are quick unless
-/// they run a prover.
+/// The slowest steps of a run so far.
 #[derive(Debug, Default)]
 pub(super) struct Pace {
     page: Option<f64>,
     reply: Option<f64>,
+    /// Of the local tools, which run between a reply and the next set-up.
+    tool: f64,
     /// Of the set-ups for model calls, per byte of the request that they had room for.
     set_up_per_byte: f64,
 }
@@ -56,6 +58,10 @@ impl Pace {
         self.page = Some(took.answer.max(self.page.unwrap_or(0.0)));
     }
 
+    pub fn tool(&mut self, took: Duration) {
+        self.tool = self.tool.max(took.as_secs_f64());
+    }
+
     /// `bytes`: the longest request that the connection had room for.
     pub fn reply(&mut self, took: Took, bytes: usize) {
         self.reply = Some(took.answer.max(self.reply.unwrap_or(0.0)));
@@ -66,7 +72,7 @@ impl Pace {
     /// page before it is open. `after`: the longest request of the model call that can follow it.
     pub fn early(&self, limits: &Limits, bytes: usize, after: usize) -> bool {
         let page = self.page.unwrap_or(REPLY_SECS);
-        let reply = self.reply.unwrap_or(REPLY_SECS);
+        let reply = self.reply.unwrap_or(REPLY_SECS) + self.tool;
         let set_up = |bytes: usize| self.set_up_per_byte * bytes as f64;
         let clock = &limits.clock;
         let room = room(limits.random, limits.step_secs, clock) as f64;
@@ -74,10 +80,10 @@ impl Pace {
 
         // One after the other: from the page's commitment to the model call's, and on to the next one.
         let one_by_one = left(page + set_up(bytes)).min(left(reply + set_up(after)));
-        // At once: the model call is committed at the first slot after its set-up. If that is a slot
-        // too late, the set-up after it, which is no smaller, is too long here by more.
+        // At once: the model call is committed at the first slot after its set-up. The sooner that is,
+        // the less time is left after it, so here the set-up counts as faster than the slowest.
         let slot = clock.slot_secs as f64;
-        let committed = ((set_up(bytes) + clock.lead_secs as f64) / slot).ceil() * slot;
+        let committed = ((set_up(bytes) / SLOWER + clock.lead_secs as f64) / slot).ceil() * slot;
         let at_once = committed + left(page + reply + set_up(after));
         // If neither fits, the order that comes closer.
         at_once >= one_by_one.min(0.0)
@@ -150,6 +156,16 @@ mod tests {
             ..LIMITS
         };
         assert!(pace.early(&blockhash, 20_000, 25_000));
+    }
+
+    #[test]
+    fn a_slow_tool_counts_with_the_reply() {
+        let mut pace = Pace::default();
+        pace.reply(took(2.0, 5.0), 10_000);
+        pace.page(took(0.5, 20.0));
+        assert!(pace.early(&LIMITS, 20_000, 25_000));
+        pace.tool(Duration::from_secs(20));
+        assert!(!pace.early(&LIMITS, 20_000, 25_000));
     }
 
     #[test]

@@ -29,7 +29,7 @@ pub(super) async fn check_with_api(s: &Settings, aid: &Aid, key: &str) -> Result
         Err(e) => return Ok(format!("The API key is not tested: {host}: {e:#}")),
     };
     let body = serde_json::from_slice(&body).unwrap_or_default();
-    match judge(status, &body) {
+    match judge(status, &body, model) {
         Verdict::Works => Ok(format!("{host} takes the API key and has {model}.")),
         Verdict::Refused(why) => bail!(
             "{host} answers {status}: {why}. A run could not get an answer from {model}, and would lose the stake"
@@ -46,15 +46,19 @@ enum Verdict {
 }
 
 /// The API names its error. Without the name, a firewall or a server without this path can have
-/// answered. A 403 is about this path, and a run uses another one.
-fn judge(status: StatusCode, body: &Value) -> Verdict {
-    match (status.as_u16(), body["error"]["type"].as_str()) {
+/// answered. A 403 is about this path, and a run uses another one. A 404 about the model names it.
+fn judge(status: StatusCode, body: &Value, model: &str) -> Verdict {
+    let error = &body["error"];
+    let names_model = || error["message"].as_str().is_some_and(|m| m.contains(model));
+    match (status.as_u16(), error["type"].as_str()) {
         (200, _) => Verdict::Works,
         (401, Some("authentication_error")) => {
             Verdict::Refused("the API key is wrong, expired or revoked")
         }
         (402, Some("billing_error")) => Verdict::Refused("the account has a billing problem"),
-        (404, Some("not_found_error")) => Verdict::Refused("this API key has no such model"),
+        (404, Some("not_found_error")) if names_model() => {
+            Verdict::Refused("this API key has no such model")
+        }
         _ => Verdict::Unknown,
     }
 }
@@ -66,9 +70,10 @@ mod tests {
 
     #[test]
     fn only_a_refusal_stops_a_run() {
-        let judge = |status: u16, body| judge(StatusCode::from_u16(status).unwrap(), &body);
+        let judge = |status: u16, body| judge(StatusCode::from_u16(status).unwrap(), &body, "m-1");
         assert_eq!(judge(200, json!({"id": "m"})), Verdict::Works);
-        let error = |kind: &str| json!({"type": "error", "error": {"type": kind}});
+        let error =
+            |kind: &str| json!({"type": "error", "error": {"type": kind, "message": "model: m-1"}});
         for (status, kind) in [
             (401, "authentication_error"),
             (402, "billing_error"),
@@ -77,6 +82,8 @@ mod tests {
             assert!(matches!(judge(status, error(kind)), Verdict::Refused(_)));
             assert_eq!(judge(status, json!(null)), Verdict::Unknown, "{status}");
         }
+        let path = json!({"error": {"type": "not_found_error", "message": "Not found"}});
+        assert_eq!(judge(404, path), Verdict::Unknown);
         assert_eq!(judge(403, error("permission_error")), Verdict::Unknown);
         for status in [301, 429, 500, 529] {
             assert_eq!(judge(status, json!(null)), Verdict::Unknown, "{status}");
