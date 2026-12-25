@@ -66,7 +66,8 @@ zk_proving_secs = 600                 # time that your machine needs for the pro
 out_dir = "guard-out"
 ```
 
-The agent starts only if the round has 420 s and twice `zk_proving_secs` left, so that a failed proof can be made again. The
+Always set `zk_proving_secs`. The agent starts only if the round has 420 s and twice that time left, so that a failed proof can
+be made again. Without the setting it may start too late for a proof, and a provider then loses its deposit. The
 example AIDs give a round 1,800 s, which allows 690 at most. If your machine needs longer, the AID needs a longer
 `run.deadlineSecs`: a proof of milestone 1's program took 12 to 14 minutes on an Apple M1 Pro.
 
