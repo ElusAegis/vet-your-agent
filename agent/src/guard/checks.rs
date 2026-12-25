@@ -72,7 +72,7 @@ pub fn check_sizes(aid: &Aid, s: &Settings) -> Result<Sizes> {
     if let Some(tools) = &aid.tools.notebook {
         user.push_str(&notebook::longest_block(tools.bytes));
     }
-    let key = "k".repeat(guard_aid::API_KEY_BYTES as usize);
+    let key = "k".repeat(guard_aid::MAX_API_KEY_BYTES as usize);
     let messages = [ChatMessage::user(user)];
     let (_, first) = model_config(
         s,

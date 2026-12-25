@@ -153,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
 /// The original free-form trading loop (JSON trade decisions, simulated execution).
 async fn run_trade(s: &Settings, tools: Vec<Arc<dyn Tool>>) -> anyhow::Result<()> {
     let api_key = env::var("MODEL_API_KEY")
+        .ok() // an error could show the key
         .context("MODEL_API_KEY not set. Please set it to your LLM provider API key.")?;
 
     // Build API provider (auto-detects provider type from domain unless set)

@@ -73,14 +73,28 @@ pub struct AidCommitment {
     pub step_secs: u32,
 }
 
+/// The API key from `MODEL_API_KEY`, checked. No error shows it: that of `std::env` would, if it is not UTF-8.
+pub fn api_key() -> Result<String> {
+    let key = std::env::var_os("MODEL_API_KEY").context("MODEL_API_KEY not set")?;
+    let key = key
+        .into_string()
+        .map_err(|_| anyhow!("MODEL_API_KEY is not text"))?;
+    check_key(&key)?;
+    Ok(key)
+}
+
 /// Refuses an API key that no slot proof can hide. A provider must know this
 /// before it joins: without a proof it loses its stake.
 pub fn check_key(key: &str) -> Result<()> {
-    let length = guard_aid::API_KEY_BYTES;
+    let most = guard_aid::MAX_API_KEY_BYTES;
     ensure!(
-        key.len() == length as usize,
-        "MODEL_API_KEY has {} characters, but the proof works only with keys of {length}",
+        (1..=most as usize).contains(&key.len()),
+        "MODEL_API_KEY has {} characters, but the proof works only with keys of 1 to {most}",
         key.len()
+    );
+    ensure!(
+        key.bytes().all(|b| b.is_ascii_graphic()),
+        "MODEL_API_KEY has a space, a line break or another character that no API key has"
     );
     Ok(())
 }
@@ -486,9 +500,20 @@ mod tests {
     }
 
     #[test]
-    fn a_key_must_have_the_length_that_the_proof_hides() {
-        check_key(&"k".repeat(guard_aid::API_KEY_BYTES as usize)).unwrap();
-        let e = check_key("short").unwrap_err().to_string();
-        assert!(e.contains("5 characters") && !e.contains("short"), "{e}");
+    fn a_key_must_fit_what_the_proof_hides() {
+        let key = |length| "k".repeat(length);
+        for length in [1, 106, 108, 120] {
+            check_key(&key(length)).unwrap();
+        }
+        for length in [0, 121, 192] {
+            let e = check_key(&key(length)).unwrap_err().to_string();
+            assert!(e.contains(&format!("has {length} characters")), "{e}");
+        }
+        for odd in [" ", "\n", "\r\nx:", "\t", "\0", "\u{7f}", "é"] {
+            for key in [key(100) + odd, odd.to_owned() + &key(100)] {
+                let e = check_key(&key).unwrap_err().to_string();
+                assert!(e.contains("another character") && !e.contains("kk"), "{e}");
+            }
+        }
     }
 }

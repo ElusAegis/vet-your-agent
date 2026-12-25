@@ -18,7 +18,7 @@ and the pages.
 | A notary | [`notary/`](../notary) runs TLSNotary's released code. Somebody other than the agent's operator must run it, or the proof says nothing |
 | The operator's key | signs the commitments and pays their gas. Use it for nothing else, and for one running agent only: another transaction could take a commitment's place |
 | An Ethereum node | its JSON-RPC address |
-| An API key | of 108 characters, as Anthropic gives out today. The proof hides the key and shows its length |
+| An API key | of at most 120 characters. The proof hides the key and shows its length |
 
 ## Run
 
