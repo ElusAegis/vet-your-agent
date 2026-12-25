@@ -18,6 +18,7 @@ mod duplicate_keys;
 mod end_tool;
 pub mod eth;
 pub mod fetch;
+mod key_check;
 pub mod link;
 mod local;
 mod manifest;
@@ -25,6 +26,7 @@ mod model_call;
 pub mod native;
 mod notebook;
 mod numbers;
+mod pace;
 mod request;
 pub mod rpc;
 mod run_file;
@@ -135,12 +137,15 @@ async fn asker(s: &Settings, account: &Address) -> Result<Address> {
 
 /// `--print-plan`: the plan of the AID's reads for `[guard] account` as JSON
 /// (plan hash for `TraceVerifier.configure`, toolIds, step inputs). With
-/// `MODEL_API_KEY` set it also checks the key, and with `rpc_url` and `trace_verifier`
-/// that the account's notebook is here: a lost one has to show before the host joins a pool.
+/// `MODEL_API_KEY` set it also asks the model's API whether it takes the key, and with `rpc_url`
+/// and `trace_verifier` it checks that the account's notebook is here: a lost one has to show
+/// before the host joins a pool.
 pub async fn print_plan(s: &Settings) -> Result<()> {
     let (aid, _) = load_agent(s)?;
     if std::env::var_os("MODEL_API_KEY").is_some() {
-        aid::api_key()?;
+        checks::check_server(s, &aid)?;
+        let tested = key_check::check_with_api(s, &aid, &aid::api_key()?).await?;
+        eprintln!("{tested}");
     }
     let account = address(&s.guard.account, "account")?;
     check_notebook(s, &aid, account).await?;
@@ -186,6 +191,9 @@ pub async fn run(s: &Settings) -> Result<Vec<PathBuf>> {
             info!("Waiting {delay:?} before the next slot...");
             tokio::time::sleep(delay).await;
         }
+        // Before the first commitment, a new key can still save the round.
+        let tested = key_check::check_with_api(s, &run.aid, &aid::api_key()?).await?;
+        info!("{tested}");
         let slot = run.next_slot(round as u64).await?;
         let done = run.slot(slot).await;
         if done.is_err() {

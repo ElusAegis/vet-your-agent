@@ -6,7 +6,9 @@ use super::checks::{check_requests, TEST_NOTARY_PUBKEY};
 use super::committed::{finished_native, take_value};
 use super::context::check_session_time;
 use super::eth::hex0x;
+use super::fetch::FetchPolicy;
 use super::native::Reply;
+use super::pace::{Pace, Took};
 use super::request::Expected;
 use super::slot::Slot;
 use super::step::{append_model_call, step_file};
@@ -66,6 +68,9 @@ pub(super) struct ModelCall {
     pub summary: PresentationSummary,
     pub presentation: PathBuf,
     pub ms: u64,
+    pub took: Took,
+    /// The longest request that its connection had room for.
+    pub room: usize,
     /// The `end` event of the run file, if the reply ends the run.
     pub end: Option<Value>,
     pub problems: Vec<String>,
@@ -141,13 +146,18 @@ pub(super) fn model_config(
 }
 
 /// The connection of a model call, opened while the step before it runs.
-pub(super) type Early = AbortOnDropHandle<Result<CommittedConnection>>;
+pub(super) struct Early {
+    connection: AbortOnDropHandle<Result<CommittedConnection>>,
+    /// The longest request that it has room for.
+    room: usize,
+}
 
 /// The connection, unless opening it failed: then the step opens another one,
 /// if none is committed yet.
-async fn opened(early: Option<Early>, n: u32) -> Option<CommittedConnection> {
-    match early?.await {
-        Ok(Ok(connection)) => return Some(connection),
+async fn opened(early: Option<Early>, n: u32) -> Option<(CommittedConnection, usize)> {
+    let Early { connection, room } = early?;
+    match connection.await {
+        Ok(Ok(connection)) => return Some((connection, room)),
         Ok(Err(e)) => warn!("step {n}: no early connection: {e:#}"),
         Err(e) => warn!("step {n}: no early connection: {e}"),
     }
@@ -178,13 +188,24 @@ impl Slot<'_> {
 
     /// Opens and commits the connection of model call `n`, as soon as the step before it is
     /// committed. `longest` is at least as long as the conversation to come. `None` if a
-    /// connection can't wait for its request.
-    pub fn connect_early(&self, n: u32, longest: &Conversation) -> Result<Option<Early>> {
+    /// connection can't wait for its request, or if the run is too slow for two steps at once.
+    /// `last`: no step can follow, so none can be late.
+    pub fn connect_early(
+        &self,
+        n: u32,
+        longest: &Conversation,
+        pace: &Pace,
+        last: bool,
+    ) -> Result<Option<Early>> {
         let committed = Arc::clone(&self.run.committed);
         if !committed.can_connect_early() {
             return Ok(None);
         }
-        let (config, _) = self.call_config(n, longest)?;
+        let (config, room) = self.call_config(n, longest)?;
+        if !last && !pace.early(&committed.limits(), room, FetchPolicy::after_request(room)) {
+            info!("  step {n} waits for the page: at once, the steps after it could be late");
+            return Ok(None);
+        }
         let mut notary = self.run.s.notary.clone();
         let (duty, dir) = (self.duty, self.dir.clone());
         let open = async move {
@@ -193,7 +214,8 @@ impl Slot<'_> {
             prover.connect_early(&config).await
         };
         // On its own task: the proof of the page may not hold up the commitment.
-        Ok(Some(AbortOnDropHandle::new(tokio::spawn(open))))
+        let connection = AbortOnDropHandle::new(tokio::spawn(open));
+        Ok(Some(Early { connection, room }))
     }
 
     /// Asks the model with `conversation` as notarised step `n`.
@@ -212,7 +234,11 @@ impl Slot<'_> {
             check_requests(&run.aid, len, run.s)?;
         }
         let started = Instant::now();
+        let early = opened(early, n).await;
+        let room = early.as_ref().map_or(len, |(_, room)| *room);
+        let early = early.map(|(connection, _)| connection);
         let (body, file) = self.prove(n, &config, conversation, early).await?;
+        let took = run.committed.took(n, &self.dir)?;
         let ms = started.elapsed().as_millis() as u64;
         let presentation = self.keep_presentation(n, &proofs, file)?;
 
@@ -230,6 +256,8 @@ impl Slot<'_> {
             summary,
             presentation,
             ms,
+            took,
+            room,
             end,
             problems,
         })
@@ -241,9 +269,8 @@ impl Slot<'_> {
         n: u32,
         config: &ProveConfig,
         conversation: &Conversation,
-        early: Option<Early>,
+        early: Option<CommittedConnection>,
     ) -> Result<(String, PathBuf)> {
-        let early = opened(early, n).await;
         let mut notary = self.run.s.notary.clone();
         notary.commit = Some(self.run.committed.session(&self.duty, n, &self.dir)?);
         let reply = Arc::default();
