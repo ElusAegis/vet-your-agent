@@ -6,6 +6,7 @@
 use super::aid::AidCommitment;
 use super::context::GuardContext;
 use super::native::{Reply, ToolTable};
+use super::pace::{Limits, Took};
 use super::required;
 use super::DEFAULT_HOST_KEY_ENV;
 use crate::settings::Settings;
@@ -22,6 +23,7 @@ use ai_passport::PresentationSummary;
 use anyhow::{ensure, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_SLOT_SECS: u64 = 12;
 const DEFAULT_CONNECT_LEAD_SECS: u64 = 3;
@@ -29,7 +31,7 @@ const DEFAULT_SETTLE_SECS: u64 = 4;
 const DEFAULT_MIN_PRIORITY_FEE_GWEI: u64 = 2;
 /// From a commitment to the attestation: the random value, the reply and the
 /// notary's work.
-const STEP_SECS: u64 = 72;
+const STEP_SECS: u64 = 84;
 
 /// The `[guard]` settings of committed sessions.
 #[derive(Debug)]
@@ -165,10 +167,26 @@ impl Committed {
         Ok(duty)
     }
 
-    /// Whether the next connection can wait for its request: only a hold
-    /// request keeps it open.
-    pub fn can_connect_early(&self) -> bool {
-        self.rules.random.from_next_block()
+    /// What bounds the time between two steps.
+    pub fn limits(&self) -> Limits {
+        Limits {
+            random: self.rules.random,
+            step_secs: u64::from(self.rules.step_secs),
+            clock: self.committer.clock,
+        }
+    }
+
+    /// How long `step` in `dir` took, whose answer is proven now.
+    pub fn took(&self, step: u32, dir: &Path) -> Result<Took> {
+        let evidence = Evidence::read(&dir.join(evidence_file(step)))?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let clock = &self.committer.clock;
+        Ok(Took::new(
+            evidence.slot_time,
+            &evidence.timings,
+            clock,
+            now.as_secs_f64(),
+        ))
     }
 
     /// Notary step `step` of `duty`, run in `dir`.

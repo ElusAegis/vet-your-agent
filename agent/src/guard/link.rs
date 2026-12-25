@@ -5,9 +5,8 @@
 //! for the random value (guard `docs/SESSIONS.md`, section 4). A step that is
 //! late costs the stake, so a provider measures this before it joins.
 //!
-//! It counts as if one step followed the other. The connection of a model call
-//! opens while the page before it is open, so a page that takes more than a
-//! slot to read and prove takes the rest from the model's reply.
+//! It counts as if one step followed the other. The connection of a model call can also open while
+//! the page before it is open, if there is time for that ([`super::pace`]).
 
 use super::fetch::HOLD_ROOM;
 use super::{committed, load_agent};
@@ -18,20 +17,21 @@ use ai_passport::commit::session::SlotClock;
 use ai_passport::setup::measure_setup;
 use anyhow::{ensure, Result};
 
+/// What a slower moment can make of a measured time.
+pub(super) const SLOWER: f64 = 1.5;
 /// Set-ups measured. The slowest one counts.
 const SAMPLES: u32 = 3;
 /// The least that has to be left for the reply or page of the step before.
-const REPLY_SECS: f64 = 10.0;
+pub(super) const REPLY_SECS: f64 = 10.0;
 /// The first drand round that counts, and its way here.
-const DRAND_SECS: u64 = 8;
+const DRAND_SECS: u64 = 20;
 
 /// What a step leaves for the reply of the step before and the set-up of its
 /// own connection, if the next commitment is to land in time, in seconds.
-fn room(random: Random, step_secs: u64, clock: &SlotClock) -> u64 {
-    let value = match random {
-        Random::Beacon => 2 * clock.slot_secs + clock.settle_secs,
-        Random::Blockhash => clock.slot_secs + clock.settle_secs,
-        Random::Drand => DRAND_SECS,
+pub(super) fn room(random: Random, step_secs: u64, clock: &SlotClock) -> u64 {
+    let value = match random.blocks() {
+        Some(n) => n * clock.slot_secs + clock.settle_secs,
+        None => DRAND_SECS,
     };
     // A commitment lands only at the start of a slot.
     let last_slot = step_secs / clock.slot_secs * clock.slot_secs;
@@ -42,9 +42,9 @@ fn room(random: Random, step_secs: u64, clock: &SlotClock) -> u64 {
 /// a block lacked the commitment. Each set-up counts half as much again, for
 /// a slower moment.
 fn left(room: u64, set_up: f64, clock: &SlotClock) -> (f64, f64) {
-    let once = room as f64 - 1.5 * set_up;
+    let once = room as f64 - SLOWER * set_up;
     let retry = (clock.slot_secs + clock.settle_secs + clock.lead_secs) as f64;
-    (once, once - 1.5 * set_up - retry)
+    (once, once - SLOWER * set_up - retry)
 }
 
 /// Sets up connections with the notary and the model's server for the largest
@@ -114,12 +114,12 @@ mod tests {
 
     #[test]
     fn what_a_step_leaves() {
-        // The last slot of 90 s starts at 84 s; the connection opens 3 s before it.
-        assert_eq!(room(Random::Beacon, 90, &CLOCK), 84 - 3 - 28);
-        assert_eq!(room(Random::Blockhash, 90, &CLOCK), 84 - 3 - 16);
-        assert_eq!(room(Random::Drand, 90, &CLOCK), 84 - 3 - 8);
-        assert_eq!(room(Random::Beacon, 150, &CLOCK), 144 - 3 - 28);
-        assert_eq!(room(Random::Beacon, 30, &CLOCK), 0);
+        // The last slot of 102 s starts at 96 s; the connection opens 3 s before it.
+        assert_eq!(room(Random::Beacon, 102, &CLOCK), 96 - 3 - 40);
+        assert_eq!(room(Random::Blockhash, 102, &CLOCK), 96 - 3 - 28);
+        assert_eq!(room(Random::Drand, 102, &CLOCK), 96 - 3 - 20);
+        assert_eq!(room(Random::Beacon, 162, &CLOCK), 156 - 3 - 40);
+        assert_eq!(room(Random::Beacon, 42, &CLOCK), 0);
         assert_eq!(left(53, 10.0, &CLOCK), (38.0, 38.0 - 15.0 - 19.0));
     }
 }

@@ -138,7 +138,7 @@ pub struct Commit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Random {
-    /// The beacon root of the block after it.
+    /// The beacon root of the second block after it.
     Ethereum,
     /// The hash of that block, where a chain has no beacon roots.
     EthereumBlockhash,

@@ -368,8 +368,8 @@ async fn setup_committed(
     mut early: Option<CommittedConnection>,
 ) -> Result<(ProverSession, tlsn::prover::TlsConnection)> {
     anyhow::ensure!(
-        c.hold.is_some() == c.committer.source.random().from_next_block(),
-        "a hold request goes with a random value from the next block, and only with that"
+        c.hold.is_some(),
+        "no hold request keeps the connection open until the random value is out"
     );
     let mut tries = match &early {
         Some(open) => open.tries.clone(),

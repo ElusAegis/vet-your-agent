@@ -20,7 +20,7 @@
 //! `POST /v1/messages` (Anthropic Messages shape; accepts `x-api-key`; a request with
 //! `tools` gets one tool call), and
 //! `POST /v1/messages/count_tokens` for the hold request of a committed
-//! session. As api.anthropic.com, the server closes a connection that says
+//! session, and `GET /v1/models/{model}` for a test of the key. As api.anthropic.com, the server closes a connection that says
 //! nothing for 15 s after the TLS handshake, but not one that has had a reply.
 
 mod chunked;
@@ -48,7 +48,7 @@ use tracing_subscriber::{fmt, EnvFilter};
 
 use chunked::send_chunked;
 use config::Config;
-use handlers::{chat_completions, count_tokens, list_models, messages, AppState};
+use handlers::{chat_completions, count_tokens, get_model, list_models, messages, AppState};
 use middleware::require_api_key;
 use tls::{rustls_config_from_paths, CloseSilent};
 use types::demo_models;
@@ -97,6 +97,7 @@ async fn main() -> Result<()> {
     // These routes are protected by API key
     let protected = completions
         .route("/v1/messages/count_tokens", post(count_tokens))
+        .route("/v1/models/{model}", get(get_model))
         .route_layer(from_fn_with_state(config.clone(), require_api_key));
 
     let app = public

@@ -148,7 +148,7 @@
                     "ethereum-blockhash",
                     "drand"
                   ],
-                  "description": "Where the fresh random number comes from that follows the commitment. \"ethereum\": the beacon root of the block after it. \"ethereum-blockhash\": the hash of that block, for a chain without beacon roots. \"drand\": a public service. The commitment itself is always stored on the chain.",
+                  "description": "Where the fresh random number comes from that follows the commitment. \"ethereum\": the beacon root of the second block after it. \"ethereum-blockhash\": the hash of that block, for a chain without beacon roots. \"drand\": a public service. The commitment itself is always stored on the chain.",
                   "x-enforcedBy": "contract"
                 },
                 "withinSecs": {
@@ -572,7 +572,7 @@
                           "ethereum-blockhash",
                           "drand"
                         ],
-                        "description": "Where the fresh random number comes from that follows the commitment. \"ethereum\": the beacon root of the block after it. \"ethereum-blockhash\": the hash of that block, for a chain without beacon roots. \"drand\": a public service. The commitment itself is always stored on the chain.",
+                        "description": "Where the fresh random number comes from that follows the commitment. \"ethereum\": the beacon root of the second block after it. \"ethereum-blockhash\": the hash of that block, for a chain without beacon roots. \"drand\": a public service. The commitment itself is always stored on the chain.",
                         "x-enforcedBy": "contract"
                       },
                       "withinSecs": {

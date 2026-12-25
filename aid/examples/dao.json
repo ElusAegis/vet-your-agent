@@ -26,7 +26,7 @@
       ],
       "commit": {
         "with": "ethereum",
-        "withinSecs": 90
+        "withinSecs": 102
       }
     }
   },
@@ -132,7 +132,7 @@
         ],
         "commit": {
           "with": "ethereum",
-          "withinSecs": 90
+          "withinSecs": 102
         }
       }
     },
