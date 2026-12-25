@@ -74,6 +74,20 @@ fn whole(raw: &RawValue) -> Option<u128> {
 }
 
 impl EndTool {
+    /// The argument that holds the word of an answer: the one that chooses the action. If every
+    /// answer makes the same call, it is the one text that goes into the call as a hash, such as
+    /// the verdict of a DAO's reviewer. `None`: there is no such text, or more than one.
+    pub fn word_arg(&self) -> Option<&str> {
+        if !self.choice.is_empty() {
+            return Some(&self.choice);
+        }
+        let holes = self.choices.iter().flat_map(|c| &c.holes);
+        let is_text = |arg: &&str| self.numbers.iter().all(|n| n.arg != *arg);
+        let mut texts = holes.map(|hole| hole.arg.as_str()).filter(is_text);
+        let first = texts.next()?;
+        texts.all(|arg| arg == first).then_some(first)
+    }
+
     /// What `input`, whose text is `raw`, decides; an error is why it counts as no answer.
     pub fn decision(&self, input: &Value, raw: &str) -> Result<Decision, &'static str> {
         const WANT: &str =

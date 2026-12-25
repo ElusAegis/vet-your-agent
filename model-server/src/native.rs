@@ -47,7 +47,8 @@ pub fn reply(req: &Value) -> Result<Vec<Value>, String> {
         tools.clone().any(|t| t["name"] == name)
     };
     let (said, name, input) = if has("decide") {
-        trade(req["system"].as_str().unwrap_or_default(), &talk)?
+        let notebook = has("notebook_append");
+        trade(req["system"].as_str().unwrap_or_default(), notebook, &talk)?
     } else if has("answer") {
         review(&talk)?
     } else {
@@ -112,6 +113,16 @@ impl<'a> Talk<'a> {
             .find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
     }
 
+    /// The private notebook at the end of the first message.
+    fn notebook(&self) -> Option<&'a str> {
+        let (_, rest) = self
+            .first
+            .split_once("End of readings.\n\nYour notebook (")?;
+        rest.split_once("tools):\n")?
+            .1
+            .strip_suffix("\nEnd of notebook.")
+    }
+
     /// A value that is a JSON string.
     fn text(&self, name: &str) -> Result<String, String> {
         self.value(name)
@@ -125,8 +136,9 @@ fn read_page(url: &str, pointer: &str) -> Call {
     (format!("Reading {url}."), "read_page", input)
 }
 
-/// The trader: the price, the prediction market, the change since BASE, then the decision.
-fn trade(system: &str, talk: &Talk) -> Result<Call, String> {
+/// The trader: the price, the prediction market, the change since BASE, then the decision. BASE is
+/// in its note, or in its `notebook`: then an edit comes before a decision that changes it.
+fn trade(system: &str, notebook: bool, talk: &Talk) -> Result<Call, String> {
     let page = |label: &str| {
         let line = system.lines().find_map(|l| l.strip_prefix(label))?;
         let (url, rest) = line.split_once(" (pointer ")?;
@@ -136,7 +148,10 @@ fn trade(system: &str, talk: &Talk) -> Result<Call, String> {
     let [Some(price_page), Some(market_page)] = pages else {
         return Err("native request: the prompt names no price and market page".into());
     };
-    let old = talk.text("memory")?;
+    let old = match notebook {
+        true => talk.notebook().ok_or("native request: no notebook")?.into(),
+        false => talk.text("memory")?,
+    };
     // The rule leaves the amount to the model; the stand-in takes 1,000 USDC, or what the wallet allows.
     let limits = ["wallet.usdc", "wallet.most_per_swap", "wallet.left_today"];
     let whole = |name: &str| talk.value(name)?.split('.').next()?.parse::<u64>().ok();
@@ -145,20 +160,30 @@ fn trade(system: &str, talk: &Talk) -> Result<Call, String> {
         .map(|name| whole(name).ok_or_else(|| format!("native request: no amount {name}")))
         .collect::<Result<Vec<_>, _>>()?;
     let amount = most.into_iter().fold(1000, u64::min);
-    let end = |why: &str, action: &str, note: &str| {
+    // `asked`: the calls that the decision comes after.
+    let end = |asked: usize, why: &str, action: &str, note: &str| {
         let amount = if action == "buy" { amount } else { 0 };
-        let input = json!({"action": action, "amount": amount, "note": note});
+        let mut input = json!({"action": action, "amount": amount});
+        if !notebook {
+            input["note"] = note.into();
+        } else if note != old && talk.results.len() == asked {
+            let (name, edit) = match &old[..] {
+                "" => ("notebook_append", json!({"text": note})),
+                old => ("notebook_replace", json!({"old": old, "new": note})),
+            };
+            return Ok(("I keep the new BASE.".into(), name, edit));
+        }
         Ok((format!("{why}."), "decide", input))
     };
     let price = match &talk.results[..] {
         [] => return Ok(read_page(price_page.0, price_page.1)),
         [_] => return Ok(read_page(market_page.0, market_page.1)),
-        [None, ..] => return end("No price", "hold", &old),
+        [None, ..] => return end(2, "No price", "hold", &old),
         [Some(price), ..] => price,
     };
     let now = format!("BASE={price}");
     let Some(base) = old.strip_prefix("BASE=") else {
-        return end("The note has no BASE", "hold", &now);
+        return end(2, "There is no BASE yet", "hold", &now);
     };
     match talk.results.get(2) {
         None => Ok((
@@ -168,9 +193,9 @@ fn trade(system: &str, talk: &Talk) -> Result<Call, String> {
         )),
         Some(change) => match change.as_deref().and_then(|c| c.parse::<i64>().ok()) {
             Some(bps) if bps >= BUY_FROM_BPS && amount >= SMALLEST_USDC => {
-                end("Up by 3 % or more", "buy", &now)
+                end(3, "Up by 3 % or more", "buy", &now)
             }
-            _ => end("No buy", "hold", &old),
+            _ => end(3, "No buy", "hold", &old),
         },
     }
 }
@@ -256,6 +281,35 @@ mod tests {
         assert_eq!(after(Err(())), decided("hold", "BASE=2400"));
         let failed = run("BASE=2400", &[Err(()), read[1]]);
         assert_eq!(failed, decided("hold", "BASE=2400"));
+    }
+
+    #[test]
+    fn the_trader_keeps_base_in_its_notebook() {
+        let system = "- ETH price: https://p/eth (pointer /usd)\n- prediction market: https://m/x (pointer /0)\n";
+        let wallet = "wallet.usdc: 9000.0\nwallet.most_per_swap: 5000.0\nwallet.left_today: 700.5";
+        let run = |notebook: &str, results: &[&str]| {
+            let first = format!(
+                "Slot context: a\n\nMemory and readings:\nmemory: \"\"\n{wallet}\nEnd of readings.\n\n\
+                 Your notebook (private; change it with the notebook tools):\n{notebook}\nEnd of notebook."
+            );
+            let talk = Talk {
+                first: &first,
+                results: results.iter().map(|r| Some((*r).to_owned())).collect(),
+            };
+            let (_, name, input) = trade(system, true, &talk).unwrap();
+            json!([name, input])
+        };
+        let hold = json!(["decide", {"action": "hold", "amount": 0}]);
+        let add = json!(["notebook_append", {"text": "BASE=2500"}]);
+        assert_eq!(run("", &["2500", "[1]"]), add);
+        assert_eq!(run("", &["2500", "[1]", "ok: 9 of 512 bytes"]), hold);
+        let old = "BASE=2400";
+        assert_eq!(run(old, &["2500", "[1]"])[0], "pct_change");
+        let change = json!(["notebook_replace", {"old": old, "new": "BASE=2500"}]);
+        assert_eq!(run(old, &["2500", "[1]", "416"]), change);
+        let buy = json!(["decide", {"action": "buy", "amount": 700}]);
+        assert_eq!(run(old, &["2500", "[1]", "416", "ok"]), buy);
+        assert_eq!(run(old, &["2410", "[1]", "41"]), hold);
     }
 
     #[test]

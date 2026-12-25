@@ -584,7 +584,7 @@
           },
           "word": {
            "type": "string",
-           "description": "The word Claude chose, which is one of the words of the end tool in the AID. \"void\": the last reply was no valid decision, or no step was left. \"failed\": the run broke off, or the agent refused its own run."
+           "description": "The word Claude chose, which is one of the words of the end tool in the AID. If every answer makes the same call: the text that goes into the call as a hash, or the name of the tool if there is no such text or more than one. \"void\": the last reply was no valid decision, or no step was left. \"failed\": the run broke off, or the agent refused its own run."
           },
           "reason": {
            "type": "string",

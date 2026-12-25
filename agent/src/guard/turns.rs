@@ -6,7 +6,7 @@ use super::eth::keccak256;
 use super::fetch::{connect_to, MAX_LOOP_STEPS};
 use super::local::{LocalTool, ToolKind};
 use super::model_call::{Conversation, Early, ModelCall};
-use super::native::{self, wanted, Call, Reply, ToolUse};
+use super::native::{self, wanted, Call, Reply, ToolTable, ToolUse};
 use super::run_file::{NO_DECISION, NO_ROOM};
 use super::slot::Slot;
 use super::step::{full_step_file, step_file, Kind, LoopStep, StepResult};
@@ -28,6 +28,8 @@ pub(super) struct Turns {
     /// The `end` event of the run file, if the last reply ends the run.
     pub end: Option<Value>,
     pub steps: Vec<LoopStep>,
+    /// The notebook after the edits of the run.
+    pub notebook: Option<String>,
     /// The presentation of each notarised step.
     pub presentations: Vec<PathBuf>,
     /// What a verifier would refuse.
@@ -70,6 +72,8 @@ struct Progress {
     fetches: u32,
     /// Bytes left for all results of the slot.
     room: usize,
+    /// The notebook with the edits so far.
+    notebook: Option<String>,
 }
 
 /// A reply's call that the slot can follow.
@@ -84,13 +88,15 @@ enum Allowed<'a> {
         refusal: super::fetch::Refusal,
     },
     Local(&'a LocalTool, &'a [String]),
+    /// Not a step of the trace: the next request shows the result, and the proof the new root.
+    Edit(StepResult),
 }
 
 impl Slot<'_> {
     /// Asks the model and does what its replies ask for, until one ends the
     /// slot. An error means that no verifier could accept any outcome.
     pub async fn run_loop(&self) -> Result<Turns> {
-        let mut conversation = Conversation::new(&self.user);
+        let mut conversation = Conversation::new(&self.first_message());
         let mut progress = Progress::new(self);
         let first = self.next_reply(&mut progress, &conversation, None).await?;
         let started = Instant::now();
@@ -111,10 +117,9 @@ impl Slot<'_> {
                 Allowed::Fetch { .. } => self.next_connection(&progress, &conversation, used)?,
                 _ => None,
             };
-            let step = self.follow(&mut progress, allowed, used).await?;
-            let blocks = self.answer(&mut progress, used, &step)?;
+            let result = self.follow(&mut progress, allowed, used).await?;
+            let blocks = self.answer(&mut progress, used, &result);
             conversation.answer(&used.content, blocks)?;
-            progress.steps.push(step);
             let next = self.next_reply(&mut progress, &conversation, early).await?;
             (reply, end) = (next.reply, next.end);
         };
@@ -126,6 +131,7 @@ impl Slot<'_> {
             void,
             end,
             steps: progress.steps,
+            notebook: progress.notebook,
             presentations: progress.presentations,
             problems: progress.problems,
             first: summary,
@@ -193,6 +199,9 @@ impl Slot<'_> {
                     },
                 }
             }
+            Call::Local { name, args } if aid.tools.edits(name) => {
+                Allowed::Edit(progress.edit(&aid.tools, name, args)?)
+            }
             Call::Local { name, args } => {
                 let tool = aid.tools.local.iter().find(|t| t.name == *name);
                 let tool = tool.with_context(|| format!("the AID lists no tool '{name}'"))?;
@@ -210,13 +219,13 @@ impl Slot<'_> {
         Ok(allowed)
     }
 
-    /// Does what a call asks for.
+    /// Does what a call asks for, and gives its result.
     async fn follow(
         &self,
         progress: &mut Progress,
         allowed: Allowed<'_>,
         used: &ToolUse,
-    ) -> Result<LoopStep> {
+    ) -> Result<StepResult> {
         let index = progress.index();
         let mut step = match allowed {
             Allowed::Refused {
@@ -230,22 +239,27 @@ impl Slot<'_> {
             }
             Allowed::Fetch { url, wanted } => self.read_page(progress, &url, &wanted).await?,
             Allowed::Local(tool, args) => self.run_tool(index, tool, args).await?,
+            Allowed::Edit(result) => {
+                info!("  notebook: {}", result.text);
+                return Ok(result);
+            }
         };
         step.record["request"] = used.call.record();
-        Ok(step)
+        let result = step.result.clone().context("a tool gave no result")?;
+        progress.steps.push(step);
+        Ok(result)
     }
 
-    /// The blocks that give `step`'s result to the model.
-    fn answer(&self, progress: &mut Progress, used: &ToolUse, step: &LoopStep) -> Result<Value> {
-        let result = step.result.as_ref().context("a tool gave no result")?;
+    /// The blocks that give `result` to the model.
+    fn answer(&self, progress: &mut Progress, used: &ToolUse, result: &StepResult) -> Value {
         let longest = self.run.aid.fetch.result_bytes as usize;
-        Ok(native::results(
+        native::results(
             &used.id,
             result.ok,
             &result.text,
             longest,
             &mut progress.room,
-        ))
+        )
     }
 
     /// Reads a page over a notarised connection.
@@ -319,12 +333,12 @@ impl Slot<'_> {
         let done = tool.run(args, &run.rpc_url, block, prover).await?;
         let ms = started.elapsed().as_millis() as u64;
         let (kind, name) = (tool.step_kind(), &tool.name);
-        info!(
-            "  [{index}] {} {name}({}) = {} ({ms} ms)",
-            kind.name(),
-            args.join(","),
-            done.text
-        );
+        // The arguments can come from the notebook.
+        let call = match run.aid.keeps_secrets() {
+            false => format!("({}) = {}", args.join(","), done.text),
+            true => String::new(),
+        };
+        info!("  [{index}] {} {name}{call} ({ms} ms)", kind.name());
         if kind == Kind::Compute {
             run.computed(name, args, &done.text);
         }
@@ -358,7 +372,16 @@ impl Progress {
             notary: None,
             fetches: 0,
             room: slot.run.aid.fetch.all_results_bytes as usize,
+            notebook: slot.notebook.as_ref().map(|n| n.text.clone()),
         }
+    }
+
+    /// Changes the notebook as a call asks.
+    fn edit(&mut self, tools: &ToolTable, name: &str, args: &[String]) -> Result<StepResult> {
+        let tools = tools.notebook.as_ref().zip(self.notebook.as_mut());
+        let (tools, text) = tools.context("the slot has no notebook")?;
+        let (ok, text) = tools.edit(text, name, args)?;
+        Ok(StepResult { ok, text })
     }
 
     /// The trace index of the next step.
@@ -409,6 +432,7 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::notebook::NotebookTools;
 
     fn progress(reads: u32, steps: u32, notarised: usize) -> Progress {
         let step = |i| LoopStep::refused_fetch(i, "x", None, "bad url");
@@ -420,6 +444,7 @@ mod tests {
             notary: None,
             fetches: 0,
             room: 0,
+            notebook: None,
         }
     }
 
@@ -437,6 +462,32 @@ mod tests {
         let void = progress(0, 1, 8).check_room(1, 8).unwrap_err();
         assert!(void.why.contains("no room left"), "{void:?}");
         assert_eq!(void.reason, NO_ROOM);
+    }
+
+    /// The edits of a run add up. The run counts no step for them.
+    #[test]
+    fn edits_change_the_notebook_of_the_run() {
+        let tools = ToolTable {
+            notebook: Some(NotebookTools {
+                append: "add".into(),
+                replace: "change".into(),
+                bytes: 64,
+            }),
+            ..ToolTable::default()
+        };
+        assert!(tools.edits("change") && !tools.edits("pct_change"));
+        let mut p = progress(0, 0, 0);
+        assert!(p.edit(&tools, "add", &["a".into()]).is_err());
+        p.notebook = Some("BASE=1".into());
+        assert!(p.edit(&tools, "add", &["b".into()]).unwrap().ok);
+        let twice = p.edit(&tools, "change", &["BASE=1".into(), "BASE=2".into()]);
+        assert_eq!(twice.unwrap().text, "ok: 8 of 64 bytes");
+        assert!(
+            !p.edit(&tools, "change", &["x".into(), "y".into()])
+                .unwrap()
+                .ok
+        );
+        assert_eq!((p.notebook.as_deref(), p.index()), (Some("BASE=2\nb"), 1));
     }
 
     #[test]

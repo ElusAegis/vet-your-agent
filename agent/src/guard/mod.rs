@@ -23,6 +23,7 @@ mod local;
 mod manifest;
 mod model_call;
 pub mod native;
+mod notebook;
 mod numbers;
 mod request;
 pub mod rpc;
@@ -43,12 +44,14 @@ use checks::Sizes;
 use committed::Committed;
 use context::Identity;
 use eth::{canonical_u256_dec, hex0x, Address};
+use notebook::NotebookStore;
 use rpc::{check_chain_id, check_plain_sender, fetch_next_slot};
 use serde::Serialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use trace::chain::AccountView;
 use trace::memory::MemoryStore;
 use trace::plan::TracePlan;
 use tracing::{info, warn};
@@ -79,6 +82,7 @@ struct Run<'a> {
     /// The TraceVerifier.
     verifier: Address,
     store: MemoryStore,
+    notebooks: NotebookStore,
     out_dir: PathBuf,
 }
 
@@ -131,17 +135,45 @@ async fn asker(s: &Settings, account: &Address) -> Result<Address> {
 
 /// `--print-plan`: the plan of the AID's reads for `[guard] account` as JSON
 /// (plan hash for `TraceVerifier.configure`, toolIds, step inputs). With
-/// `MODEL_API_KEY` set it also checks the length of the key.
+/// `MODEL_API_KEY` set it also checks the length of the key, and with `rpc_url` and `trace_verifier`
+/// that the account's notebook is here: a lost one has to show before the host joins a pool.
 pub async fn print_plan(s: &Settings) -> Result<()> {
     let (aid, _) = load_agent(s)?;
     if let Ok(key) = std::env::var("MODEL_API_KEY") {
         aid::check_key(&key)?;
     }
     let account = address(&s.guard.account, "account")?;
+    check_notebook(s, &aid, account).await?;
     let mut plan = load_plan(s, &aid).await?.describe(&account);
     plan["aidHash"] = json!(aid.hash_hex());
     println!("{}", serde_json::to_string_pretty(&plan)?);
     Ok(())
+}
+
+async fn check_notebook(s: &Settings, aid: &Aid, account: Address) -> Result<()> {
+    let g = &s.guard;
+    let (Some(tools), Some(rpc_url), Some(_)) =
+        (&aid.tools.notebook, &g.rpc_url, &g.trace_verifier)
+    else {
+        return Ok(());
+    };
+    let view = AccountView {
+        rpc_url,
+        account,
+        aid_hash: aid.hash,
+        block: RpcChainView::new(rpc_url)?.block_number().await?,
+    };
+    let verifier = address(&g.trace_verifier, "trace_verifier")?;
+    let root = view.notebook_root(&verifier).await?.unwrap_or_default();
+    notebooks(s).open(&account, &root, tools.bytes).map(|_| ())
+}
+
+fn out_dir(s: &Settings) -> &Path {
+    s.guard.out_dir.as_deref().unwrap_or(Path::new("guard-out"))
+}
+
+fn notebooks(s: &Settings) -> NotebookStore {
+    NotebookStore::new(out_dir(s).join("notebook"))
 }
 
 /// Run GUARD mode for `settings.rounds` consecutive slots.
@@ -206,7 +238,7 @@ impl<'a> Run<'a> {
             plan.steps.len(),
             plan.max_memory_bytes
         );
-        let out_dir = g.out_dir.as_deref().unwrap_or(Path::new("guard-out"));
+        let out_dir = out_dir(s);
         Ok(Self {
             s,
             committed,
@@ -217,6 +249,7 @@ impl<'a> Run<'a> {
             plan,
             verifier,
             store: MemoryStore::new(out_dir.join("memory")),
+            notebooks: notebooks(s),
             out_dir: out_dir.to_path_buf(),
         })
     }

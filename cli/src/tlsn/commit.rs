@@ -1,5 +1,5 @@
 //! Commit-first sessions (guard `docs/SESSIONS.md` section 2; this repo's
-//! `docs/guard-trading.md`): the host commits to a TLS connection on L1
+//! `docs/AGENT.md`): the host commits to a TLS connection on L1
 //! before it sends anything on it.
 //!
 //! ```text

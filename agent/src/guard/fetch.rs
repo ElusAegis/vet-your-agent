@@ -1,4 +1,4 @@
-//! What the model may fetch (guard `docs/FETCH.md`).
+//! What the model may fetch (guard `docs/PROOF.md`, section 6).
 
 use super::{native, sites};
 use ai_passport::fetch::{parse_https_url, request_bytes, Extractor, FetchUrl};

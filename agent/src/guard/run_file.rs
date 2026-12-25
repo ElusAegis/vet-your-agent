@@ -5,6 +5,7 @@
 //! email addresses.
 
 use super::native::ToolTable;
+use super::notebook;
 use super::request::{http_body, response_usage};
 use super::Run;
 use crate::settings::Settings;
@@ -27,7 +28,7 @@ impl Run<'_> {
     }
 
     /// Starts the file of `duty` in `dir`, with what the agent read before its
-    /// first request. `keeps_note`: whether the agent has a note at all.
+    /// first request, the notebook apart from the rest. `keeps_note`: whether the agent has a note at all.
     ///
     /// A private AID gets a file only with `run_file_private`, since its tools,
     /// notebook and pages are as private as its prompt. Even then the document
@@ -37,6 +38,7 @@ impl Run<'_> {
         duty: &Duty,
         dir: &Path,
         input: &str,
+        notebook: Option<&str>,
         note: &str,
         keeps_note: bool,
     ) {
@@ -56,11 +58,18 @@ impl Run<'_> {
         if let Some(aid) = &self.aid.public {
             header["aid"] = aid.clone();
         }
+        if let Some(asker) = &self.plan.asker {
+            header["asker"] = json!(asker.to_hex());
+        }
         let mut input = input.to_owned();
         if self.private() {
             header["prompt"] = json!(self.aid.system_prompt);
         } else {
             input = without_note(&input, note);
+        }
+        if let Some(text) = notebook {
+            let text = if self.private() { text } else { PRIVATE };
+            input.push_str(&notebook::block(text));
         }
         let key = std::env::var("MODEL_API_KEY").unwrap_or_default();
         events.start(&dir.join(RUN_FILE), &key, header);
@@ -116,7 +125,7 @@ impl Run<'_> {
         let mut reply = said(&message);
         let tools = &self.aid.tools;
         if !self.private() {
-            hide_note(&mut reply, tools);
+            hide_notes(&mut reply, tools);
         }
         let end = end_of(&reply["call"], tools);
         if let Some(usage) = response_usage(recv) {
@@ -225,20 +234,24 @@ fn said(message: &Value) -> Value {
     reply
 }
 
-/// The `end` event of a call of the tool that ends the run.
+/// The `end` event of a call of the tool that ends the run. Its word is that of
+/// [`EndTool::word_arg`](super::end_tool::EndTool::word_arg), or else the name of the tool.
 fn end_of(call: &Value, tools: &ToolTable) -> Option<Value> {
     let input = call["input"].as_object()?;
     if call["name"] != tools.end.name.as_str() {
         return None;
     }
-    // An agent with one call for every answer has no words: the tool's name stands for it.
-    let word = match tools.end.choice.as_str() {
-        "" => &call["name"],
-        choice => input.get(choice)?,
+    let chosen = tools.end.word_arg();
+    let word = match chosen {
+        Some(arg) => input.get(arg)?,
+        None => &call["name"],
     };
     let mut end = json!({"word": word});
     let mut values = Map::new();
-    for (name, value) in input.iter().filter(|(name, _)| **name != tools.end.choice) {
+    for (name, value) in input
+        .iter()
+        .filter(|(name, _)| Some(name.as_str()) != chosen)
+    {
         if tools.end.note.as_ref() == Some(name) {
             end["note"] = value.clone();
         } else if name == "reason" {
@@ -276,7 +289,18 @@ const fn writes_file(aid_is_public: bool, switch: bool) -> bool {
     aid_is_public || switch
 }
 
-fn hide_note(reply: &mut Value, tools: &ToolTable) {
+/// Hides the note that `reply` leaves, and what it writes into the notebook.
+fn hide_notes(reply: &mut Value, tools: &ToolTable) {
+    if reply["call"]["name"]
+        .as_str()
+        .is_some_and(|name| tools.edits(name))
+    {
+        let input = reply["call"]["input"].as_object_mut();
+        for (_, value) in input.into_iter().flatten() {
+            *value = PRIVATE.into();
+        }
+        return;
+    }
     let Some(note) = &tools.end.note else { return };
     if let Some(v) = reply
         .pointer_mut("/call/input")
@@ -343,7 +367,9 @@ fn page_value(ok: bool, text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guard::end_tool::EndTool;
+    use crate::guard::end_tool::{EndTool, Number};
+    use crate::guard::notebook::NotebookTools;
+    use guard_aid::Hole;
 
     fn message(blocks: Value) -> Value {
         json!({"content": blocks})
@@ -391,6 +417,34 @@ mod tests {
         };
         let call = json!({"name": "vote", "input": {"share": 70}});
         let end = json!({"word": "vote", "values": {"share": 70}});
+        assert_eq!(end_of(&call, &tools), Some(end));
+    }
+
+    #[test]
+    fn a_text_that_goes_in_as_a_hash_is_the_word() {
+        let aid = super::super::aid::Aid::parse(guard_aid::examples::DAO, None).unwrap();
+        let mut tools = aid.tools;
+        let call = json!({"name": "answer", "input": {"verdict": "unclear", "share": 70}});
+        let end = json!({"word": "unclear", "values": {"share": 70}});
+        assert_eq!(end_of(&call, &tools), Some(end));
+        let empty = json!({"name": "answer", "input": {}});
+        assert_eq!(end_of(&empty, &tools), None);
+        // Two such texts: neither is the word.
+        let hole = Hole {
+            offset: 36,
+            arg: "share".into(),
+        };
+        tools.end.choices[0].holes.push(hole);
+        let end = json!({"word": "answer", "values": {"verdict": "unclear", "share": 70}});
+        assert_eq!(end_of(&call, &tools), Some(end));
+        // A number in the call is no text.
+        tools.end.numbers.push(Number {
+            arg: "share".into(),
+            min: 0,
+            max: 100,
+            unit: 1,
+        });
+        let end = json!({"word": "unclear", "values": {"share": 70}});
         assert_eq!(end_of(&call, &tools), Some(end));
     }
 
@@ -460,13 +514,31 @@ mod tests {
             ..Default::default()
         };
         let mut reply = json!({"call": {"input": {"next": "n", "word": "buy"}}});
-        hide_note(&mut reply, &tools);
+        hide_notes(&mut reply, &tools);
         assert_eq!(
             reply["call"]["input"],
             json!({"next": "[private]", "word": "buy"})
         );
+        let edit = json!({"call": {"name": "change", "input": {"old": "a", "new": "b"}}});
+        for (name, shown) in [
+            ("change", json!({"old": PRIVATE, "new": PRIVATE})),
+            ("look", edit["call"]["input"].clone()),
+        ] {
+            let mut reply = edit.clone();
+            reply["call"]["name"] = json!(name);
+            let tools = ToolTable {
+                notebook: Some(NotebookTools {
+                    append: "add".into(),
+                    replace: "change".into(),
+                    bytes: 8,
+                }),
+                ..Default::default()
+            };
+            hide_notes(&mut reply, &tools);
+            assert_eq!(reply["call"]["input"], shown);
+        }
         let mut words = json!({"words": "w"});
-        hide_note(&mut words, &tools);
+        hide_notes(&mut words, &tools);
         assert_eq!(words, json!({"words": "w"}));
     }
 
