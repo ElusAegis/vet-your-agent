@@ -169,9 +169,15 @@ configure short buy 4
 mkdir -p "out/memory/${POOL,,}"
 printf 'BASE=2400' > "out/memory/${POOL,,}/$(cast keccak BASE=2400).txt"
 open_slot 99 # a duty to plan with
+if MODEL_API_KEY=not-the-key "$BIN_DIR/agent" --config good.toml --allow-test-beacon --print-plan > wrong-key.log 2>&1; then
+  die "print-plan takes a wrong API key"
+fi
+grep -q "401 Unauthorized: the API key is wrong" wrong-key.log || { cat wrong-key.log; die "print-plan with a wrong API key"; }
+! grep -q "not-the-key" wrong-key.log || die "print-plan shows the API key"
 plan_hash() { # CONFIG -> PLAN
   "$BIN_DIR/agent" --config "$1.toml" --allow-test-beacon --print-plan 2> print-plan.err | sed -n '/^{/,$p' > plan.json \
     || { cat print-plan.err; die "print-plan"; }
+  grep -q "takes the API key" print-plan.err || { cat print-plan.err; die "print-plan did not test the API key"; }
   PLAN=$(jq -r .planHash plan.json)
 }
 

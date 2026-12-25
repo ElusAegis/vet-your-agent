@@ -126,7 +126,7 @@ A public notary also needs a list of who may connect (a firewall or a VPN): a fe
 
 ### Mock Model Server
 
-For testing without real API credentials. It serves `GET /v1/models`,
+For testing without real API credentials. It serves `GET /v1/models`, `GET /v1/models/{model}` (a test of the key),
 `POST /v1/chat/completions` (OpenAI shape) and `POST /v1/messages`
 (Anthropic shape) over TLS, on `MODEL_API_PORT` (3000 by default). It also reads `.env`, so run it without the one of the README:
 

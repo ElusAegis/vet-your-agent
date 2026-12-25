@@ -11,9 +11,14 @@ use super::Prover;
 use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::interaction::single_interaction_round;
-use anyhow::{Context, Result};
+use crate::providers::{ApiProvider, Provider};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use http_body_util::{BodyExt, Limited};
+use hyper::body::Bytes;
 use hyper::client::conn::http1::SendRequest;
+use hyper::header::{HeaderValue, CONNECTION, HOST};
+use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
@@ -72,6 +77,25 @@ pub(super) async fn connect(host: &str, port: u16) -> Result<SendRequest<String>
         }
     });
     Ok(sender)
+}
+
+/// What the API says about `model`: the status, and the body. Asks with the key, as a prover would
+/// connect.
+pub async fn ask_about_model(api: &ApiProvider, model: &str) -> Result<(StatusCode, Bytes)> {
+    let mut request = Request::get(format!("{}/{model}", api.models_endpoint()))
+        .header(HOST, &api.domain)
+        .header(CONNECTION, "close");
+    for (name, value) in api.models_headers() {
+        let mut value = HeaderValue::try_from(value)?;
+        value.set_sensitive(true);
+        request = request.header(name, value);
+    }
+    let mut sender = connect(&api.domain, api.port).await?;
+    let answer = sender.send_request(request.body(String::new())?).await?;
+    let status = answer.status();
+    let body = Limited::new(answer.into_body(), 64 * 1024).collect().await;
+    let body = body.map_err(|e| anyhow!("reading the answer: {e}"))?;
+    Ok((status, body.to_bytes()))
 }
 
 #[async_trait]

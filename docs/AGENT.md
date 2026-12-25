@@ -34,7 +34,9 @@ GUARD_HOST_KEY=0x... MODEL_API_KEY=... target/release/agent --config agent.toml
 ```
 
 `--print-plan` prints two of the hashes that the account must hold, `aidHash` and `planHash`. It refuses an AID whose requests or pages may be too large for
-the notary, or a key that is longer than the proof can hide. `--check-link` sets up three connections of the largest size that the
+the notary, or a key that is longer than the proof can hide. It also asks the model's server whether it takes the key and has the
+model. That is free, but it doesn't show whether the account has credit left. It says so if the server gave no clear answer.
+A run asks the same before each round, before its first commitment, and stops only if the server says that the key, the model or the payment is the problem. `--check-link` sets up three connections of the largest size that the
 AID allows, sends nothing on them, and says whether your link is fast enough for a step. Run both before you put down a deposit.
 
 A run holds up to two connections to the notary at a time, so the notary needs room for two for each agent, in all and for
@@ -113,6 +115,10 @@ After a model call the agent waits for the reply, because only the reply says wh
 - The early connection has one try. If it fails or misses its slot, the agent opens another one after the page.
 - The time for the step after the model call counts from the earlier commitment. A page that takes more than about 12 s to
   read and prove therefore shortens the time for the model's reply.
+- So the agent first compares both orders. It takes the slowest page, reply and local tool of the run so far (10 s for a page if it has read
+  none) and the slowest set-up for its size, all half as much again. If the steps would be late at once but not one after the
+  other, it waits for the page, unless the model call is the last step anyway. This is an estimate: a page that is much
+  slower than the ones before can make either order late.
 - The times of the commitments are public. Two that are one or two slots apart show that the first was a page.
 
 If the block at `T` lacks the commitment, that is a miss: the connection is
