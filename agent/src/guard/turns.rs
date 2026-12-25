@@ -465,7 +465,7 @@ mod tests {
         assert_eq!(void.reason, NO_ROOM);
     }
 
-    /// An edit adds no step, but the reply that asks for it needs room for one. The proof counts alike
+    /// An edit adds no step, but `check_call` asks for the room of one. The proof counts alike
     /// (`notebook_edit_without_a_step_left_is_void` in GUARD's `zk/session/tests/native.rs`).
     #[test]
     fn an_edit_needs_the_room_of_a_step() {
