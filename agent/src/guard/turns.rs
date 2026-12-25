@@ -106,7 +106,7 @@ impl Slot<'_> {
                 Ok(allowed) => allowed,
                 Err(void) => break Some(void),
             };
-            // Only after a page is it known before the step ends where the next connection goes.
+            // The next step is a model call, and only a page is slow enough to open its connection now.
             let early = match &allowed {
                 Allowed::Fetch { .. } => self.next_connection(&progress, &conversation, used)?,
                 _ => None,

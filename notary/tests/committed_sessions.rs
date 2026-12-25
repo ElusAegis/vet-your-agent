@@ -391,19 +391,21 @@ impl Chain {
         }
     }
 
-    /// Whether `step` is committed now.
-    fn has(&self, step: u8) -> bool {
+    /// The slot time at which `step` is committed, if it is now.
+    fn time_of(&self, step: u8) -> Option<u64> {
         let head = self.head();
-        let is = |t: &Tx| t.step() == step && t.fate != Fate::Reverted && t.is_mined(head);
-        self.txs.iter().any(is)
+        let is = |t: &&Tx| t.step() == step && t.fate != Fate::Reverted && t.is_mined(head);
+        let t = self.txs.iter().find(is)?;
+        Some(self.genesis + t.block * SLOT_SECS)
     }
 
     fn receipt(&self, t: &Tx) -> Value {
         let arg = |i: usize| t.arg(i);
-        // As on chain, steps are committed in order.
-        let in_order = t.step() == 0 || self.has(t.step() - 1);
         let slot_time = u64::from_be_bytes(arg(3)[24..].try_into().unwrap());
         assert_eq!(slot_time, self.genesis + t.block * SLOT_SECS, "sent late");
+        // As on chain, steps are committed in order.
+        let earlier = |step| self.time_of(step).is_some_and(|time| time < slot_time);
+        let in_order = t.step().checked_sub(1).is_none_or(earlier);
         let word = |v: u64| format!("{v:064x}");
         let at = match self.random {
             // One round per second from `genesis` on.
@@ -437,8 +439,10 @@ async fn serve_chain(chain: Arc<Mutex<Chain>>) -> String {
             let data = q["params"][0]["data"].as_str().unwrap();
             let step = || u8::from_str_radix(&data[data.len() - 2..], 16).unwrap();
             if data.starts_with(&hex0x(&selector("commitments(address,uint256,uint32)"))) {
-                let c = hex0x(&[u8::from(chain.has(step())); 128]);
-                return Json(json!({"id": 1, "result": c}));
+                let time = chain.time_of(step()).unwrap_or_default();
+                let words = [u64::from(time != 0), time, 0, 0];
+                let words = words.map(|w| format!("{w:064x}")).concat();
+                return Json(json!({"id": 1, "result": format!("0x{words}")}));
             }
             if !data.starts_with(&hex0x(&selector("randomness(address,uint256,uint32)"))) {
                 // Asked for after a reverted transaction.
@@ -477,7 +481,8 @@ async fn serve_drand(genesis: u64) -> (String, ChainInfo) {
 
 /// Two harnesses at a time: with more, a machine with few cores takes longer
 /// for the MPC than a slot has, and every step misses its slot.
-static TURNS: Semaphore = Semaphore::const_new(2);
+static TURNS: Semaphore = Semaphore::const_new(ALL_TURNS);
+const ALL_TURNS: usize = 2;
 
 struct Harness {
     dir: PathBuf,
@@ -497,7 +502,16 @@ impl Harness {
     }
 
     async fn with(name: &str, random: Random) -> Self {
-        let turn = TURNS.acquire().await.unwrap();
+        Self::on_turn(name, random, TURNS.acquire().await.unwrap()).await
+    }
+
+    /// With no other harness beside it, for two steps at once.
+    async fn alone(name: &str, random: Random) -> Self {
+        let turns = TURNS.acquire_many(ALL_TURNS as u32).await.unwrap();
+        Self::on_turn(name, random, turns).await
+    }
+
+    async fn on_turn(name: &str, random: Random, turn: SemaphorePermit<'static>) -> Self {
         // Before the children start: they need the CA.
         tls_dir();
         let dir =
@@ -618,7 +632,8 @@ impl Harness {
     }
 
     /// A page as step 0, and a model call whose connection opens as soon as the page's is committed.
-    async fn page_and_early_call(&self) {
+    /// Returns why there was no early connection.
+    async fn page_and_early_call(&self) -> Option<String> {
         let early = async {
             let last = &self.committer.last_commitment;
             last.wait_for(QUESTION.to_string().parse().unwrap(), 0)
@@ -630,11 +645,15 @@ impl Harness {
         };
         let (page, early) = tokio::join!(self.fetch(0), early);
         self.check(0, &page.unwrap().presentation);
-        let early = Some(early.unwrap());
+        let (early, failed) = match early {
+            Ok(early) => (Some(early), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
         let reply = self.model_call_on(1, "local-model", early).await.unwrap();
         self.check(1, &reply);
         let (page, call) = (self.evidence(0), self.evidence(1));
         assert!(call.slot_time > page.slot_time);
+        failed
     }
 
     fn call(&self, model: &str) -> anyhow::Result<ProveConfig> {
@@ -904,8 +923,7 @@ async fn orphaned_commitment_costs_only_the_connection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn early_connection_opens_while_the_page_waits() {
-    let h = Harness::with("early", Random::Beacon).await;
-    h.page_and_early_call().await;
+    let h = kept_early_call("early", Random::Beacon, &[]).await;
     let (page, call) = (h.evidence(0), h.evidence(1));
     assert_eq!((page.misses, call.misses), (0, 0));
     // At the latest: it may have waited for its slot after the set-up.
@@ -914,13 +932,38 @@ async fn early_connection_opens_while_the_page_waits() {
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
 
-/// The block of the page's commitment is replaced, so the early one is refused: both start again.
+/// A page and an early call that kept its slot. A debug build on a busy machine can miss it, so
+/// there are three tries.
+async fn kept_early_call(name: &str, random: Random, fates: &[Fate]) -> Harness {
+    for _ in 0..3 {
+        let h = Harness::alone(name, random).await;
+        h.chain.lock().unwrap().fates = fates.to_vec();
+        match h.page_and_early_call().await {
+            None => return h,
+            Some(why) => assert_eq!(why, "it missed its slot"),
+        }
+    }
+    panic!("three early connections in a row missed their slot");
+}
+
+/// The block of the page's commitment is replaced, so the contract refuses the early one. Both
+/// steps start again, one after the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn early_connection_starts_again_with_the_page() {
-    let h = Harness::with("early-orphaned", Random::Blockhash).await;
+async fn early_connection_ends_if_the_page_starts_again() {
+    let h = Harness::alone("early-orphaned", Random::Blockhash).await;
     h.chain.lock().unwrap().fates = vec![Fate::Orphaned];
-    h.page_and_early_call().await;
-    assert_eq!(h.evidence(0).misses, 1);
+    let failed = h.page_and_early_call().await;
+    assert_eq!(failed.as_deref(), Some("it missed its slot"));
+    assert_eq!((h.evidence(0).misses, h.evidence(1).misses), (1, 1));
+    std::fs::remove_dir_all(&h.dir).unwrap();
+}
+
+/// The block of the early commitment is replaced while the page is still open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_connection_whose_block_is_replaced_is_dropped() {
+    let fates = [Fate::Mined, Fate::Orphaned];
+    let h = kept_early_call("early-replaced", Random::Blockhash, &fates).await;
+    assert_eq!((h.evidence(0).misses, h.evidence(1).misses), (0, 1));
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
 

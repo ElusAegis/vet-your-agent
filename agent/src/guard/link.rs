@@ -4,6 +4,10 @@
 //! with the request. It has to fit between two commitments, beside the wait
 //! for the random value (guard `docs/SESSIONS.md`, section 4). A step that is
 //! late costs the stake, so a provider measures this before it joins.
+//!
+//! It counts as if one step followed the other. The connection of a model call
+//! opens while the page before it is open, so a page that takes more than a
+//! slot to read and prove takes the rest from the model's reply.
 
 use super::fetch::HOLD_ROOM;
 use super::{committed, load_agent};

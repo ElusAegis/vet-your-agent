@@ -34,8 +34,8 @@ GUARD_HOST_KEY=0x... MODEL_API_KEY=... target/release/agent --config agent.toml
 the notary, or a key of another length than the proof hides. `--check-link` sets up three connections of the largest size that the
 AID allows, sends nothing on them, and says whether your link is fast enough for a step. Run both before you put down a deposit.
 
-A run holds up to two connections to the notary at a time, so count two for each agent behind one address. The notary's limits (sizes, time for the set-up, connections at once) are in
-[CLI.md](CLI.md#notary-server).
+A run holds up to two connections to the notary at a time, so the notary needs room for two for each agent, in all and for
+its address. The notary's limits (sizes, time for the set-up, connections at once) are in [CLI.md](CLI.md#notary-server).
 
 Copy [`agent.example.toml`](../agent/agent.example.toml) to `agent.toml` and change these settings:
 
@@ -95,7 +95,7 @@ After a model call the agent waits for the reply, because only the reply says wh
 - The contract's rules stay the same: one connection per step, committed in order, before its random value is known.
 - The size of the page's result is not known yet, so the session has room for the longest one that the AID allows. That is
   about 11 MB more traffic to the notary for each KB that the result stays below it.
-- If the early connection fails before its commitment, the agent opens another one after the page.
+- The early connection has one try. If it fails or misses its slot, the agent opens another one after the page.
 - The time for the step after the model call counts from the earlier commitment. A page that takes more than about 12 s to
   read and prove therefore shortens the time for the model's reply.
 - The times of the commitments are public. Two that are one or two slots apart show that the first was a page.

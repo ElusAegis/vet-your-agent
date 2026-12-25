@@ -187,15 +187,10 @@ pub struct LastCommitment(watch::Sender<Option<(U256, u32, u64)>>);
 impl LastCommitment {
     /// Waits until `step` of `question` is committed, and returns its slot's time.
     pub async fn wait_for(&self, question: U256, step: u32) -> u64 {
+        let is = |last: &Option<_>| matches!(last, Some((q, s, _)) if (*q, *s) == (question, step));
         let mut last = self.0.subscribe();
-        loop {
-            match *last.borrow_and_update() {
-                Some((q, s, time)) if (q, s) == (question, step) => return time,
-                _ => {}
-            }
-            // The sender is in `self`, so this gives no error.
-            let _ = last.changed().await;
-        }
+        let found = last.wait_for(is).await.expect("the sender is in `self`");
+        found.expect("matched above").2
     }
 }
 
@@ -435,7 +430,14 @@ impl CommitSession {
             warn!("sending commitment {}: {e:#}", this.tx_hash);
         }
         let landed = self.settle(&this).await?;
-        if landed.is_some() {
+        if let Some(landed) = &landed {
+            self.event(
+                "commit",
+                json!({
+                    "t": target.time * 1000, "block": landed.block_number, "tx": this.tx_hash,
+                    "gas": landed.gas_used, "commitment": hex0x(&this.opening.commitment()),
+                }),
+            );
             let last = Some((self.question, self.step, target.time));
             c.last_commitment.0.send_replace(last);
         }
@@ -502,7 +504,7 @@ impl CommitSession {
             return Ok(Seen::NotYet);
         };
         if !receipt.succeeded {
-            if !self.follows_a_commitment(block.number).await? {
+            if !self.follows_a_commitment(t.slot_time, block.number).await? {
                 return Ok(Seen::Missed);
             }
             let data = calldata(&t.opening, t.slot_time);
@@ -524,9 +526,9 @@ impl CommitSession {
         })
     }
 
-    /// Whether the step before this one is on the chain at `block`. An early
-    /// connection can lose it, if its block is replaced.
-    async fn follows_a_commitment(&self, block: u64) -> Result<bool> {
+    /// Whether the step before this one was on the chain before the block at
+    /// `slot_time`. An early commitment can lose it, if its block is replaced.
+    async fn follows_a_commitment(&self, slot_time: u64, block: u64) -> Result<bool> {
         let Some(previous) = self.step.checked_sub(1) else {
             return Ok(true);
         };
@@ -542,7 +544,8 @@ impl CommitSession {
             .await?;
         // (bytes22 c, uint40 time, uint32 at, uint8 random)
         ensure!(out.len() == 128, "commitments(): {} bytes", out.len());
-        Ok(out[..32] != [0; 32])
+        // In the same block it may have come second.
+        Ok(out[..32] != [0; 32] && decode_u64(&out[32..64])? < slot_time)
     }
 
     /// Waits for the random value, and saves the evidence of the step. The
@@ -562,13 +565,6 @@ impl CommitSession {
             self.step, landed.block_number, this.slot_time
         );
         let commitment = this.opening.commitment();
-        self.event(
-            "commit",
-            json!({
-                "t": this.slot_time * 1000, "block": landed.block_number, "tx": this.tx_hash,
-                "gas": landed.gas_used, "commitment": hex0x(&commitment),
-            }),
-        );
         let revealed = match &c.source {
             Source::Drand(drand) => {
                 let beacon = drand_round(drand, landed.at, this.slot_time).await?;

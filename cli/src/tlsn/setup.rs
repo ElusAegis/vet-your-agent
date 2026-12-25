@@ -238,13 +238,33 @@ pub struct CommittedConnection {
     stages: Stages,
     landed: Landed,
     /// The last one is the commitment.
-    tries: Vec<Try>,
-    misses: u32,
+    tries: Tries,
 }
 
-/// Opens connections until one is committed to on L1 (see
-/// [`super::commit::session`]), before the request is known. Whoever knows it
-/// goes on with [`setup_from`].
+impl CommittedConnection {
+    /// Whether it can carry the request that `nc` and `c` are for.
+    fn check(&self, nc: &NotaryConfig, c: &CommitSession) -> Result<()> {
+        let of = |c: &CommitSession| (c.question, c.step, c.hold.clone());
+        anyhow::ensure!(
+            of(&self.session) == of(c),
+            "the early connection is for another request"
+        );
+        let (sent, received) = self.room;
+        anyhow::ensure!(
+            sent >= nc.max_total_sent && received >= nc.max_total_recv,
+            "the early connection has room for {sent} bytes sent and {received} received, but {} and {} are needed",
+            nc.max_total_sent,
+            nc.max_total_recv
+        );
+        Ok(())
+    }
+}
+
+/// Opens a connection and commits to it on L1 (see [`super::commit::session`]),
+/// before the request is known. Whoever knows it goes on with [`setup_from`].
+///
+/// It has one try. Another one could share its slot, and so its nonce, with a
+/// new try of the step before, if that step's block is replaced.
 pub async fn connect_early(
     nc: &NotaryConfig,
     domain: &str,
@@ -253,76 +273,89 @@ pub async fn connect_early(
     let c = nc.commit.as_ref().context("not a committed session")?;
     // Servers close a connection that says nothing for longer than a page takes.
     anyhow::ensure!(c.hold.is_some(), "no hold request keeps it open");
-    let tries = c.earlier_tries().await?;
-    let misses = tries.len() as u32;
-    commit_connection(nc, c, domain, (domain, port), tries, misses).await
+    let mut tries = Tries::earlier(c).await?;
+    try_connection(nc, c, domain, (domain, port), &mut tries)
+        .await?
+        .context("it missed its slot")
 }
 
-async fn commit_connection(
+/// The tries of a step, and how many missed their slot.
+#[derive(Clone)]
+struct Tries {
+    sent: Vec<Try>,
+    misses: u32,
+}
+
+impl Tries {
+    async fn earlier(c: &CommitSession) -> Result<Self> {
+        let sent = c.earlier_tries().await?;
+        let misses = sent.len() as u32;
+        Ok(Self { sent, misses })
+    }
+
+    fn missed(&mut self, c: &CommitSession, why: &str) {
+        self.misses += 1;
+        warn!(
+            "step {}: {why} (miss {}); no request was sent on this connection",
+            c.step, self.misses
+        );
+    }
+}
+
+/// Opens a connection and commits to it. `None` if it missed its slot.
+async fn try_connection(
     nc: &NotaryConfig,
     c: &CommitSession,
     domain: &str,
     connect: (&str, u16),
-    mut tries: Vec<Try>,
-    mut misses: u32,
-) -> Result<CommittedConnection> {
-    loop {
-        let started = Instant::now();
-        let mut mpc = setup_mpc(nc, connect_notary(nc).await?).await?;
-        let mpc_setup = started.elapsed();
-        let target = mpc.connection.run(c.next_target(&tries)).await?;
+    tries: &mut Tries,
+) -> Result<Option<CommittedConnection>> {
+    let started = Instant::now();
+    let mut mpc = setup_mpc(nc, connect_notary(nc).await?).await?;
+    let mpc_setup = started.elapsed();
+    let target = mpc.connection.run(c.next_target(&tries.sent)).await?;
 
-        let connected = Instant::now();
-        let open = open_server(mpc.prover, domain, connect);
-        let opened = tokio::time::timeout(target.left(), mpc.connection.run(open)).await;
-        let Ok(opened) = opened else {
-            misses += 1;
-            warn!(
-                "step {}: no TLS handshake before slot {} (miss {misses}); trying the next one",
-                c.step, target.time
-            );
-            continue;
-        };
-        let (mut tls, prover, gate, handshake) = opened?;
-        let handshake_done = Instant::now();
-        let handshake_ms = (handshake_done - connected).as_millis() as u64;
-        c.event(
-            "connect",
-            json!({"server": domain, "setupMs": mpc_setup.as_millis() as u64, "handshakeMs": handshake_ms}),
-        );
-        if let Some(hold) = &c.hold {
-            gate.open();
-            tls.write_all(hold).await.context("the hold request")?;
-        }
-        let commit = c.commit(&target, handshake, &mut tries);
-        let Some(landed) = mpc.connection.run(commit).await? else {
-            misses += 1;
-            warn!(
-                "step {}: the block of slot {} lacks the commitment (miss {misses}); nothing was sent, trying again \
-                 on a new connection",
-                c.step, target.time
-            );
-            continue;
-        };
-        return Ok(CommittedConnection {
-            session: c.clone(),
-            room: (nc.max_total_sent, nc.max_total_recv),
-            prover,
-            handle: mpc.handle,
-            connection: mpc.connection,
-            tls,
-            gate,
-            stages: Stages {
-                mpc_setup,
-                connected,
-                handshake_done,
-                committed: Instant::now(),
-            },
-            landed,
-            tries,
-            misses,
-        });
+    let connected = Instant::now();
+    let open = open_server(mpc.prover, domain, connect);
+    let opened = tokio::time::timeout(target.left(), mpc.connection.run(open)).await;
+    let Ok(opened) = opened else {
+        tries.missed(c, &format!("no TLS handshake before slot {}", target.time));
+        return Ok(None);
+    };
+    let (mut tls, prover, gate, handshake) = opened?;
+    let handshake_done = Instant::now();
+    let handshake_ms = (handshake_done - connected).as_millis() as u64;
+    c.event(
+        "connect",
+        json!({"server": domain, "setupMs": mpc_setup.as_millis() as u64, "handshakeMs": handshake_ms}),
+    );
+    if let Some(hold) = &c.hold {
+        gate.open();
+        tls.write_all(hold).await.context("the hold request")?;
     }
+    let commit = c.commit(&target, handshake, &mut tries.sent);
+    let Some(landed) = mpc.connection.run(commit).await? else {
+        let why = format!("the block of slot {} lacks the commitment", target.time);
+        tries.missed(c, &why);
+        return Ok(None);
+    };
+    Ok(Some(CommittedConnection {
+        session: c.clone(),
+        room: (nc.max_total_sent, nc.max_total_recv),
+        prover,
+        handle: mpc.handle,
+        connection: mpc.connection,
+        tls,
+        gate,
+        stages: Stages {
+            mpc_setup,
+            connected,
+            handshake_done,
+            committed: Instant::now(),
+        },
+        landed,
+        tries: tries.clone(),
+    }))
 }
 
 /// A committed connection that may carry the request: `early`, or a new one.
@@ -339,41 +372,31 @@ async fn setup_committed(
         "a hold request goes with a random value from the next block, and only with that"
     );
     let mut tries = match &early {
-        Some(_) => Vec::new(),
-        None => c.earlier_tries().await?,
+        Some(open) => open.tries.clone(),
+        None => Tries::earlier(c).await?,
     };
-    let mut misses = tries.len() as u32;
     loop {
         let mut open = match early.take() {
             Some(open) => {
-                anyhow::ensure!(
-                    open.session.step == c.step && open.session.hold == c.hold,
-                    "the early connection is for another request"
-                );
-                anyhow::ensure!(
-                    open.room.0 >= nc.max_total_sent && open.room.1 >= nc.max_total_recv,
-                    "the early connection has room for {:?} bytes, the request needs {:?}",
-                    open.room,
-                    (nc.max_total_sent, nc.max_total_recv)
-                );
+                open.check(nc, c)?;
                 open
             }
-            None => commit_connection(nc, c, domain, connect, tries, misses).await?,
+            None => match try_connection(nc, c, domain, connect, &mut tries).await? {
+                Some(open) => open,
+                None => continue,
+            },
         };
-        let this = open.tries.last().expect("the try that landed");
+        let this = tries.sent.last().expect("the try that landed");
         let revealed = open
             .connection
-            .run(c.reveal(this, open.landed, open.misses, &open.stages))
+            .run(c.reveal(this, open.landed, tries.misses, &open.stages))
             .await
             .context("the step is committed on chain and cannot be tried again")?;
         let Some(committed) = revealed else {
-            misses = open.misses + 1;
-            warn!(
-                "step {}: the block of the commitment was replaced by one without it (miss {misses}); no request was \
-                 sent, trying again on a new connection",
-                c.step
+            tries.missed(
+                c,
+                "the block of the commitment was replaced by one without it",
             );
-            tries = open.tries;
             continue;
         };
         open.gate.open();
