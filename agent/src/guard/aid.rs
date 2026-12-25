@@ -351,12 +351,12 @@ mod tests {
         for (text, hash, plan) in [
             (
                 TRADING,
-                "0x21898d634afc7c3ddd487246f36f3af15053a92f50a4a1d4dbf218b3676cc018",
+                "0xf76154c0995e6ff591e8e67df54a3ff3eea7d474042d67d10f0a436f77d11f2e",
                 "0x7020a3d57e7f23093236c03d36eb2592d168703c1dac2efc140319ffdea3b5dc",
             ),
             (
                 DAO,
-                "0xba62e6e88829a3d3d128a3336f66fbe2f34a37df90e9ce3a16511b8eae234857",
+                "0xeaef9beaaf44c42a25f9e184a53ee3ac268c7f5411c56cd401e634a6d1eae8ef",
                 "0xb3e11fb5a3e69f31a5eb48bb22a45bdb0ba9d94b734d5b8f34166298555e1148",
             ),
         ] {
@@ -367,6 +367,16 @@ mod tests {
                 hex0x(&aid.plan.for_account(&account, asker).unwrap().hash),
                 plan
             );
+        }
+    }
+
+    /// A real proof has taken 12 to 14 minutes. The agent must take the round also when it comes a minute late.
+    #[test]
+    fn the_examples_leave_room_for_a_real_proof() {
+        use crate::guard::context::check_proving_room;
+        for text in [TRADING, TRADING_PRIVATE, DAO] {
+            let deadline = Aid::parse(text, None).unwrap().deadline_secs;
+            check_proving_room(60, deadline, true, Some(900)).unwrap();
         }
     }
 

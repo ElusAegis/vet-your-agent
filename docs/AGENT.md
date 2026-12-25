@@ -62,14 +62,13 @@ rpc_url = "http://127.0.0.1:8545"
 pool = "0x..."                        # who opens rounds: WalletRounds or ProviderPool
 session_log = "0x..."                 # takes the commitments
 trace_verifier = "0x..."              # CommittedSlotVerifier
-zk_proving_secs = 600                 # time that your machine needs for the proof, see below
+zk_proving_secs = 900                  # time that your machine needs for the proof, see below
 out_dir = "guard-out"
 ```
 
-Always set `zk_proving_secs`. The agent starts only if the round has 420 s and twice that time left, so that a failed proof can
-be made again. Without the setting it may start too late for a proof, and a provider then loses its deposit. The
-example AIDs give a round 1,800 s, which allows 690 at most. If your machine needs longer, the AID needs a longer
-`run.deadlineSecs`: a proof of milestone 1's program took 12 to 14 minutes on an Apple M1 Pro.
+Always set `zk_proving_secs`: the agent refuses to run without it. It starts only if the round has 420 s and twice that time left,
+so that a failed proof can be made again. The example AIDs give a round 2,400 s, which allows 990 at most. If your machine needs
+longer, the AID needs a longer `run.deadlineSecs`. A proof of milestone 1's program took 12 to 14 minutes on an Apple M1 Pro.
 
 If the AID lists several models, the account was made for one of them: name it with `model` under `[model]`. The agent runs
 `pagesAtOnce` 1 only.

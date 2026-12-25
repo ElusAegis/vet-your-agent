@@ -279,6 +279,6 @@
     "startFrom": "wallet",
     "maxSteps": 8,
     "firstCommitSecs": 120,
-    "deadlineSecs": 1800
+    "deadlineSecs": 2400
   }
 }

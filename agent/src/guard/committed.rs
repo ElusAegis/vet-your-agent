@@ -37,6 +37,7 @@ struct Options {
     pool: [u8; 20],
     session_log: [u8; 20],
     clock: SlotClock,
+    proving_secs: u64,
     min_priority_fee: u64,
 }
 
@@ -59,6 +60,11 @@ impl Options {
             pool: address(&g.pool, "pool")?,
             session_log: address(&g.session_log, "session_log")?,
             clock,
+            // The contract takes nothing but a proof, so there is no default.
+            proving_secs: *required(&g.zk_proving_secs, "zk_proving_secs").context(
+                "set [guard] zk_proving_secs to the seconds that one proof takes on your machine, such as 900: \
+                 without it a round could start too late to be proven",
+            )?,
             min_priority_fee: gwei
                 .checked_mul(1_000_000_000)
                 .context("[guard] min_priority_fee_gwei")?,
@@ -119,7 +125,7 @@ impl Committed {
         Ok(Self {
             pool: o.pool,
             rules,
-            proving_secs: g.zk_proving_secs.unwrap_or(0),
+            proving_secs: o.proving_secs,
             committer: Arc::new(Committer {
                 chain_id: *required(&g.chain_id, "chain_id")?,
                 account: parse_address(account).context("[guard] account")?,
@@ -297,6 +303,7 @@ mod tests {
             &pool,
             &log,
             "slot_genesis = 1606824023",
+            "zk_proving_secs = 900",
             "drand_url = \"https://api.drand.sh\"",
             "drand_chain_hash = \"52db\"",
         ];
@@ -305,7 +312,7 @@ mod tests {
         let c = o.clock;
         assert_eq!((c.slot_secs, c.lead_secs, c.settle_secs), (12, 3, 4));
         for random in ["beacon", "blockhash"] {
-            let without_drand = lines[..3].join("\n");
+            let without_drand = lines[..4].join("\n");
             assert!(read_with(random, &without_drand).is_ok());
         }
         assert_eq!(o.min_priority_fee, 2_000_000_000);
