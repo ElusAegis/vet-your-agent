@@ -158,11 +158,11 @@ fn trade(system: &str, notebook: bool, talk: &Talk) -> Result<Call, String> {
         .iter()
         .map(|name| whole(name).ok_or_else(|| format!("native request: no amount {name}")))
         .collect::<Result<Vec<_>, _>>()?;
-    // The size for a change since BASE, or what the wallet allows; `None` if that is no buy.
+    // The size for a change since BASE, and that or what the wallet allows; `None` if that is no buy.
     let to_buy = |bps: i64| {
         let (_, size) = SIZES.iter().find(|(from, _)| bps >= *from)?;
         let amount = most.iter().copied().fold(*size, u64::min);
-        (amount >= SMALLEST_USDC).then_some(amount)
+        (amount >= SMALLEST_USDC).then_some((bps, *size, amount))
     };
     // `asked`: the calls that the decision comes after. `amount`: `None` to hold.
     let end = |asked: usize, why: &str, amount: Option<u64>, note: &str| {
@@ -201,7 +201,10 @@ fn trade(system: &str, notebook: bool, talk: &Talk) -> Result<Call, String> {
             .and_then(|c| c.parse().ok())
             .and_then(to_buy)
         {
-            Some(amount) => end(3, "Up by 3 % or more", Some(amount), &now),
+            Some((bps, size, amount)) => {
+                let why = format!("The result is {bps}, the size {size}, the amount {amount}");
+                end(3, &why, Some(amount), &now)
+            }
             None => end(3, "No buy", None, &old),
         },
     }
