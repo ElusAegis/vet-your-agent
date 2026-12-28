@@ -11,7 +11,7 @@ agent does not run `pagesAtOnce` above 1 yet.
 |---|---|
 | [`examples/trading.json`](examples/trading.json) | an agent that reads the ETH price and swaps or holds |
 | [`examples/trading-private.json`](examples/trading-private.json) | the same agent with a private AID and a private notebook; take a salt of your own |
-| [`examples/dao.json`](examples/dao.json) | an agent that judges proposals for a DAO |
+| [`examples/dao.json`](examples/dao.json) | an agent that answers a question about a proposal, for a DAO that pays for the opinion |
 | [`schema.json`](schema.json) | every member explained, and who enforces it (`x-enforcedBy`); for forms and editors |
 | [`tests/refused.json`](tests/refused.json) | changes to the examples that must be refused, each with the places of its errors |
 
