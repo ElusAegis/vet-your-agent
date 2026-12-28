@@ -39,7 +39,7 @@ proof convinces nobody else. [docs/CLI.md](docs/CLI.md) shows how to run a real 
 | I want to | Read |
 |---|---|
 | prove chats, choose a way to prove, run a notary or a proxy | [docs/CLI.md](docs/CLI.md) |
-| let an agent act from an Ethereum wallet or for a DAO | [docs/AGENT.md](docs/AGENT.md), with [GUARD](https://github.com/ElusAegis/GUARD) (not public yet) |
+| let an agent act from an Ethereum wallet, for example trade or vote | [docs/AGENT.md](docs/AGENT.md), with [GUARD](https://github.com/ElusAegis/GUARD) (not public yet) |
 | repeat the measurements | [experiments/](experiments/README.md) |
 
 ## What is where
