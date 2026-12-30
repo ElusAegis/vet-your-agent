@@ -256,7 +256,7 @@ mod tests {
         }
     }
 
-    /// `attester/tests/vectors/trace-render-v1.json`, byte for byte.
+    /// guard's `test/fixtures/vectors/trace-render-v1.json`, byte for byte.
     #[test]
     fn render_vectors() {
         let r: Value = serde_json::from_str(include_str!(

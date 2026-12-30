@@ -135,7 +135,7 @@ pub struct AgentArgs {
     #[arg(long = "allow-test-beacon")]
     pub allow_test_beacon: bool,
 
-    /// GUARD: the TraceVerifier contract
+    /// GUARD: the account's CommittedSlotVerifier contract
     #[arg(long = "trace-verifier", env = "GUARD_TRACE_VERIFIER")]
     pub trace_verifier: Option<String>,
 
@@ -152,7 +152,7 @@ pub struct AgentArgs {
     pub fetch_resolve: Vec<String>,
 
     /// GUARD: print the plan of the AID's reads for [guard] account (plan hash
-    /// for TraceVerifier.configure, toolIds) as JSON and exit
+    /// for the verifier's configure, toolIds) as JSON and exit
     #[arg(long = "print-plan")]
     pub print_plan: bool,
 

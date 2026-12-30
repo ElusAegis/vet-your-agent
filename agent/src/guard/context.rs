@@ -2,7 +2,7 @@
 
 use super::eth::{hex0x, parse_b32, Address};
 use super::rpc::{quantity, rpc};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use serde_json::json;
 
@@ -130,7 +130,7 @@ pub fn check_window(block: &Block, not_before: u64, deadline: u64) -> Result<()>
 /// Time the slot's sessions may take before proving starts.
 pub const SESSION_BUDGET_SECS: u64 = 120;
 
-/// The account's retry window (guard `GuardSessionAbort.DELIVERY_RETRY_WINDOW`): evidence delivered later than this
+/// The account's retry window (guard `GuardAccount.DELIVERY_RETRY_WINDOW`): evidence delivered later than this
 /// before the deadline does not excuse an abort, so the proof must land before it.
 pub const DELIVERY_RETRY_WINDOW_SECS: u64 = 300;
 
@@ -150,42 +150,18 @@ pub fn check_zk_proving_secs(zk_proving_secs: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-/// Every slot: the window from `now` to `deadline` must
-/// hold the sessions and then the account's retry window, or no failed
-/// delivery can ever be excused (evidence must land before the retry window
-/// opens). With a slot proof it must also hold two proofs (one
-/// retry), or the proof lands too late. An account whose verifier is a
-/// `ZkSlotVerifier` (`zk_slot`) needs `zk_proving_secs`: fail closed.
-pub fn check_proving_room(
-    now: u64,
-    deadline: u64,
-    zk_slot: bool,
-    zk_proving_secs: Option<u64>,
-) -> Result<()> {
-    check_zk_proving_secs(zk_proving_secs)?;
+/// Refuses a slot whose window from `now` to `deadline` can't hold the sessions, two proofs of
+/// `proving_secs` (one retry), and the account's retry window: evidence that lands in there
+/// excuses no failed delivery.
+pub fn check_proving_room(now: u64, deadline: u64, proving_secs: u64) -> Result<()> {
     let left = deadline.saturating_sub(now);
-    let least = SESSION_BUDGET_SECS + DELIVERY_RETRY_WINDOW_SECS;
-    ensure!(
-        left >= least,
-        "decision window has {left}s left, less than {least}s ({SESSION_BUDGET_SECS}s of sessions + the account's \
-         {DELIVERY_RETRY_WINDOW_SECS}s retry window): evidence could never be delivered before the retry window, \
-         so no failed delivery would be excused; raise the AID's run.deadlineSecs (no session opened)"
-    );
-    let Some(p) = zk_proving_secs else {
-        if zk_slot {
-            bail!(
-                "the account's verifier is a ZkSlotVerifier, so the slot needs an SP1 proof before its deadline; \
-                 set [guard] zk_proving_secs (at least {MIN_ZK_PROVING_SECS}) to the proving time of the machine \
-                 that proves (no session opened)"
-            );
-        }
-        return Ok(());
-    };
-    let need = least.saturating_add(p.saturating_mul(2));
+    let need = (SESSION_BUDGET_SECS + DELIVERY_RETRY_WINDOW_SECS)
+        .saturating_add(proving_secs.saturating_mul(2));
     ensure!(
         left >= need,
         "decision window has {left}s left, the slot proof needs {need}s ({SESSION_BUDGET_SECS}s of sessions + 2 x \
-         zk_proving_secs {p}s + the {DELIVERY_RETRY_WINDOW_SECS}s retry window); raise the AID's run.deadlineSecs"
+         zk_proving_secs {proving_secs}s + the {DELIVERY_RETRY_WINDOW_SECS}s retry window): no session opened. If this \
+         slot has just begun, raise the AID's run.deadlineSecs"
     );
     Ok(())
 }
@@ -267,31 +243,19 @@ pub(crate) mod tests {
 
     #[test]
     fn proving_room() {
-        // Every slot needs the sessions and the retry window.
-        assert!(check_proving_room(0, 120 + 300, false, None).is_ok());
-        for (now, deadline) in [(0, 10), (0, 299), (0, 419), (1000, 1300)] {
-            let e = check_proving_room(now, deadline, false, None).unwrap_err();
-            assert!(
-                e.to_string()
-                    .contains("no failed delivery would be excused"),
-                "{e}"
-            );
-        }
-        assert!(check_proving_room(0, 120 + 1800 + 300, false, Some(900)).is_ok());
-        assert!(check_proving_room(0, 120 + 1800 + 300, true, Some(900)).is_ok());
-        let e = check_proving_room(100, 1000, true, Some(900)).unwrap_err();
+        let need = 120 + 2 * 900 + 300;
+        assert!(check_proving_room(50, 50 + need, 900).is_ok());
+        let e = check_proving_room(51, 50 + need, 900).unwrap_err();
         assert!(e.to_string().contains("needs 2220s"), "{e}");
-        assert!(check_proving_room(0, 1000, true, Some(u64::MAX)).is_err());
+        assert!(check_proving_room(1000, 10, 60).is_err());
+        assert!(check_proving_room(0, 1000, u64::MAX).is_err());
     }
 
-    /// A ZkSlotVerifier account needs zk_proving_secs,
-    /// and 0 or 1 is no proving time.
+    /// 0 or 1 is no proving time.
     #[test]
-    fn proving_room_fails_closed() {
-        let e = check_proving_room(0, 100_000, true, None).unwrap_err();
-        assert!(e.to_string().contains("ZkSlotVerifier"), "{e}");
+    fn proving_time_has_a_floor() {
         for tiny in [0, 1, MIN_ZK_PROVING_SECS - 1] {
-            let e = check_proving_room(0, 100_000, false, Some(tiny)).unwrap_err();
+            let e = check_zk_proving_secs(Some(tiny)).unwrap_err();
             assert!(e.to_string().contains("below the floor"), "{e}");
         }
         assert!(check_zk_proving_secs(Some(MIN_ZK_PROVING_SECS)).is_ok());

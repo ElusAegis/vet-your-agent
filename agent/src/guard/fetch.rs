@@ -5,7 +5,7 @@ use ai_passport::fetch::{parse_https_url, request_bytes, Extractor, FetchUrl};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
-/// Loop entries per slot (`TraceVerifier.MAX_LOOP_STEPS`); also the cap on
+/// Loop entries per slot (`CommittedSlotVerifier.MAX_LOOP_STEPS`); also the cap on
 /// `run.maxSteps`.
 pub const MAX_LOOP_STEPS: u32 = 16;
 /// What a call adds to the next request beside its echo and its result: the two message

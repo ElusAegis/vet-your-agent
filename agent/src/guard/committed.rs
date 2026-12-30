@@ -102,7 +102,7 @@ pub(super) struct Committed {
     pool: [u8; 20],
     rules: AidCommitment,
     /// Kept free at the end of the window, for the proof.
-    proving_secs: u64,
+    pub proving_secs: u64,
     pub committer: Arc<Committer>,
 }
 

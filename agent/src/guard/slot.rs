@@ -23,9 +23,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tracing::info;
 
-/// Less of the window than this is too late to start.
-const MIN_PINNED_SECS_LEFT: u64 = 300;
-
 /// A slot that has read the chain and is ready to ask the model.
 pub(super) struct Slot<'a> {
     pub run: &'a Run<'a>,
@@ -98,11 +95,7 @@ impl Run<'_> {
             aid_hash: self.aid.hash,
             block: window.block.number,
         };
-        // Whether the account proves its slots with SP1,
-        // from the account itself.
-        let zk_slot = view.uses_zk_slot().await;
-        let zk_slot = zk_slot.with_context(|| format!("slot {slot}: the account's verifier"))?;
-        self.check_time_to_prove(slot, zk_slot, &window)?;
+        self.check_time_to_prove(slot, &window)?;
         let portfolio = self.portfolio().await?;
 
         let inputs = TraceInputs {
@@ -116,7 +109,8 @@ impl Run<'_> {
         let prepared = trace::prepare(&self.plan, &inputs)
             .await
             .with_context(|| format!("trace for slot {slot}"))?;
-        self.check_time_to_prove(slot, prepared.zk_slot, &window)?;
+        // The reads took time too.
+        self.check_time_to_prove(slot, &window)?;
         let notebook = self.notebook(&inputs.view).await?;
         let mut bundle = prepared.bundle(&inputs);
         if let Some(notebook) = &notebook {
@@ -179,11 +173,6 @@ impl Run<'_> {
     async fn window(&self, duty: &Duty) -> Result<Window> {
         let (block, not_before) = self.plan.pinned_context(&self.rpc_url).await?;
         let deadline = not_before.saturating_add(self.aid.deadline_secs);
-        ensure!(
-            now() + MIN_PINNED_SECS_LEFT <= deadline,
-            "slot {}: too late to decide (deadline {deadline}), no session opened",
-            duty.slot
-        );
         committed::check_context(duty, block, not_before, deadline)?;
         let block = fetch_block(&self.rpc_url, block).await?;
         check_window(&block, not_before, deadline)?;
@@ -206,9 +195,8 @@ impl Run<'_> {
         Ok(portfolio)
     }
 
-    fn check_time_to_prove(&self, slot: u64, zk_slot: bool, window: &Window) -> Result<()> {
-        let proving_secs = self.s.guard.zk_proving_secs;
-        check_proving_room(now(), window.deadline, zk_slot, proving_secs)
+    fn check_time_to_prove(&self, slot: u64, window: &Window) -> Result<()> {
+        check_proving_room(now(), window.deadline, self.committed.proving_secs)
             .with_context(|| format!("slot {slot}"))
     }
 }

@@ -81,7 +81,7 @@ struct Run<'a> {
     identity: Identity,
     rpc_url: String,
     plan: TracePlan,
-    /// The TraceVerifier.
+    /// The account's `CommittedSlotVerifier`.
     verifier: Address,
     store: MemoryStore,
     notebooks: NotebookStore,
@@ -136,7 +136,7 @@ async fn asker(s: &Settings, account: &Address) -> Result<Address> {
 }
 
 /// `--print-plan`: the plan of the AID's reads for `[guard] account` as JSON
-/// (plan hash for `TraceVerifier.configure`, toolIds, step inputs). With
+/// (plan hash for the verifier's `configure`, toolIds, step inputs). With
 /// `MODEL_API_KEY` set it also asks the model's API whether it takes the key, and with `rpc_url`
 /// and `trace_verifier` it checks that the account's notebook is here: a lost one has to show
 /// before the host joins a pool.
