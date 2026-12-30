@@ -151,7 +151,9 @@ impl Committed {
         let block = c.rpc.block_number().await?;
         let duty = read_duty(&c.rpc, &self.duties, &c.account, block)
             .await?
-            .with_context(|| format!("{account} owes no answer in the `duties` contract: no session opened"))?;
+            .with_context(|| {
+                format!("{account} owes no answer in the `duties` contract: no session opened")
+            })?;
         ensure!(
             duty.slot == slot,
             "the duty is slot {}, not {slot}",
