@@ -41,6 +41,9 @@ ai-passport verify proofs/your_proof_file.json --expect-key 0x02...   # accept o
 
 Settings come from flags or from a `.env` file; [`.env.example`](../.env.example) lists the common ones, and `ai-passport prove --help` all flags.
 
+`ai-passport beacon-args --drand-info info.json` prints a drand chain's public key and timing as GUARD's `DrandBeacon` contract takes them. The file is what
+drand serves at `/<chain hash>/info`.
+
 ## Options
 
 ```bash
