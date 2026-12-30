@@ -51,7 +51,7 @@ pub(super) struct Outcome {
 }
 
 /// `work`, given up at `deadline`: no answer counts after it, and a notary or a
-/// server that went silent would hold up the slots to come.
+/// server that went silent would keep the agent waiting forever.
 async fn before<T>(deadline: u64, work: impl Future<Output = Result<T>>) -> Result<T> {
     let left = Duration::from_secs(deadline.saturating_sub(now()));
     let done = tokio::time::timeout(left, work).await;

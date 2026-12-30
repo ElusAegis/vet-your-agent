@@ -135,21 +135,23 @@ impl AccountView<'_> {
     /// action" can't be proven. The slot goes on, since the owner may accept that.
     pub async fn warn_of_dust(&self, plan: &TracePlan, verifier: &Address) {
         for token in own_balances(plan, &self.account) {
-            if !self.has_dust_allowance(verifier, &token).await {
-                let (token, verifier) = (token.to_hex(), verifier.to_hex());
-                warn!(
-                    "  no dust allowance for {token}: while the balance is small, a stranger who sends some can keep a \
-                     \"no action\" from being proven. The account can call setDustAllowance({token}, amount) on its \
-                     verifier {verifier}"
-                );
+            let (name, at) = (token.to_hex(), verifier.to_hex());
+            match self.has_dust_allowance(verifier, &token).await {
+                Ok(true) => {}
+                Ok(false) => warn!(
+                    "  no dust allowance for {name}: while the balance is small, a stranger who sends some can keep a \
+                     \"no action\" from being proven, which costs the provider's stake. The account can call \
+                     setDustAllowance({name}, amount) on its verifier {at}, with an amount well below the balance"
+                ),
+                Err(e) => warn!("  could not read the dust allowance for {name}: {e:#}"),
             }
         }
     }
 
-    async fn has_dust_allowance(&self, verifier: &Address, token: &Address) -> bool {
+    async fn has_dust_allowance(&self, verifier: &Address, token: &Address) -> Result<bool> {
         let words = [self.account.word(), token.word()];
         let allowance = self.call(verifier, "dustAllowance(address,address)", &words);
-        allowance.await.is_ok_and(|b| b.iter().any(|b| *b != 0))
+        Ok(word_at(&allowance.await?, 0)? != [0; 32])
     }
 }
 
@@ -258,7 +260,7 @@ mod tests {
         let calls = Calls::default();
         let node = fake_node(calls.clone(), json!([]), Arc::default()).await;
         let allowed = || async { view(&node).has_dust_allowance(&VERIFIER, &token).await };
-        assert!(!allowed().await);
+        assert!(allowed().await.is_err());
         let args = [ACCOUNT.word(), token.word()];
         for (amount, enough) in [(0, false), (50_000_000, true)] {
             let out = [u128_word(amount)];
@@ -269,7 +271,7 @@ mod tests {
                 &args,
                 &out,
             );
-            assert_eq!(allowed().await, enough);
+            assert_eq!(allowed().await.unwrap(), enough);
         }
     }
 
