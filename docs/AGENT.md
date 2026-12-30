@@ -130,20 +130,21 @@ Once a commitment is on chain, its step is never tried on another connection:
 a 429, a 5xx, a dropped connection or a failed fetch then ends the slot with an
 error, and without a proof.
 
-A run leaves these files in `<out_dir>/slot-<slot>-block-<block>`, with `<k>` for the number of the step. GUARD's `guard-session-host`, the importer, turns them
-into a proof:
+A run that ends with an outcome leaves these files in `<out_dir>/slot-<slot>-block-<block>`, with `<k>` for the number of the step. GUARD's `guard-session-host`, the importer, turns them
+into a proof. Notes and notebooks for later runs are in `<out_dir>/memory` and `<out_dir>/notebook`.
 
 | File | Holds |
 |---|---|
 | `commitment-<k>.try-<n>.json` | salt, randoms, key and transaction of try `n`, written before the transaction is sent. A later run reads from the chain whether one of them landed |
 | `commitment-<k>.json` | the evidence for the importer, written before the request is sent: the fields of the commitment, `random`, `randomness`, the transaction, `misses`, `timings` in ms |
 | `step-<k>.presentation.tlsn` | what the notary signed: the request and the reply, without the API key |
-| `step-<k>.full.presentation.tlsn` | for a page: the same, with the whole page open. Don't publish it |
+| `step-<k>.full.presentation.tlsn` | only for a page: the whole request and page with every commitment opened, which the importer needs. Don't publish it |
 | `drand-<k>.json` | with `drand` only: `round` and `sigG1`, the arguments of `DrandBeacon.submit(uint64,bytes)`. The agent does not send it: the round must be on chain before the proof is |
 | `trace-bundle.json` | the steps in order, with their inputs and results, as the proof takes them |
 | `manifest.json` | what the run decided, and everything that it rests on |
 | `model-calls.jsonl` | the reply and the tokens of each model call, written at once, so a run that fails later has it too |
-| `run.jsonl` | the run for people and for replays, without keys: [RUN-FILE.md](RUN-FILE.md) |
+| `run.jsonl` | the run for people and for replays, without the API key: [RUN-FILE.md](RUN-FILE.md). For a private AID only with `run_file_private = true` |
+| `tls_<model>_single_shot_<time>.json` | the same as `step-0.presentation.tlsn`, under the prover's own name |
 
 Without an open round the agent stops with an error and opens no connection. A whole reply without a valid decision ends the run as "void": no action, exit
 code 0, and still a provable outcome.
