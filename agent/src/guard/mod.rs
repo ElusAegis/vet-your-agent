@@ -39,6 +39,7 @@ mod turns;
 use crate::settings::Settings;
 use ai_passport::commit::session::read_asker;
 use ai_passport::eth::RpcChainView;
+use ai_passport::utils::unix_now as now;
 use ai_passport::ProverKind;
 use aid::Aid;
 use anyhow::{ensure, Context, Result};
@@ -52,7 +53,6 @@ use serde::Serialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use trace::chain::AccountView;
 use trace::memory::MemoryStore;
 use trace::plan::TracePlan;
@@ -86,12 +86,6 @@ struct Run<'a> {
     store: MemoryStore,
     notebooks: NotebookStore,
     out_dir: PathBuf,
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 fn required<'a, T>(v: &'a Option<T>, name: &str) -> Result<&'a T> {

@@ -53,15 +53,6 @@ impl NotaryPreset {
     }
 }
 
-/// Parse a network setting from string.
-pub fn parse_network_setting(s: &str) -> Option<NetworkSetting> {
-    match s.to_lowercase().as_str() {
-        "latency" | "lt" | "low-latency" => Some(NetworkSetting::Latency),
-        "bandwidth" | "bw" | "throughput" | "tp" => Some(NetworkSetting::Bandwidth),
-        _ => None,
-    }
-}
-
 /// Local notary preset (localhost:7047, no TLS).
 const NOTARY_LOCAL: NotaryPreset = NotaryPreset {
     name: "notary-local",

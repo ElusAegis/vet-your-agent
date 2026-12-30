@@ -3,7 +3,9 @@
 
 use anyhow::{Context, Result};
 use std::env;
+use std::sync::Arc;
 use tlsn::webpki::{CertificateDer, RootCertStore};
+use tokio_rustls::TlsConnector;
 
 /// Environment variable naming a PEM file with extra trusted root CAs.
 ///
@@ -11,10 +13,8 @@ use tlsn::webpki::{CertificateDer, RootCertStore};
 /// and for offline end-to-end tests in CI.
 pub const EXTRA_ROOT_CA_ENV: &str = "TLSN_EXTRA_ROOT_CA";
 
-/// DER certificates from [`EXTRA_ROOT_CA_ENV`] (none if unset). The prover
-/// also trusts them for its TLS connection to the notary (`remote` mode), so
-/// that local tests and demos can run the notary with a throw-away CA.
-pub fn extra_root_certs() -> Result<Vec<Vec<u8>>> {
+/// DER certificates from [`EXTRA_ROOT_CA_ENV`] (none if unset).
+fn extra_root_certs() -> Result<Vec<Vec<u8>>> {
     let Some(path) = env::var_os(EXTRA_ROOT_CA_ENV).filter(|p| !p.is_empty()) else {
         return Ok(Vec::new());
     };
@@ -41,4 +41,22 @@ pub fn root_store() -> Result<RootCertStore> {
         .roots
         .extend(extra_root_certs()?.into_iter().map(CertificateDer));
     Ok(store)
+}
+
+/// The TLS client of every connection that no notary takes part in. It trusts
+/// the same roots.
+pub(crate) fn tls_connector() -> Result<TlsConnector> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in root_store()?.roots {
+        roots
+            .add(rustls::pki_types::CertificateDer::from(cert.0))
+            .context("adding a root certificate")?;
+    }
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .context("the default TLS versions")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
 }

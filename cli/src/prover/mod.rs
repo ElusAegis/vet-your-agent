@@ -10,16 +10,19 @@ mod tls_per_message;
 mod tls_single_shot;
 
 pub use direct::{ask_about_model, DirectProver};
-pub use proxy::{AttestedResponse, ProxyConfig, ProxyProver};
+pub use proxy::{
+    AttestedResponse, ProxyConfig, ProxyProver, DEFAULT_PROXY_HOST, DEFAULT_PROXY_PORT,
+};
 pub use tls_per_message::TlsPerMessageProver;
 pub use tls_single_shot::TlsSingleShotProver;
 
 use crate::cli::ProveArgs;
 use crate::config::ProveConfig;
-use anyhow::Context;
+use crate::NotaryConfig;
 use anyhow::Result;
 use async_trait::async_trait;
 use std::path::PathBuf;
+use std::str::FromStr;
 use strum::IntoStaticStr;
 
 /// Trait for all prover implementations.
@@ -50,6 +53,23 @@ pub enum ProverKind {
     TlsPerMessage,
 }
 
+impl FromStr for ProverKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "direct" | "passthrough" | "none" => Ok(Self::Direct),
+            "proxy" => Ok(Self::Proxy),
+            // "single" and "multi" are the values of the old --session-mode.
+            "tls-single" | "tls-single-shot" | "single" => Ok(Self::TlsSingleShot),
+            "tls-per-message" | "tls-multi" | "multi" => Ok(Self::TlsPerMessage),
+            other => Err(format!(
+                "invalid PROVER '{other}'; expected one of: direct, proxy, tls-single, tls-per-message (aliases: single, multi)"
+            )),
+        }
+    }
+}
+
 /// Enum holding a concrete prover instance.
 ///
 /// This allows runtime selection of prover type while keeping static dispatch
@@ -75,27 +95,23 @@ impl Prover for AgentProver {
     }
 }
 
+impl AgentProver {
+    /// The prover of `kind`, which uses `proxy` or `notary` if it needs one.
+    pub fn new(kind: ProverKind, proxy: ProxyConfig, notary: NotaryConfig) -> Self {
+        match kind {
+            ProverKind::Direct => Self::Direct(DirectProver::new()),
+            ProverKind::Proxy => Self::Proxy(ProxyProver::new(proxy)),
+            ProverKind::TlsSingleShot => Self::TlsSingleShot(TlsSingleShotProver::new(notary)),
+            ProverKind::TlsPerMessage => Self::TlsPerMessage(TlsPerMessageProver::new(notary)),
+        }
+    }
+}
+
 impl TryFrom<ProveArgs> for AgentProver {
     type Error = anyhow::Error;
 
     fn try_from(args: ProveArgs) -> Result<Self, Self::Error> {
-        match args.prover {
-            ProverKind::Direct => Ok(Self::Direct(DirectProver::new())),
-            ProverKind::Proxy => Ok(Self::Proxy(ProxyProver::new(args.proxy.into()))),
-            ProverKind::TlsSingleShot => {
-                let notary = args
-                    .notary
-                    .try_into()
-                    .context("Notary config required for TLS provers")?;
-                Ok(Self::TlsSingleShot(TlsSingleShotProver::new(notary)))
-            }
-            ProverKind::TlsPerMessage => {
-                let notary = args
-                    .notary
-                    .try_into()
-                    .context("Notary config required for TLS provers")?;
-                Ok(Self::TlsPerMessage(TlsPerMessageProver::new(notary)))
-            }
-        }
+        let notary = args.notary.try_into()?;
+        Ok(Self::new(args.prover, args.proxy.into(), notary))
     }
 }

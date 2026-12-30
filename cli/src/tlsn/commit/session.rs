@@ -11,7 +11,7 @@ use super::random::{drand_round, Random, Source};
 use super::{evidence_file, save_new, Evidence, Handshake, Opening, Timings};
 use crate::eip2537::g1_eip2537;
 use crate::encoding::{hex0x, keccak256};
-use crate::eth::rpc::{decode_u64, selector, BlockHead, NodeError, Receipt, RpcChainView};
+use crate::eth::rpc::{decode_u64, is_revert, selector, BlockHead, Receipt, RpcChainView};
 use crate::eth::tx::{signed_eip1559_tx, TxFees};
 use crate::eth::SessionSigner;
 use alloy_primitives::U256;
@@ -734,7 +734,7 @@ impl CommitSession {
             .rpc
             .call_with(&c.session_log, RANDOMNESS_SIG, &args, head.number);
         match call.await {
-            Err(e) if e.downcast_ref().is_some_and(NodeError::is_revert) => Ok(None),
+            Err(e) if is_revert(&e) => Ok(None),
             r => {
                 let value = r?.as_slice().try_into().context("randomness()")?;
                 Ok(Some((gives, head, value)))

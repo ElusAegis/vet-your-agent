@@ -16,6 +16,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use futures::AsyncWriteExt;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::str::FromStr;
 use std::time::Duration;
 use tlsn::attestation::request::Request as AttestationRequest;
 use tlsn::attestation::signing::SignatureAlgId;
@@ -32,8 +33,8 @@ use tracing::debug;
 /// hold, about 2350 streams for any transcript size.
 pub const DEFAULT_MAX_STREAMS: usize = 3072;
 
-/// Default [`NotaryPolicy::session_timeout`]. An interactive `tls-single` chat
-/// is one session.
+/// [`NotaryPolicy::session_timeout`] of the notary in the prover's own process: an
+/// interactive `tls-single` chat is one session. The `notary` binary has its own default.
 pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Default [`NotaryPolicy::setup_timeout`]: the time that a step of a committed run
@@ -48,6 +49,20 @@ pub enum NotarySignature {
     Secp256k1,
     /// secp256k1 ECDSA over Keccak-256, `r || s || v` (Solidity `ecrecover`).
     Secp256k1Eth,
+}
+
+impl FromStr for NotarySignature {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "secp256k1" | "k256" => Ok(Self::Secp256k1),
+            "secp256k1eth" | "secp256k1-eth" | "eth" => Ok(Self::Secp256k1Eth),
+            other => Err(format!(
+                "invalid notary signature '{other}'; expected secp256k1 or secp256k1eth"
+            )),
+        }
+    }
 }
 
 impl NotarySignature {

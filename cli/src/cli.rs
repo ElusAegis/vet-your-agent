@@ -1,5 +1,5 @@
-use crate::config::notary::NotaryMode;
-use crate::prover::{ProverKind, ProxyConfig};
+use crate::config::notary::{NotaryMode, DEFAULT_NOTARY_DOMAIN, DEFAULT_NOTARY_PORT};
+use crate::prover::{ProverKind, ProxyConfig, DEFAULT_PROXY_HOST, DEFAULT_PROXY_PORT};
 use crate::tlsn::notary::NotarySignature;
 use crate::NotaryConfig;
 use ::tlsn::config::tls_commit::mpc::NetworkSetting;
@@ -18,13 +18,7 @@ pub const DEFAULT_MAX_RECV_BYTES: usize = 16 * 1024; // 16 KiB total budget
 // protocol, so default to the in-process (test-only) notary. Run the `notary`
 // binary and use `--notary-type remote_non_tls|remote` for a real deployment.
 pub const DEFAULT_NOTARY_TYPE: &str = "ephemeral";
-pub const DEFAULT_NOTARY_DOMAIN: &str = "localhost";
-pub const DEFAULT_NOTARY_PORT: u16 = 7047;
 pub const DEFAULT_NETWORK_OPTIMIZATION: &str = "latency";
-
-// Proxy defaults
-pub const DEFAULT_PROXY_HOST: &str = "localhost";
-pub const DEFAULT_PROXY_PORT: u16 = 8443;
 
 #[derive(Parser)]
 #[command(author, version, about)]
@@ -62,7 +56,6 @@ pub struct NotaryArgs {
     #[arg(
         long = "notary-type",
         env = "NOTARY_TYPE",
-        value_parser = parse_notary_type,
         default_value = DEFAULT_NOTARY_TYPE,
     )]
     pub mode: NotaryMode,
@@ -101,7 +94,6 @@ pub struct NotaryArgs {
     #[arg(
         long = "notary-sig-alg",
         env = "NOTARY_SIG_ALG",
-        value_parser = parse_sig_alg,
         default_value = "secp256k1"
     )]
     pub signature: NotarySignature,
@@ -212,7 +204,6 @@ pub(crate) struct ProveArgs {
     #[arg(
         long,
         env = "PROVER",
-        value_parser = parse_prover_kind,
         default_value = DEFAULT_PROVER
     )]
     pub(crate) prover: ProverKind,
@@ -226,57 +217,13 @@ pub(crate) struct ProveArgs {
     pub(crate) notary: NotaryArgs,
 }
 
-fn parse_network_setting(s: &str) -> Result<NetworkSetting, String> {
+/// A parser and not `FromStr`, because the type is tlsn's.
+pub fn parse_network_setting(s: &str) -> Result<NetworkSetting, String> {
     match s.trim().to_ascii_lowercase().as_str() {
-        // primary names
-        "latency" => Ok(NetworkSetting::Latency),
-        "bandwidth" => Ok(NetworkSetting::Bandwidth),
-        // handy aliases
-        "throughput" | "tp" => Ok(NetworkSetting::Bandwidth),
-        "bw" => Ok(NetworkSetting::Bandwidth),
-        "lt" | "low-latency" => Ok(NetworkSetting::Latency),
+        "latency" | "lt" | "low-latency" => Ok(NetworkSetting::Latency),
+        "bandwidth" | "bw" | "throughput" | "tp" => Ok(NetworkSetting::Bandwidth),
         other => Err(format!(
-            "invalid NETWORK_OPTIMIZATION '{}'; expected one of: latency, bandwidth (aliases: throughput,tp,bw,lt,low-latency)",
-            other
-        )),
-    }
-}
-
-fn parse_prover_kind(s: &str) -> Result<ProverKind, String> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        // New names
-        "direct" | "passthrough" | "none" => Ok(ProverKind::Direct),
-        "proxy" => Ok(ProverKind::Proxy),
-        "tls-single" | "tls-single-shot" => Ok(ProverKind::TlsSingleShot),
-        "tls-per-message" | "tls-multi" => Ok(ProverKind::TlsPerMessage),
-        // Backwards-compatible aliases for old --session-mode values
-        "single" => Ok(ProverKind::TlsSingleShot),
-        "multi" => Ok(ProverKind::TlsPerMessage),
-        other => Err(format!(
-            "invalid PROVER '{}'; expected one of: direct, proxy, tls-single, tls-per-message (aliases: single, multi)",
-            other
-        )),
-    }
-}
-
-fn parse_sig_alg(s: &str) -> Result<NotarySignature, String> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "secp256k1" | "k256" => Ok(NotarySignature::Secp256k1),
-        "secp256k1eth" | "eth" => Ok(NotarySignature::Secp256k1Eth),
-        other => Err(format!(
-            "invalid NOTARY_SIG_ALG '{other}'; expected secp256k1 or secp256k1eth"
-        )),
-    }
-}
-
-fn parse_notary_type(s: &str) -> Result<NotaryMode, String> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "remote" | "remote_tls" => Ok(NotaryMode::RemoteTLS),
-        "remote_non_tls" => Ok(NotaryMode::RemoteNonTLS),
-        "ephemeral" => Ok(NotaryMode::Ephemeral),
-        other => Err(format!(
-            "invalid NOTARY_TYPE '{}'; expected one of: remote, remote_non_tls, ephemeral",
-            other
+            "invalid NETWORK_OPTIMIZATION '{other}'; expected one of: latency, bandwidth (aliases: throughput,tp,bw,lt,low-latency)"
         )),
     }
 }

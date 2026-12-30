@@ -7,7 +7,7 @@ use super::notary::{
     notarize, NotaryPolicy, NotarySignature, DEFAULT_MAX_STREAMS, DEFAULT_SESSION_TIMEOUT,
     DEFAULT_SETUP_TIMEOUT,
 };
-use super::roots::{extra_root_certs, root_store};
+use super::roots::{root_store, tls_connector};
 use super::BoxedNotaryIo;
 use crate::config::notary::{NotaryConfig, NotaryMode};
 use anyhow::{Context, Result};
@@ -18,7 +18,6 @@ use hyper_util::rt::TokioIo;
 use k256::{pkcs8::DecodePrivateKey, SecretKey};
 use serde_json::json;
 use std::future::IntoFuture;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tlsn::config::prover::ProverConfig;
 use tlsn::config::tls::TlsClientConfig;
@@ -433,24 +432,9 @@ async fn connect_notary(nc: &NotaryConfig) -> Result<BoxedNotaryIo> {
             if matches!(nc.mode, NotaryMode::RemoteNonTLS) {
                 return Ok(Box::new(tcp.compat()));
             }
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            // TLSN_EXTRA_ROOT_CA (local tests and demos: a throw-away CA).
-            for der in extra_root_certs()? {
-                roots
-                    .add(rustls::pki_types::CertificateDer::from(der))
-                    .context("adding an extra root CA for the notary connection")?;
-            }
-            let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .expect("aws-lc-rs supports the default TLS versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
             let server_name = rustls::pki_types::ServerName::try_from(nc.domain.clone())
                 .context("invalid notary DNS name")?;
-            let tls = tokio_rustls::TlsConnector::from(Arc::new(tls_config))
+            let tls = tls_connector()?
                 .connect(server_name, tcp)
                 .await
                 .context("TLS handshake with notary")?;

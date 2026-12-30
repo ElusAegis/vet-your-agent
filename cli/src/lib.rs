@@ -15,14 +15,15 @@ pub mod utils;
 mod verify;
 
 pub use app::run;
-pub use config::notary::{NotaryConfig, NotaryMode};
+pub use cli::parse_network_setting;
+pub use config::notary::{NotaryConfig, NotaryMode, DEFAULT_NOTARY_DOMAIN, DEFAULT_NOTARY_PORT};
 pub use config::prove::NativeRequest;
 pub use config::ProveConfig;
 
 pub use prover::capacity::MAX_BYTES_PER_TOKEN;
 pub use prover::{
     ask_about_model, AgentProver, AttestedResponse, DirectProver, Prover, ProverKind, ProxyConfig,
-    ProxyProver, TlsPerMessageProver, TlsSingleShotProver,
+    ProxyProver, TlsPerMessageProver, TlsSingleShotProver, DEFAULT_PROXY_HOST, DEFAULT_PROXY_PORT,
 };
 pub use providers::{
     budget::ChannelBudget, budget::BYTES_PER_TOKEN, interaction::request_len, message::ChatMessage,

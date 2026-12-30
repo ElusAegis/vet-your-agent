@@ -1,17 +1,18 @@
 //! Resolved runtime settings: CLI/env over `agent.toml` over defaults.
 
-use crate::cli::{parse_prover_kind, parse_tool_attestation_kind, AgentArgs, ToolAttestationKind};
-use crate::config::{
-    resolve, AgentConfig, AssetConfig, GuardSection, DEFAULT_MODEL_DOMAIN, DEFAULT_PROXY_HOST,
-    DEFAULT_PROXY_PORT,
-};
+use crate::cli::{parse_tool_attestation_kind, AgentArgs, ToolAttestationKind};
+use crate::config::{resolve, AgentConfig, AssetConfig, GuardSection, DEFAULT_MODEL_DOMAIN};
 use crate::guard::eth::Address;
 use crate::portfolio::source::PortfolioSource;
 use crate::tools::ToolAttestationMode;
 use ai_passport::notary::NotarySignature;
-use ai_passport::{NetworkSetting, NotaryConfig, NotaryMode, ProverKind, ProxyConfig};
+use ai_passport::{
+    NetworkSetting, NotaryConfig, NotaryMode, ProverKind, ProxyConfig, DEFAULT_NOTARY_DOMAIN,
+    DEFAULT_NOTARY_PORT, DEFAULT_PROXY_HOST, DEFAULT_PROXY_PORT,
+};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 
 const KIB: usize = 1024;
@@ -60,21 +61,16 @@ fn parse_mode(s: &str) -> Result<Mode> {
     }
 }
 
-fn parse_notary_mode(s: &str) -> Result<NotaryMode> {
-    Ok(match s.trim().to_ascii_lowercase().as_str() {
-        "" | "ephemeral" => NotaryMode::Ephemeral,
-        "remote_non_tls" | "remote-non-tls" => NotaryMode::RemoteNonTLS,
-        "remote" | "remote_tls" | "remote-tls" => NotaryMode::RemoteTLS,
-        o => bail!("invalid notary mode '{o}'; expected ephemeral, remote_non_tls or remote"),
-    })
-}
-
-fn parse_sig(s: &str) -> Result<NotarySignature> {
-    Ok(match s.trim().to_ascii_lowercase().as_str() {
-        "" | "secp256k1" => NotarySignature::Secp256k1,
-        "secp256k1eth" | "secp256k1-eth" => NotarySignature::Secp256k1Eth,
-        o => bail!("invalid notary signature '{o}'; expected secp256k1 or secp256k1eth"),
-    })
+/// `flag`, else the file's `value`, else the default. An empty one counts as none.
+fn choice<T: FromStr<Err = String>>(
+    flag: &Option<String>,
+    value: &Option<String>,
+    default: T,
+) -> Result<T> {
+    match flag.as_deref().or(value.as_deref()).map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(s) => s.parse().map_err(anyhow::Error::msg),
+    }
 }
 
 impl Settings {
@@ -85,30 +81,26 @@ impl Settings {
 
         let prover = match &args.prover {
             Some(p) => p.clone(),
-            None => parse_prover_kind(file.prover.kind.as_deref().unwrap_or("direct"))
-                .map_err(anyhow::Error::msg)?,
+            None => {
+                let kind = file.prover.kind.as_deref().unwrap_or("direct");
+                kind.parse().map_err(anyhow::Error::msg)?
+            }
         };
 
         let n = &file.notary;
         let notary = NotaryConfig::builder()
-            .mode(parse_notary_mode(
-                args.notary_type
-                    .as_deref()
-                    .or(n.mode.as_deref())
-                    .unwrap_or(""),
-            )?)
+            .mode(choice(&args.notary_type, &n.mode, NotaryMode::Ephemeral)?)
             .domain(
                 args.notary_domain
                     .clone()
                     .or(n.domain.clone())
-                    .unwrap_or_else(|| "localhost".into()),
+                    .unwrap_or_else(|| DEFAULT_NOTARY_DOMAIN.into()),
             )
-            .port(args.notary_port.or(n.port).unwrap_or(7047))
-            .signature(parse_sig(
-                args.notary_sig_alg
-                    .as_deref()
-                    .or(n.signature.as_deref())
-                    .unwrap_or(""),
+            .port(args.notary_port.or(n.port).unwrap_or(DEFAULT_NOTARY_PORT))
+            .signature(choice(
+                &args.notary_sig_alg,
+                &n.signature,
+                NotarySignature::default(),
             )?)
             .max_total_sent(n.max_sent_kib.unwrap_or(64) * KIB)
             .max_total_recv(n.max_recv_kib.unwrap_or(64) * KIB)
@@ -309,5 +301,35 @@ mod tests {
             ..Default::default()
         };
         assert!(Settings::resolve(&args, &AgentConfig::default(), None).is_err());
+    }
+
+    /// Both programs take these words, and a set but empty one is the default.
+    #[test]
+    fn notary_words() {
+        let notary = |mode: &str, signature: &str| {
+            let args = AgentArgs {
+                notary_type: Some(mode.into()),
+                notary_sig_alg: Some(signature.into()),
+                ..Default::default()
+            };
+            let s = Settings::resolve(&args, &AgentConfig::default(), None)?;
+            Ok::<_, anyhow::Error>(format!("{:?} {:?}", s.notary.mode, s.notary.signature))
+        };
+        for (mode, signature, want) in [
+            ("", " ", "Ephemeral Secp256k1"),
+            ("ephemeral", "k256", "Ephemeral Secp256k1"),
+            ("remote", "eth", "RemoteTLS Secp256k1Eth"),
+            ("Remote-TLS", "secp256k1-eth", "RemoteTLS Secp256k1Eth"),
+            (
+                "remote_non_tls",
+                "secp256k1eth",
+                "RemoteNonTLS Secp256k1Eth",
+            ),
+            ("remote-non-tls", "secp256k1", "RemoteNonTLS Secp256k1"),
+        ] {
+            assert_eq!(notary(mode, signature).unwrap(), want);
+        }
+        assert!(notary("local", "").is_err());
+        assert!(notary("", "rsa").is_err());
     }
 }

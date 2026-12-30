@@ -1,74 +1,20 @@
 //! JSON-RPC to an Ethereum node.
 
+pub use ai_passport::eth::rpc::is_revert;
+
 use super::eth::{from_hex0x, hex0x, selector, uint_of, word_at, Address};
+use ai_passport::eth::RpcChainView;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-/// The JSON-RPC `error` object a node answered.
-#[derive(Debug)]
-pub struct RpcError {
-    pub method: String,
-    pub error: Value,
-}
-
-impl std::fmt::Display for RpcError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: RPC error {}", self.method, self.error)
-    }
-}
-
-impl std::error::Error for RpcError {}
-
-impl RpcError {
-    /// The call's execution reverted (EIP-1474 code 3, or a node's
-    /// "execution reverted" / "revert" message), as opposed to a node that
-    /// failed to answer (rate limit, timeout, missing state, ...).
-    fn is_revert(&self) -> bool {
-        let msg = self.error["message"]
-            .as_str()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        // -32015: some nodes' "VM execution error" for a reverted call.
-        matches!(self.error["code"].as_i64(), Some(3) | Some(-32015)) || msg.contains("revert")
-    }
-}
-
-/// Whether `e` is a node's answer that the call reverted.
-pub fn is_revert(e: &anyhow::Error) -> bool {
-    e.chain()
-        .find_map(|c| c.downcast_ref::<RpcError>())
-        .is_some_and(RpcError::is_revert)
-}
-
 /// How long the node may take for one answer.
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Minimal JSON-RPC call. Errors leave out the URL, which may hold an API key.
+/// One JSON-RPC call.
 pub async fn rpc(url: &str, method: &str, params: Value) -> Result<Value> {
-    let resp: Value = reqwest::Client::new()
-        .post(url)
-        .timeout(RPC_TIMEOUT)
-        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| format!("{method} request to the node"))?
-        .json()
-        .await
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| format!("{method}: invalid JSON response"))?;
-    if let Some(err) = resp.get("error") {
-        return Err(RpcError {
-            method: method.to_owned(),
-            error: err.clone(),
-        }
-        .into());
-    }
-    resp.get("result")
-        .cloned()
-        .with_context(|| format!("{method}: no result"))
+    let node = RpcChainView::with_timeout(url, RPC_TIMEOUT)?;
+    node.rpc(method, params).await
 }
 
 /// A `0x` quantity.
@@ -184,33 +130,6 @@ pub(crate) mod tests {
         let a = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         format!("http://{a}/")
-    }
-
-    #[test]
-    fn a_revert_is_told_from_a_failure() {
-        let revert = |code: i64, message: &str| {
-            let e: anyhow::Error = RpcError {
-                method: "eth_call".into(),
-                error: json!({"code": code, "message": message}),
-            }
-            .into();
-            is_revert(&e.context("x"))
-        };
-        for (code, msg) in [
-            (3, "execution reverted"),
-            (-32000, "execution reverted"),
-            (-32603, "VM Exception while processing transaction: revert"),
-            (-32015, "VM execution error."),
-        ] {
-            assert!(revert(code, msg), "{msg}");
-        }
-        for (code, msg) in [
-            (-32005, "limit exceeded"),
-            (429, "Too Many Requests"),
-            (-32000, "header not found"),
-        ] {
-            assert!(!revert(code, msg), "{msg}");
-        }
     }
 
     /// A plain key passes; a delegated key or a contract is

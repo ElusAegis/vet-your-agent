@@ -67,12 +67,10 @@ mod runner;
 mod stats;
 
 use crate::logging::setup_logging;
-use ai_passport::ProveConfig;
+use ai_passport::{parse_network_setting, ProveConfig};
 use anyhow::Context;
 use dotenvy::var;
-use presets::{
-    load_model_presets, load_notary_presets, load_prover_presets, parse_network_setting,
-};
+use presets::{load_model_presets, load_notary_presets, load_prover_presets};
 use results::BenchmarkConfig;
 use runner::run_benchmark;
 use std::time::Duration;
@@ -120,7 +118,7 @@ async fn main() -> anyhow::Result<()> {
     let notary_network_optimization_overwrite = var("NOTARY_NETWORK_OPTIMIZATION_OVERWRITE")
         .ok()
         .and_then(|v| {
-            let parsed = parse_network_setting(&v);
+            let parsed = parse_network_setting(&v).ok();
             if parsed.is_none() {
                 warn!(
                     "Invalid NOTARY_NETWORK_OPTIMIZATION_OVERWRITE '{}', expected 'bandwidth' or 'latency'",

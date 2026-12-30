@@ -2,13 +2,33 @@ use crate::tlsn::commit::session::CommitSession;
 use crate::tlsn::notary::NotarySignature;
 use derive_builder::Builder;
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 use tlsn::config::tls_commit::mpc::NetworkSetting;
+
+/// The notary's address unless one is set.
+pub const DEFAULT_NOTARY_DOMAIN: &str = "localhost";
+pub const DEFAULT_NOTARY_PORT: u16 = 7047;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum NotaryMode {
     Ephemeral,
     RemoteNonTLS,
     RemoteTLS,
+}
+
+impl FromStr for NotaryMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ephemeral" => Ok(Self::Ephemeral),
+            "remote_non_tls" | "remote-non-tls" => Ok(Self::RemoteNonTLS),
+            "remote" | "remote_tls" | "remote-tls" => Ok(Self::RemoteTLS),
+            other => Err(format!(
+                "invalid notary type '{other}'; expected one of: ephemeral, remote_non_tls, remote"
+            )),
+        }
+    }
 }
 
 #[derive(Builder, Clone, Debug, Serialize, Deserialize)]
