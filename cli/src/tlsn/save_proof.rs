@@ -1,5 +1,6 @@
-use super::disclosure::{full_disclosure_ranges, parse_transcript, partition, Disclosure};
+use super::disclosure::{parse_transcript, partition, request_disclosure_ranges, Disclosure};
 use crate::providers::Provider;
+use crate::utils::unix_now;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs;
@@ -10,6 +11,7 @@ use tlsn::attestation::presentation::Presentation;
 use tlsn::attestation::{Attestation, CryptoProvider, Secrets};
 use tlsn::transcript::TranscriptProof;
 
+/// Write what `disclosure` reveals of a session with `provider` to a new file in `dir`.
 pub fn save_to_file<P: Provider>(
     dir: &Path,
     name: &str,
@@ -18,31 +20,24 @@ pub fn save_to_file<P: Provider>(
     secrets: &Secrets,
     disclosure: Disclosure,
 ) -> Result<PathBuf> {
-    // 1) Build transcript proof (what is revealed)
-    let transcript_proof = match disclosure {
+    let proof = match disclosure {
         Disclosure::Selective => build_transcript_proof(secrets, provider),
-        Disclosure::AllButAuthHeader => build_full_transcript_proof(secrets, provider),
+        Disclosure::AllButAuthHeader => {
+            let auth_headers = provider.request_censor_headers();
+            let ranges = request_disclosure_ranges(secrets.transcript(), auth_headers);
+            ranges.and_then(|(sent, recv)| ranges_proof(secrets, &sent, &recv))
+        }
     }
     .context("building transcript proof")?;
-
-    // 2) Build the final presentation (identity + transcript proofs)
-    let presentation = build_presentation(attestation, secrets, transcript_proof)
-        .context("building presentation")?;
-
-    // 3) Ensure proofs/ exists and construct the output file path
-    ensure_dir(dir).with_context(|| format!("creating {} directory", dir.display()))?;
-    let file_path = proof_path(dir, name);
-
-    // 4) Serialize and write JSON
-    let json =
-        serde_json::to_string_pretty(&presentation).context("serializing presentation to JSON")?;
-    fs::write(&file_path, json).context("writing interaction proof to file")?;
-
-    Ok(file_path)
+    let path = proof_path(dir, name);
+    ensure_dir(dir)?;
+    fs::write(&path, presentation_json(attestation, secrets, proof)?)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
 }
 
 /// Write a presentation revealing exactly `sent` and `recv` (and the server
-/// identity) to `path` (JSON): the proven fetch's selective disclosure.
+/// identity) to `path` (JSON).
 pub fn save_ranges(
     path: &Path,
     attestation: &Attestation,
@@ -50,7 +45,8 @@ pub fn save_ranges(
     sent: &[std::ops::Range<usize>],
     recv: &[std::ops::Range<usize>],
 ) -> Result<()> {
-    let json = ranges_json(attestation, secrets, sent, recv)?;
+    let proof = ranges_proof(secrets, sent, recv)?;
+    let json = presentation_json(attestation, secrets, proof)?;
     if let Some(d) = path.parent() {
         ensure_dir(d)?;
     }
@@ -64,7 +60,8 @@ pub fn save_full(path: &Path, attestation: &Attestation, secrets: &Secrets) -> R
     let t = secrets.transcript();
     let sent = partition(&[], t.sent().len());
     let recv = partition(&[], t.received().len());
-    let json = ranges_json(attestation, secrets, &sent, &recv)?;
+    let proof = ranges_proof(secrets, &sent, &recv)?;
+    let json = presentation_json(attestation, secrets, proof)?;
     if let Some(d) = path.parent() {
         ensure_dir(d)?;
     }
@@ -86,13 +83,12 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     file.write_all(data)
 }
 
-/// The JSON of a presentation revealing exactly `sent` and `recv`.
-fn ranges_json(
-    attestation: &Attestation,
+/// A proof that reveals exactly `sent` and `recv`.
+fn ranges_proof(
     secrets: &Secrets,
     sent: &[std::ops::Range<usize>],
     recv: &[std::ops::Range<usize>],
-) -> Result<String> {
+) -> Result<TranscriptProof> {
     let mut b = secrets.transcript_proof_builder();
     for r in sent {
         b.reveal_sent(r)?;
@@ -100,8 +96,7 @@ fn ranges_json(
     for r in recv {
         b.reveal_recv(r)?;
     }
-    let presentation = build_presentation(attestation, secrets, b.build()?)?;
-    serde_json::to_string_pretty(&presentation).context("serialising the presentation")
+    Ok(b.build()?)
 }
 
 fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Result<TranscriptProof> {
@@ -156,51 +151,29 @@ fn build_transcript_proof<P: Provider>(secrets: &Secrets, provider: &P) -> Resul
     Ok(proof)
 }
 
-/// Reveal everything except the auth header value (see [`Disclosure::AllButAuthHeader`]).
-fn build_full_transcript_proof<P: Provider>(
-    secrets: &Secrets,
-    provider: &P,
-) -> Result<TranscriptProof> {
-    let d = full_disclosure_ranges(secrets.transcript(), provider.request_censor_headers())?;
-    let mut b = secrets.transcript_proof_builder();
-    for r in d.sent {
-        b.reveal_sent(&r)?;
-    }
-    for r in d.recv {
-        b.reveal_recv(&r)?;
-    }
-    Ok(b.build()?)
-}
-
-fn build_presentation(
+/// The presentation that shows `proof` and the server's identity.
+fn presentation_json(
     attestation: &Attestation,
     secrets: &Secrets,
-    transcript_proof: TranscriptProof,
-) -> Result<Presentation> {
+    proof: TranscriptProof,
+) -> Result<String> {
     let provider = CryptoProvider::default();
-    let mut pb = attestation.presentation_builder(&provider);
-    pb.identity_proof(secrets.identity_proof())
-        .transcript_proof(transcript_proof);
-    Ok(pb.build()?)
+    let mut b = attestation.presentation_builder(&provider);
+    b.identity_proof(secrets.identity_proof())
+        .transcript_proof(proof);
+    let presentation: Presentation = b.build().context("building the presentation")?;
+    serde_json::to_string_pretty(&presentation).context("serialising the presentation")
 }
 
 fn ensure_dir<P: AsRef<Path>>(dir: P) -> Result<()> {
     fs::create_dir_all(&dir).with_context(|| format!("mkdir -p {}", dir.as_ref().display()))
 }
 
-pub(crate) fn proof_path(dir: &Path, name: &str) -> PathBuf {
-    let ts = unix_ts();
+fn proof_path(dir: &Path, name: &str) -> PathBuf {
+    let ts = unix_now();
     let prefix = sanitize_prefix(name);
     let filename = format!("{prefix}_{ts}.json");
     dir.join(filename)
-}
-
-fn unix_ts() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time before UNIX_EPOCH")
-        .as_secs()
 }
 
 fn sanitize_prefix(s: &str) -> String {

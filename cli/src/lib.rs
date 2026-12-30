@@ -29,7 +29,7 @@ pub use providers::{
     ApiProvider, Provider,
 };
 pub use tlsn::disclosure::Disclosure;
-pub use tlsn::{commit, disclosure, notarise, save_proof, setup};
+pub use tlsn::{commit, notarise, setup};
 pub use verify::{inspect_presentation, PresentationSummary};
 
 /// Verifier-as-notary implementation shared by the ephemeral notary and the

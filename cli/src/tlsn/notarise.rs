@@ -2,8 +2,7 @@ use super::attestation_hash::attestation_hash;
 use super::commit::{events::now_ms, hold::reply_end};
 use super::connection::read_message;
 use super::disclosure::{
-    commit_selective, full_disclosure_ranges, parse_transcript, request_disclosure_ranges,
-    Disclosure,
+    commit_selective, parse_transcript, request_disclosure_ranges, Disclosure,
 };
 use super::server_key::server_signature;
 use super::setup::ProverSession;
@@ -110,17 +109,10 @@ async fn notarise_with(
                 // Given ranges (a proven fetch): the HTTP is never
                 // parsed here. Any response the server sends, however framed,
                 // is committed and notarised; `fetch::extract` alone decides
-                // what it means (an error result is still a step). Only the
-                // model-call path parses (and so refuses) a malformed reply.
+                // what it means (an error result is still a step).
                 let (sent, recv) = match ranges {
                     Some(r) => r,
-                    None if committed.is_some() => {
-                        request_disclosure_ranges(prover.transcript(), auth_headers)?
-                    }
-                    None => {
-                        let d = full_disclosure_ranges(prover.transcript(), auth_headers)?;
-                        (d.sent, d.recv)
-                    }
+                    None => request_disclosure_ranges(prover.transcript(), auth_headers)?,
                 };
                 for r in sent {
                     builder

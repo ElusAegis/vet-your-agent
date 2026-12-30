@@ -179,7 +179,7 @@ impl Call {
             Self::Fetch { url, pointer } => {
                 let extract = match wanted(pointer) {
                     Extractor::Json(pointer) => json!({"json": pointer}),
-                    Extractor::Text { from, to } | Extractor::Part { from, to } => {
+                    Extractor::Part { from, to } => {
                         json!({"text": [from, to]})
                     }
                 };

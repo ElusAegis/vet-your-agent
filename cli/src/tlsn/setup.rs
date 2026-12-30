@@ -79,7 +79,7 @@ pub async fn setup_from(
 /// As [`setup`], returning the raw TLS connection (plaintext application
 /// data, notarised) instead of an HTTP client: the proven fetch writes its
 /// exact request bytes and reads the response to EOF itself.
-pub async fn setup_tls(
+async fn setup_tls(
     nc: &NotaryConfig,
     domain: &str,
     port: u16,

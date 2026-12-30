@@ -218,7 +218,7 @@ fn stand_ins(s: &Settings, chain_id: u64) -> Vec<&'static str> {
 fn pointer(wanted: &Extractor) -> &str {
     match wanted {
         Extractor::Json(pointer) => pointer,
-        Extractor::Text { .. } | Extractor::Part { .. } => "",
+        Extractor::Part { .. } => "",
     }
 }
 

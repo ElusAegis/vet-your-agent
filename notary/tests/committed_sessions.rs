@@ -613,7 +613,6 @@ impl Harness {
             &parse_https_url(&url).unwrap(),
             &Extractor::Json("/ethereum/usd".into()),
             256,
-            true,
             &self.dir.join(format!("step-{step}.json")),
             &self.dir.join(format!("step-{step}.full.json")),
             None,
@@ -651,7 +650,8 @@ impl Harness {
                 .await
         };
         let (page, early) = tokio::join!(self.fetch(0), early);
-        self.check(0, &page.unwrap().presentation);
+        page.unwrap();
+        self.check(0, &self.dir.join("step-0.json"));
         let (early, failed) = match early {
             Ok(early) => (Some(early), None),
             Err(e) => (None, Some(format!("{e:#}"))),
@@ -760,8 +760,8 @@ async fn fetch_and_model_call_are_committed_first() {
 
     let fetch = h.fetch(0).await.unwrap();
     assert_eq!(fetch.extracted.text, "2500.12");
-    let sent = h.check(0, &fetch.presentation);
-    assert_eq!(h.check(0, &fetch.full_presentation), sent);
+    let sent = h.check(0, &h.dir.join("step-0.json"));
+    assert_eq!(h.check(0, &h.dir.join("step-0.full.json")), sent);
     // The pinned bytes, and only the parameter more.
     let url = format!("https://localhost:{}/price?ids=ethereum", h.server_port);
     let pinned = request_bytes(&parse_https_url(&url).unwrap());
@@ -817,8 +817,8 @@ async fn fetch_and_model_call_are_committed_first() {
 async fn missed_slot_costs_only_the_connection() {
     let h = Harness::new("missed").await;
     h.chain.lock().unwrap().fates = vec![Fate::Dropped];
-    let fetch = h.fetch(0).await.unwrap();
-    h.check(0, &fetch.presentation);
+    h.fetch(0).await.unwrap();
+    h.check(0, &h.dir.join("step-0.json"));
     let e = h.evidence(0);
     assert_eq!(e.misses, 1);
 
@@ -866,8 +866,8 @@ async fn refused_commitment_sends_nothing() {
 async fn both_wait_for_the_block(h: &Harness) {
     let fetch = h.fetch(0).await.unwrap();
     assert_eq!(fetch.extracted.text, "2500.12");
-    let sent = h.check(0, &fetch.presentation);
-    assert_eq!(h.check(0, &fetch.full_presentation), sent);
+    let sent = h.check(0, &h.dir.join("step-0.json"));
+    assert_eq!(h.check(0, &h.dir.join("step-0.full.json")), sent);
     assert_eq!(
         remove_value(&sent, &h.evidence(0).value).unwrap(),
         fetch.request
@@ -919,8 +919,8 @@ async fn orphaned_commitment_costs_only_the_connection() {
 
 async fn orphaned_commitment(h: Harness) {
     h.chain.lock().unwrap().fates = vec![Fate::Orphaned];
-    let fetch = h.fetch(0).await.unwrap();
-    h.check(0, &fetch.presentation);
+    h.fetch(0).await.unwrap();
+    h.check(0, &h.dir.join("step-0.json"));
     assert_eq!(h.evidence(0).misses, 1);
     let seen = h.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
@@ -966,9 +966,9 @@ async fn early_connection_whose_block_is_replaced_is_dropped() {
 async fn replaced_block_gives_the_new_value() {
     let h = Harness::with("replaced", Random::Blockhash).await;
     h.chain.lock().unwrap().replaced = Some(1);
-    let fetch = h.fetch(0).await.unwrap();
+    h.fetch(0).await.unwrap();
     // `check` compares with the value of the new block.
-    h.check(0, &fetch.presentation);
+    h.check(0, &h.dir.join("step-0.json"));
     assert_eq!(h.evidence(0).misses, 0);
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
@@ -977,8 +977,8 @@ async fn replaced_block_gives_the_new_value() {
 async fn late_block_needs_one_on_top() {
     let h = Harness::with("late", Random::Blockhash).await;
     h.chain.lock().unwrap().late = SETTLE_SECS + 1;
-    let fetch = h.fetch(0).await.unwrap();
-    h.check(0, &fetch.presentation);
+    h.fetch(0).await.unwrap();
+    h.check(0, &h.dir.join("step-0.json"));
     assert!(sent_at(&h, 0) >= h.evidence(0).slot_time + 3 * SLOT_SECS);
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
