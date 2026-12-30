@@ -1,7 +1,7 @@
 //! Commit-first sessions (guard
 //! `docs/SESSIONS.md`). The host commits to each connection on L1 before it
 //! sends the request; the notary is any TLSNotary notary, and no session is
-//! labelled. The slot is the account's duty in the provider pool.
+//! labelled. The slot is the account's duty in the `duties` contract.
 
 use super::aid::AidCommitment;
 use super::context::GuardContext;
@@ -151,7 +151,7 @@ impl Committed {
         let block = c.rpc.block_number().await?;
         let duty = read_duty(&c.rpc, &self.duties, &c.account, block)
             .await?
-            .with_context(|| format!("{account} owes no answer in the pool: no session opened"))?;
+            .with_context(|| format!("{account} owes no answer in the `duties` contract: no session opened"))?;
         ensure!(
             duty.slot == slot,
             "the duty is slot {}, not {slot}",

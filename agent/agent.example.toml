@@ -39,7 +39,7 @@ enabled = ["portfolio", "coingecko"]   # portfolio, coingecko, polymarket
 polymarket_limit = 5
 polymarket_random_page = false
 
-[portfolio]
+[portfolio]             # for trade mode; GUARD mode reads what the AID names
 source = "simulated"    # simulated | rpc (ERC-20 balanceOf(guard.account))
 state_file = "agent-state/portfolio.json"
 # rpc_url = "http://127.0.0.1:8545"     # defaults to guard.rpc_url

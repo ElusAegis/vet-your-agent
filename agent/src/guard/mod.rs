@@ -115,7 +115,7 @@ async fn load_plan(s: &Settings, aid: &Aid) -> Result<TracePlan> {
     aid.plan.for_account(&account, asker.as_ref())
 }
 
-/// The contract that the account answers to, as the provider pool has it.
+/// The contract that the account answers to, as the `duties` contract has it.
 async fn asker(s: &Settings, account: &Address) -> Result<Address> {
     let duties = address(&s.guard.duties, "duties")?;
     let chain = RpcChainView::new(required(&s.guard.rpc_url, "rpc_url")?)?;
@@ -123,7 +123,7 @@ async fn asker(s: &Settings, account: &Address) -> Result<Address> {
     let asker = Address(read_asker(&chain, &duties.0, &account.0, block).await?);
     ensure!(
         asker != Address::ZERO,
-        "the AID reads the contract that asks, and {} answers to none in the pool",
+        "the AID reads the contract that asks, and {} answers to none in the `duties` contract",
         account.to_hex()
     );
     Ok(asker)

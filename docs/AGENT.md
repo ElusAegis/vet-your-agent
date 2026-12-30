@@ -69,7 +69,8 @@ zk_proving_secs = 900                  # time that your machine needs for the pr
 out_dir = "guard-out"
 ```
 
-The settings `duties` and `verifier` were called `pool` and `trace_verifier` before; the old names still work.
+The settings `duties`, `verifier` and `allow_test_drand` were called `pool`, `trace_verifier` and `allow_test_beacon` before.
+The old names and flags still work. The environment variable for `verifier` is still `GUARD_TRACE_VERIFIER`.
 
 Always set `zk_proving_secs`: the agent refuses to run without it. It starts only if the round has 420 s and twice that time left,
 so that a failed proof can be made again. The example AIDs give a round 2,400 s, which allows 990 at most. If your machine needs
