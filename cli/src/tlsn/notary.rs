@@ -84,7 +84,7 @@ pub struct NotaryPolicy {
 /// The notary's attestation config. It keeps tlsn's default extension
 /// validator, which rejects every extension the prover requests: a prover
 /// cannot have the notary sign a claim of its choosing.
-pub fn attestation_config(policy: &NotaryPolicy) -> Result<AttestationConfig> {
+fn attestation_config(policy: &NotaryPolicy) -> Result<AttestationConfig> {
     Ok(AttestationConfig::builder()
         .supported_signature_algs(
             policy

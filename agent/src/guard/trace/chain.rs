@@ -6,8 +6,6 @@ use crate::guard::rpc::{eth_call_at, is_revert};
 use anyhow::{ensure, Context, Result};
 use tracing::warn;
 
-const ZK_SLOT_CONFIG: &str = "config(address,bytes32)";
-
 /// `account` with AID `aid_hash` at block `block`.
 #[derive(Debug, Clone, Copy)]
 pub struct AccountView<'a> {
@@ -17,41 +15,24 @@ pub struct AccountView<'a> {
     pub block: u64,
 }
 
-/// `TraceVerifier.config(account)`, or the same fields of
-/// `ZkSlotVerifier.config(account, aidHash)` (guard `docs/PROOF.md`).
+/// What the agent needs of `CommittedSlotVerifier.configOf(account)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierConfig {
-    /// TraceVerifier: the inner verifier; ZkSlotVerifier: the SP1 verifier.
-    /// Zero: not configured.
-    pub inner: Address,
+    /// The contract that checks the proofs. Zero: the account is not configured.
+    pub proof_verifier: Address,
     pub plan_hash: [u8; 32],
     pub max_memory_bytes: u32,
-    /// The verifier is a `ZkSlotVerifier`.
-    pub zk_slot: bool,
 }
 
 impl VerifierConfig {
-    /// `TraceVerifier.config(account)` return data: `(inner, planHash,
-    /// maxObservationAge, maxMemoryBytes, ..)`.
-    fn trace(b: &[u8]) -> Result<Self> {
-        Self::read(b, 1, 3, false)
-    }
-
-    /// `ZkSlotVerifier.config(account, aidHash)` return data: `(sp1Verifier,
-    /// programVKey, policyHash, beacon, planHash, maxStalenessSecs,
-    /// maxDecisionAgeSecs, maxSessionAge, abortGraceSlack, maxObservationAge,
+    /// `(sp1Verifier, programVKey, policyHash, planHash, log, random, firstStepSecs, stepSecs,
     /// maxMemoryBytes, allowTestKeys)`.
-    fn zk_slot(b: &[u8]) -> Result<Self> {
-        ensure!(b.len() == 384, "{} bytes, expected 384", b.len());
-        Self::read(b, 4, 10, true)
-    }
-
-    fn read(b: &[u8], plan_hash: usize, max_memory: usize, zk_slot: bool) -> Result<Self> {
+    fn decode(b: &[u8]) -> Result<Self> {
+        ensure!(b.len() == 320, "{} bytes, expected 320", b.len());
         Ok(Self {
-            inner: address_of(&word_at(b, 0)?)?,
-            plan_hash: word_at(b, plan_hash)?,
-            max_memory_bytes: uint_of(&word_at(b, max_memory)?, 32)? as u32,
-            zk_slot,
+            proof_verifier: address_of(&word_at(b, 0)?)?,
+            plan_hash: word_at(b, 3)?,
+            max_memory_bytes: uint_of(&word_at(b, 8)?, 32)? as u32,
         })
     }
 }
@@ -75,49 +56,18 @@ impl AccountView<'_> {
         }
     }
 
-    /// The account's configuration of `verifier`: a `TraceVerifier`
-    /// (`config(account)`), else a `ZkSlotVerifier` (`config(account, aidHash)`,
-    /// which has no `config(address)`, so the first call reverts).
     pub async fn verifier_config(&self, verifier: &Address) -> Result<VerifierConfig> {
-        let account = self.account.word();
-        let e = match self.call(verifier, "config(address)", &[account]).await {
-            Ok(b) => return VerifierConfig::trace(&b).context("TraceVerifier.config(account)"),
-            Err(e) => e,
-        };
-        let words = [account, self.aid_hash];
-        let zk = self.call(verifier, ZK_SLOT_CONFIG, &words).await;
-        let b = zk.with_context(|| {
-            format!(
-                "neither TraceVerifier.config(account) ({e:#}) nor ZkSlotVerifier.config(account, aidHash)"
-            )
-        })?;
-        VerifierConfig::zk_slot(&b).context("ZkSlotVerifier.config(account, aidHash)")
-    }
-
-    /// Whether the account's evidence verifier (`GuardAccount.config().verifier`,
-    /// word 3) is a `ZkSlotVerifier`: it answers `config(account, aidHash)` with
-    /// the 12 words of its config. A verifier without that function reverts:
-    /// not one. Any other failure (a rate limit, a node without the state) is
-    /// an error, so the caller fails closed.
-    pub async fn uses_zk_slot(&self) -> Result<bool> {
-        let config = self.call(&self.account, "config()", &[]).await;
-        let config = config.context("GuardAccount.config()")?;
-        let verifier = word_at(&config, 3).and_then(|w| address_of(&w));
-        let verifier = verifier.context("GuardAccount.config().verifier")?;
-        let words = [self.account.word(), self.aid_hash];
-        let zk = self.call_or_revert(&verifier, ZK_SLOT_CONFIG, &words).await;
-        let zk = zk.with_context(|| {
-            let verifier = verifier.to_hex();
-            format!("is {verifier} a ZkSlotVerifier? config(account, aidHash)")
-        })?;
-        Ok(zk.is_some_and(|b| VerifierConfig::zk_slot(&b).is_ok()))
+        self.call(verifier, "configOf(address)", &[self.account.word()])
+            .await
+            .and_then(|b| VerifierConfig::decode(&b))
+            .context("CommittedSlotVerifier.configOf(account)")
     }
 
     pub async fn memory_root(&self, verifier: &Address) -> Result<[u8; 32]> {
         self.call(verifier, "memoryRoot(address)", &[self.account.word()])
             .await
             .and_then(|b| word_at(&b, 0))
-            .context("TraceVerifier.memoryRoot(account)")
+            .context("memoryRoot(account)")
     }
 
     /// The root of the account's private notebook; `None` from a verifier that keeps none.
@@ -195,49 +145,18 @@ mod tests {
         calls.lock().unwrap().insert(key, out.concat());
     }
 
-    fn zk_config() -> Vec<[u8; 32]> {
-        let inner = Address([0x51; 20]).word();
-        let mut words = vec![inner, [1; 32], [2; 32], [3; 32], [9; 32]];
-        words.extend([120, 900, 240, 86400, 0, 1024, 1].map(u128_word));
-        words
-    }
-
     #[test]
     fn configs() {
-        let mut words = vec![Address([9; 20]).word(), [3; 32]];
-        words.extend([600, 1024, 0, 0, 0].map(u128_word));
-        let config = VerifierConfig::trace(&words.concat()).unwrap();
+        let mut words = vec![Address([9; 20]).word(), [1; 32], [2; 32], [3; 32], [4; 32]];
+        words.extend([1, 60, 90, 1024, 0].map(u128_word));
+        let config = VerifierConfig::decode(&words.concat()).unwrap();
         let want = VerifierConfig {
-            inner: Address([9; 20]),
+            proof_verifier: Address([9; 20]),
             plan_hash: [3; 32],
             max_memory_bytes: 1024,
-            zk_slot: false,
         };
         assert_eq!(config, want);
-        let words = zk_config();
-        VerifierConfig::zk_slot(&words.concat()).unwrap();
-        assert!(VerifierConfig::zk_slot(&words[1..].concat()).is_err());
-    }
-
-    /// A verifier without `config(address)` is read as a `ZkSlotVerifier`.
-    #[tokio::test]
-    async fn config_of_a_zk_slot_verifier() {
-        let calls = Calls::default();
-        let args = [ACCOUNT.word(), AID_HASH];
-        answer(&calls, VERIFIER, ZK_SLOT_CONFIG, &args, &zk_config());
-        let node = fake_node(calls, json!([]), Arc::default()).await;
-        let config = view(&node).verifier_config(&VERIFIER).await.unwrap();
-        let want = VerifierConfig {
-            inner: Address([0x51; 20]),
-            plan_hash: [9; 32],
-            max_memory_bytes: 1024,
-            zk_slot: true,
-        };
-        assert_eq!(config, want);
-        let mut other = view(&node);
-        other.aid_hash = [0; 32];
-        let e = other.verifier_config(&VERIFIER).await.unwrap_err();
-        assert!(format!("{e:#}").contains("ZkSlotVerifier.config"));
+        assert!(VerifierConfig::decode(&words[1..].concat()).is_err());
     }
 
     #[tokio::test]
@@ -249,6 +168,14 @@ mod tests {
         let args = [ACCOUNT.word()];
         answer(&calls, VERIFIER, "notebookRoot(address)", &args, &[[7; 32]]);
         assert_eq!(root().await, Some([7; 32]));
+    }
+
+    /// Only a revert says that a verifier keeps no notebook.
+    #[tokio::test]
+    async fn a_busy_node_is_no_missing_notebook() {
+        let busy = json!({"error": {"code": -32005, "message": "limit exceeded"}});
+        let node = node(move |_| busy.clone()).await;
+        assert!(view(&node).notebook_root(&VERIFIER).await.is_err());
     }
 
     #[tokio::test]
@@ -273,41 +200,5 @@ mod tests {
             );
             assert_eq!(allowed().await.unwrap(), enough);
         }
-    }
-
-    /// The agent reads the account's own verifier and
-    /// asks it for a ZkSlotVerifier config.
-    #[tokio::test]
-    async fn the_accounts_verifier_says_if_a_proof_is_needed() {
-        let config = |verifier: Address| {
-            let mut words = vec![[0; 32], [0; 32], AID_HASH, verifier.word()];
-            words.extend([[0; 32]; 5]);
-            words
-        };
-        let calls = Calls::default();
-        answer(&calls, ACCOUNT, "config()", &[], &config(VERIFIER));
-        let args = [ACCOUNT.word(), AID_HASH];
-        answer(&calls, VERIFIER, ZK_SLOT_CONFIG, &args, &zk_config());
-        let url = fake_node(calls.clone(), json!([]), Arc::default()).await;
-        assert!(view(&url).uses_zk_slot().await.unwrap());
-        // A verifier without config(address, bytes32) reverts: not a ZkSlotVerifier.
-        let other = config(Address([0x3d; 20]));
-        answer(&calls, ACCOUNT, "config()", &[], &other);
-        assert!(!view(&url).uses_zk_slot().await.unwrap());
-        // No config() from the account: an error, so the slot does not run.
-        calls.lock().unwrap().clear();
-        assert!(view(&url).uses_zk_slot().await.is_err());
-
-        // A node that fails to answer the verifier's
-        // config (a rate limit) is not a "no": the slot does not run.
-        let limited = node(move |req| {
-            if req["params"][0]["data"] == hex0x(&encode_call("config()", &[])) {
-                return json!({"result": hex0x(&config(VERIFIER).concat())});
-            }
-            json!({"error": {"code": -32005, "message": "request rate limited"}})
-        })
-        .await;
-        let e = view(&limited).uses_zk_slot().await.unwrap_err();
-        assert!(format!("{e:#}").contains("rate limited"), "{e:#}");
     }
 }

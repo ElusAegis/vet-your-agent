@@ -15,9 +15,9 @@ use crate::providers::budget::ChannelBudget;
 use crate::providers::interaction::{pinned_head, single_interaction_round};
 use crate::providers::Provider;
 use crate::tlsn::commit::hold;
-use crate::tlsn::disclosure::{request_disclosure_ranges, Disclosure};
+use crate::tlsn::disclosure::Disclosure;
 use crate::tlsn::notarise::notarise_session;
-use crate::tlsn::save_proof::{proof_path, save_ranges, save_to_file};
+use crate::tlsn::save_proof::save_to_file;
 use crate::tlsn::setup::{connect_early, setup_from, CommittedConnection};
 use crate::ui::spinner::with_spinner_future;
 use crate::ui::user_messages::display_proofs;
@@ -136,22 +136,14 @@ impl TlsSingleShotProver {
 
         // 5) Save the proof
         let name = format!("tls_{}_single_shot", config.model_id);
-        let file_path = if commitment.is_some() {
-            let auth_headers = config.provider.request_censor_headers();
-            let (sent, recv) = request_disclosure_ranges(secrets.transcript(), auth_headers)?;
-            let path = proof_path(config.proofs_dir(), &name);
-            save_ranges(&path, &attestation, &secrets, &sent, &recv)?;
-            path
-        } else {
-            save_to_file(
-                config.proofs_dir(),
-                &name,
-                &attestation,
-                &config.provider,
-                &secrets,
-                config.disclosure,
-            )?
-        };
+        let file_path = save_to_file(
+            config.proofs_dir(),
+            &name,
+            &attestation,
+            &config.provider,
+            &secrets,
+            config.disclosure,
+        )?;
 
         let file_paths = vec![file_path];
 

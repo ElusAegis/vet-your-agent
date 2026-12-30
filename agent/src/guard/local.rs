@@ -501,7 +501,7 @@ mod tests {
         assert!(tool("model", sma.kind).check_name().is_err());
     }
 
-    /// Hashes and call data against the guard attester's trace-v2 vectors.
+    /// Hashes and call data against guard's trace-v2 vectors.
     #[test]
     fn matches_the_attester_vectors() {
         let v: Value =

@@ -54,14 +54,11 @@ contract PoolStub {
         return duty.slot;
     }
 
-    function config() external view returns (uint256[12] memory c) {
-        c[3] = uint160(address(this)); // the verifier
-    }
+    // CommittedSlotVerifier
 
-    // TraceVerifier
-
-    function config(address) external view returns (uint256[7] memory c) {
-        (c[0], c[1], c[2], c[3]) = (0xdead, uint256(planHash), 300, 1024);
+    /// The words of its `Config`: the proof verifier, the plan and the longest note.
+    function configOf(address) external view returns (uint256[10] memory c) {
+        (c[0], c[3], c[8]) = (0xdead, uint256(planHash), 1024);
     }
 
     function memoryRoot(address) external pure returns (bytes32) {

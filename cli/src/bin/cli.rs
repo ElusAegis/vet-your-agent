@@ -28,10 +28,7 @@ fn init_logging() -> anyhow::Result<()> {
         .with_filter(Targets::new().with_target("plain", LevelFilter::TRACE));
 
     // build filter: use RUST_LOG if provided; otherwise default
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        // sensible fallback; you can keep INFO for your crate here
-        EnvFilter::new("warn,passport_for_ai=info")
-    });
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
 
     let rich_layer = tracing_subscriber::fmt::layer().with_filter(filter);
 

@@ -294,7 +294,6 @@ impl Slot<'_> {
             url,
             wanted,
             policy.result_bytes as usize,
-            true,
             &out,
             &self.dir.join(full_step_file(n)),
             connect.as_ref().map(|(host, port)| (host.as_str(), *port)),

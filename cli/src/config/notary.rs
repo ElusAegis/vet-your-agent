@@ -50,11 +50,4 @@ impl NotaryConfig {
     pub fn builder() -> NotaryConfigBuilder {
         NotaryConfigBuilder::default()
     }
-
-    /// Create a copy with updated total_sent value
-    pub fn with_total_sent(&self, total_sent: usize) -> Self {
-        let mut new = self.clone();
-        new.max_total_sent = total_sent;
-        new
-    }
 }

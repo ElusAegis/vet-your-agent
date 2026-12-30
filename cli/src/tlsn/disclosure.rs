@@ -5,15 +5,13 @@
 //! fields, ...) and the presentation reveals everything except the values of
 //! the provider's auth header and of a few tracking response headers.
 //!
-//! [`Disclosure::AllButAuthHeader`] is what GUARD mode needs: the session holds exactly one request and one response,
-//! and every byte of both is disclosed except one contiguous range, the value
-//! of the single auth header (`x-api-key` or `authorization`). The prover
-//! commits to exactly the ranges it reveals: `sent = [0, a) ∪ [b, len)` with
-//! `[a, b)` the auth header value, and `recv = [0, len)`.
+//! [`Disclosure::AllButAuthHeader`] is what GUARD mode needs: every byte sent
+//! and received is disclosed except, in each request, the value of its single
+//! auth header (`x-api-key` or `authorization`). The prover commits to exactly
+//! the ranges it reveals.
 //!
 //! Both disclose the chunk framing of a chunked response.
 
-use crate::fetch::merge_ranges;
 use crate::http_response::{request_end, response_bodies};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -27,18 +25,8 @@ pub enum Disclosure {
     /// Per-part commitments; auth and tracking header values are hidden.
     #[default]
     Selective,
-    /// One request and one response; everything disclosed except the value of
-    /// the one auth header.
+    /// Everything is disclosed except the value of each request's auth header.
     AllButAuthHeader,
-}
-
-/// Ranges committed and revealed under [`Disclosure::AllButAuthHeader`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FullDisclosure {
-    pub sent: Vec<Range<usize>>,
-    pub recv: Vec<Range<usize>>,
-    /// The undisclosed auth header value.
-    pub redacted: Range<usize>,
 }
 
 /// Parse `transcript`, with strict framing of the responses.
@@ -64,64 +52,12 @@ pub(crate) fn commit_selective(
     Ok(())
 }
 
-/// Compute the [`Disclosure::AllButAuthHeader`] ranges of `transcript`.
-///
-/// `auth_headers` are the (case-insensitive) names of the provider's auth
-/// headers; exactly one of them must occur, exactly once.
-pub fn full_disclosure_ranges(
-    transcript: &Transcript,
-    auth_headers: &[&str],
-) -> Result<FullDisclosure> {
-    let http = parse_transcript(transcript)?;
-    ensure!(
-        http.requests.len() == 1 && http.responses.len() == 1,
-        "full disclosure needs exactly one request and one response per TLS session, got {} and {}",
-        http.requests.len(),
-        http.responses.len()
-    );
-    let req = &http.requests[0];
-    let auth: Vec<_> = req
-        .headers
-        .iter()
-        .filter(|h| {
-            auth_headers
-                .iter()
-                .any(|n| h.name.as_str().eq_ignore_ascii_case(n))
-        })
-        .collect();
-    let [header] = auth.as_slice() else {
-        bail!(
-            "full disclosure needs exactly one auth header ({}), found {}",
-            auth_headers.join(" or "),
-            auth.len()
-        );
-    };
-    let value = header.value.indices().clone().into_inner();
-    let redacted = match value.as_slice() {
-        [r] if !r.is_empty() => r.clone(),
-        _ => bail!("auth header value is empty or not contiguous"),
-    };
-    let (len_sent, len_recv) = (transcript.sent().len(), transcript.received().len());
-    let sent = [0..redacted.start, redacted.end..len_sent]
-        .into_iter()
-        .filter(|r| !r.is_empty())
-        .collect();
-    let recv: Vec<Range<usize>> = std::iter::once(0..len_recv)
-        .filter(|r| !r.is_empty())
-        .collect();
-    Ok(FullDisclosure {
-        sent,
-        recv,
-        redacted,
-    })
-}
-
 type Ranges = Vec<Range<usize>>;
 
-/// What a committed session discloses of `sent` and of `received` bytes. As
-/// [`full_disclosure_ranges`], but any whole reply counts there, one that is
-/// no valid HTTP message or JSON included, so only the requests are read:
-/// the hold request, if any, and the real one. Each hides its auth header.
+/// The ranges of [`Disclosure::AllButAuthHeader`] in what was sent and received.
+/// Any whole reply counts, one that is no valid HTTP message or JSON included,
+/// so only the requests are read: the hold request, if any, and the real one.
+/// Each has exactly one of `auth_headers`, in any case, whose value is hidden.
 pub fn request_disclosure_ranges(
     transcript: &Transcript,
     auth_headers: &[&str],
@@ -169,6 +105,20 @@ fn header_value(request: &[u8], names: &[&str]) -> Result<Range<usize>> {
     }
 }
 
+/// Sort and merge ranges.
+fn merge_ranges(mut v: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    v.retain(|r| !r.is_empty());
+    v.sort_by_key(|r| r.start);
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for r in v {
+        match out.last_mut() {
+            Some(l) if r.start <= l.end => l.end = l.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
 /// Split `0..len` into disjoint ranges: the merged `disclosed` ranges and the
 /// gaps between them, in order. `disclosed` must lie inside `0..len`.
 pub fn partition(disclosed: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
@@ -200,6 +150,8 @@ mod tests {
         assert!(value("GET / HTTP/1.1\r\nhost: h\r\n\r\nx-api-key: body").is_err());
         assert!(value("GET / HTTP/1.1\r\nx-api-key: \r\n\r\n").is_err());
         assert!(value("GET / HTTP/1.1\r\nx-api-key: a\r\nx-api-key: b\r\n\r\n").is_err());
+        let two = b"GET / HTTP/1.1\r\nx-api-key: a\r\nAuthorization: b\r\n\r\n";
+        assert!(header_value(two, &["x-api-key", "authorization"]).is_err());
     }
 
     #[test]
@@ -264,29 +216,10 @@ mod tests {
 
     const RESP: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
 
-    #[test]
-    fn hides_only_the_auth_value() {
-        let req = "POST /v1/messages HTTP/1.1\r\nhost: x\r\nx-api-key: secret\r\ncontent-length: 2\r\n\r\n{}";
-        let t = transcript(req, RESP);
-        let d = full_disclosure_ranges(&t, &["x-api-key"]).unwrap();
-        assert_eq!(&req[d.redacted.clone()], "secret");
-        assert_eq!(d.sent, vec![0..d.redacted.start, d.redacted.end..req.len()]);
-        assert_eq!(d.recv.len(), 1);
-        assert_eq!(d.recv[0], 0..RESP.len());
-    }
-
     const CHUNKED: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
         request-id: r\r\ntransfer-encoding: chunked\r\n\r\n\
         3\r\n{\"a\r\n4;x=y\r\n\":\"b\r\n2\r\n\"}\r\n0\r\n\r\n";
     const REQ: &str = "POST / HTTP/1.1\r\nx-api-key: secret\r\ncontent-length: 2\r\n\r\n{}";
-
-    #[test]
-    fn discloses_every_byte_of_a_chunked_response() {
-        let d = full_disclosure_ranges(&transcript(REQ, CHUNKED), &["x-api-key"]).unwrap();
-        assert_eq!(d.recv.len(), 1);
-        assert_eq!(d.recv[0], 0..CHUNKED.len());
-        assert_eq!(&REQ[d.redacted], "secret");
-    }
 
     #[test]
     fn selective_commits_to_chunk_framing() {
@@ -311,23 +244,5 @@ mod tests {
             let resp = CHUNKED.replace(from, to);
             assert!(parse_transcript(&transcript(REQ, &resp)).is_err(), "{to}");
         }
-    }
-
-    #[test]
-    fn rejects_missing_or_duplicate_auth_and_two_requests() {
-        let none = "POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n";
-        assert!(full_disclosure_ranges(&transcript(none, RESP), &["x-api-key"]).is_err());
-        let two =
-            "POST / HTTP/1.1\r\nx-api-key: a\r\nAuthorization: b\r\ncontent-length: 0\r\n\r\n";
-        assert!(
-            full_disclosure_ranges(&transcript(two, RESP), &["x-api-key", "authorization"])
-                .is_err()
-        );
-        let twice = format!("{none}{none}");
-        assert!(full_disclosure_ranges(
-            &transcript(&twice, &format!("{RESP}{RESP}")),
-            &["x-api-key"]
-        )
-        .is_err());
     }
 }

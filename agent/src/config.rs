@@ -138,11 +138,10 @@ pub struct GuardSection {
     pub agent_id: Option<String>,
     /// First slot; default: the account's `nextSlot()`
     pub slot: Option<u64>,
-    /// Slot proof (SP1) mode: the time one proof takes on the proving machine.
-    /// When set, the agent refuses a decision window shorter than
-    /// [`crate::guard::context::SESSION_BUDGET_SECS`] + 2 x this, so the proof can
-    /// land before the deadline even after one retry. Required for every run, and at
-    /// least [`crate::guard::context::MIN_ZK_PROVING_SECS`]; a smaller value is refused.
+    /// The time one slot proof (SP1) takes on the proving machine. Every run needs it: the
+    /// agent refuses a window that can't hold two proofs
+    /// ([`crate::guard::context::check_proving_room`]). At least
+    /// [`crate::guard::context::MIN_ZK_PROVING_SECS`].
     pub zk_proving_secs: Option<u64>,
     /// JSON-RPC endpoint of the chain
     pub rpc_url: Option<String>,
@@ -156,7 +155,7 @@ pub struct GuardSection {
     /// not the operator's (checked at start to be a plain key: a smart wallet or an EIP-7702 delegated
     /// key gets no excuse for a failed delivery, `DeliveryNotDirect`)
     pub delivery_address: Option<String>,
-    /// The TraceVerifier contract
+    /// The account's CommittedSlotVerifier contract
     pub trace_verifier: Option<String>,
     /// First block searched for `MemoryWritten` logs when the
     /// local memory store lacks the account's current memory (default 0)

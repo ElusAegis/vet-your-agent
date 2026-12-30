@@ -1,5 +1,5 @@
 //! The reads of a slot (guard `docs/PROOF.md`, section 4), and the plan hash
-//! that `TraceVerifier.configure` pins.
+//! that `CommittedSlotVerifier.configure` pins.
 
 use super::format::{render_block, Format};
 use super::hash::{chain_read_input, plan_step, tag_plan, tool_id};
@@ -9,7 +9,7 @@ use crate::guard::rpc::eth_call;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
-/// `TraceVerifier` bounds.
+/// Bounds of the `CommittedSlotVerifier`.
 pub const MAX_STEPS: usize = 32;
 pub const MAX_MEMORY_BYTES: u32 = 8192;
 
@@ -47,7 +47,7 @@ pub struct TracePlan {
     pub steps: Vec<PlanStep>,
     /// The contract that the account answers to, if the AID reads it.
     pub asker: Option<Address>,
-    /// `planHash` (what `TraceVerifier.configure` pins).
+    /// `planHash` (what the verifier's `configure` pins).
     pub hash: [u8; 32],
     pub max_memory_bytes: u32,
     context: ContextWords,
@@ -99,7 +99,7 @@ impl PlanSpec {
     pub fn new(reads: Vec<ReadSpec>, context: ContextWords, max_memory_bytes: u32) -> Result<Self> {
         ensure!(
             max_memory_bytes <= MAX_MEMORY_BYTES,
-            "a note of {max_memory_bytes} bytes is above the TraceVerifier bound {MAX_MEMORY_BYTES}"
+            "a note of {max_memory_bytes} bytes is above the verifier's bound {MAX_MEMORY_BYTES}"
         );
         ensure!(
             reads.len() <= MAX_STEPS,

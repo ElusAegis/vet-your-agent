@@ -51,8 +51,6 @@ pub struct PreparedTrace {
     pub max_memory_bytes: u32,
     /// Wall time of the chain reads, ms.
     pub chain_ms: u64,
-    /// The account's verifier is a `ZkSlotVerifier`: the slot needs a proof.
-    pub zk_slot: bool,
 }
 
 /// Run the plan at the pinned block.
@@ -61,15 +59,15 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
     let (view, verifier) = (x.view, &x.verifier);
     let config = view.verifier_config(verifier).await?;
     ensure!(
-        config.inner != Address::ZERO,
-        "the account {} has not configured TraceVerifier {} (config(account).inner is zero)",
+        config.proof_verifier != Address::ZERO,
+        "the account {} has not configured the verifier {}",
         view.account.to_hex(),
         verifier.to_hex()
     );
     view.warn_of_dust(plan, verifier).await;
     ensure!(
         config.plan_hash == plan.hash,
-        "TraceVerifier pins planHash {} for the account, the AID's reads give {} \
+        "the verifier pins planHash {} for the account, the AID's reads give {} \
          (configure the verifier with the plan from --print-plan)",
         hex0x(&config.plan_hash),
         hex0x(&plan.hash)
@@ -112,7 +110,6 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
         rendered,
         max_memory_bytes: plan.max_memory_bytes.min(config.max_memory_bytes),
         chain_ms: started.elapsed().as_millis() as u64,
-        zk_slot: config.zk_slot,
     })
 }
 
@@ -278,9 +275,9 @@ mod tests {
             let key = (to.to_hex(), hex0x(&data));
             calls.lock().unwrap().insert(key, out);
         };
-        let mut config = vec![Address([0x51; 20]).word(), plan.hash];
-        config.extend([600, 512, 0, 0, 0].map(u128_word));
-        answer(verifier, "config(address)", config.concat());
+        let mut config = vec![Address([0x51; 20]).word(), [1; 32], [2; 32], plan.hash];
+        config.extend([0, 1, 60, 90, 512, 0].map(u128_word));
+        answer(verifier, "configOf(address)", config.concat());
         answer(verifier, "memoryRoot(address)", root.to_vec());
         let balance = u128_word(2_500_000_000).to_vec();
         answer(usdc, "balanceOf(address)", balance.clone());
@@ -307,7 +304,7 @@ mod tests {
         };
         let p = prepare(&plan, &inputs).await.unwrap();
         assert_eq!((&*p.memory, p.mem_root_prev), (memory, root));
-        assert_eq!((p.max_memory_bytes, p.zk_slot), (512, false));
+        assert_eq!(p.max_memory_bytes, 512);
         let blocks: Vec<String> = std::mem::take(&mut blocks.lock().unwrap());
         assert!(blocks.iter().all(|b| b == "0x7b"), "{blocks:?}");
         assert_eq!(

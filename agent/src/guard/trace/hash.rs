@@ -111,7 +111,7 @@ mod tests {
     use crate::guard::eth::{from_hex0x, hex0x, parse_b32};
     use serde_json::Value;
 
-    /// guard `test/Trace.t.sol` `test_writeVectors`: header, the input of a
+    /// The vectors that guard's `test/GuardTrace.t.sol` checks: header, the input of a
     /// read, the chained trace head, memory root and commitment.
     #[test]
     fn trace_v1_vectors() {

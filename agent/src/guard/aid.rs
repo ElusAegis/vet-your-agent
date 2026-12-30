@@ -376,7 +376,7 @@ mod tests {
         use crate::guard::context::check_proving_room;
         for text in [TRADING, TRADING_PRIVATE, DAO] {
             let deadline = Aid::parse(text, None).unwrap().deadline_secs;
-            check_proving_room(60, deadline, true, Some(900)).unwrap();
+            check_proving_room(60, deadline, 900).unwrap();
         }
     }
 
