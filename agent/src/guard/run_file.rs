@@ -181,7 +181,7 @@ impl Run<'_> {
 
 /// Why a run is void. The agent's log has more, but may quote the reply.
 pub(super) const NO_DECISION: &str = "the last reply is no valid decision";
-pub(super) const NO_ROOM: &str = "no step was left for the next call";
+pub(super) const NO_STEP_LEFT: &str = "no step was left for the next call";
 
 fn ending(end: Option<Value>, void: Option<&str>, accepted: bool) -> Value {
     match end {
@@ -554,7 +554,7 @@ mod tests {
         let end = json!({"word": "buy"});
         let word = |end, void, accepted| ending(end, void, accepted)["word"].clone();
         assert_eq!(word(Some(end.clone()), None, true), "buy");
-        assert_eq!(word(Some(end.clone()), Some(NO_ROOM), true), "void");
+        assert_eq!(word(Some(end.clone()), Some(NO_STEP_LEFT), true), "void");
         assert_eq!(word(None, None, true), "void");
         assert_eq!(word(Some(end), None, false), "failed");
     }

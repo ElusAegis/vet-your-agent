@@ -8,7 +8,7 @@ use super::local::{LocalTool, ToolKind};
 use super::model_call::{Conversation, Early, ModelCall};
 use super::native::{self, wanted, Call, Reply, ToolTable, ToolUse};
 use super::pace::Pace;
-use super::run_file::{NO_DECISION, NO_ROOM};
+use super::run_file::{NO_DECISION, NO_STEP_LEFT};
 use super::slot::Slot;
 use super::step::{full_step_file, step_file, Kind, LoopStep, StepResult};
 use super::trace::plan::MAX_STEPS;
@@ -441,7 +441,7 @@ impl Progress {
                  ({} loop entries, at most {most}; {needed} notarised steps needed, run.maxSteps {max_steps})",
                 self.steps.len()
             ),
-            reason: NO_ROOM,
+            reason: NO_STEP_LEFT,
         })
     }
 }
@@ -479,7 +479,7 @@ mod tests {
         assert!(!ok(progress(0, 1, 7), 2, 8));
         let void = progress(0, 1, 8).check_room(1, 8).unwrap_err();
         assert!(void.why.contains("no room left"), "{void:?}");
-        assert_eq!(void.reason, NO_ROOM);
+        assert_eq!(void.reason, NO_STEP_LEFT);
     }
 
     /// The page and the model call after it, and then any call.

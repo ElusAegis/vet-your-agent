@@ -30,6 +30,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
+/// A local `proxy-server`, unless another one is set.
+pub const DEFAULT_PROXY_HOST: &str = "localhost";
+pub const DEFAULT_PROXY_PORT: u16 = 8443;
+
 /// Configuration for the proxy server connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyConfig {

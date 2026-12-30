@@ -12,6 +12,7 @@ use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::interaction::single_interaction_round;
 use crate::providers::{ApiProvider, Provider};
+use crate::tlsn::roots::tls_connector;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use http_body_util::{BodyExt, Limited};
@@ -22,9 +23,7 @@ use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 use tracing::{debug, info};
 
 /// Direct passthrough prover - no TLSNotary, no proofs.
@@ -42,27 +41,12 @@ impl DirectProver {
 ///
 /// Trusts the same roots as the TLS provers (webpki and `TLSN_EXTRA_ROOT_CA`).
 pub(super) async fn connect(host: &str, port: u16) -> Result<SendRequest<String>> {
-    let mut root_store = rustls::RootCertStore::empty();
-    for cert in crate::tlsn::roots::root_store()?.roots {
-        root_store
-            .add(rustls::pki_types::CertificateDer::from(cert.0))
-            .context("adding root certificate")?;
-    }
-
-    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("aws-lc-rs supports the default TLS versions")
-    .with_root_certificates(root_store)
-    .with_no_client_auth();
-
     let tcp_stream = TcpStream::connect((host, port))
         .await
         .with_context(|| format!("Failed to connect to {host}:{port}"))?;
 
     let server_name = ServerName::try_from(host.to_owned()).context("Invalid server name")?;
-    let tls_stream = TlsConnector::from(Arc::new(tls_config))
+    let tls_stream = tls_connector()?
         .connect(server_name, tcp_stream)
         .await
         .context("TLS handshake failed")?;

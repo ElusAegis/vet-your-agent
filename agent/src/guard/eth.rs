@@ -4,6 +4,7 @@ use super::numbers::digits;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 
 pub use ai_passport::encoding::{hex0x, keccak256};
+pub use ai_passport::eth::rpc::selector;
 
 /// Decode `0x`-prefixed hex.
 pub fn from_hex0x(s: &str) -> Result<Vec<u8>> {
@@ -61,12 +62,6 @@ pub fn canonical_u256_dec(s: &str) -> Result<String> {
     let n = digits(s).with_context(|| format!("expected a decimal integer, got '{s}'"))?;
     ensure!(n.bits() <= 256, "'{s}' does not fit in uint256");
     Ok(n.to_string())
-}
-
-/// 4-byte function selector.
-pub fn selector(signature: &str) -> [u8; 4] {
-    let h = keccak256(signature.as_bytes());
-    [h[0], h[1], h[2], h[3]]
 }
 
 /// `selector || words` (static ABI arguments only).

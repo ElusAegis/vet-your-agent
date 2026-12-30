@@ -13,9 +13,6 @@ use std::path::{Path, PathBuf};
 
 /// Default model API domain when neither file nor flags set one.
 pub const DEFAULT_MODEL_DOMAIN: &str = "api.anthropic.com";
-/// Default TEE/attestation proxy (a local `proxy-server`).
-pub const DEFAULT_PROXY_HOST: &str = "localhost";
-pub const DEFAULT_PROXY_PORT: u16 = 8443;
 
 /// Top-level configuration file.
 #[derive(Debug, Clone, Default, Deserialize)]

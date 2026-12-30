@@ -360,7 +360,7 @@ pub fn longest_results(id: &str, max_result: usize, room: usize) -> Value {
     json!([result, {"text": NEXT_TEXT, "type": "text"}])
 }
 
-/// Whether the response is whole as the proof sees it: a JSON body, or a complete HTTP message.
+/// Whether the body of the response has arrived whole: it is JSON, which no part of it is.
 pub fn finished(body: &str) -> bool {
     serde_json::from_str::<Value>(body).is_ok()
 }

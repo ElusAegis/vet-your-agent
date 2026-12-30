@@ -7,7 +7,7 @@ mod notary;
 mod prover;
 
 pub use model::load_model_presets;
-pub use notary::{load_notary_presets, parse_network_setting};
+pub use notary::load_notary_presets;
 pub use prover::load_prover_presets;
 
 /// The presets named in `names`, a list separated by commas from the

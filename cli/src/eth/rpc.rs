@@ -25,7 +25,7 @@ pub fn decode_u64(b: &[u8]) -> Result<u64> {
 /// A JSON-RPC error object from the node (e.g. "execution reverted"), as
 /// opposed to a transport failure.
 #[derive(Debug)]
-pub struct NodeError(pub String);
+pub struct NodeError(pub Value);
 
 impl std::fmt::Display for NodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,17 +36,20 @@ impl std::fmt::Display for NodeError {
 impl std::error::Error for NodeError {}
 
 impl NodeError {
-    /// An execution revert (EIP-1474 code 3, some nodes' -32015, or a message
-    /// saying so), as opposed to a node that could not answer.
-    pub fn is_revert(&self) -> bool {
-        let v: Value = serde_json::from_str(&self.0).unwrap_or(Value::Null);
-        matches!(v["code"].as_i64(), Some(3 | -32015))
-            || v["message"]
-                .as_str()
-                .unwrap_or(&self.0)
-                .to_ascii_lowercase()
-                .contains("revert")
+    fn is_revert(&self) -> bool {
+        // A few nodes answer with plain text instead of an object.
+        let whole = self.0.to_string();
+        let message = self.0["message"].as_str().unwrap_or(&whole);
+        // EIP-1474's code 3; -32015 is some nodes' "VM execution error" for a reverted call.
+        matches!(self.0["code"].as_i64(), Some(3 | -32015))
+            || message.to_ascii_lowercase().contains("revert")
     }
+}
+
+/// Whether `e` is a node's answer that the call reverted, as opposed to a node
+/// that failed to answer (rate limit, timeout, missing state, ...).
+pub fn is_revert(e: &anyhow::Error) -> bool {
+    e.downcast_ref().is_some_and(NodeError::is_revert)
 }
 
 /// What a commitment needs from a block.
@@ -84,15 +87,20 @@ pub struct RpcChainView {
 }
 
 impl RpcChainView {
+    /// For reads between two steps of a run, which can't wait long for an answer.
     pub fn new(url: &str) -> Result<Self> {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(5));
+        Self::with_timeout(url, Duration::from_secs(5))
+    }
+
+    pub fn with_timeout(url: &str, timeout: Duration) -> Result<Self> {
+        let client = reqwest::Client::builder().timeout(timeout);
         Ok(Self {
             url: url.to_string(),
             client: client.build().context("building the RPC client")?,
         })
     }
 
-    async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+    pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
         let resp: Value = self
             .client
             .post(&self.url)
@@ -100,12 +108,14 @@ impl RpcChainView {
             .send()
             .await
             .and_then(|r| r.error_for_status())
-            .map_err(|e| anyhow!("{method}: {}", e.without_url()))?
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("{method} request to the node"))?
             .json()
             .await
-            .map_err(|e| anyhow!("{method}: invalid JSON response: {}", e.without_url()))?;
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("{method}: invalid JSON response"))?;
         if let Some(err) = resp.get("error") {
-            return Err(anyhow::Error::new(NodeError(err.to_string())).context(method.to_string()));
+            return Err(anyhow::Error::new(NodeError(err.clone())).context(method.to_string()));
         }
         resp.get("result")
             .cloned()
@@ -248,6 +258,30 @@ mod tests {
         word[23] = 1;
         assert!(decode_u64(&word).is_err());
         assert!(decode_u64(&word[1..]).is_err());
+    }
+
+    #[test]
+    fn a_revert_is_told_from_a_failure() {
+        let revert = |code: i64, message: &str| {
+            let error = NodeError(json!({"code": code, "message": message}));
+            is_revert(&anyhow::Error::new(error).context("eth_call").context("x"))
+        };
+        for (code, msg) in [
+            (3, "execution reverted"),
+            (-32000, "execution reverted"),
+            (-32603, "VM Exception while processing transaction: revert"),
+            (-32015, "VM execution error."),
+        ] {
+            assert!(revert(code, msg), "{msg}");
+        }
+        for (code, msg) in [
+            (-32005, "limit exceeded"),
+            (429, "Too Many Requests"),
+            (-32000, "header not found"),
+        ] {
+            assert!(!revert(code, msg), "{msg}");
+        }
+        assert!(NodeError(json!("execution reverted")).is_revert());
     }
 
     #[tokio::test]

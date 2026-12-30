@@ -75,7 +75,7 @@ pub struct AgentArgs {
     /// - proxy: connect through attestation proxy server
     /// - tls-single: single TLS session, one proof at end
     /// - tls-per-message: fresh TLS per message, proof per message
-    #[arg(long = "prover", env = "PROVER", value_parser = parse_prover_kind)]
+    #[arg(long = "prover", env = "PROVER")]
     pub prover: Option<ProverKind>,
 
     /// Attestation mode for tool data fetching (Polymarket, CoinGecko).
@@ -161,22 +161,6 @@ pub struct AgentArgs {
     /// slowest takes too long for the AID's limit per step. Run it before joining
     #[arg(long = "check-link")]
     pub check_link: bool,
-}
-
-/// Parse prover kind from string (mirrors CLI crate's parser).
-pub fn parse_prover_kind(s: &str) -> Result<ProverKind, String> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "direct" | "passthrough" | "none" => Ok(ProverKind::Direct),
-        "proxy" => Ok(ProverKind::Proxy),
-        "tls-single" | "tls-single-shot" => Ok(ProverKind::TlsSingleShot),
-        "tls-per-message" | "tls-multi" => Ok(ProverKind::TlsPerMessage),
-        "single" => Ok(ProverKind::TlsSingleShot),
-        "multi" => Ok(ProverKind::TlsPerMessage),
-        other => Err(format!(
-            "invalid PROVER '{}'; expected one of: direct, proxy, tls-single, tls-per-message",
-            other
-        )),
-    }
 }
 
 /// Parse tool attestation kind from string.

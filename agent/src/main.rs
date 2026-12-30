@@ -47,10 +47,7 @@ use crate::tools::polymarket::PolymarketTool;
 use crate::tools::portfolio::PortfolioTool;
 use crate::tools::Tool;
 use crate::utils::logging::init_logging;
-use ai_passport::{
-    with_input_source, AgentProver, ApiProvider, DirectProver, ProveConfig, Prover, ProverKind,
-    ProxyProver, TlsPerMessageProver, TlsSingleShotProver,
-};
+use ai_passport::{with_input_source, AgentProver, ApiProvider, ProveConfig, Prover, ProverKind};
 use anyhow::Context;
 use clap::Parser;
 use std::env;
@@ -58,20 +55,6 @@ use std::sync::Arc;
 use tracing::info;
 
 const KIB: usize = 1024;
-
-/// The prover for the model call, from the resolved settings.
-pub(crate) fn build_prover(s: &Settings) -> anyhow::Result<AgentProver> {
-    Ok(match s.prover {
-        ProverKind::Direct => AgentProver::Direct(DirectProver::new()),
-        ProverKind::Proxy => AgentProver::Proxy(ProxyProver::new(s.proxy.clone())),
-        ProverKind::TlsSingleShot => {
-            AgentProver::TlsSingleShot(TlsSingleShotProver::new(s.notary.clone()))
-        }
-        ProverKind::TlsPerMessage => {
-            AgentProver::TlsPerMessage(TlsPerMessageProver::new(s.notary.clone()))
-        }
-    })
-}
 
 /// The enabled data tools, in a fixed order.
 fn build_tools(s: &Settings) -> Vec<Arc<dyn Tool>> {
@@ -200,7 +183,7 @@ async fn run_trade(s: &Settings, tools: Vec<Arc<dyn Tool>>) -> anyhow::Result<()
         s.round_delay,
     );
 
-    let prover = build_prover(s)?;
+    let prover = AgentProver::new(s.prover.clone(), s.proxy.clone(), s.notary.clone());
     let proofs = with_input_source(input_source, prover.run(&prove_config)).await?;
     for p in proofs {
         info!("Proof: {}", p.display());

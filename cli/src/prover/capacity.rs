@@ -245,7 +245,7 @@ pub fn estimate_single_shot_capacity(
     }
 
     // Create new config with estimated capacities
-    // For single exchange (n=2 after safety margin), we can defer decryption
+    // For a single exchange, we can defer decryption
     // since we'll close the connection immediately after one request-response
     let is_single_exchange = prove_config.expected_exchanges == Some(1);
     let (defer_decryption, max_decrypted_online) = if is_single_exchange {
