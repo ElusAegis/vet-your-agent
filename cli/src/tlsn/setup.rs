@@ -162,9 +162,18 @@ pub struct SetupTime {
     pub handshake: Duration,
 }
 
+/// The most that [`measure_setup`] takes, longer than a notary lets a set-up take.
+const MEASURE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Opens one connection of the size in `nc` to a server, as a committed step
 /// does, sends nothing on it, drops it, and returns how long that took.
 pub async fn measure_setup(nc: &NotaryConfig, domain: &str, port: u16) -> Result<SetupTime> {
+    tokio::time::timeout(MEASURE_TIMEOUT, open_and_drop(nc, domain, port))
+        .await
+        .with_context(|| format!("no connection within {} s", MEASURE_TIMEOUT.as_secs()))?
+}
+
+async fn open_and_drop(nc: &NotaryConfig, domain: &str, port: u16) -> Result<SetupTime> {
     let started = Instant::now();
     let io = connect_notary(nc).await?;
     let mut mpc = setup_mpc(nc, io).await?;

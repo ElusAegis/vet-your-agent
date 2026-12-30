@@ -18,7 +18,9 @@ use crate::portfolio::PortfolioState;
 use ai_passport::commit::session::Duty;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
+use std::future::Future;
 use std::path::PathBuf;
+use std::time::Duration;
 use tracing::info;
 
 /// Less of the window than this is too late to start.
@@ -48,6 +50,14 @@ pub(super) struct Outcome {
     pub root: [u8; 32],
 }
 
+/// `work`, given up at `deadline`: no answer counts after it, and a notary or a
+/// server that went silent would keep the agent waiting forever.
+async fn before<T>(deadline: u64, work: impl Future<Output = Result<T>>) -> Result<T> {
+    let left = Duration::from_secs(deadline.saturating_sub(now()));
+    let done = tokio::time::timeout(left, work).await;
+    done.with_context(|| format!("no answer before the deadline {deadline}"))?
+}
+
 /// The window that a slot answers in.
 struct Window {
     block: Block,
@@ -61,7 +71,7 @@ impl Run<'_> {
         let duty = self.committed.duty(slot).await?;
         let slot = self.prepare_slot(duty).await?;
         slot.start_run_file();
-        let turns = slot.run_loop().await?;
+        let turns = before(slot.ctx.deadline, slot.run_loop()).await?;
         let outcome = slot.decide(&turns);
         slot.keep_notebook(&turns, &outcome)?;
         slot.write_bundle(&turns, &outcome)?;
@@ -341,5 +351,19 @@ impl Slot<'_> {
         };
         info!("  slot {slot}: {what} -> {}", path.display());
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slot_ends_at_its_deadline() {
+        let deadline = now() + 600;
+        assert_eq!(before(deadline, async { Ok(1) }).await.unwrap(), 1);
+        let silent = std::future::pending::<Result<()>>();
+        let e = before(deadline, silent).await.unwrap_err();
+        assert!(e.to_string().contains("before the deadline"), "{e:#}");
     }
 }

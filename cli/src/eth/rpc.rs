@@ -36,10 +36,11 @@ impl std::fmt::Display for NodeError {
 impl std::error::Error for NodeError {}
 
 impl NodeError {
-    /// An execution revert (EIP-1474 code 3, or a message saying so).
+    /// An execution revert (EIP-1474 code 3, some nodes' -32015, or a message
+    /// saying so), as opposed to a node that could not answer.
     pub fn is_revert(&self) -> bool {
         let v: Value = serde_json::from_str(&self.0).unwrap_or(Value::Null);
-        v["code"].as_i64() == Some(3)
+        matches!(v["code"].as_i64(), Some(3 | -32015))
             || v["message"]
                 .as_str()
                 .unwrap_or(&self.0)

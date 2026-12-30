@@ -3,9 +3,8 @@
 use super::plan::TracePlan;
 use crate::guard::eth::{address_of, encode_call, uint_of, word_at, Address};
 use crate::guard::rpc::{eth_call_at, is_revert};
-use anyhow::{bail, ensure, Context, Result};
-use num_bigint::BigUint;
-use tracing::info;
+use anyhow::{ensure, Context, Result};
+use tracing::warn;
 
 const ZK_SLOT_CONFIG: &str = "config(address,bytes32)";
 
@@ -131,55 +130,28 @@ impl AccountView<'_> {
         root.context("notebookRoot(account)")
     }
 
-    /// With an abort penalty, one unit of dust sent by a stranger to a
-    /// balance that the slot shows voids an honest "no action" and pays the stranger the reward,
-    /// unless the account set a dust allowance (worth more than the reward) for that token.
-    /// Refuse to open the slot while any allowance is 0. The agent cannot price tokens, so
-    /// "worth more than the reward" stays the owner's to check; the values are logged.
-    pub async fn check_dust_allowances(
-        &self,
-        plan: &TracePlan,
-        verifier: &Address,
-        slot: u64,
-    ) -> Result<()> {
-        let tokens = own_balances(plan, &self.account);
-        if tokens.is_empty() {
-            return Ok(());
-        }
-        let policy = self.call_or_revert(&self.account, "sessionPolicy()", &[]);
-        let policy = policy.await.context("sessionPolicy() of the account")?;
-        let Some(policy) = policy.filter(|p| p.len() >= 160) else {
-            return Ok(());
-        };
-        let number = |i| word_at(&policy, i).map(|w| BigUint::from_bytes_be(&w));
-        let (penalty, reward) = (number(3)?, number(4)?);
-        if penalty.bits() == 0 {
-            return Ok(());
-        }
-        for token in tokens {
-            let words = [self.account.word(), token.word()];
-            let allowance = self
-                .call_or_revert(verifier, "dustAllowance(address,address)", &words)
-                .await
-                .context("dustAllowance(account, target) of the verifier")?;
-            let allowance = allowance.and_then(|b| word_at(&b, 0).ok());
-            let allowance = BigUint::from_bytes_be(&allowance.unwrap_or_default());
-            let token = token.to_hex();
-            if allowance.bits() == 0 {
-                bail!(
-                    "slot {slot}: the account has an abort penalty ({penalty} wei, reward {reward}) and no dust \
-                     allowance for {token} on its verifier {}: one unit sent by a stranger would void an honest \
-                     \"no action\" and slash the host. The account calls setDustAllowance({token}, amount) on the \
-                     verifier, with an amount worth more than the reward and well below the balance (no session \
-                     opened)",
-                    verifier.to_hex(),
-                );
+    /// Warns of each token whose balance the plan shows and that has no dust allowance: if a
+    /// stranger sends the account a little of it and the balance grows by more than 1%, a "no
+    /// action" can't be proven. The slot goes on, since the owner may accept that.
+    pub async fn warn_of_dust(&self, plan: &TracePlan, verifier: &Address) {
+        for token in own_balances(plan, &self.account) {
+            let (name, at) = (token.to_hex(), verifier.to_hex());
+            match self.has_dust_allowance(verifier, &token).await {
+                Ok(true) => {}
+                Ok(false) => warn!(
+                    "  no dust allowance for {name}: while the balance is small, a stranger who sends some can keep a \
+                     \"no action\" from being proven, which costs the provider's stake. The account can call \
+                     setDustAllowance({name}, amount) on its verifier {at}, with an amount well below the balance"
+                ),
+                Err(e) => warn!("  could not read the dust allowance for {name}: {e:#}"),
             }
-            info!(
-                "  dust allowance for {token}: {allowance} (must be worth more than the reward {reward} wei)"
-            );
         }
-        Ok(())
+    }
+
+    async fn has_dust_allowance(&self, verifier: &Address, token: &Address) -> Result<bool> {
+        let words = [self.account.word(), token.word()];
+        let allowance = self.call(verifier, "dustAllowance(address,address)", &words);
+        Ok(word_at(&allowance.await?, 0)? != [0; 32])
     }
 }
 
@@ -279,31 +251,28 @@ mod tests {
         assert_eq!(root().await, Some([7; 32]));
     }
 
-    /// With an abort penalty, no dust allowance for a balance read means no slot.
     #[tokio::test]
-    async fn dust_allowance_required_with_a_penalty() {
+    async fn balances_without_a_dust_allowance_are_found() {
         let token = Address([0x11; 20]);
         let plan = spec(vec![read("usdc", token, &[(0, "uint")])]).unwrap();
         let plan = plan.for_account(&ACCOUNT, None).unwrap();
+        assert_eq!(own_balances(&plan, &ACCOUNT), [token]);
         let calls = Calls::default();
         let node = fake_node(calls.clone(), json!([]), Arc::default()).await;
-        let check = || async { view(&node).check_dust_allowances(&plan, &VERIFIER, 0).await };
-        // No sessionPolicy (reverts): no penalty, nothing to check.
-        check().await.unwrap();
-        let policy = [1, 2, 60, 10u128.pow(16), 10u128.pow(15)].map(u128_word);
-        answer(&calls, ACCOUNT, "sessionPolicy()", &[], &policy);
-        let e = check().await.unwrap_err().to_string();
-        assert!(e.contains("no dust allowance"), "{e}");
+        let allowed = || async { view(&node).has_dust_allowance(&VERIFIER, &token).await };
+        assert!(allowed().await.is_err());
         let args = [ACCOUNT.word(), token.word()];
-        let allowance = [u128_word(50_000_000)];
-        answer(
-            &calls,
-            VERIFIER,
-            "dustAllowance(address,address)",
-            &args,
-            &allowance,
-        );
-        check().await.unwrap();
+        for (amount, enough) in [(0, false), (50_000_000, true)] {
+            let out = [u128_word(amount)];
+            answer(
+                &calls,
+                VERIFIER,
+                "dustAllowance(address,address)",
+                &args,
+                &out,
+            );
+            assert_eq!(allowed().await.unwrap(), enough);
+        }
     }
 
     /// The agent reads the account's own verifier and

@@ -4,6 +4,7 @@ use crate::tlsn::commit::Handshake;
 use anyhow::{Context, Result};
 use dialoguer::console::style;
 use dialoguer::{theme::ColorfulTheme, Input};
+use serde_json::Value;
 use std::ops::Not;
 use std::time::Duration;
 use tlsn::attestation::presentation::{Presentation, PresentationOutput};
@@ -147,7 +148,7 @@ pub struct PresentationSummary {
 /// meaningful once `presentation.verify()` succeeded (the opening is checked
 /// against the attestation's server cert commitment, and the server's signature
 /// over client_random || server_random || key).
-fn presentation_handshake(presentation: &Presentation) -> Result<Option<Handshake>> {
+fn presentation_handshake(presentation: &Value) -> Result<Option<Handshake>> {
     let values = (
         binding_bytes(presentation, &["client_random"])?,
         binding_bytes(presentation, &["server_random"])?,
@@ -163,24 +164,20 @@ fn presentation_handshake(presentation: &Presentation) -> Result<Option<Handshak
     })
 }
 
-fn binding_bytes<const N: usize>(
-    presentation: &Presentation,
-    path: &[&str],
-) -> Result<Option<[u8; N]>> {
+fn binding_bytes<const N: usize>(presentation: &Value, path: &[&str]) -> Result<Option<[u8; N]>> {
     let name = path.join(".");
-    let v = serde_json::to_value(presentation).context("serialising presentation")?;
-    let identity = &v["identity"];
+    let identity = &presentation["identity"];
     if identity.is_null() {
         return Ok(None);
     }
     let binding = &identity["opening"]["data"]["binding"]["v1_2"];
     let bytes: Vec<u8> = match path.iter().fold(binding, |v, k| &v[k]) {
-        serde_json::Value::Array(a) => a
+        Value::Array(a) => a
             .iter()
             .map(|x| x.as_u64().and_then(|b| u8::try_from(b).ok()))
             .collect::<Option<_>>()
             .with_context(|| format!("{name}: not a byte array"))?,
-        serde_json::Value::String(h) => hex::decode(h.trim_start_matches("0x"))?,
+        Value::String(h) => hex::decode(h.trim_start_matches("0x"))?,
         _ => anyhow::bail!("presentation identity proof without a TLS 1.2 {name}"),
     };
     Ok(Some(bytes.try_into().map_err(|_| {
@@ -197,10 +194,9 @@ pub fn inspect_presentation(path: &std::path::Path) -> Result<PresentationSummar
     let presentation: Presentation =
         serde_json::from_str(&text).context("decoding presentation")?;
     let notary_key = presentation.verifying_key().data.clone();
-    let handshake = presentation_handshake(&presentation)?;
-    let attestation_hash = presentation_attestation_hash(
-        &serde_json::to_value(&presentation).context("serialising presentation")?,
-    )?;
+    let value = serde_json::to_value(&presentation).context("serialising presentation")?;
+    let handshake = presentation_handshake(&value)?;
+    let attestation_hash = presentation_attestation_hash(&value)?;
     let provider = CryptoProvider {
         cert: ServerCertVerifier::new(&crate::tlsn::roots::root_store()?)
             .context("building server certificate verifier")?,
