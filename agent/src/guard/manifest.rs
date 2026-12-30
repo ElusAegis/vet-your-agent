@@ -12,7 +12,7 @@ use crate::guard::aid::MODEL_PATH;
 use serde_json::{json, Value};
 
 pub const FILE: &str = "manifest.json";
-const VERSION: &str = "vet-guard-manifest/1.1";
+const VERSION: &str = "vet-guard-manifest/1.2";
 
 impl Slot<'_> {
     pub fn manifest(&self, turns: &Turns, outcome: &Outcome) -> Value {
@@ -57,14 +57,9 @@ impl Slot<'_> {
                 "sessionTime": first.time,
                 "insecureTestNotary": s.insecure_test_notary,
             },
-            // Of earlier versions of this file.
-            "sessionStart": null, "clientAcks": null,
-            "chosenCandidate": null, "candidates": [], "market": null,
             "presentations": presentations.collect::<Vec<_>>(),
             "guardBlock": decision.map(|d| d.text()).unwrap_or_default(),
             "envelope": envelope,
-            "portfolioBefore": self.portfolio,
-            "portfolioAfter": self.portfolio,
             "usage": response_usage(&first.recv),
             "modelReply": turns.reply.text(),
             "createdAt": now(),
@@ -96,7 +91,6 @@ impl Slot<'_> {
             // Wall time: the chain reads, the first model call, and what came after it.
             "timingsMs": {
                 "chain": trace.chain_ms,
-                "observe": 0,
                 "modelNotary": turns.first_ms,
                 "loop": turns.loop_ms,
             },

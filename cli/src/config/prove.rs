@@ -112,14 +112,6 @@ impl ProveConfig {
                 .context("Failed to select model")?,
         };
 
-        if args.model_chat_route.is_some() {
-            anyhow::bail!("Custom chat routes are not supported in this version");
-        }
-
-        if args.model_list_route.is_some() {
-            anyhow::bail!("Custom model list routes are not supported in this version");
-        }
-
         let config = Self::builder()
             .provider(api_provider)
             .model_id(model_id)

@@ -14,7 +14,6 @@ use super::trace::plan::MAX_MEMORY_BYTES;
 use super::trace::{self, PreparedTrace, TraceInputs, TraceOutcome};
 use super::turns::Turns;
 use super::{now, Run};
-use crate::portfolio::PortfolioState;
 use ai_passport::commit::session::Duty;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -36,7 +35,6 @@ pub(super) struct Slot<'a> {
     /// shows is none that `linksFrom` allows.
     pub user: String,
     pub notebook: Option<Notebook>,
-    pub portfolio: PortfolioState,
 }
 
 /// How a slot ended.
@@ -96,7 +94,6 @@ impl Run<'_> {
             block: window.block.number,
         };
         self.check_time_to_prove(slot, &window)?;
-        let portfolio = self.portfolio().await?;
 
         let inputs = TraceInputs {
             view,
@@ -144,7 +141,6 @@ impl Run<'_> {
             user: native::neutral(&user, &self.aid.tools.readings)?,
             notebook,
             bundle,
-            portfolio,
         })
     }
 
@@ -181,18 +177,6 @@ impl Run<'_> {
             not_before,
             deadline,
         })
-    }
-
-    /// The configured portfolio, for the reader of the manifest: the agent
-    /// decides from what the AID's reads show.
-    async fn portfolio(&self) -> Result<PortfolioState> {
-        let mut portfolio = self.s.portfolio.load(&self.s.assets).await?;
-        for asset in self.s.assets.iter().filter(|a| a.address.is_some()) {
-            if portfolio.get(&asset.symbol).is_none() {
-                portfolio.ensure_asset(&asset.symbol, 0.0);
-            }
-        }
-        Ok(portfolio)
     }
 
     fn check_time_to_prove(&self, slot: u64, window: &Window) -> Result<()> {

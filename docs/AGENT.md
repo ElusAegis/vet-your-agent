@@ -62,12 +62,14 @@ identity_registry = "0x..."           # the ERC-8004 registry
 agent_id = "1"                        # the agent's number there
 slot_genesis = 1606824023             # mainnet's; Sepolia: 1655733600
 rpc_url = "http://127.0.0.1:8545"
-pool = "0x..."                        # who opens rounds: WalletRounds or ProviderPool
+duties = "0x..."                      # who opens rounds: WalletRounds or ProviderPool
 session_log = "0x..."                 # takes the commitments
-trace_verifier = "0x..."              # CommittedSlotVerifier
+verifier = "0x..."                    # CommittedSlotVerifier
 zk_proving_secs = 900                  # time that your machine needs for the proof, see below
 out_dir = "guard-out"
 ```
+
+The settings `duties` and `verifier` were called `pool` and `trace_verifier` before; the old names still work.
 
 Always set `zk_proving_secs`: the agent refuses to run without it. It starts only if the round has 420 s and twice that time left,
 so that a failed proof can be made again. The example AIDs give a round 2,400 s, which allows 990 at most. If your machine needs

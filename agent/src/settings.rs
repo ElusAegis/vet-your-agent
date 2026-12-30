@@ -48,7 +48,7 @@ pub struct Settings {
     /// GUARD: accept the ephemeral notary / public test key
     pub insecure_test_notary: bool,
     /// GUARD: accept the public local test beacon as drand chain (tests)
-    pub allow_test_beacon: bool,
+    pub allow_test_drand: bool,
 }
 
 pub const ALL_TOOLS: &[&str] = &["portfolio", "coingecko", "polymarket"];
@@ -154,7 +154,7 @@ impl Settings {
         guard.out_dir = args.out_dir.clone().or(guard.out_dir.map(|p| rel(&p)));
         guard.slot = args.slot.or(guard.slot);
         guard.rpc_url = args.rpc_url.clone().or(guard.rpc_url);
-        guard.trace_verifier = args.trace_verifier.clone().or(guard.trace_verifier);
+        guard.verifier = args.verifier.clone().or(guard.verifier);
         guard.zk_prover = args.zk_prover.clone().or(guard.zk_prover);
         if !args.fetch_resolve.is_empty() {
             guard.fetch_resolve = Some(args.fetch_resolve.clone());
@@ -213,8 +213,8 @@ impl Settings {
             round_delay: (round_delay > 0).then(|| Duration::from_secs(round_delay)),
             guard,
             insecure_test_notary: args.insecure_test_notary,
-            allow_test_beacon: args.allow_test_beacon
-                || file.notary.allow_test_beacon.unwrap_or(false),
+            allow_test_drand: args.allow_test_drand
+                || file.notary.allow_test_drand.unwrap_or(false),
         })
     }
 
@@ -277,21 +277,51 @@ mod tests {
     #[test]
     fn trace_settings_from_file_or_flags() {
         let file = AgentConfig::parse(
-            "[guard]\ntrace_verifier = \"0x00000000000000000000000000000000000000aa\"\n\
+            "[guard]\nverifier = \"0x00000000000000000000000000000000000000aa\"\n\
              trace_logs_from_block = 7\n",
         )
         .unwrap();
         let s = Settings::resolve(&AgentArgs::default(), &file, None).unwrap();
         assert_eq!(s.guard.trace_logs_from_block, Some(7));
         let args = AgentArgs {
-            trace_verifier: Some("0x00000000000000000000000000000000000000bb".into()),
+            verifier: Some("0x00000000000000000000000000000000000000bb".into()),
             ..Default::default()
         };
         let s = Settings::resolve(&args, &file, None).unwrap();
         assert_eq!(
-            s.guard.trace_verifier.as_deref(),
+            s.guard.verifier.as_deref(),
             Some("0x00000000000000000000000000000000000000bb")
         );
+    }
+
+    /// The names of these settings until December 2026.
+    #[test]
+    fn old_names_still_work() {
+        use clap::Parser;
+        let file = |verifier: &str, duties: &str, drand: &str| {
+            AgentConfig::parse(&format!(
+                "[notary]\n{drand} = true\n[guard]\n{verifier} = \"0xaa\"\n{duties} = \"0xbb\"\n"
+            ))
+            .unwrap()
+        };
+        for (file, flags) in [
+            (
+                file("verifier", "duties", "allow_test_drand"),
+                ["--verifier", "--allow-test-drand"],
+            ),
+            (
+                file("trace_verifier", "pool", "allow_test_beacon"),
+                ["--trace-verifier", "--allow-test-beacon"],
+            ),
+        ] {
+            let s = Settings::resolve(&AgentArgs::default(), &file, None).unwrap();
+            assert_eq!(s.guard.verifier.as_deref(), Some("0xaa"));
+            assert_eq!(s.guard.duties.as_deref(), Some("0xbb"));
+            assert!(s.allow_test_drand);
+            let args = AgentArgs::try_parse_from(["agent", flags[0], "0xcc", flags[1]]).unwrap();
+            assert_eq!(args.verifier.as_deref(), Some("0xcc"));
+            assert!(args.allow_test_drand);
+        }
     }
 
     #[test]

@@ -36,7 +36,7 @@ const STEP_SECS: u64 = 84;
 /// The `[guard]` settings of committed sessions.
 #[derive(Debug)]
 struct Options {
-    pool: [u8; 20],
+    duties: [u8; 20],
     session_log: [u8; 20],
     clock: SlotClock,
     proving_secs: u64,
@@ -59,7 +59,7 @@ impl Options {
             .min_priority_fee_gwei
             .unwrap_or(DEFAULT_MIN_PRIORITY_FEE_GWEI);
         Ok(Self {
-            pool: address(&g.pool, "pool")?,
+            duties: address(&g.duties, "duties")?,
             session_log: address(&g.session_log, "session_log")?,
             clock,
             // The contract takes nothing but a proof, so there is no default.
@@ -99,7 +99,7 @@ pub(super) fn clock(s: &Settings) -> Result<SlotClock> {
 }
 
 pub(super) struct Committed {
-    pool: [u8; 20],
+    duties: [u8; 20],
     rules: AidCommitment,
     /// Kept free at the end of the window, for the proof.
     pub proving_secs: u64,
@@ -116,7 +116,7 @@ impl Committed {
             Random::Drand => {
                 let url = required(&g.drand_url, "drand_url")?;
                 let hash = required(&g.drand_chain_hash, "drand_chain_hash")?;
-                let drand = connect_drand(url, hash, s.allow_test_beacon).await;
+                let drand = connect_drand(url, hash, s.allow_test_drand).await;
                 drand.context("[guard] drand_url")?
             }
         };
@@ -125,7 +125,7 @@ impl Committed {
             .context("committed sessions need the key of the account's operator")?;
         let account = required(&g.account, "account")?;
         Ok(Self {
-            pool: o.pool,
+            duties: o.duties,
             rules,
             proving_secs: o.proving_secs,
             committer: Arc::new(Committer {
@@ -149,7 +149,7 @@ impl Committed {
         let c = &self.committer;
         let account = hex0x(&c.account);
         let block = c.rpc.block_number().await?;
-        let duty = read_duty(&c.rpc, &self.pool, &c.account, block)
+        let duty = read_duty(&c.rpc, &self.duties, &c.account, block)
             .await?
             .with_context(|| format!("{account} owes no answer in the pool: no session opened"))?;
         ensure!(
@@ -157,7 +157,7 @@ impl Committed {
             "the duty is slot {}, not {slot}",
             duty.slot
         );
-        let operator = read_operator(&c.rpc, &self.pool, &c.account, block).await?;
+        let operator = read_operator(&c.rpc, &self.duties, &c.account, block).await?;
         ensure!(
             operator == c.operator.address,
             "the operator of {account} is {}, but the key is that of {}",
@@ -315,10 +315,10 @@ mod tests {
         };
         let read = |guard: &str| read_with("drand", guard);
         assert!(read("").is_err());
-        let pool = format!("pool = \"0x{}\"", "a2".repeat(20));
+        let duties = format!("duties = \"0x{}\"", "a2".repeat(20));
         let log = format!("session_log = \"0x{}\"", "a5".repeat(20));
         let lines = [
-            &pool,
+            &duties,
             &log,
             "slot_genesis = 1606824023",
             "zk_proving_secs = 900",
