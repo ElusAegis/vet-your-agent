@@ -188,14 +188,6 @@ pub(crate) struct ProveArgs {
     #[arg(long, env = "MODEL_API_PROVIDER", default_value = "auto")]
     pub(crate) model_provider: String,
 
-    /// Model API route to get a model list (optional - defaults to provider-specific endpoint)
-    #[arg(long, env = "MODEL_LIST_ROUTE")]
-    pub(crate) model_list_route: Option<String>,
-
-    /// Model API route for chat/inference requests (optional - defaults to provider-specific endpoint)
-    #[arg(long, env = "MODEL_CHAT_ROUTE")]
-    pub(crate) model_chat_route: Option<String>,
-
     /// Prover type to use for generating proofs.
     /// - direct: passthrough without proving (for testing)
     /// - proxy: connect through attestation proxy server

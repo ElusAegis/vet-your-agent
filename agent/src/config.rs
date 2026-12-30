@@ -67,8 +67,9 @@ pub struct NotarySection {
     pub signature: Option<String>,
     pub max_sent_kib: Option<usize>,
     pub max_recv_kib: Option<usize>,
-    /// GUARD, tests and demos only: see `--allow-test-beacon`
-    pub allow_test_beacon: Option<bool>,
+    /// GUARD, tests and demos only: see `--allow-test-drand`
+    #[serde(alias = "allow_test_beacon")]
+    pub allow_test_drand: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -106,7 +107,7 @@ pub struct PortfolioSection {
 #[serde(deny_unknown_fields)]
 pub struct AssetConfig {
     pub symbol: String,
-    /// ERC-20 address (required for GUARD actions and `source = "rpc"`)
+    /// ERC-20 address (required for `source = "rpc"`)
     #[serde(default)]
     pub address: Option<String>,
     #[serde(default = "default_decimals")]
@@ -153,7 +154,8 @@ pub struct GuardSection {
     /// key gets no excuse for a failed delivery, `DeliveryNotDirect`)
     pub delivery_address: Option<String>,
     /// The account's CommittedSlotVerifier contract
-    pub trace_verifier: Option<String>,
+    #[serde(alias = "trace_verifier")]
+    pub verifier: Option<String>,
     /// First block searched for `MemoryWritten` logs when the
     /// local memory store lacks the account's current memory (default 0)
     pub trace_logs_from_block: Option<u64>,
@@ -161,8 +163,9 @@ pub struct GuardSection {
     pub zk_prover: Option<String>,
     /// `HOST[:PORT]=ADDR:PORT` fetch address overrides (see `--fetch-resolve`)
     pub fetch_resolve: Option<Vec<String>>,
-    /// The ProviderPool contract, which names the duty
-    pub pool: Option<String>,
+    /// The WalletRounds or ProviderPool contract, which names the account's duty
+    #[serde(alias = "pool")]
+    pub duties: Option<String>,
     /// The SessionLog contract, which takes a commitment
     /// per notarised step
     pub session_log: Option<String>,
@@ -229,7 +232,7 @@ mod tests {
         let cfg = AgentConfig::parse(text).unwrap();
         assert_eq!(cfg.model.provider.as_deref(), Some("anthropic"));
         assert!(!cfg.portfolio.assets.is_empty());
-        assert!(cfg.guard.pool.is_some());
+        assert!(cfg.guard.duties.is_some());
     }
 
     #[test]

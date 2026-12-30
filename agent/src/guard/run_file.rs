@@ -200,7 +200,7 @@ fn stand_ins(s: &Settings, chain_id: u64) -> Vec<&'static str> {
         (local, "the model server"),
         (chain_id == 31337, "Ethereum (local chain)"),
         (
-            s.allow_test_beacon,
+            s.allow_test_drand,
             "the random values (test source allowed)",
         ),
         (s.insecure_test_notary, "the notary (public test key)"),

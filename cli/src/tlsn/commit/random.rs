@@ -60,7 +60,7 @@ impl Source {
 }
 
 /// The drand chain `hash` served at `<url>/<hash>`.
-pub async fn connect_drand(url: &str, hash: &str, allow_test_beacon: bool) -> Result<Source> {
+pub async fn connect_drand(url: &str, hash: &str, allow_test_drand: bool) -> Result<Source> {
     let hash = hash.trim_start_matches("0x").to_ascii_lowercase();
     let pinned = (hash == QUICKNET_HASH).then(ChainInfo::quicknet);
     let base = format!("{}/{hash}", url.trim_end_matches('/'));
@@ -72,7 +72,7 @@ pub async fn connect_drand(url: &str, hash: &str, allow_test_beacon: bool) -> Re
     );
     drand
         .info
-        .check_test_beacon(allow_test_beacon, "--allow-test-beacon")?;
+        .check_test_beacon(allow_test_drand, "--allow-test-drand")?;
     Ok(Source::Drand(Box::new(drand)))
 }
 

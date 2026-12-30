@@ -150,10 +150,10 @@ account = "$ACCOUNT"
 identity_registry = "0x00000000000000000000000000000000000000b1"
 agent_id = "1"
 rpc_url = "$RPC"
-trace_verifier = "$VERIFIER"
+verifier = "$VERIFIER"
 out_dir = "out"
 zk_proving_secs = 60
-pool = "$POOL"
+duties = "$POOL"
 session_log = "$SESSION_LOG"
 drand_url = "http://127.0.0.1:$DRAND_PORT"
 drand_chain_hash = "$(jq -r .hash drand.json)"
@@ -169,13 +169,13 @@ configure short buy 4
 mkdir -p "out/memory/${POOL,,}"
 printf 'BASE=2400' > "out/memory/${POOL,,}/$(cast keccak BASE=2400).txt"
 open_slot 99 # a duty to plan with
-if MODEL_API_KEY=not-the-key "$BIN_DIR/agent" --config good.toml --allow-test-beacon --print-plan > wrong-key.log 2>&1; then
+if MODEL_API_KEY=not-the-key "$BIN_DIR/agent" --config good.toml --allow-test-drand --print-plan > wrong-key.log 2>&1; then
   die "print-plan takes a wrong API key"
 fi
 grep -q "401 Unauthorized: the API key is wrong" wrong-key.log || { cat wrong-key.log; die "print-plan with a wrong API key"; }
 ! grep -q "not-the-key" wrong-key.log || die "print-plan shows the API key"
 plan_hash() { # CONFIG -> PLAN
-  "$BIN_DIR/agent" --config "$1.toml" --allow-test-beacon --print-plan 2> print-plan.err | sed -n '/^{/,$p' > plan.json \
+  "$BIN_DIR/agent" --config "$1.toml" --allow-test-drand --print-plan 2> print-plan.err | sed -n '/^{/,$p' > plan.json \
     || { cat print-plan.err; die "print-plan"; }
   grep -q "takes the API key" print-plan.err || { cat print-plan.err; die "print-plan did not test the API key"; }
   PLAN=$(jq -r .planHash plan.json)
@@ -183,7 +183,7 @@ plan_hash() { # CONFIG -> PLAN
 
 run_slot() { # SLOT CONFIG
   local t0 r=0; t0=$(date +%s%N)
-  RUST_LOG=info timeout 900 "$BIN_DIR/agent" --config "$2.toml" --allow-test-beacon --slot "$1" > "agent-$1.log" 2>&1 || r=$?
+  RUST_LOG=info timeout 900 "$BIN_DIR/agent" --config "$2.toml" --allow-test-drand --slot "$1" > "agent-$1.log" 2>&1 || r=$?
   [ "$r" = 0 ] || { tail -40 "agent-$1.log"; tail -5 notary.log; die "agent slot $1: exit $r"; }
   echo "    agent run: $(( ($(date +%s%N) - t0) / 1000000 )) ms"
 }
@@ -265,11 +265,11 @@ check_slot true model,fetch,model
 grep -q "no room left" agent-202.log || die "slot 202 is void for another reason"
 
 echo "=== refused: that slot again; a slot without a duty"
-if timeout 60 "$BIN_DIR/agent" --config short.toml --allow-test-beacon --slot 202 > again.log 2>&1; then die "slot 202 ran twice"; fi
+if timeout 60 "$BIN_DIR/agent" --config short.toml --allow-test-drand --slot 202 > again.log 2>&1; then die "slot 202 ran twice"; fi
 grep -q "cannot run again" again.log || { tail again.log; die "expected a refusal"; }
 issued=$(grep -c "attestation issued" notary.log)
 cast send --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$POOL" 'close()' > /dev/null
-if timeout 60 "$BIN_DIR/agent" --config good.toml --allow-test-beacon --slot 203 > none.log 2>&1; then die "a slot ran without a duty"; fi
+if timeout 60 "$BIN_DIR/agent" --config good.toml --allow-test-drand --slot 203 > none.log 2>&1; then die "a slot ran without a duty"; fi
 grep -q "owes no answer" none.log || { tail none.log; die "expected: no duty"; }
 [ "$(grep -c "attestation issued" notary.log)" = "$issued" ] || die "a session was opened without a duty"
 echo "=== the run files"

@@ -131,13 +131,17 @@ pub struct AgentArgs {
 
     /// GUARD, TESTS AND DEMOS ONLY: accept the public local test beacon as the
     /// drand chain (drand-local's default key, seed 0x44..44), whose rounds
-    /// anyone can sign; refused otherwise ([notary] allow_test_beacon)
-    #[arg(long = "allow-test-beacon")]
-    pub allow_test_beacon: bool,
+    /// anyone can sign; refused otherwise ([notary] allow_test_drand)
+    #[arg(long = "allow-test-drand", alias = "allow-test-beacon")]
+    pub allow_test_drand: bool,
 
     /// GUARD: the account's CommittedSlotVerifier contract
-    #[arg(long = "trace-verifier", env = "GUARD_TRACE_VERIFIER")]
-    pub trace_verifier: Option<String>,
+    #[arg(
+        long = "verifier",
+        alias = "trace-verifier",
+        env = "GUARD_TRACE_VERIFIER"
+    )]
+    pub verifier: Option<String>,
 
     /// GUARD: command that proves a `zk` tool call: run with `sh -c`,
     /// it gets {"tool","circuit","args"} JSON on stdin and prints

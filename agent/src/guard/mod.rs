@@ -115,15 +115,15 @@ async fn load_plan(s: &Settings, aid: &Aid) -> Result<TracePlan> {
     aid.plan.for_account(&account, asker.as_ref())
 }
 
-/// The contract that the account answers to, as the provider pool has it.
+/// The contract that the account answers to, as the `duties` contract has it.
 async fn asker(s: &Settings, account: &Address) -> Result<Address> {
-    let pool = address(&s.guard.pool, "pool")?;
+    let duties = address(&s.guard.duties, "duties")?;
     let chain = RpcChainView::new(required(&s.guard.rpc_url, "rpc_url")?)?;
     let block = chain.block_number().await?;
-    let asker = Address(read_asker(&chain, &pool.0, &account.0, block).await?);
+    let asker = Address(read_asker(&chain, &duties.0, &account.0, block).await?);
     ensure!(
         asker != Address::ZERO,
-        "the AID reads the contract that asks, and {} answers to none in the pool",
+        "the AID reads the contract that asks, and {} answers to none in the `duties` contract",
         account.to_hex()
     );
     Ok(asker)
@@ -132,7 +132,7 @@ async fn asker(s: &Settings, account: &Address) -> Result<Address> {
 /// `--print-plan`: the plan of the AID's reads for `[guard] account` as JSON
 /// (plan hash for the verifier's `configure`, toolIds, step inputs). With
 /// `MODEL_API_KEY` set it also asks the model's API whether it takes the key, and with `rpc_url`
-/// and `trace_verifier` it checks that the account's notebook is here: a lost one has to show
+/// and `verifier` it checks that the account's notebook is here: a lost one has to show
 /// before the host joins a pool.
 pub async fn print_plan(s: &Settings) -> Result<()> {
     let (aid, _) = load_agent(s)?;
@@ -151,8 +151,7 @@ pub async fn print_plan(s: &Settings) -> Result<()> {
 
 async fn check_notebook(s: &Settings, aid: &Aid, account: Address) -> Result<()> {
     let g = &s.guard;
-    let (Some(tools), Some(rpc_url), Some(_)) =
-        (&aid.tools.notebook, &g.rpc_url, &g.trace_verifier)
+    let (Some(tools), Some(rpc_url), Some(_)) = (&aid.tools.notebook, &g.rpc_url, &g.verifier)
     else {
         return Ok(());
     };
@@ -162,7 +161,7 @@ async fn check_notebook(s: &Settings, aid: &Aid, account: Address) -> Result<()>
         aid_hash: aid.hash,
         block: RpcChainView::new(rpc_url)?.block_number().await?,
     };
-    let verifier = address(&g.trace_verifier, "trace_verifier")?;
+    let verifier = address(&g.verifier, "verifier")?;
     let root = view.notebook_root(&verifier).await?.unwrap_or_default();
     notebooks(s).open(&account, &root, tools.bytes).map(|_| ())
 }
@@ -224,7 +223,7 @@ impl<'a> Run<'a> {
                 .context("[guard] agent_id")?,
             aid_hash: aid.hash,
         };
-        let verifier = address(&g.trace_verifier, "trace_verifier")?;
+        let verifier = address(&g.verifier, "verifier")?;
         let rpc_url = required(&g.rpc_url, "rpc_url")?.clone();
         let committed = Arc::new(Committed::from_settings(s, aid.commitment).await?);
         let plan = load_plan(s, &aid).await?;
