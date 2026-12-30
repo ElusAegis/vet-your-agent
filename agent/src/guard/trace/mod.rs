@@ -66,7 +66,7 @@ pub async fn prepare(plan: &TracePlan, x: &TraceInputs<'_>) -> Result<PreparedTr
         view.account.to_hex(),
         verifier.to_hex()
     );
-    view.check_dust_allowances(plan, verifier, x.slot).await?;
+    view.warn_of_dust(plan, verifier).await;
     ensure!(
         config.plan_hash == plan.hash,
         "TraceVerifier pins planHash {} for the account, the AID's reads give {} \

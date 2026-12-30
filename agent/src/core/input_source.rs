@@ -155,9 +155,7 @@ impl InputSource for AgentInputSource {
         // Apply delay between rounds (if configured)
         if let Some(delay) = self.round_delay.filter(|_| self.round > 0) {
             info!("Waiting {:?} before next round...", delay);
-            // Note: This is blocking in the sync context of InputSource
-            // For proper async support, we'd need to refactor the InputSource trait
-            std::thread::sleep(delay);
+            tokio::task::block_in_place(|| std::thread::sleep(delay));
         }
 
         // Increment round counter

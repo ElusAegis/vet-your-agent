@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use hyper::client::conn::http1::SendRequest;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
 
 type ProverWithRequestSender = (ProverSession, SendRequest<String>);
@@ -72,7 +72,7 @@ impl Prover for TlsPerMessageProver {
                 budget.overhead(),
                 lookahead,
             )?;
-            Ok::<_, anyhow::Error>(tokio::spawn(async move {
+            Ok::<_, anyhow::Error>(AbortOnDropHandle::new(tokio::spawn(async move {
                 if lookahead > 1 {
                     // Sleep for 50ms to allow previous setup to progress
                     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
@@ -81,7 +81,7 @@ impl Prover for TlsPerMessageProver {
                     with_optional_timeout(setup(&notary_config, &domain, port), setup_timeout)
                         .await;
                 (setup_result, notary_config)
-            }))
+            })))
         };
 
         let mut stored_proofs = Vec::<PathBuf>::new();
@@ -96,10 +96,12 @@ impl Prover for TlsPerMessageProver {
         };
 
         // Set up the current instance of the prover
-        let mut current_handle: JoinHandle<SetupResult> = spawn_setup(&all_messages, &budget, 1)?;
+        let mut current_handle: AbortOnDropHandle<SetupResult> =
+            spawn_setup(&all_messages, &budget, 1)?;
 
-        // Pre-warm the next instance (skip if only 1 exchange expected)
-        let mut next_handle: Option<JoinHandle<SetupResult>> = needs_more(1)
+        // Pre-warm the next instance (skip if only 1 exchange expected). Dropping the handle,
+        // on an error too, ends its notary session.
+        let mut next_handle: Option<AbortOnDropHandle<SetupResult>> = needs_more(1)
             .then(|| spawn_setup(&all_messages, &budget, 2))
             .transpose()?;
 
@@ -127,8 +129,6 @@ impl Prover for TlsPerMessageProver {
                 // The user ended the conversation before sending anything on
                 // this connection: there is nothing to notarize. Dropping the
                 // instance closes its TLS connection and MPC session.
-                // (Previously this awaited a prover whose connection was never
-                // closed, which hung forever.)
                 drop(current_instance);
                 break;
             }
@@ -172,11 +172,6 @@ impl Prover for TlsPerMessageProver {
             next_handle = needs_more(exchange_count + 1)
                 .then(|| spawn_setup(&all_messages, &budget, 2))
                 .transpose()?;
-        }
-
-        // Do not leave a pre-warmed notary session running in the background.
-        if let Some(handle) = next_handle {
-            handle.abort();
         }
 
         display_proofs(&stored_proofs);
