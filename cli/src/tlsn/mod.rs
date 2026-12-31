@@ -1,20 +1,3 @@
-pub mod attestation_hash;
-pub mod commit;
-pub mod connection;
-pub mod disclosure;
-mod handshake;
 pub mod notarise;
-pub mod notary;
-pub mod roots;
 pub mod save_proof;
-mod server_key;
 pub mod setup;
-
-use futures::{AsyncRead, AsyncWrite};
-
-/// A bidirectional byte stream between the prover and the notary.
-pub trait NotaryIo: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {}
-impl<T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static> NotaryIo for T {}
-
-/// Boxed prover <-> notary transport (TCP, TLS-over-TCP or in-process pipe).
-pub type BoxedNotaryIo = Box<dyn NotaryIo>;

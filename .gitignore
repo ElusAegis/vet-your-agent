@@ -1,5 +1,5 @@
 # Build artifacts
-target/
+/target/
 
 # Environment files (contain secrets)
 .env
@@ -96,6 +96,3 @@ __pycache__/
 /benchmarks/benchmarks_tls_per_message_32_sonnet_haiku/anthropic_claude_sonnet_4_5_20250929_32_500_1000.jsonl
 /benchmarks/benchmarks_tls_per_message_32_sonnet_haiku/anthropic_claude_sonnet_4_5_20250929_35_500_1000.jsonl
 /benchmarks/benchmarks_tls_per_message_32_sonnet_haiku/anthropic_claude_sonnet_4_5_20250929_37_500_1000_failed.jsonl
-
-# Experiment trace logs (results themselves are tracked)
-/experiments/results/*/*/logs/

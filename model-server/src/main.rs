@@ -11,50 +11,30 @@
 //! - `MODEL_API_KEY` (optional): API key for authentication
 //! - `MODEL_SERVER_TLS_CERT` (required): Path to TLS certificate
 //! - `MODEL_SERVER_TLS_KEY` (required): Path to TLS private key
-//! - `MODEL_SERVER_CHUNKED` (optional): `1` answers completions with
-//!   `transfer-encoding: chunked`, at least 3 chunks per body
-//! - `MODEL_SERVER_THINKING` (optional): `1` starts each `/v1/messages` reply
-//!   with an empty `thinking` block, as models that think by default do
-//!
-//! Routes: `GET /v1/models`, `POST /v1/chat/completions` (OpenAI shape) and
-//! `POST /v1/messages` (Anthropic Messages shape; accepts `x-api-key`; a request with
-//! `tools` gets one tool call), and
-//! `POST /v1/messages/count_tokens` for the hold request of a committed
-//! session, and `GET /v1/models/{model}` for a test of the key. As api.anthropic.com, the server closes a connection that says
-//! nothing for 15 s after the TLS handshake, but not one that has had a reply.
 
-mod chunked;
 mod config;
-mod evidence;
 mod handlers;
 mod middleware;
-mod native;
 mod response;
 mod tls;
 mod types;
 
 use anyhow::Result;
 use axum::http::Method;
-use axum::middleware::{from_fn_with_state, map_response};
+use axum::middleware::from_fn_with_state;
 use axum::routing::{get, post};
 use axum::Router;
-use axum_server::tls_rustls::RustlsAcceptor;
 use std::sync::Arc;
-use std::time::Duration;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::info;
 use tracing_subscriber::{fmt, EnvFilter};
 
-use chunked::send_chunked;
 use config::Config;
-use handlers::{chat_completions, count_tokens, get_model, list_models, messages, AppState};
+use handlers::{chat_completions, list_models, AppState};
 use middleware::require_api_key;
-use tls::{rustls_config_from_paths, CloseSilent};
+use tls::rustls_config_from_paths;
 use types::demo_models;
-
-/// Of a new connection.
-const MAX_SILENCE: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -68,13 +48,11 @@ async fn main() -> Result<()> {
     info!(
         addr = %config.bind_addr,
         api_key = config.api_key.is_some(),
-        chunked = config.chunked,
         "starting model server"
     );
 
     let state = AppState {
         models: Arc::new(demo_models()),
-        thinking: config.thinking,
     };
 
     // CORS for local dev (allows any origin; tighten later if needed)
@@ -87,17 +65,9 @@ async fn main() -> Result<()> {
         .route("/v1/models", get(list_models))
         .with_state(state.clone());
 
-    let mut completions = Router::new()
+    // Chat completions route is protected by API key
+    let protected = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/messages", post(messages))
-        .with_state(state.clone());
-    if config.chunked {
-        completions = completions.layer(map_response(send_chunked));
-    }
-    // These routes are protected by API key
-    let protected = completions
-        .route("/v1/messages/count_tokens", post(count_tokens))
-        .route("/v1/models/{model}", get(get_model))
         .route_layer(from_fn_with_state(config.clone(), require_api_key));
 
     let app = public
@@ -108,8 +78,7 @@ async fn main() -> Result<()> {
     let tls = rustls_config_from_paths(&config.cert_path, &config.key_path).await?;
 
     info!("listening on https://{}", config.bind_addr);
-    axum_server::bind(config.bind_addr)
-        .acceptor(CloseSilent(RustlsAcceptor::new(tls), MAX_SILENCE))
+    axum_server::bind_rustls(config.bind_addr, tls)
         .serve(app.into_make_service())
         .await?;
 

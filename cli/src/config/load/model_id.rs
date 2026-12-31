@@ -26,7 +26,7 @@ struct ModelList {
 }
 
 /// Fetches the model list from the API and allows the user to select a model interactively.
-/// Falls back to manual entry if fetching fails.
+/// Fa pub(crate)lls back to manual entry if fetching fails.
 pub(crate) async fn load_model_id(api_provider: &ApiProvider) -> Result<String> {
     let fetched_model_list = with_spinner_future(
         "Waiting to load model list…",
@@ -83,8 +83,8 @@ fn non_empty<T>(v: Vec<T>) -> Result<Vec<T>> {
     }
 }
 
-fn prompt_from_list(mut options: Vec<String>, term: &Term) -> Result<String> {
-    let manual = options.len();
+fn prompt_from_list(model_list: Vec<String>, term: &Term) -> Result<String> {
+    let mut options: Vec<String> = model_list;
     options.push("Enter model ID manually...".to_string());
 
     let selection = FuzzySelect::with_theme(&ColorfulTheme::default())
@@ -95,10 +95,10 @@ fn prompt_from_list(mut options: Vec<String>, term: &Term) -> Result<String> {
         .interact()
         .context("Failed to get user selection")?;
 
-    let model_id = if selection == manual {
+    let model_id = if options[selection] == "Enter custom model ID..." {
         prompt_manual(term)?
     } else {
-        options.swap_remove(selection)
+        options[selection].clone()
     };
 
     term.clear_last_lines(1)?;
@@ -124,7 +124,7 @@ async fn fetch_model_list(provider: &ApiProvider) -> Result<Vec<String>> {
         .context("Failed to build request")?;
 
     let https = HttpsConnectorBuilder::new()
-        .with_provider_and_native_roots(rustls::crypto::aws_lc_rs::default_provider())? // OS trust store
+        .with_native_roots()? // use OS trust store
         .https_only() // HTTPS only
         .enable_http1() // we only enabled http1 in Cargo features
         .build();

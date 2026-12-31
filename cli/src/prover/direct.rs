@@ -11,14 +11,9 @@ use super::Prover;
 use crate::config::ProveConfig;
 use crate::providers::budget::ChannelBudget;
 use crate::providers::interaction::single_interaction_round;
-use crate::providers::{ApiProvider, Provider};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use async_trait::async_trait;
-use http_body_util::{BodyExt, Limited};
-use hyper::body::Bytes;
 use hyper::client::conn::http1::SendRequest;
-use hyper::header::{HeaderValue, CONNECTION, HOST};
-use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
@@ -36,71 +31,54 @@ impl DirectProver {
     pub fn new() -> Self {
         Self {}
     }
-}
 
-/// Open an HTTP/1.1 connection over TLS.
-///
-/// Trusts the same roots as the TLS provers (webpki and `TLSN_EXTRA_ROOT_CA`).
-pub(super) async fn connect(host: &str, port: u16) -> Result<SendRequest<String>> {
-    let mut root_store = rustls::RootCertStore::empty();
-    for cert in crate::tlsn::roots::root_store()?.roots {
-        root_store
-            .add(rustls::pki_types::CertificateDer::from(cert.0))
-            .context("adding root certificate")?;
+    async fn setup_connection(config: &ProveConfig) -> Result<SendRequest<String>> {
+        // Set up TLS configuration with native root certificates
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+        let tls_config = rustls::ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+
+        let connector = TlsConnector::from(Arc::new(tls_config));
+
+        // Connect to the server
+        let domain = &config.provider.domain;
+        let port = config.provider.port;
+
+        let tcp_stream = TcpStream::connect((domain.as_str(), port))
+            .await
+            .context("Failed to connect to server")?;
+
+        let server_name = ServerName::try_from(domain.clone()).context("Invalid server name")?;
+
+        let tls_stream = connector
+            .connect(server_name, tcp_stream)
+            .await
+            .context("TLS handshake failed")?;
+
+        // Wrap with hyper's TokioIo adapter
+        let io = TokioIo::new(tls_stream);
+
+        // Create HTTP/1.1 connection
+        let (request_sender, connection) = hyper::client::conn::http1::handshake(io)
+            .await
+            .context("HTTP handshake failed")?;
+
+        // Spawn the connection task
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                debug!("HTTP connection error: {}", e);
+            }
+        });
+        Ok(request_sender)
     }
-
-    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("aws-lc-rs supports the default TLS versions")
-    .with_root_certificates(root_store)
-    .with_no_client_auth();
-
-    let tcp_stream = TcpStream::connect((host, port))
-        .await
-        .with_context(|| format!("Failed to connect to {host}:{port}"))?;
-
-    let server_name = ServerName::try_from(host.to_owned()).context("Invalid server name")?;
-    let tls_stream = TlsConnector::from(Arc::new(tls_config))
-        .connect(server_name, tcp_stream)
-        .await
-        .context("TLS handshake failed")?;
-
-    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
-        .await
-        .context("HTTP handshake failed")?;
-
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            debug!("HTTP connection error: {}", e);
-        }
-    });
-    Ok(sender)
-}
-
-/// What the API says about `model`: the status, and the body. Asks with the key, as a prover would
-/// connect.
-pub async fn ask_about_model(api: &ApiProvider, model: &str) -> Result<(StatusCode, Bytes)> {
-    let mut request = Request::get(format!("{}/{model}", api.models_endpoint()))
-        .header(HOST, &api.domain)
-        .header(CONNECTION, "close");
-    for (name, value) in api.models_headers() {
-        let mut value = HeaderValue::try_from(value)?;
-        value.set_sensitive(true);
-        request = request.header(name, value);
-    }
-    let mut sender = connect(&api.domain, api.port).await?;
-    let answer = sender.send_request(request.body(String::new())?).await?;
-    let status = answer.status();
-    let body = Limited::new(answer.into_body(), 64 * 1024).collect().await;
-    let body = body.map_err(|e| anyhow!("reading the answer: {e}"))?;
-    Ok((status, body.to_bytes()))
 }
 
 #[async_trait]
 impl Prover for DirectProver {
-    async fn run(&self, config: &ProveConfig) -> Result<Vec<std::path::PathBuf>> {
+    async fn run(&self, config: &ProveConfig) -> Result<()> {
         info!(target: "plain", "DirectProver: Running in passthrough mode (no proofs will be generated)");
         info!(target: "plain", "Model: {}:{}", config.provider.domain, config.provider.port);
 
@@ -108,7 +86,7 @@ impl Prover for DirectProver {
         let mut budget = ChannelBudget::unlimited();
         debug!("budget: using unlimited (direct/passthrough mode)");
 
-        let mut request_sender = connect(&config.provider.domain, config.provider.port).await?;
+        let mut request_sender = Self::setup_connection(config).await?;
 
         // Interaction loop
         let mut messages = vec![];
@@ -121,7 +99,6 @@ impl Prover for DirectProver {
                 &mut messages,
                 false,
                 &mut budget,
-                None,
             )
             .await?;
 
@@ -132,6 +109,6 @@ impl Prover for DirectProver {
 
         info!(target: "plain", "DirectProver: Session complete (no proofs generated)");
 
-        Ok(Vec::new())
+        Ok(())
     }
 }
