@@ -31,10 +31,10 @@ for run in $(seq 1 $RUNS); do
     for prover in "${PROVERS[@]}"; do
         echo -n "  $prover: "
 
-        start=$(perl -MTime::HiRes=time -e 'print time')
+        start=$(python3 -c 'import time; print(time.time())')
         $BASE_CMD --prover "$prover" > /dev/null 2>&1
         exit_code=$?
-        end=$(perl -MTime::HiRes=time -e 'print time')
+        end=$(python3 -c 'import time; print(time.time())')
 
         duration=$(awk "BEGIN {printf \"%.2f\", $end - $start}")
 

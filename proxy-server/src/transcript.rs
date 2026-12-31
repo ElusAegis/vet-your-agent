@@ -1,9 +1,6 @@
 //! Transcript types for recording HTTP request/response pairs.
 
-use k256::ecdsa::{
-    signature::{Signer, Verifier},
-    Signature, SigningKey, VerifyingKey,
-};
+use k256::ecdsa::{signature::Signer, Signature, SigningKey};
 use serde::{Deserialize, Serialize};
 
 /// A single entry in the transcript (request or response).
@@ -48,23 +45,6 @@ impl TranscriptEntry {
         }
     }
 
-    /// Memory that the entry takes, about: also many tiny headers must count.
-    pub(crate) fn size(&self) -> usize {
-        let (headers, rest) = match self {
-            Self::Request {
-                method,
-                path,
-                headers,
-                body,
-            } => (headers, method.len() + path.len() + body.len()),
-            Self::Response { headers, body, .. } => (headers, body.len()),
-        };
-        // An allocation takes up to 32 bytes, however short the string.
-        const HEADER: usize = size_of::<(String, String)>() + 2 * 32;
-        let headers = headers.iter().map(|(n, v)| HEADER + n.len() + v.len());
-        size_of::<Self>() + rest + headers.sum::<usize>()
-    }
-
     /// Censor specified headers by replacing their values with X's.
     pub fn censor_headers(&mut self, headers_to_censor: &[String]) {
         let headers = match self {
@@ -83,12 +63,15 @@ impl TranscriptEntry {
     }
 }
 
-/// What the signature covers.
-#[derive(Serialize)]
-struct Unsigned<'a> {
-    target_host: &'a str,
-    timestamp: &'a str,
-    transcript: &'a [TranscriptEntry],
+/// The unsigned attestation data that gets signed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UnsignedAttestation {
+    /// The target host that was proxied to.
+    pub target_host: String,
+    /// Timestamp when attestation was generated.
+    pub timestamp: String,
+    /// The recorded transcript (censored).
+    pub transcript: Vec<TranscriptEntry>,
 }
 
 /// The attestation returned to the client, including a signature.
@@ -116,34 +99,26 @@ impl Attestation {
             entry.censor_headers(censor_headers);
         }
 
-        let mut attestation = Self {
-            target_host,
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            transcript,
-            signature: String::new(),
+        let timestamp = chrono::Utc::now().to_rfc3339();
+
+        // Create unsigned attestation for signing
+        let unsigned = UnsignedAttestation {
+            target_host: target_host.clone(),
+            timestamp: timestamp.clone(),
+            transcript: transcript.clone(),
         };
-        let signature: Signature = signing_key.sign(&attestation.signed_bytes());
-        attestation.signature = hex::encode(signature.to_bytes());
-        attestation
-    }
 
-    /// The JSON of [`Unsigned`].
-    fn signed_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(&Unsigned {
-            target_host: &self.target_host,
-            timestamp: &self.timestamp,
-            transcript: &self.transcript,
-        })
-        .expect("strings and numbers serialize")
-    }
+        // Serialize to canonical JSON and sign
+        let message = serde_json::to_string(&unsigned).expect("Failed to serialize attestation");
+        let signature: Signature = signing_key.sign(message.as_bytes());
+        let signature_hex = hex::encode(signature.to_bytes());
 
-    /// Check the signature against `key` (ECDSA secp256k1 over SHA-256 of the
-    /// JSON of `{target_host, timestamp, transcript}`).
-    pub fn verify(&self, key: &VerifyingKey) -> Result<(), String> {
-        let bytes = hex::decode(&self.signature).map_err(|e| e.to_string())?;
-        let sig = Signature::from_slice(&bytes).map_err(|e| e.to_string())?;
-        key.verify(&self.signed_bytes(), &sig)
-            .map_err(|_| "attestation signature does not verify".to_string())
+        Self {
+            target_host,
+            timestamp,
+            transcript,
+            signature: signature_hex,
+        }
     }
 }
 
@@ -173,79 +148,5 @@ mod tests {
         } else {
             panic!("Expected Request variant");
         }
-    }
-
-    fn key() -> SigningKey {
-        SigningKey::from_bytes(&[7u8; 32].into()).unwrap()
-    }
-
-    fn transcript() -> Vec<TranscriptEntry> {
-        vec![
-            TranscriptEntry::request(
-                "GET".into(),
-                "/api/v3/simple/price?ids=bitcoin".into(),
-                vec![("x-api-key".into(), "secret".into())],
-                String::new(),
-            ),
-            TranscriptEntry::response(
-                200,
-                vec![("content-type".into(), "application/json".into())],
-                r#"{"bitcoin":{"usd":1}}"#.into(),
-            ),
-        ]
-    }
-
-    #[test]
-    fn attestation_signs_censored_transcript() {
-        let sk = key();
-        let att = Attestation::build_and_sign(
-            transcript(),
-            "api.coingecko.com".into(),
-            &["x-api-key".into()],
-            &sk,
-        );
-        att.verify(sk.verifying_key()).unwrap();
-        let TranscriptEntry::Request { headers, .. } = &att.transcript[0] else {
-            panic!("expected request");
-        };
-        assert_eq!(headers[0].1, "XXXXXX");
-        // Round-trips through JSON (what clients store) and still verifies.
-        let json = serde_json::to_string(&att).unwrap();
-        let back: Attestation = serde_json::from_str(&json).unwrap();
-        back.verify(sk.verifying_key()).unwrap();
-    }
-
-    #[test]
-    fn signed_bytes_are_compact_json_in_this_order() {
-        let att = Attestation::build_and_sign(transcript(), "h".into(), &[], &key());
-        let expected = format!(
-            concat!(
-                r#"{{"target_host":"h","timestamp":"{}","transcript":["#,
-                r#"{{"direction":"request","method":"GET","#,
-                r#""path":"/api/v3/simple/price?ids=bitcoin","#,
-                r#""headers":[["x-api-key","secret"]],"body":""}},"#,
-                r#"{{"direction":"response","status":200,"#,
-                r#""headers":[["content-type","application/json"]],"#,
-                r#""body":"{{\"bitcoin\":{{\"usd\":1}}}}"}}]}}"#
-            ),
-            att.timestamp
-        );
-        assert_eq!(String::from_utf8(att.signed_bytes()).unwrap(), expected);
-    }
-
-    #[test]
-    fn attestation_detects_tampering_and_wrong_key() {
-        let sk = key();
-        let att = Attestation::build_and_sign(transcript(), "h".into(), &[], &sk);
-        let mut forged = att.clone();
-        if let TranscriptEntry::Response { body, .. } = &mut forged.transcript[1] {
-            *body = r#"{"bitcoin":{"usd":2}}"#.into();
-        }
-        assert!(forged.verify(sk.verifying_key()).is_err());
-        let mut moved = att.clone();
-        moved.target_host = "evil".into();
-        assert!(moved.verify(sk.verifying_key()).is_err());
-        let other = SigningKey::from_bytes(&[9u8; 32].into()).unwrap();
-        assert!(att.verify(other.verifying_key()).is_err());
     }
 }

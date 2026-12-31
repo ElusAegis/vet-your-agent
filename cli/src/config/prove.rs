@@ -4,12 +4,10 @@ use crate::config::load::api_key::load_api_key;
 use crate::config::load::api_port::load_api_port;
 use crate::config::load::model_id::load_model_id;
 use crate::providers::Provider;
-use crate::tlsn::disclosure::Disclosure;
 use crate::ApiProvider;
 use anyhow::Context;
 use derive_builder::Builder;
 use dialoguer::console::style;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::info;
 
@@ -32,59 +30,11 @@ pub struct ProveConfig {
     /// Timeout for each API request. None means no timeout.
     #[builder(setter(into), default)]
     pub request_timeout: Option<Duration>,
-    /// System prompt sent with every request (Anthropic: top-level `system`
-    /// field; OpenAI-style: a leading `system` message). None sends none.
-    #[builder(setter(into, strip_option), default)]
-    pub system_prompt: Option<String>,
-    /// Directory where proofs/attestations are written (default: `proofs`).
-    #[builder(setter(into, strip_option), default)]
-    pub proofs_dir: Option<PathBuf>,
-    /// Fixed `max_tokens` for every request. None derives it from the
-    /// response byte budget.
-    #[builder(setter(into, strip_option), default)]
-    pub max_tokens: Option<u32>,
-    /// `temperature` sent with every request (the JSON number as given).
-    /// None sends none.
-    #[builder(setter(into, strip_option), default)]
-    pub temperature: Option<serde_json::Number>,
-    /// What the TLSNotary presentation discloses.
-    #[builder(default)]
-    pub disclosure: Disclosure,
-    /// Messages sent before the first new one (GUARD trace v2 loop steps:
-    /// the conversation so far). Single-shot prover only.
-    #[builder(default)]
-    pub history: Vec<crate::providers::message::ChatMessage>,
-    /// Native tool calls (Anthropic Messages): the members sent beside the
-    /// system prompt, and messages as content blocks. None sends plain text.
-    #[builder(setter(into, strip_option), default)]
-    pub native: Option<NativeRequest>,
-    /// The bytes the one request of the session takes, as sent (head and body), when the caller
-    /// built it in advance ([`crate::providers::interaction::request_len`]). With one exchange the
-    /// send capacity is then exactly this, with no estimate and no buffer, and the receive capacity
-    /// is sized for the response alone.
-    #[builder(setter(into, strip_option), default)]
-    pub send_bytes: Option<usize>,
 }
 
-/// The members of a native tool-call request, as sent (GUARD `docs/TOOL-CALLS.md`).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
-pub struct NativeRequest {
-    pub tools: serde_json::Value,
-    pub tool_choice: serde_json::Value,
-    pub thinking: serde_json::Value,
-}
-
-/// Default directory for proofs and attestations.
-pub const DEFAULT_PROOFS_DIR: &str = "proofs";
+impl ProveConfigBuilder {}
 
 impl ProveConfig {
-    /// Directory where proofs are written.
-    pub fn proofs_dir(&self) -> &Path {
-        self.proofs_dir
-            .as_deref()
-            .unwrap_or(Path::new(DEFAULT_PROOFS_DIR))
-    }
-
     pub fn builder() -> ProveConfigBuilder {
         ProveConfigBuilder::default()
     }
@@ -98,10 +48,9 @@ impl ProveConfig {
         let api_port = load_api_port().context("Failed to load API port")?;
 
         let api_provider = ApiProvider::builder()
-            .kind(&args.model_provider)?
-            .domain(api_domain)
+            .domain(api_domain.clone())
             .port(api_port)
-            .api_key(api_key)
+            .api_key(api_key.clone())
             .build()
             .context("Failed to build ApiProvider")?;
 
@@ -126,12 +75,12 @@ impl ProveConfig {
             .build()
             .context("Failed to build ProveConfig")?;
 
-        Self::print_config_summary(&config);
+        Self::print_config_summary(&config)?;
 
         Ok(config)
     }
 
-    fn print_config_summary(config: &ProveConfig) {
+    fn print_config_summary(config: &ProveConfig) -> anyhow::Result<()> {
         let check = || style("✔").green().bold();
 
         let kv = |k: &str, v: &str| {
@@ -164,5 +113,7 @@ impl ProveConfig {
             style("Configuration complete").bold(),
             style("✔").blue()
         );
+
+        Ok(())
     }
 }

@@ -21,7 +21,6 @@ pub use message::ChatMessage;
 pub use mistral::Mistral;
 pub use redpill::Redpill;
 use serde_json::{json, Value};
-use std::fmt;
 use strum::IntoStaticStr;
 use tracing::info;
 pub use unknown::Unknown;
@@ -62,16 +61,6 @@ pub trait Provider {
         body
     }
 
-    /// Attach a system prompt to a request body built by [`Provider::build_chat_body`].
-    ///
-    /// Default (OpenAI-style): prepend a `{"role": "system"}` message.
-    /// Anthropic overrides this to set the top-level `system` field.
-    fn apply_system_prompt(&self, body: &mut Value, system: &str) {
-        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-            messages.insert(0, json!({"role": "system", "content": system}));
-        }
-    }
-
     /// Parse the assistant's content from the response (default: OpenAI-style)
     fn parse_chat_reply_message(&self, response: &Value) -> Result<ChatMessage> {
         let message = response["choices"][0]["message"]
@@ -91,9 +80,9 @@ pub trait Provider {
         "/v1/models"
     }
 
-    /// Provider-specific headers for models endpoint (default: those of the chat endpoint)
+    /// Provider-specific headers for models endpoint (default: Bearer token)
     fn models_headers_with_key(&self, api_key: &str) -> Vec<(&'static str, String)> {
-        self.chat_headers_with_key(api_key)
+        vec![("Authorization", format!("Bearer {}", api_key))]
     }
 
     /// Request headers to censor for privacy (default: authorization)
@@ -101,7 +90,7 @@ pub trait Provider {
         &["authorization"]
     }
 
-    /// Response headers to censor for privacy
+    /// Response headers to censor for privacy (default: common tracking headers)
     fn response_censor_headers(&self) -> &'static [&'static str];
 
     /// Expected HTTP overhead for capacity planning.
@@ -115,7 +104,7 @@ pub trait Provider {
     }
 }
 
-#[derive(Clone, Builder, Delegate)]
+#[derive(Debug, Clone, Builder, Delegate)]
 #[delegate(Provider, target = "provider")]
 pub struct ApiProvider {
     /// The domain of the provider hosting the model API
@@ -132,17 +121,6 @@ pub struct ApiProvider {
     /// The API key for authentication with the model API
     #[builder(setter(into))]
     pub(crate) api_key: String,
-}
-
-impl fmt::Debug for ApiProvider {
-    /// Without the API key.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ApiProvider")
-            .field("domain", &self.domain)
-            .field("port", &self.port)
-            .field("provider", &self.provider)
-            .finish_non_exhaustive()
-    }
 }
 
 impl ApiProvider {
@@ -165,35 +143,12 @@ impl ApiProvider {
 }
 
 impl ApiProviderBuilder {
-    /// Set the API domain. Unless [`ApiProviderBuilder::kind`] is also called
-    /// (before or after), the provider is auto-detected from the domain.
     pub fn domain(mut self, domain: impl Into<String>) -> Self {
         let domain_str = domain.into();
-        if self.provider.is_none() {
-            self.provider = Some(ApiProviderInner::from_domain(&domain_str));
-        }
+        let provider = ApiProviderInner::from_domain(&domain_str);
         self.domain = Some(domain_str);
+        self.provider = Some(provider);
         self
-    }
-
-    /// Force the provider API flavour instead of detecting it from the domain:
-    /// `anthropic`, `openai` (alias `unknown`), `custom`, `fireworks`, `mistral`,
-    /// `redpill`; `auto` or an empty string keeps domain detection.
-    pub fn kind(mut self, kind: &str) -> anyhow::Result<Self> {
-        let inner = match kind.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => return Ok(self),
-            "anthropic" => Anthropic.into(),
-            "openai" | "unknown" | "openai-compatible" => Unknown.into(),
-            "custom" | "model-server" => Custom.into(),
-            "fireworks" => Fireworks.into(),
-            "mistral" => Mistral.into(),
-            "redpill" | "red-pill" => Redpill.into(),
-            other => anyhow::bail!(
-                "unknown model provider '{other}'; expected one of: auto, anthropic, openai, custom, fireworks, mistral, redpill"
-            ),
-        };
-        self.provider = Some(inner);
-        Ok(self)
     }
 }
 
@@ -212,7 +167,9 @@ enum ApiProviderInner {
 impl ApiProviderInner {
     /// Detect the appropriate provider based on domain
     fn from_domain(domain: &str) -> Self {
-        if domain.contains("anthropic") {
+        if domain.contains("api.proof-of-autonomy.elusaegis.xyz") {
+            Custom.into()
+        } else if domain.contains("anthropic") {
             Anthropic.into()
         } else if domain.contains("fireworks") {
             Fireworks.into()
@@ -229,7 +186,7 @@ impl ApiProviderInner {
             );
             info!(target: "plain",
                 "{}",
-                style("  If this fails, name the API with --model-provider.").dim()
+                style("  If this fails, specify --model-chat-route and --model-list-route manually.").dim()
             );
             Unknown.into()
         }

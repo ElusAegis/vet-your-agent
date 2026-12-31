@@ -17,19 +17,12 @@
 //!   - `anthropic-sonnet`: Anthropic API with Claude Sonnet 4.5
 //!   - `anthropic-opus`: Anthropic API with Claude Opus 4.5
 //!   - `phala-haiku`: Phala Red Pill API with Claude Haiku 4.5
-//!   - `phala-openai-gpt-4o`: Phala Red Pill API with GPT-4o
-//!   - `mistral-8b`, `mistral-3b`: Mistral API with Ministral 8B or 3B
-//!
-//! The keys are read from `CUSTOM_API_KEY`, `ANTHROPIC_API_KEY`, `REDPILL_API_KEY`
-//! and `MISTRAL_API_KEY`; the host of the `custom-*` presets from
-//! `CUSTOM_API_DOMAIN` and `CUSTOM_API_PORT`.
 //!
 //! ### Option 2: Manual configuration
 //! - `MODEL_API_KEY` (required if no preset): API key for the model provider
 //! - `MODEL_API_DOMAIN` (required if no preset): Domain of the API endpoint
 //! - `MODEL_ID` (required if no preset): Model identifier to use
 //! - `MODEL_API_PORT` (optional, default: 443): API port
-//! - `MODEL_API_PROVIDER` (optional, default: auto): API flavour
 //!
 //! ## Benchmark Configuration
 //! - `BENCHMARK_REPETITIONS` (optional, default: 1): Number of times to repeat the full benchmark suite
@@ -41,22 +34,21 @@
 //! - `PROVER_PRESETS` (optional): Comma-separated list of prover preset names to run
 //!   (e.g., "direct,tls_single_shot"). If not set, all presets are used.
 //! - `NOTARY_PRESETS` (optional): Comma-separated list of notary preset names to use
-//!   (e.g., "notary-local,notary-ephemeral"). If not set, all presets are used.
+//!   (e.g., "notary-local,notary-pse"). If not set, all presets are used.
 //! - `NOTARY_MAX_RECV_OVERWRITE` (optional): Override max receive bytes for notary
 //! - `NOTARY_MAX_SEND_OVERWRITE` (optional): Override max send bytes for notary
 //! - `NOTARY_NETWORK_OPTIMIZATION_OVERWRITE` (optional): Override network optimization
 //!   ("bandwidth" or "latency")
 //! - `REQUEST_TIMEOUT_SECS` (optional, default: 30): Timeout in seconds for each API request
-//! - `BENCHMARK_OUT_DIR` (optional, default: `benchmarks`): Output directory for results and logs
 //! - `BENCHMARK_FILE_PREFIX` (optional): Prefix for output file names (e.g., "test_" produces "test_provider_model_....jsonl")
 //!
 //! # Output
 //!
-//! Results are saved to `$BENCHMARK_OUT_DIR/{provider}_{model}_{messages}_{req_bytes}_{resp_bytes}.jsonl`
+//! Results are saved to `benchmarks/{provider}_{model}_{messages}_{req_bytes}_{resp_bytes}.jsonl`
 //! in JSONL format, with one JSON object per benchmark run. Failed benchmarks are saved
 //! with a `_failed` suffix.
 //!
-//! Logs are also saved to `$BENCHMARK_OUT_DIR/logs/benchmark_{timestamp}.log` with trace level
+//! Logs are also saved to `benchmarks/logs/benchmark_{timestamp}.log` with trace level
 //! for `ai_passport` and `automated_benchmarks` modules.
 
 mod input_source;
@@ -80,7 +72,7 @@ use tracing::{debug, error, info, warn};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _ = dotenvy::dotenv();
+    let _ = dotenvy::dotenv().ok();
 
     // Set up logging (keep guard alive for the duration of main)
     let _log_guard = setup_logging()?;
@@ -108,15 +100,17 @@ async fn main() -> anyhow::Result<()> {
     } else {
         max_rounds_list
     };
-    let max_rounds_largest = *max_rounds_list.iter().max().expect("not empty");
+    let max_rounds_largest = *max_rounds_list.iter().max().unwrap();
 
     // Notary overrides
     let notary_max_recv_overwrite = var("NOTARY_MAX_RECV_OVERWRITE")
+        .map(|v| v.parse::<usize>().ok())
         .ok()
-        .and_then(|v| v.parse::<usize>().ok());
+        .flatten();
     let notary_max_send_overwrite = var("NOTARY_MAX_SEND_OVERWRITE")
+        .map(|v| v.parse::<usize>().ok())
         .ok()
-        .and_then(|v| v.parse::<usize>().ok());
+        .flatten();
     let notary_network_optimization_overwrite = var("NOTARY_NETWORK_OPTIMIZATION_OVERWRITE")
         .ok()
         .and_then(|v| {
@@ -191,9 +185,7 @@ async fn main() -> anyhow::Result<()> {
                     model_preset.name, model_preset.domain, model_preset.port
                 );
 
-                let api_provider = model_preset
-                    .build_api_provider()
-                    .with_context(|| format!("model preset {}", model_preset.name))?;
+                let api_provider = model_preset.build_api_provider();
 
                 let prove_config = ProveConfig::builder()
                     .provider(api_provider)
@@ -207,7 +199,7 @@ async fn main() -> anyhow::Result<()> {
 
                 for prover_preset in &prover_presets {
                     // Non TLSN provers only runs on the largest round
-                    if !prover_preset.requires_notary && !is_largest_rounds {
+                    if !prover_preset.requires_notary() && !is_largest_rounds {
                         continue;
                     }
 
@@ -218,7 +210,7 @@ async fn main() -> anyhow::Result<()> {
                             "Running: {} / {} ({}) [rounds={}]",
                             model_preset.name,
                             prover_preset.name,
-                            if prover_preset.requires_notary {
+                            if prover_preset.requires_notary() {
                                 notary_preset.name
                             } else {
                                 "no notary"
@@ -261,7 +253,7 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
 
-                        if !prover_preset.requires_notary {
+                        if !prover_preset.requires_notary() {
                             // If the prover does not require a notary, skip further notary presets
                             break;
                         }

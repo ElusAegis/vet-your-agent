@@ -2,11 +2,9 @@
 
 use crate::response::{extract_word_count, fixed_reply, generate_response};
 use crate::types::{ChatChoice, ChatMessage, ChatRequest, ChatResponse, Model, ModelList, Usage};
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde_json::{json, Value};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tracing::debug;
@@ -16,8 +14,6 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct AppState {
     pub models: Arc<Vec<Model>>,
-    /// See `Config::thinking`.
-    pub thinking: bool,
 }
 
 /// GET /v1/models - List available models.
@@ -28,41 +24,11 @@ pub async fn list_models(State(state): State<AppState>) -> Json<ModelList> {
     })
 }
 
-/// GET /v1/models/{model} - Any model: this server answers for all of them.
-pub async fn get_model(Path(model): Path<String>) -> Json<Value> {
-    Json(json!({"type": "model", "id": model}))
-}
-
-/// The start of a user message, for the log.
-fn excerpt(text: &str) -> String {
-    text.chars().take(70).collect()
-}
-
-/// Which API a route speaks.
-#[derive(Clone, Copy)]
-enum Shape {
-    Anthropic,
-    OpenAi,
-}
-
-/// 400 in the route's error shape.
-fn bad_request(shape: Shape, message: String) -> Response {
-    let body = match shape {
-        Shape::Anthropic => {
-            json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}})
-        }
-        Shape::OpenAi => json!({"error": {"type": "invalid_request_error", "message": message}}),
-    };
-    (StatusCode::BAD_REQUEST, Json(body)).into_response()
-}
-
 /// POST /v1/chat/completions - Generate a chat completion.
-pub async fn chat_completions(Json(raw): Json<Value>) -> Response {
+pub async fn chat_completions(
+    Json(req): Json<ChatRequest>,
+) -> (StatusCode, HeaderMap, Json<ChatResponse>) {
     let created = OffsetDateTime::now_utc().unix_timestamp();
-    let req: ChatRequest = match serde_json::from_value(raw) {
-        Ok(r) => r,
-        Err(e) => return bad_request(Shape::OpenAi, format!("invalid request: {e}")),
-    };
 
     // Get the last user message
     let last_user_msg = req
@@ -78,14 +44,19 @@ pub async fn chat_completions(Json(raw): Json<Value>) -> Response {
         history_len = req.messages.len(),
         max_tokens = ?req.max_tokens,
         "request: {}",
-        excerpt(last_user_msg)
+        &last_user_msg[..last_user_msg.len().min(70)]
     );
 
     // Simulate processing time based on model
-    tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(
-        &req.model,
-    )))
-    .await;
+    let sleep_duration_ms = match req.model.as_str() {
+        "demo-gpt-4.5" => 2000,
+        "demo-gpt-4o-mini" => 1000,
+        "demo-gpt-3.5-turbo" => 700,
+        _ => 10,
+    };
+
+    let sleep_duration = sleep_duration_ms + (rand::random::<u64>() % (sleep_duration_ms / 2));
+    tokio::time::sleep(std::time::Duration::from_millis(sleep_duration)).await;
 
     // Generate response based on word count request or use fixed reply
     let content = if let Some(word_count) = extract_word_count(last_user_msg) {
@@ -132,151 +103,7 @@ pub async fn chat_completions(Json(raw): Json<Value>) -> Response {
     };
 
     let mut headers = HeaderMap::new();
-    if let Ok(v) = req.model.parse() {
-        headers.insert("OpenAI-Model", v);
-    }
-    (StatusCode::OK, headers, Json(resp)).into_response()
-}
-
-/// Simulated latency for a model id (`demo-*` models are slow on purpose).
-fn simulated_delay_ms(model: &str) -> u64 {
-    let base = match model {
-        "demo-gpt-4.5" => 2000,
-        "demo-gpt-4o-mini" => 1000,
-        "demo-gpt-3.5-turbo" => 700,
-        _ => 10,
-    };
-    base + (rand::random::<u64>() % (base / 2))
-}
-
-/// Text of an Anthropic message `content`: a string or an array of
-/// `{"type": "text", "text": ...}` blocks.
-fn anthropic_text(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|b| b.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
-}
-
-/// POST /v1/messages - Anthropic Messages API shaped completion.
-///
-/// A request with `tools` gets one tool call ([`crate::native`]), any other the same word-count and
-/// fixed replies as `/v1/chat/completions`.
-pub async fn messages(State(state): State<AppState>, Json(req): Json<Value>) -> Response {
-    if crate::native::is_native(&req) {
-        return native_messages(&state, &req).await;
-    }
-    let model = req["model"].as_str().unwrap_or("unknown").to_string();
-    let max_tokens = req["max_tokens"].as_u64().map(|t| t as u32);
-    let msgs = req["messages"].as_array().cloned().unwrap_or_default();
-    let user_texts: Vec<String> = msgs
-        .iter()
-        .filter(|m| m["role"] == "user")
-        .map(|m| anthropic_text(&m["content"]))
-        .collect();
-    let last_user = user_texts.last().cloned().unwrap_or_default();
-
-    debug!(
-        model = %model,
-        history_len = msgs.len(),
-        system = req.get("system").is_some(),
-        "anthropic request: {}",
-        excerpt(&last_user)
-    );
-
-    tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(&model))).await;
-
-    let text = if let Some(word_count) = extract_word_count(&last_user) {
-        generate_response(word_count, max_tokens)
-    } else {
-        fixed_reply(&model, &last_user)
-    };
-
-    let content = vec![json!({"type": "text", "text": text})];
-    let input_tokens: usize = user_texts.iter().map(|t| t.len() / 4).sum();
-    let usage = json!({"input_tokens": input_tokens, "output_tokens": text.len() / 4});
-    anthropic_reply(&state, &model, content, "end_turn", usage)
-}
-
-/// A reply in the shape of the Anthropic Messages API.
-fn anthropic_reply(
-    state: &AppState,
-    model: &str,
-    mut content: Vec<Value>,
-    stop_reason: &str,
-    usage: Value,
-) -> Response {
-    if state.thinking {
-        content.insert(
-            0,
-            json!({"type": "thinking", "thinking": "", "signature": "c3RhbmQtaW4="}),
-        );
-    }
-    let resp = json!({
-        "id": format!("msg_{}", Uuid::new_v4().simple()),
-        "type": "message",
-        "role": "assistant",
-        "model": model,
-        "content": content,
-        "stop_reason": stop_reason,
-        "stop_sequence": null,
-        "usage": usage,
-    });
-    Json(resp).into_response()
-}
-
-/// POST /v1/messages with `tools`: the stand-in's reply with one `tool_use` block
-/// (see [`crate::native`]).
-async fn native_messages(state: &AppState, req: &Value) -> Response {
-    let content = match crate::native::reply(req) {
-        Ok(c) => c,
-        Err(e) => return bad_request(Shape::Anthropic, e),
-    };
-    let model = req["model"].as_str().unwrap_or("unknown").to_string();
-    tokio::time::sleep(std::time::Duration::from_millis(simulated_delay_ms(&model))).await;
-    let tokens = |v: &Value| v.to_string().len() / 4;
-    let usage = json!({"input_tokens": tokens(req), "output_tokens": tokens(&json!(content))});
-    anthropic_reply(state, &model, content, "tool_use", usage)
-}
-
-/// POST /v1/messages/count_tokens - as the real API answers it, but only the
-/// hold request of a committed session (guard `docs/SESSIONS.md` section 3).
-pub async fn count_tokens(Json(req): Json<Value>) -> Response {
-    let hello = json!([{"content": "Hello", "role": "user"}]);
-    if req != json!({"messages": hello, "model": req["model"]}) || !req["model"].is_string() {
-        return bad_request(Shape::Anthropic, "not a hold request".into());
-    }
-    let id = format!("req_{}", Uuid::new_v4().simple());
-    ([("request-id", id)], Json(json!({"input_tokens": 8}))).into_response()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn excerpts_whole_characters() {
-        // Byte 70 is inside a character.
-        let text = format!("e{}", "é".repeat(100));
-        assert_eq!(excerpt(&text), format!("e{}", "é".repeat(69)));
-    }
-
-    #[tokio::test]
-    async fn only_the_hold_request_is_counted() {
-        let hold = json!({"messages": [{"content": "Hello", "role": "user"}], "model": "m"});
-        let ok = count_tokens(Json(hold.clone())).await;
-        assert_eq!(ok.status(), StatusCode::OK);
-        assert!(ok.headers().contains_key("request-id"));
-        for (key, value) in [("system", json!("s")), ("model", json!(null))] {
-            let mut other = hold.clone();
-            other[key] = value;
-            let refused = count_tokens(Json(other)).await;
-            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-        }
-    }
+    headers.insert("Content-Type", "application/json".parse().unwrap());
+    headers.insert("OpenAI-Model", req.model.parse().unwrap());
+    (StatusCode::OK, headers, Json(resp))
 }
